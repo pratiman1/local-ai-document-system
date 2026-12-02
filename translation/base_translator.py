@@ -99,6 +99,16 @@ class Translator(ABC):
         """
         pass
 
+    def translate_batch(
+        self,
+        texts: List[str],
+        source: str,
+        target: str,
+        max_length: int = 256,
+    ) -> List[TranslationOutput]:
+        """Translates a batch of texts. Default implementation invokes translate() in a loop."""
+        return [self.translate(t, source=source, target=target) for t in texts]
+
     @abstractmethod
     def get_installation_instructions(self, missing_pair: Optional[Tuple[str, str]] = None) -> str:
         """

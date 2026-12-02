@@ -39,6 +39,7 @@ class LanguageSelector(QWidget):
 
     def __init__(self, parent: QWidget = None):
         super().__init__(parent)
+        self._source_language_code: str = "eng"
         self._init_ui()
 
     def _init_ui(self):
@@ -166,7 +167,7 @@ class LanguageSelector(QWidget):
         self.info_text = QLabel("🟡 <b>Status:</b> Model Missing • English to Hindi offline translation model is not installed.")
         self.info_text.setWordWrap(True)
         self.info_text.setStyleSheet(f"font-size: 10px; color: #854d0e; font-family: {FONT_FAMILY_STACK};")
-        self.info_frame.setToolTip("Offline translation model is not installed. Open Settings (⚙️) to import an .argosmodel file.")
+        self.info_frame.setToolTip("Offline translation model is not installed. Place IndicTrans2 models in models/indictrans2/.")
         info_layout.addWidget(self.info_text)
 
         layout.addWidget(self.info_frame)
@@ -184,6 +185,14 @@ class LanguageSelector(QWidget):
     def _on_language_changed(self, index: int):
         code = self.combo.itemData(index)
         self.language_changed.emit(code)
+
+    def get_source_language_code(self) -> str:
+        """Returns the detected source language code (e.g. 'eng' or 'en'), defaulting to 'eng'."""
+        return getattr(self, "_source_language_code", "eng") or "eng"
+
+    def set_source_language_code(self, code: str):
+        """Sets the detected source language code."""
+        self._source_language_code = code or "eng"
 
     def get_selected_language_code(self) -> str:
         """Returns the currently selected language code (e.g. 'hin')."""
@@ -224,12 +233,14 @@ class LanguageSelector(QWidget):
         """
         state_key = state.lower().strip()
         self._status_state = state_key
+        if source_lang:
+            self._source_language_code = source_lang
         src_name = self.get_language_name(source_lang)
         tgt_name = self.get_language_name(target_lang)
 
         if state_key in ("ready_compare", "compare_mode", "compare"):
             self._status_state = "ready_compare"
-            details = message or f"{src_name} to {tgt_name} (IndicTrans2 vs Argos)"
+            details = message or f"{src_name} to {tgt_name} (IndicTrans2)"
             self.info_frame.setStyleSheet("""
                 QFrame {
                     background-color: #faf5ff;
@@ -302,18 +313,27 @@ class LanguageSelector(QWidget):
             self.info_text.setText(f"🟢 <b>Status:</b> Ready • {details}")
             self.info_frame.setToolTip(tooltip or "Offline translation model is installed and ready for translation.")
 
-        elif state_key in ("model_missing", "missing", "unavailable", "unavailable_in_argos"):
+        elif state_key in ("language_not_supported", "unsupported"):
+            self._status_state = "language_not_supported"
+            details = message or f"Language pair '{src_name}' to '{tgt_name}' is not supported. IndicTrans2 supports English and Indian languages."
+            self.info_frame.setStyleSheet("""
+                QFrame {
+                    background-color: #fff7ed;
+                    border: 1px solid #fed7aa;
+                    border-radius: 5px;
+                    padding: 6px;
+                }
+            """)
+            self.info_text.setStyleSheet(f"font-size: 10px; color: #c2410c; font-family: {FONT_FAMILY_STACK};")
+            self.info_text.setText(f"🟠 <b>Status:</b> Unsupported • {details}")
+            self.info_frame.setToolTip(tooltip or details)
+
+        elif state_key in ("model_missing", "missing", "unavailable"):
             self._status_state = "model_missing"
             if message:
                 details = message
             else:
-                if source_lang.lower() == "eng" and target_lang.lower() == "hin":
-                    details = "English to Hindi offline translation model is not installed. Place translate-en_hi.argosmodel in models/argos/"
-                else:
-                    details = f"{src_name} to {tgt_name} offline translation model is missing. Place .argosmodel in models/argos/"
-
-            if "models/argos" not in details.lower() and "online ai" not in details.lower():
-                details = f"{details}. Place .argosmodel in models/argos/"
+                details = f"{src_name} to {tgt_name} IndicTrans2 model is missing in models/indictrans2/."
 
             self.info_frame.setStyleSheet("""
                 QFrame {
@@ -325,7 +345,7 @@ class LanguageSelector(QWidget):
             """)
             self.info_text.setStyleSheet(f"font-size: 10px; color: #854d0e; font-family: {FONT_FAMILY_STACK};")
             self.info_text.setText(f"🟡 <b>Status:</b> Model Missing • {details}")
-            self.info_frame.setToolTip(tooltip or f"{details}\nPlace required .argosmodel files in models/argos/")
+            self.info_frame.setToolTip(tooltip or f"{details}\nPlace required IndicTrans2 model in models/indictrans2/")
 
         elif state_key in ("translating", "running", "in_progress"):
             self._status_state = "translating"

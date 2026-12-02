@@ -16,6 +16,56 @@ APP_NAME = "Local AI Multilingual Document Processing System"
 APP_VERSION = "1.0.0"
 ORGANIZATION_NAME = "LocalAI"
 
+# Execution Mode: "desktop" (default, PySide6 local app) vs "server" (multi-tenant cloud backend)
+EXECUTION_MODE_DESKTOP = "desktop"
+EXECUTION_MODE_SERVER = "server"
+
+
+def get_execution_mode() -> str:
+    """
+    Returns the active runtime execution mode: 'desktop' or 'server'.
+    Controlled via APP_EXECUTION_MODE environment variable (defaults to 'desktop').
+    """
+    raw = os.environ.get("APP_EXECUTION_MODE", EXECUTION_MODE_DESKTOP).strip().lower()
+    if raw == EXECUTION_MODE_SERVER:
+        return EXECUTION_MODE_SERVER
+    return EXECUTION_MODE_DESKTOP
+
+
+def is_server_mode() -> bool:
+    """Returns True when running in multi-tenant server/cloud mode."""
+    return get_execution_mode() == EXECUTION_MODE_SERVER
+
+
+def is_desktop_mode() -> bool:
+    """Returns True when running in local desktop application mode."""
+    return not is_server_mode()
+
+
+# Administrator-Configured Cloud AI Provider Hostname Allowlist (Server Mode)
+DEFAULT_SERVER_AI_ALLOWED_HOSTS = frozenset({
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.deepseek.com",
+})
+
+
+def get_allowed_ai_provider_hosts() -> frozenset:
+    """
+    Returns the normalized set of allowed AI provider hostnames in server mode.
+    Combines built-in official cloud provider hosts with administrator-configured
+    hosts from the AI_PROVIDER_ALLOWED_HOSTS environment variable (comma-separated).
+    """
+    hosts = set(DEFAULT_SERVER_AI_ALLOWED_HOSTS)
+    extra_raw = os.environ.get("AI_PROVIDER_ALLOWED_HOSTS", "")
+    for item in extra_raw.split(","):
+        cleaned = item.strip().lower().rstrip(".")
+        if cleaned:
+            hosts.add(cleaned)
+    return frozenset(hosts)
+
+
 # Status Constants (Clear Offline / Online status)
 STATUS_OFFLINE = "100% Offline — No External AI Requests"
 STATUS_ONLINE = "Online Mode — User-Authorized AI Request"
@@ -29,8 +79,6 @@ else:
 UPLOADS_DIR = BASE_DIR / "uploads"
 EXPORTS_DIR = BASE_DIR / "exports"
 MODELS_DIR = BASE_DIR / "models"
-ARGOS_MODELS_DIR = MODELS_DIR / "argos"
-ARGOS_PACKAGES_DIR = ARGOS_MODELS_DIR / "packages"
 INDICTRANS2_MODELS_DIR = MODELS_DIR / "indictrans2"
 INDICTRANS2_EN_INDIC_DIR = INDICTRANS2_MODELS_DIR / "en-indic"
 INDICTRANS2_INDIC_EN_DIR = INDICTRANS2_MODELS_DIR / "indic-en"
@@ -42,19 +90,11 @@ ICONS_DIR = ASSETS_DIR / "icons"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
-ARGOS_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-ARGOS_PACKAGES_DIR.mkdir(parents=True, exist_ok=True)
 INDICTRANS2_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 INDICTRANS2_EN_INDIC_DIR.mkdir(parents=True, exist_ok=True)
 INDICTRANS2_INDIC_EN_DIR.mkdir(parents=True, exist_ok=True)
 INDICTRANS2_INDIC_INDIC_DIR.mkdir(parents=True, exist_ok=True)
 ICONS_DIR.mkdir(parents=True, exist_ok=True)
-
-# Configure Argos Translate directories to stay 100% offline and inside application workspace
-os.environ.setdefault("XDG_DATA_HOME", str(ARGOS_MODELS_DIR / "share"))
-os.environ.setdefault("XDG_CONFIG_HOME", str(ARGOS_MODELS_DIR / "config"))
-os.environ.setdefault("XDG_CACHE_HOME", str(ARGOS_MODELS_DIR / "cache"))
-os.environ.setdefault("ARGOS_PACKAGES_DIR", str(ARGOS_PACKAGES_DIR))
 
 # Icon Paths: Using as_posix() ensures forward slashes in Qt stylesheets across Windows, Linux, and macOS
 CHEVRON_DOWN_ICON = (ICONS_DIR / "chevron_down.svg").as_posix()
@@ -81,8 +121,8 @@ RECOVERY_DIR = UPLOADS_DIR   # Temporary recovery storage (ignored by git)
 # Offline Translation Configuration
 TRANSLATION_RECOVERY_INTERVAL = 10
 TRANSLATION_CHUNK_SIZE = 500   # Max characters per translation chunk to maintain low memory
-TRANSLATION_DEFAULT_ENGINE = "argos"
-TRANSLATION_ENGINE_PREFERENCE = "automatic"  # Options: 'automatic', 'argos_only', 'indictrans2_only'
+TRANSLATION_DEFAULT_ENGINE = "indictrans2"
+TRANSLATION_ENGINE_PREFERENCE = "indictrans2_only"  # Exclusive engine: IndicTrans2
 TRANSLATION_COMPARE_MODE = False             # Optional sequential engine comparison
 TRANSLATION_AGREEMENT_THRESHOLD = 0.60       # Flag pages with agreement score below 60%
 

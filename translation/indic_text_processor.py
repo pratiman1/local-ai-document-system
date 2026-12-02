@@ -23,6 +23,13 @@ import unicodedata
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional, Union
 
+from translation.domain_profiles import (
+    DEFAULT_DOMAIN_PROFILE,
+    HOSPITALITY_DOMAIN_PROFILE,
+    normalize_domain_profile,
+)
+from translation.indictrans2_mapping import normalize_language_code
+
 # Base directory for user-editable language glossaries
 GLOSSARIES_DIR = Path(__file__).resolve().parent.parent / "glossaries"
 
@@ -121,14 +128,14 @@ def clean_doubled_trailing_chars(text: str) -> Tuple[str, List[Tuple[str, str]]]
 
 def is_bullet_only_line(line: str) -> bool:
     """
-    Checks if a line consists entirely of bullet characters, dots, tabs, or whitespace
-    without any word or number content (e.g. '•\t', '•', '• • • • •', '·\t').
+    Checks if a line consists entirely of bullet characters, dots, tabs, box borders,
+    quote pairs, or whitespace without any word or number content (e.g. '•\t', '•', '• • • • •', '·\t').
     These are visual layout artifacts that corrupt text when joined.
     """
     s = line.strip()
     if not s:
         return False
-    return bool(re.match(r"^[\s\t•·\*▪▫–—\.\-—]+$", s) and not re.search(r"[\w\d\u0900-\u0D7F]", s))
+    return bool(re.match(r"^[\s\t•·\*▪▫–—\.\-—\"“”\|+=~`_]+$", s) and not re.search(r"[\w\d\u0900-\u0D7F]", s))
 
 
 def is_section_heading(line: str) -> bool:
@@ -228,6 +235,11 @@ def clean_and_join_lines(text: str) -> Tuple[str, List[Tuple[str, str]]]:
     # 1. Clean doubled trailing characters first
     cleaned_text, modified_words = clean_doubled_trailing_chars(text)
 
+    # 1b. Filter cataloging box lines / border artifacts (e.g. repeated empty quote pairs '""')
+    cleaned_text = re.sub(r'(?:\s*["“”]{2}\s*){2,}', ' ', cleaned_text)
+    cleaned_text = re.sub(r'(?:\s*""\s*){2,}', ' ', cleaned_text)
+    cleaned_text = re.sub(r'["“”]{2}', '', cleaned_text)
+
     # 2. Normalize list indicators glued directly to Indic text (e.g. 'c.റിസപ്ഷൻ', '10.കോൺസിയർജ്')
     cleaned_text = re.sub(r'(\b[a-zA-Z0-9]+[\.\)])(?=[\u0900-\u0D7F])', r'\1 ', cleaned_text)
     # Normalize section numbers glued to Indic text (e.g. '3.3ഹോട്ടൽ' -> '3.3 ഹോട്ടൽ')
@@ -298,9 +310,9 @@ def _join_line_buffer(lines: List[str]) -> str:
         prev = joined
         curr = lines[i]
 
-        # Case A: Previous line ends with hyphen or soft hyphen
-        if prev.endswith("-") or prev.endswith("‐") or prev.endswith("\u00ad"):
-            joined = prev.rstrip("-‐\u00ad") + curr
+        # Case A: Previous line ends with hyphen or soft hyphen (with optional trailing spaces)
+        if re.search(r"[-‐\u00ad]\s*$", prev):
+            joined = re.sub(r"[-‐\u00ad]\s*$", "", prev) + curr.lstrip()
         # Case B: Current line begins with an Indic combining mark (matra/virama)
         elif curr and is_combining_mark(curr[0]):
             joined = prev + curr
@@ -378,82 +390,366 @@ def split_into_sentences(text: str) -> List[str]:
     return sentences if sentences else [text.strip()]
 
 
+GENUINE_VISARGA_WORDS = {
+    "अतः", "प्रातः", "पुनः", "स्वतः", "फलतः", "क्रमशः", "प्रायः",
+    "मूलतः", "विशेषतः", "अंततः", "दुःख", "निःशुल्क", "निःसंदेह",
+    "मनःस्थिति", "अधःपतन", "संभवतः", "वस्तुतः", "साधारणतः", "सामान्यतः"
+}
+
+
+def normalize_visarga_colon(en_source: str, hi_text: str, *, target_lang: str = "hin") -> str:
+    """
+    Normalizes trailing visarga (ः) to ASCII colon (:) ONLY when target_lang is Hindi
+    and the source ends with a colon (:), while strictly preserving genuine Sanskrit/Hindi
+    visarga words (e.g., अतः, प्रातः, पुनः, स्वतः).
+    """
+    if not hi_text or not en_source:
+        return hi_text
+
+    if normalize_language_code(target_lang) != "hin":
+        return hi_text
+
+    en_clean = en_source.strip()
+    if not en_clean.endswith(":"):
+        return hi_text
+
+    # Match trailing visarga optionally preceded by word characters and followed by optional quotes/brackets/spaces
+    m = re.search(r"([\u0900-\u097F]+)?(ः)(\s*[\"'\)\]]?\s*)$", hi_text)
+    if m:
+        word = m.group(1) or ""
+        trailing_chars = m.group(3) or ""
+        full_word = word + "ः"
+        if full_word in GENUINE_VISARGA_WORDS:
+            return hi_text
+        prefix = hi_text[:m.start(2)]
+        return prefix + ":" + trailing_chars
+
+    return hi_text
+
+
 class GlossaryManager:
     """
-    Manages language glossaries loaded dynamically from glossaries/{source_lang}.json.
+    Manages language glossaries loaded dynamically from glossaries/{source_lang}.json
+    and opt-in domain glossaries (such as translation/glossaries/hospitality_en_hi.json).
+
     Features:
-    - Zero code changes required for new languages or vocabulary additions.
+    - Target-language isolation: entries for one target language never leak into another.
+    - Domain-profile isolation: hospitality_en_hi.json is loaded ONLY when
+      `domain_profile == "hospitality"` for `eng -> hin`.
+    - Consistent normalization of 2-letter, 3-letter, and Flores-200 language codes.
     - Tag-based preservation: Masks glossary source terms as [T1], [T2] before translation.
     - Fail-safe fallback: If any tag like [T1] is missing or altered, triggers re-translation
-      without tags and performs safe dictionary-based term replacement.
+      without tags and performs pair-scoped dictionary replacement.
+    - Oblique form awareness: Selects hindi_oblique before postpositions (से, में, को, etc.).
     """
 
-    def __init__(self, glossaries_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        glossaries_dir: Optional[Path] = None,
+        domain_profile: Optional[str] = None,
+    ):
         self.glossaries_dir = glossaries_dir or GLOSSARIES_DIR
-        self._cache: Dict[str, Dict[str, Dict[str, str]]] = {}
+        # Default to hospitality when instantiated directly for backward compatibility
+        # with existing hospitality callers/tests; translation_pipeline passes explicit
+        # domain_profile (defaulting to "general").
+        self.domain_profile = normalize_domain_profile(
+            domain_profile, default=HOSPITALITY_DOMAIN_PROFILE
+        )
+        self._cache: Dict[str, Dict[str, str]] = {}
+        self._oblique_cache: Dict[str, Dict[str, str]] = {}
+        self.damaged_tag_count: int = 0
+        self.last_tag_punct_map: Dict[str, str] = {}
+        self.last_tag_oblique_map: Dict[str, str] = {}
 
-    def get_glossary(self, source_lang: str, target_lang: str) -> Dict[str, str]:
-        """Loads and returns the glossary dictionary for (source_lang, target_lang)."""
-        src = source_lang.lower().strip()
-        tgt = target_lang.lower().strip()
+    def get_oblique_glossary(
+        self,
+        source_lang: str,
+        target_lang: str,
+        *,
+        domain_profile: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Loads and returns the oblique glossary dictionary for (source_lang, target_lang, profile)."""
+        src = normalize_language_code(source_lang)
+        tgt = normalize_language_code(target_lang)
+        profile = normalize_domain_profile(domain_profile, default=self.domain_profile)
+        cache_key = f"{src}_{tgt}_{profile}"
+        if cache_key not in self._cache:
+            self.get_glossary(src, tgt, domain_profile=profile)
+        return self._oblique_cache.get(cache_key, {})
 
-        if src not in self._cache:
-            file_path = self.glossaries_dir / f"{src}.json"
-            if not file_path.is_file():
-                self._cache[src] = {}
-            else:
+    def get_glossary(
+        self,
+        source_lang: str,
+        target_lang: str,
+        *,
+        domain_profile: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """
+        Loads and returns the glossary dictionary for (source_lang, target_lang).
+        Strictly isolated by normalized (source_lang, target_lang, domain_profile).
+        """
+        src = normalize_language_code(source_lang)
+        tgt = normalize_language_code(target_lang)
+        profile = normalize_domain_profile(domain_profile, default=self.domain_profile)
+
+        if not src or not tgt or src == tgt:
+            return {}
+
+        cache_key = f"{src}_{tgt}_{profile}"
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
+        glossary_dict: Dict[str, str] = {}
+        oblique_dict: Dict[str, str] = {}
+
+        # 1. Opt-in hospitality glossary for English -> Hindi ONLY under hospitality profile
+        if src == "eng" and tgt == "hin" and profile == HOSPITALITY_DOMAIN_PROFILE:
+            hosp_path = Path(__file__).resolve().parent / "glossaries" / "hospitality_en_hi.json"
+            if hosp_path.is_file():
                 try:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    self._cache[src] = data
-                except Exception:
-                    self._cache[src] = {}
+                    with open(hosp_path, "r", encoding="utf-8") as f:
+                        h_data = json.load(f)
+                    entries = h_data if isinstance(h_data, list) else h_data.get("entries", [])
+                    for item in entries:
+                        if not isinstance(item, dict):
+                            continue
+                        en_term = str(item.get("english", "")).strip()
+                        hi_term = str(item.get("hindi", "")).strip()
+                        hi_oblique = str(item.get("hindi_oblique", "")).strip()
+                        case_sens = bool(item.get("case_sensitive", False))
+                        if not en_term or not hi_term:
+                            continue
 
-        data = self._cache.get(src, {})
-        # Supports target language namespace {"hin": {...}} or flat dictionary {...}
-        if tgt in data and isinstance(data[tgt], dict):
-            return data[tgt]
-        if isinstance(data, dict) and not any(isinstance(v, dict) for v in data.values()):
-            return data
-        return {}
+                        # Base mapping
+                        glossary_dict[en_term] = hi_term
+                        if hi_oblique:
+                            oblique_dict[en_term] = hi_oblique
+
+                        # Hyphen and space variants
+                        if " " in en_term:
+                            glossary_dict[en_term.replace(" ", "-")] = hi_term
+                            if hi_oblique:
+                                oblique_dict[en_term.replace(" ", "-")] = hi_oblique
+                        if "-" in en_term:
+                            glossary_dict[en_term.replace("-", " ")] = hi_term
+                            if hi_oblique:
+                                oblique_dict[en_term.replace("-", " ")] = hi_oblique
+
+                        # Possessive variants ('s and ’s)
+                        glossary_dict[en_term + "'s"] = hi_term
+                        glossary_dict[en_term + "’s"] = hi_term
+                        if hi_oblique:
+                            oblique_dict[en_term + "'s"] = hi_oblique
+                            oblique_dict[en_term + "’s"] = hi_oblique
+
+                        # Capitalization variants
+                        if not case_sens:
+                            glossary_dict[en_term.lower()] = hi_term
+                            glossary_dict[en_term.upper()] = hi_term
+                            glossary_dict[en_term.title()] = hi_term
+                            glossary_dict[en_term.capitalize()] = hi_term
+                            if hi_oblique:
+                                oblique_dict[en_term.lower()] = hi_oblique
+                                oblique_dict[en_term.upper()] = hi_oblique
+                                oblique_dict[en_term.title()] = hi_oblique
+                                oblique_dict[en_term.capitalize()] = hi_oblique
+
+                            # Plural variants if term does not end in 's'
+                            if not en_term.endswith("s") and not en_term.endswith("es"):
+                                plural_s = en_term + "s"
+                                if plural_s not in glossary_dict:
+                                    glossary_dict[plural_s] = hi_term
+                                    glossary_dict[plural_s.lower()] = hi_term
+                                    glossary_dict[plural_s.upper()] = hi_term
+                                    glossary_dict[plural_s.title()] = hi_term
+                                    glossary_dict[plural_s.capitalize()] = hi_term
+                                    glossary_dict[plural_s + "'s"] = hi_term
+                                    glossary_dict[plural_s + "’s"] = hi_term
+                                    if hi_oblique:
+                                        oblique_dict[plural_s] = hi_oblique
+                                        oblique_dict[plural_s.lower()] = hi_oblique
+                                        oblique_dict[plural_s.upper()] = hi_oblique
+                                        oblique_dict[plural_s.title()] = hi_oblique
+                                        oblique_dict[plural_s.capitalize()] = hi_oblique
+                                        oblique_dict[plural_s + "'s"] = hi_oblique
+                                        oblique_dict[plural_s + "’s"] = hi_oblique
+                except Exception:
+                    pass
+
+        # 2. Check standard source_lang.json (e.g. mal.json, eng.json, hin.json)
+        # Strictly load ONLY entries explicitly keyed for target language `tgt`.
+        file_path = self.glossaries_dir / f"{src}.json"
+        if file_path.is_file():
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    has_nested_targets = any(isinstance(v, dict) for v in data.values())
+                    if has_nested_targets:
+                        for raw_tgt_key, mapping in data.items():
+                            if normalize_language_code(raw_tgt_key) == tgt and isinstance(mapping, dict):
+                                for k, v in mapping.items():
+                                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                                        glossary_dict[k.strip()] = v.strip()
+                    else:
+                        # Legacy flat dict only if caller explicitly provided a flat custom file
+                        for k, v in data.items():
+                            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                                glossary_dict[k.strip()] = v.strip()
+            except Exception:
+                pass
+
+        self._oblique_cache[cache_key] = oblique_dict
+        self._cache[cache_key] = glossary_dict
+        return glossary_dict
+
+    def audit_glossaries(self) -> Dict[str, Any]:
+        """
+        Audits all glossary JSON files under `self.glossaries_dir` and
+        `translation/glossaries/` for schema consistency, duplicate entries,
+        and conflicting mappings without modifying or deleting any file.
+        """
+        report: Dict[str, Any] = {"files": {}, "total_conflicts": 0, "total_duplicates": 0}
+        candidate_files: List[Path] = []
+        if self.glossaries_dir.is_dir():
+            candidate_files.extend(sorted(self.glossaries_dir.glob("*.json")))
+        domain_dir = Path(__file__).resolve().parent / "glossaries"
+        if domain_dir.is_dir():
+            candidate_files.extend(sorted(domain_dir.glob("*.json")))
+
+        for fpath in candidate_files:
+            rel_name = str(fpath.relative_to(Path(__file__).resolve().parent.parent)) if str(fpath).startswith(str(Path(__file__).resolve().parent.parent)) else str(fpath)
+            file_info: Dict[str, Any] = {
+                "schema": "unknown",
+                "target_languages": [],
+                "entry_count": 0,
+                "duplicates": [],
+                "conflicts": [],
+                "invalid_entries": 0,
+            }
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as exc:
+                file_info["error"] = str(exc)
+                report["files"][rel_name] = file_info
+                continue
+
+            if isinstance(data, list):
+                file_info["schema"] = "domain_entry_list"
+                file_info["target_languages"] = ["hin"] if "en_hi" in fpath.name else []
+                seen: Dict[str, str] = {}
+                for item in data:
+                    if not isinstance(item, dict) or not str(item.get("english", "")).strip() or not str(item.get("hindi", "")).strip():
+                        file_info["invalid_entries"] += 1
+                        continue
+                    file_info["entry_count"] += 1
+                    k_norm = str(item["english"]).strip().lower()
+                    v_norm = str(item["hindi"]).strip()
+                    if k_norm in seen:
+                        file_info["duplicates"].append(k_norm)
+                        if seen[k_norm] != v_norm:
+                            file_info["conflicts"].append({"key": k_norm, "first": seen[k_norm], "second": v_norm})
+                    else:
+                        seen[k_norm] = v_norm
+            elif isinstance(data, dict):
+                file_info["schema"] = "target_keyed_dict"
+                for tgt_key, mapping in data.items():
+                    if not isinstance(mapping, dict):
+                        file_info["invalid_entries"] += 1
+                        continue
+                    norm_t = normalize_language_code(tgt_key)
+                    file_info["target_languages"].append(norm_t)
+                    seen = {}
+                    for k, v in mapping.items():
+                        if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                            file_info["invalid_entries"] += 1
+                            continue
+                        file_info["entry_count"] += 1
+                        k_norm = k.strip().lower()
+                        v_norm = v.strip()
+                        if k_norm in seen:
+                            file_info["duplicates"].append(f"{norm_t}:{k_norm}")
+                            if seen[k_norm] != v_norm:
+                                file_info["conflicts"].append({"target": norm_t, "key": k_norm, "first": seen[k_norm], "second": v_norm})
+                        else:
+                            seen[k_norm] = v_norm
+
+            report["total_duplicates"] += len(file_info["duplicates"])
+            report["total_conflicts"] += len(file_info["conflicts"])
+            report["files"][rel_name] = file_info
+
+        return report
 
     def mask_terms(
         self,
         sentence: str,
         source_lang: str,
         target_lang: str,
+        *,
+        domain_profile: Optional[str] = None,
     ) -> Tuple[str, Dict[str, str], List[str]]:
         """
-        Replaces glossary source terms with indexed preservation tags [T1], [T2], ...
+        Replaces critical entities (ISBN, email, URLs, LC/DDC, section numbers) and
+        glossary source terms with indexed preservation tags [E1] and [T1], [T2], ...
         Longest terms are matched first to prevent partial subphrase corruption.
         Preserves following punctuation context for tag restoration.
         Returns: (masked_sentence, tag_map, matched_source_terms)
         """
-        glossary = self.get_glossary(source_lang, target_lang)
-        if not glossary:
-            return sentence, {}, []
-
-        # Sort terms by length descending
-        sorted_terms = sorted(glossary.keys(), key=len, reverse=True)
+        glossary = self.get_glossary(source_lang, target_lang, domain_profile=domain_profile)
+        oblique_glossary = self.get_oblique_glossary(source_lang, target_lang, domain_profile=domain_profile)
         tag_map: Dict[str, str] = {}
         matched_terms: List[str] = []
         self.last_tag_punct_map: Dict[str, str] = {}
+        self.last_tag_oblique_map: Dict[str, str] = {}
         masked_sentence = sentence
+
+        # 1. Protect critical non-translatable entities (ISBN, email, URL, LC/DDC, section numbers)
+        entity_patterns = [
+            ("URL", r"(?:https?://|www\.)[^\s,;]+"),
+            ("EMAIL", r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+"),
+            ("ISBN", r"(?:ISBN(?:-1[03])?:?\s*)?(?:97[89][-\s]*)?(?:[0-9][-\s]*){9,12}[0-9X]\b"),
+            ("LC_DDC", r"\b[A-Z]{1,3}\s*\d{2,4}(?:\.[A-Z0-9]+)*\b|\b\d{3}\.\d{1,4}\b"),
+            ("SEC_NUM", r"\b\d+\.\d+(?:\.\d+)*\b"),
+        ]
+
+        e_counter = 1
+        for ptype, pat in entity_patterns:
+            for m in re.finditer(pat, masked_sentence):
+                val = m.group(0).strip()
+                if ptype == "ISBN":
+                    digits = re.sub(r"[^0-9X]", "", val)
+                    if not any(digits.startswith(pfx) for pfx in ("978", "979")) and len(digits) not in (10, 13):
+                        continue
+                if val and val not in tag_map.values():
+                    e_tag = f"[E{e_counter}]"
+                    masked_sentence = masked_sentence.replace(val, e_tag)
+                    tag_map[e_tag] = val
+                    e_counter += 1
+
+        if not glossary:
+            return masked_sentence, tag_map, matched_terms
+
+        # 2. Mask glossary domain terms
+        sorted_terms = sorted(glossary.keys(), key=len, reverse=True)
         tag_counter = 1
 
         for term in sorted_terms:
-            if term in masked_sentence:
+            escaped = re.escape(term)
+            is_word = bool(re.match(r"^\w+(?:[\s\-]\w+)*$", term))
+            pat = rf"(?<!\w){escaped}(?!\w)" if is_word else escaped
+
+            if re.search(pat, masked_sentence, flags=re.IGNORECASE):
                 tag = f"[T{tag_counter}]"
-                escaped = re.escape(term)
-                # Capture punctuation that immediately follows the term (e.g. comma, semicolon, dash)
-                m_punct = re.search(rf"{escaped}\s*([,;:—\-])", masked_sentence)
+                m_punct = re.search(rf"{pat}\s*([,;:—\-])", masked_sentence, flags=re.IGNORECASE)
                 trailing_punct = m_punct.group(1).strip() if m_punct else ""
 
-                # Replace exact term occurrences
-                new_sent = re.sub(escaped, tag, masked_sentence)
+                new_sent = re.sub(pat, tag, masked_sentence, flags=re.IGNORECASE)
                 if new_sent != masked_sentence:
                     masked_sentence = new_sent
                     tag_map[tag] = glossary[term]
+                    if term in oblique_glossary:
+                        self.last_tag_oblique_map[tag] = oblique_glossary[term]
                     self.last_tag_punct_map[tag] = trailing_punct
                     matched_terms.append(term)
                     tag_counter += 1
@@ -465,10 +761,14 @@ class GlossaryManager:
         translated_sentence: str,
         tag_map: Dict[str, str],
         tag_punct_map: Optional[Dict[str, str]] = None,
+        tag_oblique_map: Optional[Dict[str, str]] = None,
     ) -> Tuple[str, bool]:
         """
-        Restores tags [T1], [T2] with exact target glossary terms.
+        Restores tags [T1], [T2], [E1] with exact target glossary terms or preserved entities.
         Keeps following punctuation (such as commas) even if dropped by the translation model.
+        Accepts tag variants with spaces, full-width brackets, and Devanagari numerals.
+        Selects hindi_oblique form before postpositions (से, में, को, के, का, की, पर, ने, तक, पे, लिए).
+        Tracks damaged tag occurrences.
         Returns: (restored_sentence, all_tags_found_and_restored)
         """
         if not tag_map:
@@ -477,31 +777,63 @@ class GlossaryManager:
         restored = translated_sentence
         all_found = True
         punct_map = tag_punct_map or getattr(self, "last_tag_punct_map", {})
+        oblique_map = tag_oblique_map if tag_oblique_map is not None else getattr(self, "last_tag_oblique_map", {})
+
+        DEV_DIGIT_MAP = {
+            "0": "०", "1": "१", "2": "२", "3": "३", "4": "४",
+            "5": "५", "6": "६", "7": "७", "8": "८", "9": "९",
+        }
+        POSTPOSITIONS_PAT = r"(?:से|में|को|के|का|की|पर|ने|तक|पे|लिए|लिये)"
+        POSTPOSITIONS_DELIM = r"(?:^\s*[\"'\)\]]?\s*" + POSTPOSITIONS_PAT + r"(?:\s|[.,?!।॥:;\"\'\)\]\}}]|$))"
 
         for tag, target_term in tag_map.items():
-            # Robust tag matching allowing potential whitespace and Indic script transliterations
-            # of the tag (e.g. [T1], [T 1], [टी1], [टी 1], [टी१]), with or without closing bracket
-            tag_num = tag.strip("[]Tt")
-            digit_pat = f"[{tag_num}\u0967-\u0D6F]"
-            flexible_tag_pat = rf"\[\s*[^\]0-9\u0966-\u0D6F]*{digit_pat}\s*\]?"
             trailing_punct = punct_map.get(tag, "")
+            oblique_term = oblique_map.get(tag)
+
+            def _choose_term(text_after: str) -> str:
+                if not oblique_term:
+                    return target_term
+                if re.match(POSTPOSITIONS_DELIM, text_after):
+                    return oblique_term
+                return target_term
+
+            # A. Exact match check first (replaces ALL occurrences of tag)
+            exact_pat = rf"{re.escape(tag)}(\s*[,;:—\-])?"
+            if re.search(exact_pat, restored):
+                def _exact_repl(m: re.Match) -> str:
+                    existing_punct = m.group(1)
+                    punct_to_use = existing_punct.strip() if existing_punct else trailing_punct
+                    text_after = restored[m.end():]
+                    term_to_use = _choose_term(text_after)
+                    return f"{term_to_use}{punct_to_use}"
+                restored = re.sub(exact_pat, _exact_repl, restored)
+                continue
+
+            # B. Robust flexible matching for damaged/transliterated/spaced tags
+            m_num = re.search(r"(\d+)", tag)
+            tag_num = m_num.group(1) if m_num else ""
+            dev_num = "".join(DEV_DIGIT_MAP.get(c, c) for c in tag_num) if tag_num else ""
+            num_pat = rf"(?:{tag_num}|{dev_num})" if dev_num else tag_num
+
+            # Match open brackets [ ［ 【 〔 〚 ( （, prefixes T/t/टी/ट/थ or E/e/ई/ए, and close brackets
+            flexible_tag_pat = rf"[\[［【〔〚\(（]\s*(?:[Tt]|टी|ट|थ|[Ee]|ई|ए)?\s*{num_pat}\s*[\]］】〕〛\)）]?"
+            tag_with_punct_pat = rf"{flexible_tag_pat}(\s*[,;:—\-])?"
 
             if re.search(flexible_tag_pat, restored):
-                if trailing_punct:
-                    tag_with_punct_pat = rf"{flexible_tag_pat}(\s*[,;:—\-])?"
-                    def _repl(m: re.Match) -> str:
-                        existing_punct = m.group(1)
-                        punct_to_use = existing_punct.strip() if existing_punct else trailing_punct
-                        return f"{target_term}{punct_to_use}"
-                    restored = re.sub(tag_with_punct_pat, _repl, restored, count=1)
-                else:
-                    restored = re.sub(flexible_tag_pat, target_term, restored)
+                self.damaged_tag_count += 1
+                def _flex_repl(m: re.Match) -> str:
+                    existing_punct = m.group(1)
+                    punct_to_use = existing_punct.strip() if existing_punct else trailing_punct
+                    text_after = restored[m.end():]
+                    term_to_use = _choose_term(text_after)
+                    return f"{term_to_use}{punct_to_use}"
+                restored = re.sub(tag_with_punct_pat, _flex_repl, restored)
             else:
                 all_found = False
 
-        # Clean up any leftover stray tag fragments like [T1], [टी1], etc.
-        restored = re.sub(r"\[\s*(?:T|टी|[a-zA-Z])?\s*\d+\s*\]?", "", restored)
-        # Ensure standard punctuation spacing (e.g. ",word" -> ", word", and collapse multiple spaces)
+        # Clean up any leftover stray tag fragments
+        restored = re.sub(r"[\[［【〔〚\(（]\s*(?:[Tt]|टी|ट|थ|[Ee]|ई|ए)?\s*(?:\d+|[\u0966-\u096F]+)\s*[\]］】〕〛\)）]?", "", restored)
+        # Ensure standard punctuation spacing
         restored = re.sub(r"([,;:—])(?=[^\s\d])", r"\1 ", restored)
         restored = re.sub(r"\s{2,}", " ", restored).strip()
 
@@ -513,24 +845,24 @@ class GlossaryManager:
         source_lang: str,
         target_lang: str,
         matched_terms: List[str],
+        *,
+        domain_profile: Optional[str] = None,
     ) -> str:
         """
-        Fallback when tags are missing or dropped: applies safe glossary text replacement
-        to ensure domain terms are not mistranslated.
+        Fallback when tags are missing or dropped: applies safe pair-scoped glossary
+        text replacement to ensure domain terms are not mistranslated.
         """
-        glossary = self.get_glossary(source_lang, target_lang)
+        src = normalize_language_code(source_lang)
+        tgt = normalize_language_code(target_lang)
+        glossary = self.get_glossary(src, tgt, domain_profile=domain_profile)
         if not glossary:
             return raw_translated_sentence
 
         result = raw_translated_sentence
-        # For each term that was present in the source, ensure target term is used
-        for term in matched_terms:
-            target_term = glossary.get(term)
-            if not target_term:
-                continue
 
-            # Check common literal mistranslations for known terms
-            literal_translations = {
+        # Strictly pair-scoped fallback literal-mistranslation tables
+        pair_literals: Dict[Tuple[str, str], Dict[str, List[str]]] = {
+            ("mal", "hin"): {
                 "ഫ്രണ്ട് ഓഫീസ്": ["सामने का कार्यालय", "सामने के कार्यालय", "अगला कार्यालय"],
                 "ഹൗസ് കീപ്പിംഗ്": ["घर की देखभाल", "घर की रखवाली"],
                 "നൈറ്റ് ഓഡിറ്റ്": ["रात का लेखा-जोखा", "रात का ऑडिट", "रात के लेखापरीक्षा", "रात की लेखापरीक्षा"],
@@ -538,14 +870,21 @@ class GlossaryManager:
                 "യാത്രയയപ്പ്": ["यात्रा करना", "अलविदा"],
                 "സൽപ്പേര്": ["उपनाम"],
                 "ഡിപ്പാർച്ചർ എറാൻഡ്": ["विभाग एरेंड", "विभाग एरंड", "प्रस्थान एरंड", "प्रस्थान एरेंड", "एरेंड", "एरंड"],
+            },
+            ("hin", "eng"): {
                 "कम दिखाई देने वाला व्यक्ति": ["less visible person", "person with less vision", "person who sees less"],
                 "रास्ता बताने वाला ऐप": ["route teller app", "route telling app", "way telling app", "path showing app"],
                 "कदम गिनने वाली घड़ी": ["step-counting clock", "step counting clock", "step counter clock"],
                 "गर्म चाय में रखा चम्मच गरम होना": ["a hot tea spoon", "hot tea spoon", "the spoon kept in hot tea getting hot"],
-            }
-            # 1. Replace known literal translations if present
-            known_literals = literal_translations.get(term, [])
-            for lit in known_literals:
+            },
+        }
+        literal_translations = pair_literals.get((src, tgt), {})
+
+        for term in matched_terms:
+            target_term = glossary.get(term)
+            if not target_term:
+                continue
+            for lit in literal_translations.get(term, []):
                 if lit in result:
                     result = result.replace(lit, target_term)
 
@@ -766,7 +1105,7 @@ def audit_literal_translations(translated_text: str, target_lang: str = "eng") -
     or ambiguous phrases (such as Hindi 'बस' - bus vs. just per Condition 1)
     and returns a structured list of flagged sentences for user review.
     """
-    if target_lang != "eng":
+    if normalize_language_code(target_lang) != "eng":
         return []
 
     bad_literal_patterns = [

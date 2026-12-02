@@ -2,29 +2,33 @@
 translation/translator_factory.py
 ---------------------------------
 Factory pattern for instantiating translation engines.
-Enables drop-in substitution of translation engines (e.g. Argos Translate now,
-AI4Bharat IndicTrans2 later) without changing document processing pipelines or UI.
+Exclusively provides AI4Bharat IndicTrans2 offline translation engine.
+Argos Translate has been completely removed.
 """
 
 from typing import Dict, Type, List
 from translation.base_translator import Translator
-from translation.argos_translator import ArgosTranslator
 from translation.indictrans2_translator import IndicTrans2Translator
 
 
 _TRANSLATOR_REGISTRY: Dict[str, Type[Translator]] = {
-    "argos": ArgosTranslator,
     "indictrans2": IndicTrans2Translator,
 }
 
 _ACTIVE_TRANSLATORS: Dict[str, Translator] = {}
 
 
-def get_translator(name: str = "argos", force_new: bool = False) -> Translator:
+def get_translator(name: str = "indictrans2", force_new: bool = False) -> Translator:
     """
     Returns an instance of the requested offline translator.
+    Default and exclusive engine: IndicTrans2.
     """
     key = name.lower().strip()
+    if key == "argos":
+        raise ValueError(
+            "Argos Translate has been removed. IndicTrans2 is the exclusive offline translation engine."
+        )
+
     if key not in _TRANSLATOR_REGISTRY:
         supported = ", ".join(_TRANSLATOR_REGISTRY.keys())
         raise ValueError(f"Unknown translation engine '{name}'. Supported: {supported}")
@@ -45,7 +49,7 @@ def list_available_translators() -> List[str]:
 
 
 def register_translator(name: str, translator_cls: Type[Translator]):
-    """Registers a new translation engine class (e.g. IndicTrans2)."""
+    """Registers a translation engine class."""
     if not issubclass(translator_cls, Translator):
         raise TypeError(f"Translator class {translator_cls} must inherit from Translator")
     _TRANSLATOR_REGISTRY[name.lower().strip()] = translator_cls

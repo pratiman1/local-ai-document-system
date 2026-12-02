@@ -35,7 +35,7 @@ The following capabilities are currently under development and planned for futur
 
 ## 🌐 Offline Translation Models & Engines
 
-The application supports 100% offline neural translation with two pluggable offline engines: **Argos Translate** and **AI4Bharat IndicTrans2**, complete with automatic engine choice and optional **Compare Mode**.
+The application supports 100% offline neural translation with **AI4Bharat IndicTrans2** as the exclusive offline translation engine, supporting English and all 22 scheduled Indian languages.
 
 ---
 
@@ -82,35 +82,11 @@ pip install IndicTransToolkit transformers torch sentencepiece
 
 ---
 
-### 🌐 Argos Translate Models (`models/argos/`)
+### ⚡ Exclusive Engine Routing (AI4Bharat IndicTrans2)
 
-Place all downloaded `.argosmodel` files directly into the **`models/argos/`** folder:
-```text
-Local_AI_Document_System/
-└── models/
-    └── argos/
-        ├── translate-en_hi-1_0.argosmodel    # English to Hindi (direct)
-        ├── translate-hi_en-1_0.argosmodel    # Hindi to English (direct)
-        ├── translate-en_ta-1_0.argosmodel    # English to Tamil (direct)
-        └── translate-en_te-1_0.argosmodel    # English to Telugu (direct)
-```
-
----
-
-### ⚡ Automatic Engine Routing & Compare Mode
-
-- **Automatic Engine Priority:**
-  1. **IndicTrans2 Direct:** Selected whenever an installed IndicTrans2 model covers the pair (e.g., direct Hindi ➔ Tamil with `indic-indic`).
-  2. **Argos Direct:** Selected when an Argos model is installed directly for the pair.
-  3. **Argos English Pivot:** Applied when no direct pair exists (e.g., Hindi ➔ English ➔ Tamil).
-  4. **Missing Model Guidance:** Specifies exact model files and target folders.
-- **User Preference Override:** In Settings (⚙️), you can force `Argos Translate Only`, `IndicTrans2 Only`, or keep `Automatic`.
-- **Sequential Compare Mode:**
-  - When both engines cover a language pair, Compare Mode translates each page sequentially (never parallel, safeguarding 8 GB RAM).
-  - Calculates lexical consensus using token F1 score and character n-gram overlap (chrF).
-  - Flags pages below the configured threshold (default 60%).
-  - Provides a side-by-side review dialog allowing the user to select the preferred translation per page.
-  - *Disclosure: "Agreement indicator, not an accuracy score; two models can agree and still be wrong."*
+- **IndicTrans2 Exclusivity:** All supported Indian language pairs and English route exclusively to AI4Bharat IndicTrans2.
+- **Direct Indian Language Translation:** Direct translation between Indian languages (e.g. Hindi to Tamil) without pivoting through English.
+- **Unsupported Language Reporting:** If a non-supported language pair is requested (e.g. European languages), the application clearly displays that the language pair is unsupported and lists supported languages without silent fallback.
 
 ---
 
@@ -242,8 +218,8 @@ Local_AI_Document_System/
 ├── exports/                   # Exported output documents
 │
 └── tests/                     # Automated test suites
-    ├── test_indictrans2_and_routing.py   # IndicTrans2, router & compare mode tests
-    ├── test_argos_model_management.py    # Argos offline model management tests
+    ├── test_indictrans2_and_routing.py   # IndicTrans2 exclusivity & engine router tests
+    ├── test_argos_model_management.py    # IndicTrans2 offline model management tests
     ├── test_translation.py               # Language detection & translation pipeline tests
     ├── test_ocr.py                       # OCR engine & recovery tests
     ├── test_ai_enhance.py                # Optional AI enhancement tests

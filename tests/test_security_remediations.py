@@ -426,7 +426,7 @@ def run_tests():
         gemini = GeminiProvider(api_key=secret_key)
 
         # Test 11a: Direct sanitizer unit test
-        raw_err_with_query = f"urllib.error.HTTPError: HTTP 403 Forbidden: https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={secret_key}"
+        raw_err_with_query = f"urllib.error.HTTPError: HTTP 403 Forbidden: https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={secret_key}"
         sanitized = gemini._sanitize_error(raw_err_with_query)
         assert secret_key not in sanitized, "Secret key was not redacted from query string"
         assert "[REDACTED_KEY]" in sanitized, "Expected [REDACTED_KEY] in sanitized string"

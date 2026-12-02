@@ -8,9 +8,14 @@ uploads/*
 !uploads/.gitkeep
 exports/*
 !exports/.gitkeep
+storage/
+debug/
+human_review_flags.md
 
-# 2. User Document & Image Files in Project Root (exclude source code requirements.txt)
-/*.pdf
+# 2. User Document & Image Files (exclude source code requirements.txt and approved test/doc PDFs)
+*.pdf
+!tests/fixtures/**/*.pdf
+!docs/**/*.pdf
 /*.docx
 /*.txt
 /*.png
@@ -20,11 +25,23 @@ exports/*
 /*.tiff
 /*.bmp
 !requirements.txt
+*_extracted*.txt
+*_translated*.txt
+*_checkpoint.json
+*_blocks*.json
+*_part_*.json
+*_enhance_recovery.json
+units.json
+ai_request_audit.json
+checkpoints/
 
 # 3. Environment & Secret Credentials
 .env
 .env.*
 *.env
+.secrets/
+secrets.json
+*.secret
 
 # 4. Virtual Environments
 venv/
@@ -86,6 +103,11 @@ models/**
 *.onnx
 *.safetensors
 *.pt
+*.pth
+*.gguf
+.cache/
+huggingface_cache/
+models_cache/
 
 # 11. Security & API Keys
 *.key

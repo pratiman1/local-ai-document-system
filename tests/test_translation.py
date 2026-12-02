@@ -44,7 +44,7 @@ from translation.language_detector import (
     detect_script_from_text,
     DetectionResult,
 )
-from translation.argos_translator import ArgosTranslator
+from translation.indictrans2_translator import IndicTrans2Translator
 from translation.translator_factory import get_translator, register_translator
 from translation.quality_checker import (
     evaluate_translation_sanity,
@@ -344,11 +344,9 @@ def run_tests():
     assert bleu_zero == 0.0
 
     # Installation guide text
-    argos_engine = ArgosTranslator()
-    guide = argos_engine.get_installation_instructions(("hin", "eng"))
-    assert "pip install argostranslate" in guide
-    assert "for 'hin' to 'eng'" in guide
-    assert ".argosmodel" in guide
+    indic_engine = IndicTrans2Translator()
+    guide = indic_engine.get_installation_instructions()
+    assert "IndicTrans2" in guide
     print(f"  ✓ Actionable offline installation instructions generated.")
 
     print("\n" + "=" * 60)

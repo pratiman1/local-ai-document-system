@@ -27,13 +27,13 @@
     },
     "gemini": {
       "display_name": "Google Gemini",
-      "default_model": "gemini-1.5-flash",
+      "default_model": "gemini-3.8-flash",
       "example_models": [
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-        "gemini-2.0-flash-exp"
+        "gemini-3.8-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro"
       ],
-      "api_docs": "https://ai.google.dev/api/generate-content",
+      "api_docs": "https://ai.google.dev/gemini-api/docs/models",
       "pricing_info": "Check https://ai.google.dev/pricing for current rates.",
       "privacy_policy": "https://policies.google.com/privacy"
     },
@@ -65,8 +65,9 @@
     "local_server": {
       "display_name": "Local Model Server (Offline / On-Device)",
       "default_base_url": "http://localhost:11434/v1",
-      "default_model": "qwen2.5:7b",
+      "default_model": "qwen2.5:3b-instruct",
       "example_models": [
+        "qwen2.5:3b-instruct",
         "qwen2.5:7b",
         "llama3.2:3b",
         "mistral:7b"

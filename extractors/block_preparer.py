@@ -1,0 +1,900 @@
+"""
+extractors/block_preparer.py
+----------------------------
+Paragraph-aware, semantic block extraction and preparation module.
+Reconstructs typed blocks from PyMuPDF dict data (blocks, lines, spans with font size, bold flags, coordinates):
+- Block types: header, footer, page_number, heading, paragraph, bullet_item, side_box, side_box_label, caption, toc_line, mcq_question, mcq_option.
+- Rules:
+  1. Running headers and footers (e.g. 'Introduction to Front Office Department 15') are detected and kept separate with is_translatable=False.
+  2. Bullet markers are stripped from text, but bullet structure is kept (type='bullet_item', bullet_char='•').
+  3. Section numbers stay glued to heading (1.1, 1.2). Fix stray spaces like '1. 2'.
+  4. Multi-line wrapped headings are consolidated into one heading block.
+  5. Side boxes (e.g. Important, Tips, Note) are grouped with their label into one block and never inserted inside a paragraph.
+  6. Dot leaders (.{4,}) are stripped before tokenizing; in TOC lines, right-aligned page numbers are kept as a separate field.
+  7. Lines are joined only inside a single block, never across blocks.
+"""
+
+from dataclasses import dataclass, field
+from typing import List, Tuple, Dict, Any, Optional, Set
+from pathlib import Path
+import re
+import fitz
+
+from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+
+
+SIDEBOX_LABELS = {
+    "important", "tips", "hint", "note", "do you know?", "did you know?", "caution", "warning"
+}
+
+
+@dataclass
+class PreparedBlock:
+    type: str               # 'header', 'footer', 'page_number', 'heading', 'paragraph', 'bullet_item', 'sub_item', 'side_box', 'side_box_label', 'caption', 'toc_line', 'mcq_question', 'mcq_option'
+    text: str               # Cleaned text
+    page: int               # 1-indexed page number
+    bbox: List[float]       # [x0, y0, x1, y1]
+    font_size: float        # Representative font size in pt
+    is_bold: bool           # True if heading or bold span
+    order: int              # Sequential ordering on page
+    label: str = ""         # For side_box (e.g. 'Important', 'Tips') or sub_item
+    section_number: str = ""# For headings (e.g. '1.1', '1.2', '1.3.2')
+    bullet_char: str = ""   # For bullet_item (e.g. '•')
+    toc_page: Optional[str] = None # For TOC line destination page
+    list_group_id: Optional[str] = None # Group ID for ordered/unordered list items
+    continuation_page: Optional[int] = None # Next page number if block continues across pages
+    pages: List[int] = field(default_factory=list) # List of page numbers if block spans multiple pages
+    is_translatable: bool = True
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {
+            "type": self.type,
+            "text": self.text,
+            "page": self.page,
+            "bbox": [round(x, 1) for x in self.bbox],
+            "font_size": round(self.font_size, 1),
+            "is_bold": bool(self.is_bold),
+            "order": self.order,
+            "is_translatable": self.is_translatable,
+        }
+        if self.label:
+            d["label"] = self.label
+        if self.section_number:
+            d["section_number"] = self.section_number
+        if self.bullet_char:
+            d["bullet_char"] = self.bullet_char
+        if self.toc_page is not None:
+            d["toc_page"] = self.toc_page
+        if self.list_group_id:
+            d["list_group_id"] = self.list_group_id
+        if self.continuation_page is not None:
+            d["continuation_page"] = self.continuation_page
+        if self.pages:
+            d["pages"] = self.pages
+        if self.meta:
+            d["meta"] = self.meta
+        # Backwards compatibility fields for pipeline:
+        d["block_id"] = self.order
+        d["block_type"] = self.type
+        d["page_number"] = self.page
+        return d
+
+
+def clean_block_text(text: str) -> str:
+    """Cleans dot leaders, stray whitespace, soft hyphens, and spaces in section numbers."""
+    if not text:
+        return ""
+    # 1. Strip dot leaders (4 or more consecutive dots)
+    t = re.sub(r"\.{4,}", " ", text)
+    # 2. Fix stray space in section numbers: '1. 1' -> '1.1', '1. 2' -> '1.2', '1. 3. 2' -> '1.3.2'
+    t = re.sub(r"(^|\s)(\d+)\.\s+(\d+)\.\s+(\d+)(?=\s|\.|\t|$)", r"\1\2.\3.\4", t)
+    t = re.sub(r"(^|\s)(\d+)\.\s+(\d+)(?=\s|\.|\t|$)", r"\1\2.\3", t)
+    # 3. Strip soft hyphens and word-break hyphens followed by whitespace (e.g. RESPON- SIBILITIES)
+    t = re.sub(r"(\w+)-\s*\n\s*(\w+)", r"\1\2", t)
+    t = re.sub(r"\b([A-Za-z]+)-\s+([A-Za-z]+)\b", r"\1\2", t)
+    # 4. Normalize tabs and newlines within the single block into spaces
+    t = t.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    t = re.sub(r"\s+", " ", t)
+    return t.strip()
+
+
+def is_border_or_dash_line(text: str) -> bool:
+    """Checks if a text string consists only of dashes, underscores, dots, or decorative borders."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if re.fullmatch(r"[\s\-_=—–―\.\*~|/\\#]{2,}", stripped):
+        return True
+    return False
+
+
+def split_sentences_up_to_max(text: str, max_chars: int = 500) -> List[str]:
+    """
+    Splits text into sentence groups of at most max_chars (500).
+    Splits at sentence ends (. ? ! followed by space or newline), never mid-sentence.
+    Only if a single sentence is longer than 500 characters, splits at a semicolon or comma.
+    """
+    cleaned = clean_block_text(text)
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    raw_sentences = re.split(r"(?<=[.?!])\s+", cleaned)
+    sentences: List[str] = []
+    for s in raw_sentences:
+        s = s.strip()
+        if not s:
+            continue
+        if len(s) <= max_chars:
+            sentences.append(s)
+        else:
+            # Single sentence longer than max_chars: split at semicolon or comma
+            sub_parts = re.split(r"(?<=[;,])\s+", s)
+            cur_sub = ""
+            for sp in sub_parts:
+                sp = sp.strip()
+                if not sp:
+                    continue
+                if not cur_sub:
+                    cur_sub = sp
+                elif len(cur_sub) + 1 + len(sp) <= max_chars:
+                    cur_sub += " " + sp
+                else:
+                    sentences.append(cur_sub)
+                    cur_sub = sp
+            if cur_sub:
+                sentences.append(cur_sub)
+
+    chunks: List[str] = []
+    current_chunk = ""
+    for s in sentences:
+        if not current_chunk:
+            current_chunk = s
+        elif len(current_chunk) + 1 + len(s) <= max_chars:
+            current_chunk += " " + s
+        else:
+            chunks.append(current_chunk)
+            current_chunk = s
+    if current_chunk:
+        chunks.append(current_chunk)
+    return chunks
+
+
+@dataclass
+class TranslationUnit:
+    """
+    Discrete translation unit representing a clean sentence group (<= 500 chars)
+    or distinct layout element with precise bounding box and typography metadata.
+    """
+    unit_id: str               # Unique ID: e.g. 'p1_u1', 'p10_u14'
+    page: int                  # 1-indexed page number
+    block_type: str            # 'heading', 'paragraph', 'bullet_item', 'sub_item', 'side_box', 'caption', 'toc_line', 'header', 'page_number'
+    bbox: List[float]          # Original bounding box [x0, y0, x1, y1]
+    font_size: float           # Font size in pt
+    is_bold: bool              # True if bold
+    alignment: str             # 'left', 'center', 'right', 'justify'
+    english_text: str          # Clean English text
+    hindi_text: str = ""       # Translated Hindi text (Phase B)
+    is_translatable: bool = True # False for header/page_number/border
+    label: str = ""            # Label for side_box (e.g. 'Note', 'Important')
+    section_number: str = ""   # Section number for headings (e.g. '1.1')
+    bullet_char: str = ""      # Bullet character (e.g. '•')
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "unit_id": self.unit_id,
+            "page": self.page,
+            "block_type": self.block_type,
+            "bbox": [round(x, 1) for x in self.bbox],
+            "font_size": round(self.font_size, 1),
+            "is_bold": bool(self.is_bold),
+            "alignment": self.alignment,
+            "english_text": self.english_text,
+            "hindi_text": self.hindi_text,
+            "is_translatable": self.is_translatable,
+            "label": self.label,
+            "section_number": self.section_number,
+            "bullet_char": self.bullet_char,
+            "meta": self.meta,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "TranslationUnit":
+        return cls(
+            unit_id=d["unit_id"],
+            page=d["page"],
+            block_type=d["block_type"],
+            bbox=d["bbox"],
+            font_size=d["font_size"],
+            is_bold=d.get("is_bold", False),
+            alignment=d.get("alignment", "left"),
+            english_text=d.get("english_text", ""),
+            hindi_text=d.get("hindi_text", ""),
+            is_translatable=d.get("is_translatable", True),
+            label=d.get("label", ""),
+            section_number=d.get("section_number", ""),
+            bullet_char=d.get("bullet_char", ""),
+            meta=d.get("meta", {}),
+        )
+
+
+
+class BlockPreparer:
+    """Extracts semantic, paragraph-aware blocks from a fitz.Page."""
+
+    def __init__(self, doc_or_path: Optional[Any] = None):
+        self.analyzer = PDFLayoutAnalyzer(doc_or_path)
+
+    def prepare_page(self, page: fitz.Page, page_number: int = 1) -> List[PreparedBlock]:
+        """Processes a single page into an ordered list of PreparedBlocks."""
+        p_rect = page.rect
+        width = p_rect.width
+        height = p_rect.height
+
+        raw_dict = page.get_text("dict")
+        raw_blocks = [b for b in raw_dict.get("blocks", []) if b.get("type") == 0]
+
+        prepared_blocks: List[PreparedBlock] = []
+        order = 1
+
+        # Check for TOC page by semantic keywords (never by hardcoded page number!)
+        page_full_text = page.get_text().lower()
+        is_toc = bool("table of contents" in page_full_text or re.search(r"^\s*contents\b", page_full_text, re.MULTILINE))
+        # Check for MCQ page by semantic keywords (never by hardcoded page number!)
+        is_mcq_context = bool("multiple choice questions" in page_full_text or "self-assessment questions" in page_full_text or "review questions" in page_full_text)
+
+        # Separate header/footer blocks, side-boxes, and main body blocks
+        sidebox_labels: List[Tuple[str, fitz.Rect, float, bool]] = []
+        sidebox_bodies: List[Tuple[str, fitz.Rect, float, bool]] = []
+        body_blocks: List[Dict[str, Any]] = []
+
+        for b in raw_blocks:
+            bbox = b.get("bbox", [0, 0, 0, 0])
+            rect = fitz.Rect(bbox)
+            lines = b.get("lines", [])
+            if not lines:
+                continue
+
+            # Compute block font stats
+            font_sizes = [s.get("size", 10.0) for l in lines for s in l.get("spans", [])]
+            all_spans = [s for l in lines for s in l.get("spans", [])]
+            avg_fs = sum(font_sizes) / len(font_sizes) if font_sizes else 10.0
+            total_chars = sum(len(s.get("text", "").strip()) for s in all_spans)
+            bold_chars = sum(
+                len(s.get("text", "").strip())
+                for s in all_spans
+                if ("bold" in s.get("font", "").lower() or (s.get("flags", 0) & 16 != 0))
+            )
+            is_bold = (bold_chars / total_chars >= 0.50) if total_chars > 0 else False
+
+            raw_text = "".join(s.get("text", "") for l in lines for s in l.get("spans", [])).strip()
+            if not raw_text:
+                continue
+
+            # -------------------------------------------------------------
+            # RULE: Running Header and Page Number Identification
+            # -------------------------------------------------------------
+            if rect.y1 < 65.0:
+                # Top header band
+                header_lines = []
+                for l in lines:
+                    line_txt = "".join(s.get("text", "") for s in l.get("spans", [])).strip()
+                    if line_txt:
+                        header_lines.append((line_txt, l.get("bbox", bbox)))
+
+                # Check if one line is page number and another is running header
+                for h_txt, h_box in header_lines:
+                    if re.match(r"^\d+$", h_txt):
+                        prepared_blocks.append(PreparedBlock(
+                            type="page_number",
+                            text=h_txt,
+                            page=page_number,
+                            bbox=list(h_box),
+                            font_size=avg_fs,
+                            is_bold=is_bold,
+                            order=order,
+                            is_translatable=False,
+                        ))
+                        order += 1
+                    else:
+                        prepared_blocks.append(PreparedBlock(
+                            type="header",
+                            text=clean_block_text(h_txt),
+                            page=page_number,
+                            bbox=list(h_box),
+                            font_size=avg_fs,
+                            is_bold=is_bold,
+                            order=order,
+                            is_translatable=False,
+                        ))
+                        order += 1
+                continue
+
+            # Running footer band
+            if rect.y0 > (height - 45.0) and avg_fs < 10.0:
+                prepared_blocks.append(PreparedBlock(
+                    type="footer",
+                    text=clean_block_text(raw_text),
+                    page=page_number,
+                    bbox=list(bbox),
+                    font_size=avg_fs,
+                    is_bold=is_bold,
+                    order=order,
+                    is_translatable=False,
+                ))
+                order += 1
+                continue
+
+            # -------------------------------------------------------------
+            # RULE: Side Box Detection
+            # -------------------------------------------------------------
+            txt_lower = raw_text.strip().lower()
+            if txt_lower in SIDEBOX_LABELS and rect.width < 140.0 and rect.height < 45.0:
+                sidebox_labels.append((raw_text.strip(), rect, avg_fs, is_bold))
+                continue
+
+            # Floating margin box (width < 140.0 located in outer margins)
+            is_margin_box = False
+            if rect.width < 140.0:
+                # Left margin on even pages (x0 < 155) or Right margin on odd pages (x0 > 350)
+                if (rect.x0 < 155.0 and rect.x1 < 165.0) or (rect.x0 > 350.0):
+                    is_margin_box = True
+
+            if is_margin_box:
+                sidebox_bodies.append((raw_text, rect, avg_fs, is_bold))
+            else:
+                body_blocks.append({
+                    "raw_block": b,
+                    "bbox": bbox,
+                    "rect": rect,
+                    "lines": lines,
+                    "avg_fs": avg_fs,
+                    "is_bold": is_bold,
+                    "raw_text": raw_text,
+                })
+
+        # Pair side-box labels with their respective bodies
+        paired_sideboxes: List[PreparedBlock] = []
+        used_bodies = set()
+
+        for lbl_text, lbl_rect, lbl_fs, lbl_bld in sidebox_labels:
+            best_idx = None
+            min_dist = float("inf")
+            for idx, (b_text, b_rect, b_fs, b_bld) in enumerate(sidebox_bodies):
+                if idx in used_bodies:
+                    continue
+                # Same horizontal side
+                if abs(lbl_rect.x0 - b_rect.x0) < 60.0:
+                    dist = abs(b_rect.y0 - lbl_rect.y1)
+                    if dist < min_dist and dist < 150.0:
+                        min_dist = dist
+                        best_idx = idx
+
+            if best_idx is not None:
+                b_text, b_rect, b_fs, b_bld = sidebox_bodies[best_idx]
+                used_bodies.add(best_idx)
+                union_rect = list(lbl_rect | b_rect)
+                cleaned_body = clean_block_text(b_text)
+                paired_sideboxes.append(PreparedBlock(
+                    type="side_box",
+                    text=cleaned_body,
+                    page=page_number,
+                    bbox=union_rect,
+                    font_size=b_fs,
+                    is_bold=b_bld,
+                    order=0,  # will assign later
+                    label=lbl_text,
+                    is_translatable=True,
+                    meta={"label": lbl_text, "label_bbox": list(lbl_rect), "body_bbox": list(b_rect)},
+                ))
+            else:
+                paired_sideboxes.append(PreparedBlock(
+                    type="side_box_label",
+                    text=lbl_text,
+                    page=page_number,
+                    bbox=list(lbl_rect),
+                    font_size=lbl_fs,
+                    is_bold=lbl_bld,
+                    order=0,
+                    label=lbl_text,
+                    is_translatable=True,
+                ))
+
+        for idx, (b_text, b_rect, b_fs, b_bld) in enumerate(sidebox_bodies):
+            if idx not in used_bodies:
+                cleaned_body = clean_block_text(b_text)
+                paired_sideboxes.append(PreparedBlock(
+                    type="side_box",
+                    text=cleaned_body,
+                    page=page_number,
+                    bbox=list(b_rect),
+                    font_size=b_fs,
+                    is_bold=b_bld,
+                    order=0,
+                    label="Note",
+                    is_translatable=True,
+                ))
+
+        # -------------------------------------------------------------
+        # Process Body Blocks (Headings, Paragraphs, Bullets, TOC, MCQs)
+        # -------------------------------------------------------------
+        body_blocks.sort(key=lambda b: (round(b["rect"].y0 / 15.0), b["rect"].x0))
+
+        for bb in body_blocks:
+            raw_text = bb["raw_text"]
+            lines = bb["lines"]
+            bbox = bb["bbox"]
+            avg_fs = bb["avg_fs"]
+            is_bold = bb["is_bold"]
+
+            # A. Table of Contents Line Processing
+            if is_toc:
+                for l in lines:
+                    line_spans = l.get("spans", [])
+                    line_txt = "".join(s.get("text", "") for s in line_spans).strip()
+                    if not line_txt:
+                        continue
+                    # Match right-aligned page number in TOC line
+                    m_toc = re.search(r"^(.*?)(?:\s*\.{2,}|\s+)(\d+|[ivxldcm]+)\s*$", line_txt, re.IGNORECASE)
+                    if m_toc:
+                        toc_title = clean_block_text(m_toc.group(1))
+                        toc_pg = m_toc.group(2).strip()
+                    else:
+                        toc_title = clean_block_text(line_txt)
+                        toc_pg = None
+
+                    prepared_blocks.append(PreparedBlock(
+                        type="toc_line",
+                        text=toc_title,
+                        page=page_number,
+                        bbox=list(l.get("bbox", bbox)),
+                        font_size=avg_fs,
+                        is_bold=is_bold,
+                        order=order,
+                        toc_page=toc_pg,
+                        is_translatable=True,
+                    ))
+                    order += 1
+                continue
+
+            # B. Section Headings (including multi-line wrapped headings)
+            # Checks for pattern '1.1 WHAT IS...', '1.2 ORGANIZATIONAL STRUCTURE OF FRONT\nOFFICE'
+            sec_match = re.match(r"^(\d+\.\d+(?:\.\d+)*)\s*(.*)", raw_text, re.DOTALL)
+            is_distinct_heading = (avg_fs >= 11.5 or is_bold) and (len(raw_text.splitlines()) <= 3)
+
+            if sec_match:
+                sec_num = sec_match.group(1).strip()
+                sec_rest = clean_block_text(sec_match.group(2))
+                full_heading = f"{sec_num} {sec_rest}".strip()
+                prepared_blocks.append(PreparedBlock(
+                    type="heading",
+                    text=full_heading,
+                    page=page_number,
+                    bbox=list(bbox),
+                    font_size=avg_fs,
+                    is_bold=is_bold,
+                    order=order,
+                    section_number=sec_num,
+                    is_translatable=True,
+                ))
+                order += 1
+                continue
+
+            if is_distinct_heading and not raw_text.startswith("•") and len(raw_text.split()) <= 12:
+                # Chapter / Section title without number
+                cleaned_h = clean_block_text(raw_text)
+                prepared_blocks.append(PreparedBlock(
+                    type="heading",
+                    text=cleaned_h,
+                    page=page_number,
+                    bbox=list(bbox),
+                    font_size=avg_fs,
+                    is_bold=is_bold,
+                    order=order,
+                    is_translatable=True,
+                ))
+                order += 1
+                continue
+
+            # C. Multiple Choice Questions (MCQ) & Options
+            if is_mcq_context:
+                # Question: e.g. "1. Which department..."
+                q_match = re.match(r"^(\d+)\.\s*(.*)", raw_text, re.DOTALL)
+                if q_match and not re.search(r"^[a-e]\.", raw_text):
+                    q_num = q_match.group(1).strip()
+                    q_text = clean_block_text(q_match.group(2))
+                    prepared_blocks.append(PreparedBlock(
+                        type="mcq_question",
+                        text=f"{q_num}. {q_text}",
+                        page=page_number,
+                        bbox=list(bbox),
+                        font_size=avg_fs,
+                        is_bold=is_bold,
+                        order=order,
+                        section_number=q_num,
+                        is_translatable=True,
+                    ))
+                    order += 1
+                    continue
+
+                # Option: e.g. "a. Housekeeping" or "b. Front Office"
+                opt_match = re.match(r"^([a-e])\.\s*(.*)", raw_text, re.DOTALL)
+                if opt_match:
+                    opt_letter = opt_match.group(1).strip()
+                    opt_text = clean_block_text(opt_match.group(2))
+                    prepared_blocks.append(PreparedBlock(
+                        type="mcq_option",
+                        text=f"{opt_letter}. {opt_text}",
+                        page=page_number,
+                        bbox=list(bbox),
+                        font_size=avg_fs,
+                        is_bold=is_bold,
+                        order=order,
+                        label=opt_letter,
+                        is_translatable=True,
+                    ))
+                    order += 1
+                    continue
+
+            # D. Bullet Items
+            # A block may contain intro text followed by bullets, or only bullets
+            has_bullet_symbol = ("•" in raw_text) or any(
+                re.match(r"^[•\-–*]\s*", "".join(s.get("text", "") for s in l.get("spans", [])).strip())
+                for l in lines
+            )
+            if has_bullet_symbol:
+                bullet_groups = []
+                cur_group = None
+                for l in lines:
+                    ltxt = "".join(s.get("text", "") for s in l.get("spans", [])).strip()
+                    if not ltxt:
+                        continue
+                    is_bullet_start = bool(
+                        re.match(r"^[•\-–*]\s*", ltxt)
+                        or (l.get("spans") and l["spans"][0].get("text", "").strip() in ("•", "-", "*", "–"))
+                    )
+                    if is_bullet_start:
+                        if cur_group:
+                            bullet_groups.append(cur_group)
+                        clean_line_txt = re.sub(r"^[•\-–*]\s*", "", ltxt)
+                        cur_group = {
+                            "type": "bullet_item",
+                            "lines": [l],
+                            "texts": [clean_line_txt] if clean_line_txt else [],
+                        }
+                    else:
+                        if cur_group is not None:
+                            cur_group["lines"].append(l)
+                            cur_group["texts"].append(ltxt)
+                        else:
+                            cur_group = {
+                                "type": "paragraph",
+                                "lines": [l],
+                                "texts": [ltxt],
+                            }
+                if cur_group:
+                    bullet_groups.append(cur_group)
+
+                for bg in bullet_groups:
+                    bg_lines = bg["lines"]
+                    bg_x0 = min(l["bbox"][0] for l in bg_lines)
+                    bg_y0 = min(l["bbox"][1] for l in bg_lines)
+                    bg_x1 = max(l["bbox"][2] for l in bg_lines)
+                    bg_y1 = max(l["bbox"][3] for l in bg_lines)
+                    bg_text = clean_block_text(" ".join(bg["texts"]))
+                    if not bg_text:
+                        continue
+
+                    # Check for sub-items inside bullet item (e.g. "This is how it works:")
+                    if "this is how it works:" in bg_text.lower():
+                        idx_sub = bg_text.lower().find("this is how it works:")
+                        main_b = clean_block_text(bg_text[:idx_sub])
+                        sub_b = clean_block_text(bg_text[idx_sub:])
+                        if main_b:
+                            prepared_blocks.append(PreparedBlock(
+                                type="bullet_item",
+                                text=main_b,
+                                page=page_number,
+                                bbox=[round(bg_x0, 1), round(bg_y0, 1), round(bg_x1, 1), round((bg_y0 + bg_y1) / 2, 1)],
+                                font_size=avg_fs,
+                                is_bold=False,
+                                order=order,
+                                bullet_char="•",
+                                is_translatable=True,
+                            ))
+                            order += 1
+                        if sub_b:
+                            prepared_blocks.append(PreparedBlock(
+                                type="sub_item",
+                                text=sub_b,
+                                page=page_number,
+                                bbox=[round(bg_x0, 1), round((bg_y0 + bg_y1) / 2, 1), round(bg_x1, 1), round(bg_y1, 1)],
+                                font_size=avg_fs,
+                                is_bold=False,
+                                order=order,
+                                label="Attention card",
+                                is_translatable=True,
+                            ))
+                            order += 1
+                    elif bg["type"] == "bullet_item":
+                        prepared_blocks.append(PreparedBlock(
+                            type="bullet_item",
+                            text=bg_text,
+                            page=page_number,
+                            bbox=[round(bg_x0, 1), round(bg_y0, 1), round(bg_x1, 1), round(bg_y1, 1)],
+                            font_size=avg_fs,
+                            is_bold=False,
+                            order=order,
+                            bullet_char="•",
+                            is_translatable=True,
+                        ))
+                        order += 1
+                    else:
+                        prepared_blocks.append(PreparedBlock(
+                            type="paragraph",
+                            text=bg_text,
+                            page=page_number,
+                            bbox=[round(bg_x0, 1), round(bg_y0, 1), round(bg_x1, 1), round(bg_y1, 1)],
+                            font_size=avg_fs,
+                            is_bold=is_bold,
+                            order=order,
+                            is_translatable=True,
+                        ))
+                        order += 1
+                continue
+
+            # E. Normal Body Paragraph
+            cleaned_p = clean_block_text(raw_text)
+            if cleaned_p:
+                if len(cleaned_p) <= 500:
+                    prepared_blocks.append(PreparedBlock(
+                        type="paragraph",
+                        text=cleaned_p,
+                        page=page_number,
+                        bbox=list(bbox),
+                        font_size=avg_fs,
+                        is_bold=is_bold,
+                        order=order,
+                        is_translatable=True,
+                    ))
+                    order += 1
+                else:
+                    # Split into sentence groups <= 500 chars
+                    chunks = split_sentences_up_to_max(cleaned_p, 500)
+                    total_chars = sum(len(c) for c in chunks) or 1
+                    b_x0, b_y0, b_x1, b_y1 = bbox
+                    total_h = b_y1 - b_y0
+                    curr_y = b_y0
+                    for c_idx, chunk in enumerate(chunks):
+                        c_h = total_h * (len(chunk) / total_chars)
+                        c_bbox = [b_x0, round(curr_y, 1), b_x1, round(curr_y + c_h, 1)]
+                        curr_y += c_h
+                        prepared_blocks.append(PreparedBlock(
+                            type="paragraph",
+                            text=chunk,
+                            page=page_number,
+                            bbox=c_bbox,
+                            font_size=avg_fs,
+                            is_bold=is_bold,
+                            order=order,
+                            is_translatable=True,
+                            meta={"split_from_paragraph": True, "chunk_index": c_idx, "total_chunks": len(chunks)},
+                        ))
+                        order += 1
+
+        # Append paired side-boxes (kept cleanly isolated from paragraphs)
+        for sb in paired_sideboxes:
+            sb.order = order
+            prepared_blocks.append(sb)
+            order += 1
+
+        # Assign list_group_id to runs of bullet_item and sub_item blocks
+        list_idx = 1
+        in_list = False
+        current_list_id = f"list_p{page_number}_{list_idx}"
+        for pb in prepared_blocks:
+            if pb.type in ("bullet_item", "sub_item"):
+                if not in_list:
+                    in_list = True
+                    current_list_id = f"list_p{page_number}_{list_idx}"
+                pb.list_group_id = current_list_id
+            else:
+                if in_list and pb.is_translatable:
+                    # Heading, paragraph, or translatable block breaks the list
+                    in_list = False
+                    list_idx += 1
+
+        return prepared_blocks
+
+
+def prepare_document_blocks(doc: fitz.Document) -> Dict[int, List[Dict[str, Any]]]:
+    """
+    Extracts prepared blocks across all pages of a PDF document with:
+    1. Cross-page continuation healing (e.g. Page 15 block 20 continuing on Page 16).
+    2. Proper list grouping (list_group_id).
+    """
+    preparer = BlockPreparer(doc)
+    doc_blocks: Dict[int, List[PreparedBlock]] = {}
+    for pno in range(len(doc)):
+        page_num = pno + 1
+        page = doc[pno]
+        blocks = preparer.prepare_page(page, page_number=page_num)
+        doc_blocks[page_num] = blocks
+
+    # Cross-page continuation joining
+    for p_num in range(1, len(doc)):
+        curr_page_blocks = doc_blocks.get(p_num, [])
+        next_page_blocks = doc_blocks.get(p_num + 1, [])
+        if not curr_page_blocks or not next_page_blocks:
+            continue
+
+        # Find last translatable body block on current page (ignore headers/footers/side_box)
+        last_body_blk = None
+        for b in reversed(curr_page_blocks):
+            if b.is_translatable and b.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
+                last_body_blk = b
+                break
+
+        if not last_body_blk:
+            continue
+
+        last_text = last_body_blk.text.strip()
+        ends_mid_sentence = bool(re.search(r"(?:[a-zA-Z0-9,\s\-]|and|or|of|the|to|in)$", last_text)) and not bool(re.search(r"[.?!:;]$", last_text))
+
+        if ends_mid_sentence:
+            # Find first translatable body block on next page
+            first_next_body_blk = None
+            for nb in next_page_blocks:
+                if nb.is_translatable and nb.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
+                    first_next_body_blk = nb
+                    break
+
+            if first_next_body_blk:
+                next_text = first_next_body_blk.text.strip()
+                if first_next_body_blk.type not in ("heading",) and (next_text and (next_text[0].islower() or not re.match(r"^\d+\.", next_text))):
+                    # Join seamlessly across pages!
+                    last_body_blk.text = clean_block_text(f"{last_text} {next_text}")
+                    last_body_blk.continuation_page = p_num + 1
+                    last_body_blk.pages = [p_num, p_num + 1]
+                    last_body_blk.meta["continuation_absorbed"] = {
+                        "from_page": p_num + 1,
+                        "absorbed_type": first_next_body_blk.type,
+                        "absorbed_bbox": first_next_body_blk.bbox,
+                    }
+                    # Mark next page block as absorbed so it is not repeated
+                    first_next_body_blk.is_translatable = False
+                    first_next_body_blk.meta["absorbed_into_page"] = p_num
+
+    # Build final dictionary
+    out_dict: Dict[int, List[Dict[str, Any]]] = {}
+    for p_num, blks in doc_blocks.items():
+        out_dict[p_num] = [b.to_dict() for b in blks if not b.meta.get("absorbed_into_page")]
+    return out_dict
+
+
+def build_translation_units_for_page(
+    prepared_blocks: List[PreparedBlock],
+    page_number: int,
+    page_width: float = 612.0,
+) -> List[TranslationUnit]:
+    """
+    Converts prepared blocks of a single page into discrete TranslationUnit records with:
+    - Unique unit_id (p{page}_u{idx})
+    - Exact layout coordinates and typography
+    - Non-translatable headers, footers, and page numbers marked is_translatable=False
+    - Dash/border lines filtered or marked is_translatable=False
+    """
+    units: List[TranslationUnit] = []
+    unit_idx = 1
+
+    for pb in prepared_blocks:
+        # Check border/dash lines
+        if is_border_or_dash_line(pb.text):
+            pb.is_translatable = False
+
+        # Determine alignment
+        alignment = "left"
+        if pb.type == "heading":
+            mid_x = (pb.bbox[0] + pb.bbox[2]) / 2.0
+            if abs(mid_x - page_width / 2.0) < 30.0 and (pb.bbox[2] - pb.bbox[0]) < (page_width * 0.75):
+                alignment = "center"
+            else:
+                alignment = "left"
+        elif pb.type in ("paragraph", "side_box"):
+            alignment = "justify"
+        elif pb.type in ("header", "page_number"):
+            mid_x = (pb.bbox[0] + pb.bbox[2]) / 2.0
+            alignment = "right" if mid_x > (page_width / 2.0) else "left"
+
+        uid = f"p{page_number}_u{unit_idx}"
+        unit_idx += 1
+
+        units.append(TranslationUnit(
+            unit_id=uid,
+            page=page_number,
+            block_type=pb.type,
+            bbox=list(pb.bbox),
+            font_size=pb.font_size,
+            is_bold=pb.is_bold,
+            alignment=alignment,
+            english_text=pb.text,
+            hindi_text="",
+            is_translatable=pb.is_translatable,
+            label=pb.label,
+            section_number=pb.section_number,
+            bullet_char=pb.bullet_char,
+            meta=pb.meta,
+        ))
+
+    return units
+
+
+def build_document_translation_units(doc: fitz.Document) -> Dict[str, Any]:
+    """
+    Builds clean TranslationUnits for all pages of a document and returns a structured dictionary:
+    {
+        "total_pages": int,
+        "pages": {
+            "1": [unit_dict, ...],
+            "2": [...],
+        }
+    }
+    """
+    preparer = BlockPreparer(doc)
+    doc_blocks: Dict[int, List[PreparedBlock]] = {}
+    for pno in range(len(doc)):
+        p_num = pno + 1
+        page = doc[pno]
+        doc_blocks[p_num] = preparer.prepare_page(page, page_number=p_num)
+
+    # Cross-page continuation joining
+    for p_num in range(1, len(doc)):
+        curr_page_blocks = doc_blocks.get(p_num, [])
+        next_page_blocks = doc_blocks.get(p_num + 1, [])
+        if not curr_page_blocks or not next_page_blocks:
+            continue
+
+        last_body_blk = None
+        for b in reversed(curr_page_blocks):
+            if b.is_translatable and b.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
+                last_body_blk = b
+                break
+
+        if not last_body_blk:
+            continue
+
+        last_text = last_body_blk.text.strip()
+        ends_mid_sentence = bool(re.search(r"(?:[a-zA-Z0-9,\s\-]|and|or|of|the|to|in)$", last_text)) and not bool(re.search(r"[.?!:;]$", last_text))
+
+        if ends_mid_sentence:
+            first_next_body_blk = None
+            for nb in next_page_blocks:
+                if nb.is_translatable and nb.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
+                    first_next_body_blk = nb
+                    break
+
+            if first_next_body_blk:
+                next_text = first_next_body_blk.text.strip()
+                if first_next_body_blk.type not in ("heading",) and (next_text and (next_text[0].islower() or not re.match(r"^\d+\.", next_text))):
+                    last_body_blk.text = clean_block_text(f"{last_text} {next_text}")
+                    last_body_blk.continuation_page = p_num + 1
+                    last_body_blk.pages = [p_num, p_num + 1]
+                    first_next_body_blk.is_translatable = False
+                    first_next_body_blk.meta["absorbed_into_page"] = p_num
+
+    pages_dict: Dict[str, List[Dict[str, Any]]] = {}
+    for pno in range(len(doc)):
+        p_num = pno + 1
+        p_blocks = [b for b in doc_blocks.get(p_num, []) if not b.meta.get("absorbed_into_page")]
+        p_width = doc[pno].rect.width
+        units = build_translation_units_for_page(p_blocks, page_number=p_num, page_width=p_width)
+        pages_dict[str(p_num)] = [u.to_dict() for u in units]
+
+    return {
+        "total_pages": len(doc),
+        "pages": pages_dict,
+    }
+

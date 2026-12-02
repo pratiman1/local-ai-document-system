@@ -46,6 +46,7 @@ from translation.indictrans2_mapping import (
     get_model_direction,
     get_direction_display_name,
     is_indic_language,
+    normalize_language_code,
     INDIC_APP_LANGS,
     MODEL_SIZES_INFO,
 )
@@ -86,12 +87,12 @@ except ImportError:
 
 
 def get_language_display_name(code: str) -> str:
-    """Returns human-friendly English display name for a 3-letter language code."""
+    """Returns human-friendly English display name for a language code."""
     from config.languages import SUPPORTED_LANGUAGES
-    info = SUPPORTED_LANGUAGES.get(code.lower())
+    info = SUPPORTED_LANGUAGES.get(normalize_language_code(code))
     if info:
         return info.name
-    return code.upper()
+    return (code or "").upper()
 
 
 class IndicTrans2Translator(Translator):
@@ -178,8 +179,11 @@ class IndicTrans2Translator(Translator):
 
     def is_pair_supported(self, source: str, target: str) -> bool:
         """Checks if the pair can be translated with currently installed IndicTrans2 models."""
-        src = source.lower().strip()
-        tgt = target.lower().strip()
+        src = normalize_language_code(source)
+        tgt = normalize_language_code(target)
+
+        if not src or not tgt:
+            return False
 
         if src == tgt:
             return True
@@ -377,8 +381,8 @@ class IndicTrans2Translator(Translator):
         """
         Returns structured route details for UI display and engine router.
         """
-        src = source.lower().strip()
-        tgt = target.lower().strip()
+        src = normalize_language_code(source)
+        tgt = normalize_language_code(target)
         from_name = get_language_display_name(src)
         to_name = get_language_display_name(tgt)
 
@@ -503,8 +507,8 @@ class IndicTrans2Translator(Translator):
                 target_language=target,
             )
 
-        src = source.lower().strip()
-        tgt = target.lower().strip()
+        src = normalize_language_code(source)
+        tgt = normalize_language_code(target)
 
         if src == tgt:
             return TranslationOutput(
@@ -612,6 +616,102 @@ class IndicTrans2Translator(Translator):
 
         except Exception as e:
             raise TranslationError(f"IndicTrans2 translation failed: {str(e)}")
+
+    def translate_batch(
+        self,
+        texts: List[str],
+        source: str,
+        target: str,
+        max_length: int = 256,
+    ) -> List[TranslationOutput]:
+        """
+        Translates a batch of texts directly in slices of 4-8 items on CPU.
+        """
+        if not texts:
+            return []
+
+        src = normalize_language_code(source)
+        tgt = normalize_language_code(target)
+
+        if src == tgt:
+            return [
+                TranslationOutput(
+                    translated_text=t,
+                    source_language=source,
+                    target_language=target,
+                    was_pivoted=False,
+                    notice="Same language skip",
+                )
+                for t in texts
+            ]
+
+        direction = get_model_direction(src, tgt)
+        if not direction:
+            raise LanguagePairNotSupportedError(src, tgt, f"Language pair '{src}' to '{tgt}' is not supported.")
+        if not self.is_direction_installed(direction):
+            raise LanguagePairNotSupportedError(src, tgt, f"IndicTrans2 model for direction '{direction}' is not installed.")
+
+        src_flores = app_code_to_indictrans(src)
+        tgt_flores = app_code_to_indictrans(tgt)
+        self._load_model_for_direction(direction)
+
+        results: List[TranslationOutput] = []
+        batch_size = 4
+        try:
+            for i in range(0, len(texts), batch_size):
+                slice_texts = texts[i : i + batch_size]
+                non_empty_indices = [idx for idx, txt in enumerate(slice_texts) if txt and txt.strip()]
+                clean_slice = [slice_texts[idx] for idx in non_empty_indices]
+
+                if not clean_slice:
+                    for _ in slice_texts:
+                        results.append(TranslationOutput("", source_language=source, target_language=target))
+                    continue
+
+                batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+                inputs = self._tokenizer(
+                    batch,
+                    src_lang=src_flores,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                )
+                inputs = {k: v.to(device=torch.device("cpu")) for k, v in inputs.items()}
+                with torch.inference_mode():
+                    outputs = self._model.generate(
+                        **inputs,
+                        use_cache=True,
+                        min_length=0,
+                        max_length=max_length,
+                        num_beams=5,
+                        num_return_sequences=1,
+                    )
+                decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
+                translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
+
+                out_idx = 0
+                for idx in range(len(slice_texts)):
+                    if idx in non_empty_indices:
+                        t_res = translated_slice[out_idx]
+                        out_idx += 1
+                        results.append(TranslationOutput(
+                            translated_text=t_res,
+                            source_language=source,
+                            target_language=target,
+                            was_pivoted=False,
+                            notice=f"Translated via IndicTrans2 ({direction}).",
+                        ))
+                    else:
+                        results.append(TranslationOutput(
+                            translated_text="",
+                            source_language=source,
+                            target_language=target,
+                        ))
+            return results
+        except Exception as e:
+            raise TranslationError(f"IndicTrans2 batch translation failed: {str(e)}")
+
 
     def get_installation_instructions(self, missing_pair: Optional[Tuple[str, str]] = None) -> str:
         """

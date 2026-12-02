@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
     QComboBox,
+    QApplication,
 )
 from PySide6.QtCore import Signal, Qt, QStandardPaths, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -89,6 +90,7 @@ class ExportPanel(QWidget):
 
     export_completed = Signal(str)
     export_pdf_requested = Signal()
+    enhance_requested = Signal()
 
     def __init__(self, parent: QWidget = None):
         super().__init__(parent)
@@ -195,6 +197,41 @@ class ExportPanel(QWidget):
         self.btn_export_pdf.clicked.connect(self._on_export_pdf_clicked)
         layout.addWidget(self.btn_export_pdf)
 
+        # Enhance Pages Button (Opens Enhance Panel before export)
+        self.btn_enhance_pages = QPushButton("✨ Enhance Pages...")
+        self.btn_enhance_pages.setCursor(Qt.PointingHandCursor)
+        self.btn_enhance_pages.setToolTip("Open Enhance panel to review and improve translated pages before export.")
+        self.btn_enhance_pages.setStyleSheet(f"""
+            QPushButton {{
+                background-color: #f8fafc;
+                color: #4338ca;
+                font-weight: 600;
+                border: 1px solid #c7d2fe;
+                border-radius: 5px;
+                padding: 6px 12px;
+                font-size: 11.5px;
+                font-family: {FONT_FAMILY_STACK};
+                min-height: 28px;
+            }}
+            QPushButton:hover {{
+                background-color: #eef2ff;
+                border-color: #818cf8;
+            }}
+            QPushButton:disabled {{
+                background-color: #f1f5f9;
+                color: #94a3b8;
+                border-color: #e2e8f0;
+            }}
+        """)
+        self.btn_enhance_pages.setEnabled(False)
+        self.btn_enhance_pages.clicked.connect(self._on_enhance_pages_clicked)
+        layout.addWidget(self.btn_enhance_pages)
+
+        # Enhanced status label
+        self.lbl_enhanced_status = QLabel("✨ Enhanced: 0 pages")
+        self.lbl_enhanced_status.setStyleSheet(f"font-size: 11px; color: #4338ca; font-weight: 600; font-family: {FONT_FAMILY_STACK}; margin-left: 4px;")
+        layout.addWidget(self.lbl_enhanced_status)
+
         layout.addStretch()
 
         # Inline "Open Folder" button (reveals file location after export)
@@ -236,6 +273,7 @@ class ExportPanel(QWidget):
     def set_export_enabled(self, enabled: bool):
         """Enables or disables TXT export depending on document presence."""
         self.btn_export_txt.setEnabled(enabled)
+        self.btn_enhance_pages.setEnabled(enabled)
         # DOCX remains permanently disabled
         self.btn_export_docx.setEnabled(False)
         if not enabled:
@@ -243,6 +281,18 @@ class ExportPanel(QWidget):
             self.export_status.setText("")
             self.btn_open_folder.hide()
             self._last_saved_file = ""
+            self.set_enhanced_page_count(0, 0)
+
+    def _on_enhance_pages_clicked(self):
+        """Emits signal requesting the Enhance panel."""
+        self.enhance_requested.emit()
+
+    def set_enhanced_page_count(self, accepted: int, total: int):
+        """Updates enhanced page count indicator."""
+        if total > 0:
+            self.lbl_enhanced_status.setText(f"✨ Enhanced: {accepted} / {total} pages")
+        else:
+            self.lbl_enhanced_status.setText("✨ Enhanced: 0 pages")
 
     def set_pdf_export_enabled(self, enabled: bool):
         """Enables or disables book-format PDF export."""
@@ -316,6 +366,20 @@ class ExportPanel(QWidget):
 
         scope = self.combo_export_scope.currentData()
         doc_base = self._current_doc_name if self._current_doc_name else "document"
+
+        if scope in ("translated", "both") and hasattr(main_win, "get_unenhanced_pages_count"):
+            unenhanced = main_win.get_unenhanced_pages_count()
+            if unenhanced > 0 and QApplication.platformName() != "offscreen":
+                reply = QMessageBox.warning(
+                    self,
+                    "Incomplete Enhancement",
+                    f"{unenhanced} pages have not been enhanced or failed.\n\n"
+                    f"Export anyway using current translation for those pages, or cancel?",
+                    QMessageBox.Yes | QMessageBox.Cancel,
+                    QMessageBox.Yes,
+                )
+                if reply != QMessageBox.Yes:
+                    return
 
         if scope == "translated":
             text = main_win.get_translated_text() if hasattr(main_win, "get_translated_text") else ""

@@ -16,10 +16,12 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from PIL import Image
 
+from config.settings import is_server_mode
 from ocr.base_engine import (
     OCREngine,
     OCRError,
@@ -27,6 +29,14 @@ from ocr.base_engine import (
     LanguageNotInstalledError,
 )
 from ocr.language_mapping import get_missing_language_instructions, map_app_lang_to_tesseract
+from services.tenant_context import (
+    TenantIsolationError,
+    resolve_tenant_context,
+)
+from services.storage_manager import (
+    get_storage_manager,
+    open_new_file_exclusive,
+)
 
 # Gracefully probe for pytesseract
 try:
@@ -178,13 +188,94 @@ class TesseractEngine(OCREngine):
             return False
         return target.lower() in installed
 
-    def recognize_with_confidence(self, image: Image.Image, language: str = "eng") -> Tuple[str, float]:
+    def _resolve_temp_dir(
+        self,
+        temp_dir: Optional[Path] = None,
+        tenant_context: Optional[Any] = None,
+        storage_manager: Optional[Any] = None,
+    ) -> Optional[Path]:
+        """
+        Resolves the OCR temporary directory.
+        - In server mode or when a TenantJobContext is active/supplied: ALWAYS routes
+          temporary PNG images into `storage/tenants/<tenant_id>/jobs/<job_id>/temporary/`
+          (never OS `/tmp`), and verifies any explicit `temp_dir` belongs to that job.
+        - In desktop mode (no context): returns `temp_dir` if explicitly passed, else None
+          (preserving legacy system tempfile behavior).
+        """
+        ctx = resolve_tenant_context(
+            tenant_context,
+            require_in_server_mode=True,
+            require_job=True,
+        )
+        if ctx is not None:
+            sm = storage_manager or get_storage_manager()
+            if temp_dir is not None:
+                verified = sm.verify_path_ownership(
+                    temp_dir,
+                    context=ctx,
+                    require_job=True,
+                    allow_boundary_dir=True,
+                )
+                verified.mkdir(parents=True, exist_ok=True)
+                return verified
+            return sm.get_temporary_dir(ctx, create=True)
+
+        if temp_dir is not None:
+            p = Path(temp_dir)
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        return None
+
+    @staticmethod
+    def _write_temp_png(image: Image.Image, temp_dir: Optional[Path]) -> str:
+        """
+        Writes a PIL image to a temporary PNG file.
+        When `temp_dir` is provided (always true in server mode), uses exclusive creation
+        (`O_CREAT | O_EXCL | O_NOFOLLOW`) inside the isolated tenant/job temporary directory.
+        """
+        if temp_dir is not None:
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            for _ in range(8):
+                candidate = temp_dir / f"ocr_{uuid.uuid4().hex[:12]}.png"
+                try:
+                    with open_new_file_exclusive(candidate, mode="wb", file_mode=0o600) as f:
+                        image.save(f, format="PNG")
+                    return str(candidate)
+                except FileExistsError:
+                    continue
+            raise OCRError("Could not allocate a unique OCR temporary PNG file.")
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_img:
+            temp_img_path = tmp_img.name
+            image.save(temp_img_path, format="PNG")
+        return temp_img_path
+
+    def recognize_with_confidence(
+        self,
+        image: Image.Image,
+        language: str = "eng",
+        *,
+        temp_dir: Optional[Path] = None,
+        tenant_context: Optional[Any] = None,
+        storage_manager: Optional[Any] = None,
+    ) -> Tuple[str, float]:
         """
         Executes OCR and computes real, un-faked average word confidence from Tesseract.
+
+        In server mode (or with explicit tenant context), temporary PNGs and subprocess
+        TMPDIR are strictly isolated inside the tenant/job `temporary/` directory and
+        cleaned up in `finally`.
 
         Returns:
             Tuple[str, float]: (extracted_text, average_word_confidence_0_to_100)
         """
+        # Enforce tenant context & resolve isolated temp_dir before OCR work
+        effective_temp_dir = self._resolve_temp_dir(
+            temp_dir=temp_dir,
+            tenant_context=tenant_context,
+            storage_manager=storage_manager,
+        )
+
         if not self.is_available():
             raise EngineNotAvailableError(
                 "Tesseract OCR is not installed or cannot be found on your system.",
@@ -201,8 +292,10 @@ class TesseractEngine(OCREngine):
 
         config_flags = f"--oem {self.oem} --psm {self.psm}"
 
-        # 1. Preferred execution via pytesseract if available
-        if _PYTESSERACT_AVAILABLE:
+        # 1. Preferred execution via pytesseract in desktop mode only.
+        # In server mode / isolated temp_dir mode we bypass pytesseract because
+        # pytesseract writes unisolated temp files into OS /tmp.
+        if _PYTESSERACT_AVAILABLE and effective_temp_dir is None and not is_server_mode():
             try:
                 data = pytesseract.image_to_data(
                     image,
@@ -224,12 +317,10 @@ class TesseractEngine(OCREngine):
             except Exception:
                 pass
 
-        # 2. Resilient Direct CLI Subprocess Fallback with TSV Confidence Extraction
+        # 2. Direct CLI Subprocess Execution with TSV Confidence Extraction
         temp_img_path = None
         try:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_img:
-                temp_img_path = tmp_img.name
-                image.save(temp_img_path, format="PNG")
+            temp_img_path = self._write_temp_png(image, effective_temp_dir)
 
             cmd = [
                 self._binary_path,
@@ -244,12 +335,21 @@ class TesseractEngine(OCREngine):
                 "tsv",
             ]
 
+            run_env = None
+            if effective_temp_dir is not None:
+                run_env = dict(os.environ)
+                isolated_tmp = str(effective_temp_dir)
+                run_env["TMPDIR"] = isolated_tmp
+                run_env["TEMP"] = isolated_tmp
+                run_env["TMP"] = isolated_tmp
+
             proc = subprocess.run(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 timeout=60,
+                env=run_env,
             )
 
             if proc.returncode != 0:
@@ -272,6 +372,8 @@ class TesseractEngine(OCREngine):
             avg_conf = sum(confs) / max(1, len(confs)) if confs else 85.0
             return text_result, round(avg_conf, 1)
 
+        except TenantIsolationError:
+            raise
         except Exception as e:
             if isinstance(e, OCRError):
                 raise
@@ -283,11 +385,25 @@ class TesseractEngine(OCREngine):
                 except OSError:
                     pass
 
-    def recognize(self, image: Image.Image, language: str = "eng") -> str:
+    def recognize(
+        self,
+        image: Image.Image,
+        language: str = "eng",
+        *,
+        temp_dir: Optional[Path] = None,
+        tenant_context: Optional[Any] = None,
+        storage_manager: Optional[Any] = None,
+    ) -> str:
         """
         Executes OCR on a PIL Image using OEM 3 and PSM 3.
         """
-        text, _ = self.recognize_with_confidence(image, language=language)
+        text, _ = self.recognize_with_confidence(
+            image,
+            language=language,
+            temp_dir=temp_dir,
+            tenant_context=tenant_context,
+            storage_manager=storage_manager,
+        )
         return text
 
     def get_installation_instructions(self, missing_lang: Optional[str] = None) -> str:

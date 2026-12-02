@@ -187,16 +187,23 @@ def run_tests():
 
         # C. Google Gemini
         intercepted_requests.clear()
-        gemini_p = get_ai_provider("gemini", api_key="AIzaSyTestGeminiKey1234567890", model_name="gemini-1.5-flash")
+        gemini_p = get_ai_provider("gemini", api_key="AIzaSyTestGeminiKey1234567890", model_name="gemini-3.8-flash")
         res_g = gemini_p.enhance("Polish text.", task="grammar")
         assert res_g == "Enhanced by Gemini"
         req_g = intercepted_requests[-1]
         assert "generativelanguage.googleapis.com" in req_g.full_url
-        assert "gemini-1.5-flash:generateContent" in req_g.full_url
+        assert "gemini-3.8-flash:generateContent" in req_g.full_url
         assert req_g.get_header("X-goog-api-key") == "AIzaSyTestGeminiKey1234567890"
         data_g = json.loads(req_g.data.decode("utf-8"))
         assert "contents" in data_g
-        print("  ✓ Google Gemini generateContent API: URL, header key, and contents structure verified.")
+        assert "thinkingConfig" in data_g.get("generationConfig", {})
+        assert data_g["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low"
+        assert "temperature" not in data_g.get("generationConfig", {}), "Gemini 3 models deprecate temperature parameter"
+
+        # Verify factory default model for Gemini is gemini-3.8-flash
+        gemini_default = get_ai_provider("gemini", api_key="AIzaSyTestGeminiKey1234567890")
+        assert gemini_default.model_name == "gemini-3.8-flash"
+        print("  ✓ Google Gemini generateContent API: URL, header key, Gemini 3 thinking config, and default model verified.")
 
         # D. DeepSeek (Dedicated Cloud Provider)
         intercepted_requests.clear()
@@ -478,6 +485,115 @@ def run_tests():
         except AIProviderError as e:
             assert "parse" in str(e).lower() or "malformed" in str(e).lower() or "failed" in str(e).lower()
         print("  ✓ Malformed non-JSON server response handled safely.")
+    finally:
+        urllib.request.urlopen = orig_urlopen
+
+    # 5. 404 Model Not Found / Method Not Supported (e.g. deprecated model error)
+    def mock_404(req, *args, **kwargs):
+        err_json = b'{"error": {"code": 404, "message": "models/gemini-1.5-flash is not found for API version v1beta, or is not supported for generateContent.", "status": "NOT_FOUND"}}'
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(err_json))
+
+    urllib.request.urlopen = mock_404
+    try:
+        provider = GeminiProvider(api_key="AIzaTestKey", model_name="gemini-1.5-flash")
+        try:
+            provider.enhance("Test text")
+            assert False, "Should have raised AIProviderError on 404"
+        except AIProviderError as e:
+            assert e.status_code == 404
+            assert "not found" in str(e).lower()
+            assert "gemini-3.8-flash" in str(e)  # Recommends active model
+        print("  ✓ 404 Model Not Found correctly translated with actionable guidance.")
+    finally:
+        urllib.request.urlopen = orig_urlopen
+
+    # 6. 403 Forbidden (Access Denied / Permission)
+    def mock_403(req, *args, **kwargs):
+        err_json = b'{"error": {"code": 403, "message": "Method doesn\'t allow unregistered callers.", "status": "PERMISSION_DENIED"}}'
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(err_json))
+
+    urllib.request.urlopen = mock_403
+    try:
+        provider = GeminiProvider(api_key="AIzaTestKey")
+        try:
+            provider.enhance("Test text")
+            assert False, "Should have raised AIProviderError on 403"
+        except AIProviderError as e:
+            assert e.status_code == 403
+            assert e.is_auth_error is True
+            assert "access forbidden" in str(e).lower()
+        print("  ✓ 403 Forbidden correctly caught as access/permission error.")
+    finally:
+        urllib.request.urlopen = orig_urlopen
+
+    # 7. 400 Bad Request
+    def mock_400(req, *args, **kwargs):
+        err_json = b'{"error": {"code": 400, "message": "Invalid argument: contents is required."}}'
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(err_json))
+
+    urllib.request.urlopen = mock_400
+    try:
+        provider = GeminiProvider(api_key="AIzaTestKey")
+        try:
+            provider.enhance("Test text")
+            assert False, "Should have raised AIProviderError on 400"
+        except AIProviderError as e:
+            assert e.status_code == 400
+            assert "bad request" in str(e).lower()
+        print("  ✓ 400 Bad Request correctly caught with sanitized details.")
+    finally:
+        urllib.request.urlopen = orig_urlopen
+
+    # 8. Gemini 3 Thinking output parts filtering
+    def mock_gemini_thinking(req, *args, **kwargs):
+        body = json.dumps({
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"text": "I will correct grammar and punctuation...", "thought": True},
+                            {"text": "Corrected sentence with excellent grammar."}
+                        ],
+                        "role": "model"
+                    },
+                    "finishReason": "STOP"
+                }
+            ]
+        }).encode("utf-8")
+        return FakeHTTPResponse(body, status=200)
+
+    urllib.request.urlopen = mock_gemini_thinking
+    try:
+        provider = GeminiProvider(api_key="AIzaTestKey", model_name="gemini-3.8-flash")
+        enhanced = provider.enhance("Raw sentence with bad grammar.")
+        assert enhanced == "Corrected sentence with excellent grammar."
+        assert "thought" not in enhanced.lower()
+        print("  ✓ Gemini 3 reasoning/thinking parts cleanly filtered from final enhanced text.")
+    finally:
+        urllib.request.urlopen = orig_urlopen
+
+    # 9. Gemini Safety Policy Content Block
+    def mock_gemini_safety_block(req, *args, **kwargs):
+        body = json.dumps({
+            "candidates": [
+                {
+                    "content": {"parts": []},
+                    "finishReason": "SAFETY"
+                }
+            ],
+            "promptFeedback": {"blockReason": "SAFETY"}
+        }).encode("utf-8")
+        return FakeHTTPResponse(body, status=200)
+
+    urllib.request.urlopen = mock_gemini_safety_block
+    try:
+        provider = GeminiProvider(api_key="AIzaTestKey", model_name="gemini-3.8-flash")
+        try:
+            provider.enhance("Some input triggering filter")
+            assert False, "Should have raised AIProviderError on safety block"
+        except AIProviderError as e:
+            assert "safety policy" in str(e).lower() or "safety" in str(e).lower()
+        print("  ✓ Gemini safety policy block correctly detected and handled.")
     finally:
         urllib.request.urlopen = orig_urlopen
 

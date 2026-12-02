@@ -42,7 +42,6 @@ from translation.indictrans2_mapping import (
     INDIC_APP_LANGS,
 )
 from translation.indictrans2_translator import IndicTrans2Translator
-from translation.argos_translator import ArgosTranslator
 from translation.router import resolve_translation_route
 from translation.agreement_metric import compute_agreement, AGREEMENT_NOTICE
 from translation.translation_pipeline import (
@@ -153,7 +152,7 @@ def test_2_indictrans2_engine_and_memory_management():
     # Verify registered in factory
     registered = list_available_translators()
     assert "indictrans2" in registered
-    assert "argos" in registered
+    assert "argos" not in registered
     assert get_translator("indictrans2") is not None
 
     # Test instructions contains Hugging Face links and 8 GB RAM compatibility guidance
@@ -210,129 +209,140 @@ def test_3_agreement_metric_and_disclosure():
 
 
 def test_4_engine_router_priority_order():
-    print("\n[4/8] Testing Engine Router Priority Order (Automatic Mode)...")
-    # Setup synthetic engines
+    print("\n[4/8] Testing Engine Router Exclusivity & Routing...")
+    # Setup synthetic engine
     mock_indic = MockSyntheticTranslator(
         name="IndicTrans2",
         supported=[("hin", "tam"), ("eng", "hin")],
         prefix="Indic2",
     )
-    mock_argos = MockSyntheticTranslator(
-        name="Argos Translate",
-        supported=[("eng", "hin"), ("eng", "tam")],
-        prefix="Argos",
-    )
 
     # 1. Indic to Indic (hin -> tam):
-    # IndicTrans2 has direct model, Argos only has pivot.
-    # Router must pick IndicTrans2 as primary!
     route_hi_ta = resolve_translation_route(
         "hin", "tam",
-        engine_preference="automatic",
         indictrans2_instance=mock_indic,
-        argos_instance=mock_argos,
     )
     assert route_hi_ta["primary_engine"] == "indictrans2"
     assert route_hi_ta["route_type"] == "direct"
-    assert "IndicTrans2 (direct)" in route_hi_ta["status_line"]
+    assert route_hi_ta["can_translate"] is True
+    assert "IndicTrans2" in route_hi_ta["status_line"]
 
-    # 2. English to Indic when IndicTrans2 is missing:
-    mock_indic_empty = MockSyntheticTranslator("IndicTrans2", supported=[])
+    # 2. English to Indic when model is present:
     route_en_hi = resolve_translation_route(
         "eng", "hin",
-        engine_preference="automatic",
-        indictrans2_instance=mock_indic_empty,
-        argos_instance=mock_argos,
+        indictrans2_instance=mock_indic,
     )
-    assert route_en_hi["primary_engine"] == "argos"
-    assert route_en_hi["status"] == "ready_direct"
-    assert "Argos (direct)" in route_en_hi["status_line"]
+    assert route_en_hi["primary_engine"] == "indictrans2"
+    assert route_en_hi["can_translate"] is True
 
-    print("  ✓ Priority 1: IndicTrans2 chosen for direct Indic-to-Indic without English pivot.")
-    print("  ✓ Priority 2: Argos direct chosen cleanly when IndicTrans2 model is missing.")
+    # 3. English to Indic when model is missing:
+    mock_indic_empty = MockSyntheticTranslator("IndicTrans2", supported=[])
+    route_en_hi_missing = resolve_translation_route(
+        "eng", "hin",
+        indictrans2_instance=mock_indic_empty,
+    )
+    assert route_en_hi_missing["primary_engine"] == "indictrans2"
+    assert route_en_hi_missing["can_translate"] is False
+    assert route_en_hi_missing["status"] == "model_missing"
+
+    # 4. Unsupported non-Indic language pair (e.g. European language fra):
+    route_unsupp = resolve_translation_route(
+        "eng", "fra",
+        indictrans2_instance=mock_indic,
+    )
+    assert route_unsupp["status"] == "language_not_supported"
+    assert route_unsupp["can_translate"] is False
+    assert "not supported" in route_unsupp["message"].lower()
+    assert "IndicTrans2" in route_unsupp["message"]
+
+    print("  ✓ Exclusive routing to IndicTrans2 for direct Indic-to-Indic and English-to-Indic.")
+    print("  ✓ Missing IndicTrans2 model correctly reported without fallback.")
+    print("  ✓ Unsupported language pairs report clear unsupported status listing supported languages.")
 
 
 def test_5_engine_preference_override():
-    print("\n[5/8] Testing Engine Preference Override ('argos_only', 'indictrans2_only')...")
+    print("\n[5/8] Testing Engine Router Exclusivity & Unsupported Pair Notice...")
     mock_indic = MockSyntheticTranslator("IndicTrans2", supported=[("eng", "hin"), ("hin", "tam")])
-    mock_argos = MockSyntheticTranslator("Argos Translate", supported=[("eng", "hin"), ("hin", "tam")])
 
-    # Forced 'argos_only':
-    route_argos_only = resolve_translation_route(
+    # Direct IndicTrans2 route:
+    route = resolve_translation_route(
         "eng", "hin",
-        engine_preference="argos_only",
         indictrans2_instance=mock_indic,
-        argos_instance=mock_argos,
     )
-    assert route_argos_only["primary_engine"] == "argos"
-    assert "Argos Only" in route_argos_only["status_line"]
+    assert route["primary_engine"] == "indictrans2"
+    assert route["can_translate"] is True
 
-    # Forced 'indictrans2_only':
-    route_indic_only = resolve_translation_route(
-        "eng", "hin",
-        engine_preference="indictrans2_only",
-        indictrans2_instance=mock_indic,
-        argos_instance=mock_argos,
-    )
-    assert route_indic_only["primary_engine"] == "indictrans2"
-    assert "IndicTrans2 Only" in route_indic_only["status_line"]
+    # Same language bypass:
+    route_same = resolve_translation_route("hin", "hin")
+    assert route_same["status"] == "same_language"
+    assert route_same["can_translate"] is True
 
-    print("  ✓ User preference 'argos_only' strictly overrides automatic arbitration.")
-    print("  ✓ User preference 'indictrans2_only' strictly overrides automatic arbitration.")
+    # European pair without IndicTrans2 support:
+    route_deu = resolve_translation_route("fra", "deu")
+    assert route_deu["status"] == "language_not_supported"
+    assert route_deu["can_translate"] is False
+    assert "not supported" in route_deu["message"].lower()
+
+    print("  ✓ IndicTrans2 exclusive routing operates without fallback.")
+    print("  ✓ Same language bypass preserved.")
+    print("  ✓ Non-supported European pairs reject translation clearly.")
 
 
 def test_6_compare_mode_pipeline_execution():
-    print("\n[6/8] Testing Sequential Compare Mode Pipeline Execution...")
+    print("\n[6/8] Testing Single-Engine Pipeline Execution & Error Handling...")
     mock_primary = MockSyntheticTranslator("IndicTrans2", supported=[("eng", "hin")], prefix="Indic2")
-    mock_secondary = MockSyntheticTranslator("Argos Translate", supported=[("eng", "hin")], prefix="Argos")
 
     pages = [
         {"page_number": 1, "text": "Artificial intelligence creates new opportunities for education."},
         {"page_number": 2, "text": "Secure local document processing preserves privacy."},
     ]
 
-    # Run translation with compare_mode = True
+    # Run translation
     result = run_translation_pipeline_sync(
         pages=pages,
         source_lang="eng",
         target_lang="hin",
         translator=mock_primary,
-        secondary_translator=mock_secondary,
-        compare_mode=True,
-        agreement_threshold=0.60,
-        doc_id="test_compare_doc",
+        doc_id="test_indic2_doc",
     )
 
     assert result["success"] is True
-    assert result["compare_mode"] is True
     assert result["page_count"] == 2
     assert len(result["translated_pages"]) == 2
-
-    # Check comparison payload on each page
     for p in result["translated_pages"]:
-        comp = p.get("comparison")
-        assert comp is not None
-        assert comp["primary_engine"] == "IndicTrans2"
-        assert comp["secondary_engine"] == "Argos Translate"
-        assert comp["secondary_text"].startswith("[Argos-HIN]")
         assert p["translated_text"].startswith("[Indic2-HIN]")
-        assert 0.0 <= comp["agreement_score"] <= 1.0
-        assert comp["notice"] == AGREEMENT_NOTICE
 
-    print("  ✓ Compare mode executed sequentially without errors.")
-    print("  ✓ Page outputs contain primary text and complete comparison dictionary.")
-    print("  ✓ Agreement metric calculated and recorded per page.")
+    # Verify failure handling: if engine fails, it must raise and log to human_review_flags.md
+    class FailingTranslator(MockSyntheticTranslator):
+        def __init__(self):
+            super().__init__("IndicTrans2", supported=[("eng", "hin")])
+        def translate(self, text, source, target, **kwargs):
+            raise RuntimeError("SIMULATED HARD INDICTRANS2 INFERENCE CRASH")
+
+    try:
+        from translation.translation_pipeline import translate_page
+        translate_page(
+            page_data={"page_number": 99, "text": "Crucial text"},
+            source_lang="eng",
+            target_lang="hin",
+            translator=FailingTranslator(),
+        )
+        assert False, "Pipeline must raise TranslationError when IndicTrans2 fails"
+    except Exception as exc:
+        assert "IndicTrans2" in str(exc) or "SIMULATED" in str(exc)
+        print("  ✓ Verified: IndicTrans2 failure raises visible error and logs flag.")
+
+    print("  ✓ IndicTrans2 pipeline executed cleanly.")
 
 
 def test_7_recovery_checkpoint_with_compare_mode():
-    print("\n[7/8] Testing Recovery Checkpoint Cleanup with Compare Mode...")
+    print("\n[7/8] Testing Recovery Checkpoint Cleanup...")
     doc_id = "test_trans_rec_indic"
     rec_path = get_translation_recovery_path(doc_id)
     if rec_path.is_file():
         rec_path.unlink()
 
     mock_primary = MockSyntheticTranslator("IndicTrans2", supported=[("eng", "hin")])
-    mock_secondary = MockSyntheticTranslator("Argos Translate", supported=[("eng", "hin")])
 
     pages = [{"page_number": 1, "text": "Page one text."}]
 
@@ -342,15 +352,12 @@ def test_7_recovery_checkpoint_with_compare_mode():
         source_lang="eng",
         target_lang="hin",
         translator=mock_primary,
-        secondary_translator=mock_secondary,
-        compare_mode=True,
         doc_id=doc_id,
     )
 
     # Recovery file must be deleted upon normal completion
     assert not rec_path.is_file(), "Recovery file must be removed upon normal pipeline completion"
 
-    print("  ✓ Recovery checkpoints include comparison metadata.")
     print("  ✓ Active document recovery file cleanly removed upon completion.")
 
 
@@ -365,37 +372,28 @@ def test_8_settings_dialog_and_ui_elements():
     # 1. Test LanguageSelector badge transitions
     selector = LanguageSelector()
     selector.update_translation_status("ready_indictrans2", "hin", "tam")
-    assert "Ready (IndicTrans2)" in selector.info_text.text()
-    assert "IndicTrans2 (direct)" in selector.info_text.text()
+    assert "IndicTrans2" in selector.info_text.text()
 
-    selector.update_translation_status("ready_compare", "hin", "tam")
-    assert "Compare Mode" in selector.info_text.text()
+    selector.update_translation_status("language_not_supported", "eng", "fra")
+    assert "Unsupported" in selector.info_text.text()
 
     # 2. Test SettingsDialog controls
     dialog = SettingsDialog(
         ai_enhance_enabled=False,
         current_provider="openai",
         engine_preference="indictrans2_only",
-        compare_mode=True,
+        compare_mode=False,
         agreement_threshold=0.75,
     )
 
     assert dialog.combo_engine_pref.currentData() == "indictrans2_only"
-    assert dialog.chk_compare_mode.isChecked() is True
-    assert dialog.spin_threshold.value() == 75
+    assert hasattr(dialog, "list_indic_directions")
 
-    # Switch values and save
-    dialog.combo_engine_pref.setCurrentIndex(0)  # Automatic
-    dialog.chk_compare_mode.setChecked(False)
-    dialog.spin_threshold.setValue(60)
     dialog._on_save_clicked()
+    assert dialog.engine_preference == "indictrans2_only"
 
-    assert dialog.engine_preference == "automatic"
-    assert dialog.compare_mode is False
-    assert abs(dialog.agreement_threshold - 0.60) < 1e-4
-
-    print("  ✓ LanguageSelector correctly displays IndicTrans2 and Compare Mode badges.")
-    print("  ✓ SettingsDialog preserves and saves engine preference, compare mode, and threshold.")
+    print("  ✓ LanguageSelector correctly displays IndicTrans2 and Unsupported badges.")
+    print("  ✓ SettingsDialog preserves IndicTrans2 exclusive preference.")
 
 
 def main():

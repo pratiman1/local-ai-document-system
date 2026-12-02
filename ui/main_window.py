@@ -13,6 +13,7 @@ Coordinates remove/replace workflows with unsaved edits confirmation dialogs.
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from PySide6.QtWidgets import (
@@ -96,13 +97,12 @@ class MainWindow(QMainWindow):
         self._compare_mode: bool = TRANSLATION_COMPARE_MODE
         self._agreement_threshold: float = TRANSLATION_AGREEMENT_THRESHOLD
         self._session_consent_cache = set()  # In-memory session consent cache: (provider_name, doc_id)
+        self._book_enhance_pages: Dict[int, str] = {}  # 1-indexed page_num -> accepted enhanced text
         self._init_window()
         self._init_ui()
         self._connect_signals()
-        # Automatically scan models/argos/ folder on startup
-        translator = get_translator("argos")
-        if translator.is_available():
-            translator.scan_and_install_models_folder()
+        # Verify IndicTrans2 status on startup
+        translator = get_translator("indictrans2")
         self._update_translation_status()
 
     def _init_window(self):
@@ -377,6 +377,33 @@ class MainWindow(QMainWindow):
         self.btn_ai_enhance.clicked.connect(self._handle_ai_enhance_clicked)
         ai_toolbar_layout.addWidget(self.btn_ai_enhance)
 
+        self.btn_book_enhance = QPushButton("✨ Enhance Book")
+        self.btn_book_enhance.setCursor(Qt.PointingHandCursor)
+        self.btn_book_enhance.setEnabled(False)
+        self.btn_book_enhance.setToolTip("Open full-book Enhance panel to inspect, improve, and verify every page.")
+        self.btn_book_enhance.setStyleSheet(f"""
+            QPushButton {{
+                background-color: #4338ca;
+                color: #ffffff;
+                font-weight: bold;
+                border: none;
+                border-radius: 4px;
+                padding: 3px 12px;
+                font-size: 11px;
+                font-family: {FONT_FAMILY_STACK};
+                min-height: 22px;
+            }}
+            QPushButton:hover {{
+                background-color: #3730a3;
+            }}
+            QPushButton:disabled {{
+                background-color: #e2e8f0;
+                color: #94a3b8;
+            }}
+        """)
+        self.btn_book_enhance.clicked.connect(self._handle_book_enhance_requested)
+        ai_toolbar_layout.addWidget(self.btn_book_enhance)
+
         self.btn_settings = QPushButton("⚙️ Settings")
         self.btn_settings.setCursor(Qt.PointingHandCursor)
         self.btn_settings.setToolTip("Configure application preferences, translation engines, and online AI permissions.")
@@ -431,6 +458,7 @@ class MainWindow(QMainWindow):
         self.upload_panel.remove_requested.connect(self._handle_remove_requested)
         self.export_panel.export_completed.connect(self._handle_export_completed)
         self.export_panel.export_pdf_requested.connect(self._handle_export_pdf_requested)
+        self.export_panel.enhance_requested.connect(self._handle_book_enhance_requested)
         self.language_selector.language_changed.connect(self._handle_language_changed)
         self.language_selector.translate_requested.connect(self._handle_translate_requested)
         self.preview_panel.language_corrected.connect(self._handle_language_corrected)
@@ -581,6 +609,9 @@ class MainWindow(QMainWindow):
         self.preview_panel.display_extraction_result(result)
         has_text = bool(result.get("full_text", "").strip())
         self.export_panel.set_export_enabled(has_text)
+        self._book_enhance_pages.clear()
+        self.export_panel.set_enhanced_page_count(0, 0)
+        self._update_ai_enhance_button_state()
 
         total = result.get("page_count", 0)
         direct = result.get("direct_pages", 0)
@@ -593,6 +624,8 @@ class MainWindow(QMainWindow):
         if pages:
             doc_lang = detect_document_language(pages)
             self._detected_source_lang = doc_lang.primary_language_code
+            if hasattr(self.language_selector, "set_source_language_code"):
+                self.language_selector.set_source_language_code(doc_lang.primary_language_code)
             det_res = DetectionResult(
                 language_code=doc_lang.primary_language_code,
                 language_name=doc_lang.primary_language_name,
@@ -619,6 +652,8 @@ class MainWindow(QMainWindow):
     def _handle_language_corrected(self, lang_code: str):
         """Fires when user manually overrides the detected source language."""
         self._detected_source_lang = lang_code
+        if hasattr(self.language_selector, "set_source_language_code"):
+            self.language_selector.set_source_language_code(lang_code)
         self.status_bar.showMessage(f"Source language manually set to: {lang_code}")
         self._update_translation_status()
 
@@ -678,7 +713,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Model Missing",
-                f"{route['message']}\n\nModels folders:\n• models/argos/ (for Argos models)\n• models/indictrans2/ (for IndicTrans2 models)",
+                f"{route['message']}\n\nModels folder:\n• models/indictrans2/ (for IndicTrans2 models)",
             )
             return
 
@@ -715,6 +750,7 @@ class MainWindow(QMainWindow):
             compare_mode=route.get("can_compare", False),
             agreement_threshold=self._agreement_threshold,
             doc_id=doc_stem,
+            pdf_path=self._current_pdf_path,
             parent=self,
         )
         self._trans_worker.page_translated.connect(self._handle_trans_page_completed)
@@ -740,6 +776,30 @@ class MainWindow(QMainWindow):
         self.preview_panel.display_translation_result(result)
         self.export_panel.set_pdf_export_enabled(True)
         self._update_translation_status()
+        total_p = len(self.preview_panel._pages_data)
+        self._book_enhance_pages.clear()
+        self.export_panel.set_enhanced_page_count(0, total_p)
+
+        # Persist block checkpoint isolated by input PDF SHA-256 for subsequent PDF export
+        try:
+            from services.cache_manager import save_document_checkpoint
+            target_lang = self.language_selector.get_selected_language_code() or "hin"
+            t_pages = result.get("translated_pages", [])
+            if t_pages and self._current_pdf_path:
+                ckpt_dict = {
+                    "pages": {
+                        str(p.get("page_number", idx + 1)): {
+                            "page_number": p.get("page_number", idx + 1),
+                            "translated_text": p.get("translated_text", ""),
+                            "cleaned_text": p.get("cleaned_text", p.get("original_text", "")),
+                            "blocks": p.get("translated_blocks") or p.get("blocks", []),
+                        }
+                        for idx, p in enumerate(t_pages)
+                    }
+                }
+                save_document_checkpoint(self._current_pdf_path, ckpt_dict, target_lang=target_lang)
+        except Exception:
+            pass
         route = resolve_translation_route(
             self._detected_source_lang,
             self.language_selector.get_selected_language_code(),
@@ -803,6 +863,8 @@ class MainWindow(QMainWindow):
     def _update_ai_enhance_button_state(self):
         has_text = bool(self.preview_panel.get_current_text().strip())
         self.btn_ai_enhance.setEnabled(self._ai_enhance_enabled and has_text)
+        has_doc = bool(self.preview_panel._pages_data)
+        self.btn_book_enhance.setEnabled(has_doc)
 
     def _handle_settings_clicked(self):
         dlg = SettingsDialog(
@@ -1117,6 +1179,9 @@ class MainWindow(QMainWindow):
         self.preview_panel.display_extraction_result(result)
         has_text = bool(result.get("full_text", "").strip())
         self.export_panel.set_export_enabled(has_text)
+        self._book_enhance_pages.clear()
+        self.export_panel.set_enhanced_page_count(0, 0)
+        self._update_ai_enhance_button_state()
 
         completed = result.get("completed_count", 0)
         total = result.get("page_count", 0)
@@ -1177,6 +1242,9 @@ class MainWindow(QMainWindow):
         self.preview_panel.clear()
         self.language_selector.set_translate_enabled(False)
         self.btn_ai_enhance.setEnabled(False)
+        self.btn_book_enhance.setEnabled(False)
+        self._book_enhance_pages.clear()
+        self.export_panel.set_enhanced_page_count(0, 0)
         self.export_panel.set_document_name("")
         self.export_panel.set_export_enabled(False)
         self.lbl_ocr_info.setText("⚙️ Engine: Tesseract (LSTM) • Language: English (eng) • Ready")
@@ -1210,8 +1278,32 @@ class MainWindow(QMainWindow):
 
         total_pages = len(self.preview_panel._pages_data) if self.preview_panel._pages_data else len(page_map)
 
+        # Check for unenhanced pages if book enhancement is not complete
+        non_blank_unenhanced = []
+        for idx in range(total_pages):
+            p_num = idx + 1
+            if idx < len(self.preview_panel._pages_data):
+                p_info = self.preview_panel._pages_data[idx]
+                s_txt = (p_info.get("cleaned_text") or p_info.get("text") or "").strip()
+                if not s_txt:
+                    continue  # Blank pages do not trigger this warning
+            if p_num not in self._book_enhance_pages:
+                non_blank_unenhanced.append(p_num)
+
+        if non_blank_unenhanced and not sync and QApplication.platformName() != "offscreen":
+            reply = QMessageBox.warning(
+                self,
+                "Incomplete Enhancement",
+                f"{len(non_blank_unenhanced)} pages have not been enhanced or failed.\n\n"
+                f"Export anyway using current translation for those pages, or cancel?",
+                QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
         # Incomplete translation handling: warn with missing pages and offer choice
-        if missing_pages and QApplication.platformName() != "offscreen":
+        if missing_pages and not sync and QApplication.platformName() != "offscreen":
             missing_str = ", ".join(str(p) for p in sorted(missing_pages))
             msg_box = QMessageBox(self)
             msg_box.setIcon(QMessageBox.Warning)
@@ -1265,18 +1357,10 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 return
 
-        # Prepare checkpoint data from current preview panel pages & live edits
-        block_ckpt_path = EXPORTS_DIR / f"{doc_stem}_block_checkpoint.json"
-        if not block_ckpt_path.is_file() and "poetry" in doc_stem.lower():
-            block_ckpt_path = EXPORTS_DIR / "poetry_11p_block_checkpoint.json"
-
-        block_data_by_page = {}
-        if block_ckpt_path.is_file():
-            try:
-                with open(block_ckpt_path, "r", encoding="utf-8") as f:
-                    block_data_by_page = json.load(f).get("pages", {})
-            except Exception:
-                block_data_by_page = {}
+        # Load checkpoint data strictly from this PDF's SHA-256 isolated cache
+        from services.cache_manager import load_document_checkpoint, compute_file_sha256
+        isolated_ckpt = load_document_checkpoint(self._current_pdf_path, target_lang=target_lang)
+        ckpt_pages = isolated_ckpt.get("pages", {}) if isolated_ckpt else {}
 
         checkpoint_pages = {}
         for p_idx in range(total_pages):
@@ -1287,24 +1371,49 @@ class MainWindow(QMainWindow):
                 p_num = p_info.get("page_number", p_num)
                 orig_text = p_info.get("cleaned_text", p_info.get("text", ""))
 
-            trans_text = page_map.get(p_num, "")
+            # Use accepted enhanced text if available, otherwise current translation or isolated checkpoint
+            trans_text = self._book_enhance_pages.get(p_num) or page_map.get(p_num, "")
             is_fallback = False
             if not trans_text and p_num in missing_pages:
                 trans_text = orig_text
                 is_fallback = True
 
-            page_blocks = block_data_by_page.get(str(p_num), {}).get("blocks")
-            checkpoint_pages[str(p_num)] = {
+            # Resolve blocks ONLY from live translated pages, pages_data, or this file's isolated checkpoint
+            page_blocks = None
+            if p_idx < len(self.preview_panel._translated_pages):
+                t_info = self.preview_panel._translated_pages[p_idx]
+                page_blocks = t_info.get("translated_blocks") or t_info.get("blocks")
+            if not page_blocks and p_idx < len(self.preview_panel._pages_data):
+                p_info = self.preview_panel._pages_data[p_idx]
+                page_blocks = p_info.get("translated_blocks") or p_info.get("blocks")
+
+            if not page_blocks and ckpt_pages:
+                page_blocks = (
+                    ckpt_pages.get(str(p_num), {}).get("blocks")
+                    or ckpt_pages.get(str(p_idx + 1), {}).get("blocks")
+                )
+
+            if not trans_text and ckpt_pages:
+                trans_text = (
+                    ckpt_pages.get(str(p_num), {}).get("translated_text")
+                    or ckpt_pages.get(str(p_idx + 1), {}).get("translated_text")
+                    or ""
+                )
+
+            page_entry = {
                 "page_number": p_num,
                 "translated_text": trans_text,
                 "cleaned_text": orig_text,
                 "is_fallback_original": is_fallback,
                 "blocks": page_blocks,
+                "translated_blocks": page_blocks,
             }
+            checkpoint_pages[str(p_num)] = page_entry
+            checkpoint_pages[str(p_idx + 1)] = page_entry
         checkpoint_data = {"pages": checkpoint_pages}
 
         # Show progress container
-        total_pages = len(checkpoint_pages)
+        total_pages = len(self.preview_panel._pages_data) if self.preview_panel._pages_data else len(checkpoint_pages)
         self.trans_progress_bar.setRange(0, total_pages)
         self.trans_progress_bar.setValue(0)
         self.lbl_trans_status.setText(f"Reconstructing book PDF: Page 0 of {total_pages} • Estimating time...")
@@ -1315,6 +1424,7 @@ class MainWindow(QMainWindow):
             source_pdf_path=self._current_pdf_path,
             output_pdf_path=str(target_path),
             checkpoint_data=checkpoint_data,
+            target_lang=target_lang,
             parent=self,
         )
         self._pdf_export_worker.progress_updated.connect(self._handle_pdf_export_progress)
@@ -1421,6 +1531,115 @@ class MainWindow(QMainWindow):
     def get_bilingual_text(self) -> str:
         """Returns side-by-side bilingual text."""
         return self.preview_panel.get_bilingual_side_by_side_text()
+
+    def get_unenhanced_pages_count(self) -> int:
+        """Returns the number of non-blank pages not yet enhanced or failed."""
+        if not self.preview_panel._pages_data:
+            return 0
+        unenhanced = 0
+        for idx, p_info in enumerate(self.preview_panel._pages_data):
+            p_num = p_info.get("page_number", idx + 1)
+            s_txt = (p_info.get("cleaned_text") or p_info.get("text") or "").strip()
+            if not s_txt:
+                continue  # Blank pages do not trigger warning
+            if p_num not in self._book_enhance_pages:
+                unenhanced += 1
+        return unenhanced
+
+    def _handle_book_enhance_requested(self):
+        """Opens the full-book Enhance dialog to inspect, enhance, and verify all pages."""
+        if not self.preview_panel._pages_data:
+            QMessageBox.information(self, "No Document", "Please load a document first.")
+            return
+
+        pages_data = []
+        for idx, p in enumerate(self.preview_panel._pages_data):
+            p_num = p.get("page_number", idx + 1)
+            s_txt = p.get("cleaned_text") or p.get("text") or ""
+
+            # Use accepted enhanced text if available, otherwise current translation
+            if p_num in self._book_enhance_pages:
+                t_txt = self._book_enhance_pages[p_num]
+            else:
+                t_match = next(
+                    (tp.get("translated_text", "") for tp in self.preview_panel._translated_pages if tp.get("page_number") == p_num),
+                    ""
+                )
+                t_txt = t_match
+
+            is_blank = not s_txt.strip()
+            pages_data.append({
+                "page_number": p_num,
+                "text": s_txt,
+                "cleaned_text": s_txt,
+                "translated_text": t_txt,
+                "is_blank": is_blank,
+            })
+
+        doc_stem = Path(self._current_pdf_path).stem if self._current_pdf_path else "document"
+        src_lang = (
+            getattr(self, "_detected_source_lang", None)
+            or (self.language_selector.get_source_language_code() if hasattr(self.language_selector, "get_source_language_code") else None)
+            or "eng"
+        )
+        tgt_lang = (
+            (self.language_selector.get_selected_language_code() if hasattr(self.language_selector, "get_selected_language_code") else None)
+            or "hin"
+        )
+        prov_config = get_provider_config(self._ai_provider_name)
+        model_name = prov_config.get("model_name") or "default"
+
+        from ui.book_enhance_dialog import BookEnhanceDialog
+        dlg = BookEnhanceDialog(
+            pages_data=pages_data,
+            doc_stem=doc_stem,
+            source_lang=src_lang,
+            target_lang=tgt_lang,
+            allow_online_ai=self._ai_enhance_enabled,
+            provider_name=self._ai_provider_name,
+            model_name=model_name,
+            parent=self,
+        )
+
+        dlg.export_pdf_triggered.connect(self._handle_export_pdf_requested)
+        dlg.export_txt_triggered.connect(self.export_panel.btn_export_txt.click)
+
+        dlg.exec()
+        accepted = dlg.get_accepted_enhanced_pages()
+        if accepted:
+            self._book_enhance_pages.update(accepted)
+            self._apply_accepted_enhanced_pages()
+
+    def _apply_accepted_enhanced_pages(self):
+        """Applies accepted enhanced page translations into preview panel and export state."""
+        total_pages = len(self.preview_panel._pages_data)
+        for p_num, text in self._book_enhance_pages.items():
+            existing = next((tp for tp in self.preview_panel._translated_pages if tp.get("page_number") == p_num), None)
+            if existing is not None:
+                existing["translated_text"] = text
+            else:
+                self.preview_panel._translated_pages.append({"page_number": p_num, "translated_text": text})
+
+        self.preview_panel._translated_pages.sort(key=lambda p: p.get("page_number", 0))
+
+        full_trans = "\n\n--- Page Break ---\n\n".join(
+            p.get("translated_text", "") for p in self.preview_panel._translated_pages
+        )
+        self.preview_panel.trans_editor.blockSignals(True)
+        self.preview_panel.trans_editor.setPlainText(full_trans)
+        self.preview_panel.trans_editor.blockSignals(False)
+        self.preview_panel._original_trans_text = full_trans
+        self.preview_panel._is_dirty_trans = False
+
+        curr_row = self.preview_panel.page_list.currentRow()
+        if 0 <= curr_row < len(self.preview_panel._translated_pages):
+            self.preview_panel.single_page_trans_editor.blockSignals(True)
+            self.preview_panel.single_page_trans_editor.setPlainText(
+                self.preview_panel._translated_pages[curr_row].get("translated_text", "")
+            )
+            self.preview_panel.single_page_trans_editor.blockSignals(False)
+
+        self.export_panel.set_enhanced_page_count(len(self._book_enhance_pages), total_pages)
 
     def closeEvent(self, event):
         """

@@ -1,0 +1,235 @@
+"""
+translation/hindi_rules.py
+--------------------------
+Deterministic pre-editor and post-editor Hindi rules with explicit language gating
+and domain profile isolation.
+
+- Executes ONLY when `normalize_language_code(target_lang) == "hin"`. Non-Hindi
+  targets are returned completely untouched.
+- General Hindi linguistic rules (safe for any Hindi document):
+  - Repeated word pattern "X के लिए X" -> single "X"
+  - "दृश्य से दिखाया गया है" -> "दृश्य रूप से दिखाया गया है"
+  - "वह (या वह)" -> "वह (पुरुष या महिला)"
+  - Comma shift before Hindi postpositions (e.g. "..., में" -> "... में")
+  - Preserving source bracketed acronyms "(PMS)" when dropped as "()"
+  - Visarga colon normalization when source contains ":"
+  - "Figure N" -> "चित्र N"
+- Hospitality-domain rules (opt-in via `domain_profile="hospitality"`):
+  - telephone operator -> टेलीफ़ोन ऑपरेटर (not संचालक)
+  - "hidden under the door" human-review flag
+  - "Top Copy" / "Second Copy" / "top two"
+  - "make sure they understand it"
+  - "job roles" -> "कार्य-भूमिकाएँ"
+  - "lucrative" -> "लाभदायक"
+  - "front office" / "city ledger" / "back office"
+  - Night Auditor / Concierge / Bell Captain / Senior Bell Captain / Assistant Front Office Manager
+  - "ग्राहकों या ग्राहकों" -> "ग्राहकों या क्लाइंट्स"
+  - visitor (आगंतुक) vs guest (अतिथि), never मेहमान
+  - "इस सत्र में" -> "इस अध्याय में", enjoyment -> संतुष्टि, diplomacy -> व्यवहार-कुशलता, stars -> स्टार होटल
+"""
+
+import re
+from typing import Optional
+from translation.domain_profiles import (
+    HOSPITALITY_DOMAIN_PROFILE,
+    normalize_domain_profile,
+)
+from translation.indictrans2_mapping import normalize_language_code
+from translation.quality_checker import log_human_review_flag
+
+# Safe Devanagari word boundaries (matras and viramas are combining characters
+# in Unicode and fail with standard Python ASCII \b, while dandas \u0964, \u0965 are punctuation)
+DEV_LB = r"(?<![\u0900-\u0963\u0970-\u097F\w])"
+DEV_RB = r"(?![\u0900-\u0963\u0970-\u097F\w])"
+
+
+def apply_pre_editor_hindi_rules(
+    en_source: str,
+    hi_text: str,
+    page_number: int = 1,
+    *,
+    target_lang: str = "hin",
+    domain_profile: str = HOSPITALITY_DOMAIN_PROFILE,
+) -> str:
+    """
+    Applies deterministic Hindi cleanup rules.
+    - Immediately returns `hi_text` unchanged when `target_lang` is not Hindi (`hin`).
+    - Applies general Hindi syntactic rules for all profiles.
+    - Applies hospitality-domain terminology rules ONLY when `domain_profile == "hospitality"`.
+    """
+    if not hi_text:
+        return hi_text
+
+    if normalize_language_code(target_lang) != "hin":
+        return hi_text
+
+    profile = normalize_domain_profile(domain_profile, default=HOSPITALITY_DOMAIN_PROFILE)
+    res = hi_text
+    src = en_source or ""
+
+    # =========================================================================
+    # GENERAL HINDI SYNTACTIC & FORMATTING RULES (safe for all Hindi documents)
+    # =========================================================================
+
+    # Repeated word pattern "X के लिए X" (e.g. "जवाबदेही के लिए जवाबदेही") -> single "X"
+    res = re.sub(
+        rf"{DEV_LB}([\u0900-\u0963\u0970-\u097F\w]+)\s+के\s+(?:लिए|लिये)\s+\1{DEV_RB}",
+        r"\1",
+        res,
+    )
+
+    # "दृश्य से दिखाया गया है" -> "दृश्य रूप से दिखाया गया है"
+    res = re.sub(rf"{DEV_LB}दृश्य\s+से\s+दिखाया\s+गया\s+है{DEV_RB}", "दृश्य रूप से दिखाया गया है", res)
+    res = re.sub(rf"{DEV_LB}दृश्य\s+से\s+प्रदर्शित{DEV_RB}", "दृश्य रूप से प्रदर्शित", res)
+
+    # "Figure N" -> "चित्र N" (not "आंकड़ा N")
+    if re.search(r"\bFigure\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:आंकड़ा|आंकड़े|आकृति|फिगर)\s*(\d+(?:\.\d+)*){DEV_RB}", r"चित्र \1", res)
+        res = re.sub(rf"{DEV_LB}(?:आंकड़ा|आंकड़े|आकृति|फिगर){DEV_RB}", "चित्र", res)
+
+    # "He (or she)" -> "वह (पुरुष या महिला)" form; no "वह (या वह)"
+    res = re.sub(rf"{DEV_LB}वह\s*\(\s*(?:या\s+)?वह\s*\){DEV_RB}", "वह (पुरुष या महिला)", res)
+    if re.search(r"\bhe\s*\(\s*or\s+she\s*\)\b", src, re.IGNORECASE) or re.search(r"\bhe\s+or\s+she\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}वह\s*\(\s*(?:या\s+)?(?:वह|स्त्री|महिला)\s*\){DEV_RB}", "वह (पुरुष या महिला)", res)
+
+    # Comma shift before Hindi postpositions: never produce "..., में", "..., का", "..., की"
+    res = re.sub(r",\s*(में|का|के|की|को|से|पर|द्वारा)", r" \1", res)
+
+    # Preserve source bracketed acronyms "(ACR)" if collapsed to "()"
+    src_acronyms = re.findall(r"\(([A-Z&]{2,6})\)", src)
+    if src_acronyms:
+        for acr in src_acronyms:
+            if f"({acr})" not in res:
+                if re.search(r"\(\s*\)", res):
+                    res = re.sub(r"\(\s*\)", f"({acr})", res, count=1)
+
+    # Visarga colon normalization when English source contains ":"
+    GENUINE_VISARGA = {"अतः", "प्रातः", "पुनः", "स्वतः", "मूलतः", "क्रमशः", "फलतः", "विशेषतः", "प्रायः", "दुःख"}
+    if ":" in src:
+        def _replace_visarga(m):
+            full = m.group(1)
+            if full in GENUINE_VISARGA:
+                return full
+            base = full[:-1]
+            return base + ":"
+        res = re.sub(r"([\u0900-\u0963\u0970-\u097F\w]+ः)(?=\s|$|[\"'\)\]])", _replace_visarga, res)
+
+    if profile != HOSPITALITY_DOMAIN_PROFILE:
+        return res
+
+    # =========================================================================
+    # HOSPITALITY DOMAIN PROFILE RULES (opt-in only)
+    # =========================================================================
+
+    # 1. telephone operator in source -> टेलीफ़ोन ऑपरेटर (not संचालक)
+    if re.search(r"\b(?:telephone\s+)?operator\b", src, re.IGNORECASE) or re.search(r"\b(?:call|phone)\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}टेलीफ़ोन\s+संचालक{DEV_RB}", "टेलीफ़ोन ऑपरेटर", res)
+        res = re.sub(rf"{DEV_LB}टेलीफोन\s+संचालक{DEV_RB}", "टेलीफ़ोन ऑपरेटर", res)
+        res = re.sub(rf"{DEV_LB}फ़ोन\s+संचालक{DEV_RB}", "टेलीफ़ोन ऑपरेटर", res)
+        res = re.sub(rf"{DEV_LB}फोन\s+संचालक{DEV_RB}", "टेलीफ़ोन ऑपरेटर", res)
+        res = re.sub(rf"{DEV_LB}संचालक{DEV_RB}", "टेलीफ़ोन ऑपरेटर", res)
+        res = re.sub(rf"{DEV_LB}संचालकों{DEV_RB}", "टेलीफ़ोन ऑपरेटरों", res)
+
+    # 2. "hidden under the door" -> flag for human review in human_review_flags.md, keep draft
+    if re.search(r"\bhidden\s+under\s+the\s+door\b", src, re.IGNORECASE):
+        log_human_review_flag(
+            page_number=page_number,
+            reason="Ambiguous/literal source phrase: 'hidden under the door' (likely intended 'slipped under the door')",
+            details=f"Retained draft text faithfully without inventing: '{res[:90]}...'",
+        )
+
+    # 3. "Top Copy" -> "ऊपर की प्रति", "Second Copy" -> "दूसरी प्रति"
+    res = re.sub(rf"{DEV_LB}शीर्ष\s+प्रति{DEV_RB}", "ऊपर की प्रति", res)
+    res = re.sub(rf"{DEV_LB}शीर्ष\s+प्रतियां{DEV_RB}", "ऊपर की प्रतियां", res)
+    res = re.sub(rf"{DEV_LB}शीर्ष\s+प्रतियों{DEV_RB}", "ऊपर की प्रतियों", res)
+    res = re.sub(rf"{DEV_LB}टॉप\s+कॉपी{DEV_RB}", "ऊपर की प्रति", res)
+    res = re.sub(rf"{DEV_LB}सेकंड\s+कॉपी{DEV_RB}", "दूसरी प्रति", res)
+    res = re.sub(rf"{DEV_LB}दूसरी\s+कॉपी{DEV_RB}", "दूसरी प्रति", res)
+
+    # 4. "top two" -> "शीर्ष दो" / fix "शीर्ष दो की दो प्रतियां" -> "ऊपर की दो प्रतियां"
+    res = re.sub(rf"{DEV_LB}शीर्ष\s+दो\s+की\s+दो\s+प्रतियां{DEV_RB}", "ऊपर की दो प्रतियां", res)
+    res = re.sub(rf"{DEV_LB}शीर्ष\s+दो\s+की\s+दो\s+प्रतियों{DEV_RB}", "ऊपर की दो प्रतियों", res)
+    res = re.sub(rf"{DEV_LB}टॉप\s+टू\s+की\s+दो\s+प्रतियां{DEV_RB}", "ऊपर की दो प्रतियां", res)
+    res = re.sub(rf"{DEV_LB}शीर्ष\s+दो\s+की\s+दो\s+कॉपी{DEV_RB}", "ऊपर की दो प्रतियां", res)
+
+    # 5. "make sure they understand it" -> "यह सुनिश्चित करना चाहिए कि वे इसे समझ गए हैं"
+    if re.search(r"\bmake\s+sure\s+they\s+understand\s+it\b", src, re.IGNORECASE):
+        res = re.sub(
+            rf"{DEV_LB}(?:और\s+)?सुनिश्चित\s+करें\s+कि\s+वे\s+इसे\s+समझते\s+हैं{DEV_RB}",
+            "और यह सुनिश्चित करना चाहिए कि वे इसे समझ गए हैं",
+            res,
+        )
+        res = re.sub(
+            rf"{DEV_LB}(?:और\s+)?सुनिश्चित\s+करें\s+कि\s+वे\s+इसे\s+समझें{DEV_RB}",
+            "और यह सुनिश्चित करना चाहिए कि वे इसे समझ गए हैं",
+            res,
+        )
+        res = re.sub(
+            rf"{DEV_LB}(?:और\s+)?यह\s+सुनिश्चित\s+करें\s+कि\s+वे\s+इसे\s+समझते\s+हैं{DEV_RB}",
+            "और यह सुनिश्चित करना चाहिए कि वे इसे समझ गए हैं",
+            res,
+        )
+
+    # 7. "job roles" -> "कार्य-भूमिकाएँ" (not "नौकरी की भूमिकाएँ")
+    res = re.sub(rf"{DEV_LB}नौकरी\s+की\s+भूमिकाएँ{DEV_RB}", "कार्य-भूमिकाएँ", res)
+    res = re.sub(rf"{DEV_LB}नौकरी\s+की\s+भूमिकाओं{DEV_RB}", "कार्य-भूमिकाओं", res)
+    res = re.sub(rf"{DEV_LB}नौकरी\s+की\s+भूमिका{DEV_RB}", "कार्य-भूमिका", res)
+    res = re.sub(rf"{DEV_LB}नौकरी\s+भूमिकाएँ{DEV_RB}", "कार्य-भूमिकाएँ", res)
+    res = re.sub(rf"{DEV_LB}नौकरी\s+भूमिकाओं{DEV_RB}", "कार्य-भूमिकाओं", res)
+    res = re.sub(rf"{DEV_LB}नौकरी\s+भूमिका{DEV_RB}", "कार्य-भूमिका", res)
+
+    # 11. "lucrative" -> "लाभदायक"
+    if re.search(r"\blucrative\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:आकर्षक|फायदेमंद){DEV_RB}", "लाभदायक", res)
+
+    # 12. "front office", "city ledger", "back office"
+    res = re.sub(rf"{DEV_LB}सामने\s*क[ाेी]\s*कार्यालय{DEV_RB}", "फ्रंट ऑफिस", res)
+    res = re.sub(rf"{DEV_LB}अग्रिम\s*कार्यालय{DEV_RB}", "फ्रंट ऑफिस", res)
+    res = re.sub(rf"{DEV_LB}(?:नगर\s*पालिका\s*खाता\s*बही|नगरपालिका\s*खाताबही|शहर\s*(?:का\s*)?बहीखाता){DEV_RB}", "सिटी लेजर", res)
+    res = re.sub(rf"{DEV_LB}(?:पिछला|पीछे\s+का)\s+कार्यालय{DEV_RB}", "बैक ऑफिस", res)
+    res = re.sub(rf"{DEV_LB}बैक-ऑफिस{DEV_RB}", "बैक ऑफिस", res)
+    res = re.sub(rf"{DEV_LB}बैककार्यालय{DEV_RB}", "बैक ऑफिस", res)
+
+    # 13. Heading glossary forms (Night Auditor, Concierge, Bell Captain, etc.)
+    res = re.sub(rf"{DEV_LB}(?:कंसीर्ज|कोंसिएर्ज|कॉन्सिएर्ज|कौन्सिएर्ज){DEV_RB}", "कंसीयर्ज", res)
+    if re.search(r"\bconcierge\b", src, re.IGNORECASE) or "द्वारपाल" in res:
+        res = re.sub(rf"{DEV_LB}द्वारपाल{DEV_RB}", "कंसीयर्ज", res)
+        res = re.sub(rf"{DEV_LB}द्वारपालों{DEV_RB}", "कंसीयर्जों", res)
+
+    res = re.sub(rf"{DEV_LB}(?:रात्रि|रात\s+के)\s+लेखा\s*परीक्षक{DEV_RB}", "नाइट ऑडिटर", res)
+    res = re.sub(rf"{DEV_LB}नाइट\s+परीक्षक{DEV_RB}", "नाइट ऑडिटर", res)
+    res = re.sub(rf"{DEV_LB}(?:घंटी|घंटी\s+के)\s+कप्तान{DEV_RB}", "बेल कैप्टन", res)
+    res = re.sub(rf"{DEV_LB}वरिष्ठ\s+(?:घंटी\s+कप्तान|बेल\s+कैप्टन){DEV_RB}", "सीनियर बेल कैप्टन", res)
+    res = re.sub(rf"{DEV_LB}सहायक\s+(?:सामने\s+के\s+कार्यालय|फ्रंट\s+ऑफिस)\s+प्रबंधक{DEV_RB}", "असिस्टेंट फ्रंट ऑफिस मैनेजर", res)
+
+    # 14. Concierge visarga form
+    res = re.sub(r"(?:कंसीयर्ज|द्वारपाल)ः", "कंसीयर्ज:", res)
+
+    # 17. Duplicate word "ग्राहकों या ग्राहकों"
+    res = re.sub(rf"{DEV_LB}ग्राहकों\s+या\s+ग्राहकों{DEV_RB}", "ग्राहकों या क्लाइंट्स", res)
+
+    # 18. Visitor vs Guest distinction (never मेहमान in hospitality profile)
+    if re.search(r"\bvisitors\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:मेहमानों|अतिथियों){DEV_RB}", "आगंतुकों", res)
+        res = re.sub(rf"{DEV_LB}(?:मेहमान|अतिथि){DEV_RB}", "आगंतुकों", res)
+    elif re.search(r"\bvisitor\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:मेहमानों|अतिथियों){DEV_RB}", "आगंतुकों", res)
+        res = re.sub(rf"{DEV_LB}(?:मेहमान|अतिथि){DEV_RB}", "आगंतुक", res)
+
+    res = re.sub(rf"{DEV_LB}मेहमानों{DEV_RB}", "अतिथियों", res)
+    res = re.sub(rf"{DEV_LB}मेहमान{DEV_RB}", "अतिथि", res)
+
+    # 19. Hospitality textbook terms
+    res = re.sub(rf"{DEV_LB}इस\s+सत्र\s+में{DEV_RB}", "इस अध्याय में", res)
+    if re.search(r"\benjoyment\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:आनंद|मज़ा|मजे){DEV_RB}", "संतुष्टि", res)
+    if re.search(r"\bdiplomacy\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}कूटनीति{DEV_RB}", "व्यवहार-कुशलता", res)
+    if re.search(r"\bstars?\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}सितारा\s+होटल{DEV_RB}", "स्टार होटल", res)
+        res = re.sub(rf"{DEV_LB}सितारे\s+होटल{DEV_RB}", "स्टार होटल", res)
+        res = re.sub(rf"{DEV_LB}(\d+)\s*सितारा{DEV_RB}", r"\1-स्टार", res)
+        res = re.sub(rf"{DEV_LB}(\d+)\s*सितारे{DEV_RB}", r"\1-स्टार", res)
+        res = re.sub(rf"{DEV_LB}(\d+)\s*स्टार{DEV_RB}", r"\1-स्टार", res)
+
+    return res
