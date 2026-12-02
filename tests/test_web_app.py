@@ -47,12 +47,11 @@ class _MockTranslator(Translator):
     def get_installation_instructions(self, pair=None) -> str:
         return ""
 
-    def translate(self, text: str, source_lang: str, target_lang: str) -> TranslationOutput:
+    def translate(self, text: str, source: str = "eng", target: str = "hin") -> TranslationOutput:
         return TranslationOutput(
             translated_text=f"अनुवाद: {text}",
-            source_language=source_lang,
-            target_language=target_lang,
-            engine_name=self.get_name(),
+            source_language=source,
+            target_language=target,
         )
 
 
@@ -198,3 +197,96 @@ def test_web_app_online_api_key_never_written_to_disk(tmp_path: Path, monkeypatc
         if fpath.is_file():
             raw = fpath.read_bytes()
             assert secret_key.encode("utf-8") not in raw, f"API key leaked to disk in {fpath}"
+
+
+def test_web_app_live_progress_queue_main_thread_heartbeat_and_side_by_side(tmp_path: Path, monkeypatch):
+    """
+    Verifies queue-backed live progress streaming:
+    - All events are yielded on the caller's main thread (safe for Streamlit placeholders).
+    - All 4 stages emit per-page progress strings ("Stage N of 4: ...").
+    - Original and translated text arrive per page for the 2-column live feed.
+    - Heartbeat events fire during slow pages to keep the WebSocket alive.
+    - API keys never appear in any streamed event.
+    """
+    import threading
+    import time
+
+    monkeypatch.setenv("APP_EXECUTION_MODE", "server")
+    sm = StorageManager(base_dir=tmp_path / "storage")
+    ctx = web_app.mint_job_context("sess_live_feed", "usr_live", "job_live_1")
+    secret_key = "sk-live-stream-secret-8888"
+
+    class _SlowMockTranslator(_MockTranslator):
+        def translate(self, text: str, source: str = "eng", target: str = "hin") -> TranslationOutput:
+            import re
+            time.sleep(0.14)
+            placeholders = " ".join(re.findall(r"__[A-Z0-9_]+__", text))
+            return TranslationOutput(
+                translated_text=f"यह अनुवादित हिन्दी पाठ {placeholders} है जो अनुवाद कार्यप्रवाह को स्पष्ट रूप से समझाता है।",
+                source_language=source,
+                target_language=target,
+            )
+
+        def translate_batch(self, texts, source="eng", target="hin", max_length=256):
+            return [self.translate(t, source, target) for t in texts]
+
+    # Create a 3-page PDF with body paragraphs in the main content area (not top header zone)
+    doc = pymupdf.open()
+    for i in range(1, 4):
+        p = doc.new_page(width=595, height=842)
+        p.insert_textbox(
+            pymupdf.Rect(50, 160, 540, 320),
+            f"Live source paragraph on page {i}. This document explains the translation workflow clearly.",
+            fontsize=11,
+        )
+    pdf_bytes = doc.tobytes(deflate=True)
+    doc.close()
+
+    main_tid = threading.get_ident()
+    events = []
+    for ev in web_app.stream_web_pipeline_events(
+        poll_interval=0.05,
+        file_bytes=pdf_bytes,
+        original_filename="three_pages.pdf",
+        source_lang="eng",
+        target_lang="hin",
+        mode="online",
+        provider_name="openai",
+        api_key=secret_key,
+        ctx=ctx,
+        storage_manager=sm,
+        translator=_SlowMockTranslator(),
+        custom_provider=_MockOnlineProvider(),
+    ):
+        assert threading.get_ident() == main_tid, "Events must be yielded on caller/Streamlit main thread!"
+        assert secret_key not in (ev.message or "")
+        assert secret_key not in (ev.original_text or "")
+        assert secret_key not in (ev.translated_text or "")
+        events.append(ev)
+
+    kinds = [e.kind for e in events]
+    assert "progress" in kinds
+    assert "heartbeat" in kinds, "Expected heartbeat keepalive ticks during slow translation pages"
+    assert kinds[-1] == "done"
+
+    progress_msgs = [e.message for e in events if e.kind == "progress"]
+    assert any("Stage 1 of 4: OCR page 3 of 3" in m for m in progress_msgs)
+    assert any("Stage 2 of 4: Translating page 3 of 3" in m for m in progress_msgs)
+    assert any("Stage 3 of 4: Enhancing page 3 of 3" in m for m in progress_msgs)
+    assert any("Stage 4 of 4: Exporting PDF page" in m for m in progress_msgs)
+
+    # Verify per-page original + translated previews were delivered for all 3 pages
+    trans_previews = {
+        e.page_number: (e.original_text, e.translated_text)
+        for e in events
+        if e.kind == "progress" and e.stage_num == 2 and e.page_number is not None
+    }
+    assert set(trans_previews.keys()) == {1, 2, 3}
+    for p_num, (orig, trans) in trans_previews.items():
+        assert f"page {p_num}" in (orig or "")
+        assert "अनुवादित" in (trans or "")
+
+    final_res = events[-1].result
+    assert final_res is not None
+    assert final_res["export_pdf_bytes"].startswith(b"%PDF-")
+    assert final_res["page_count"] == 3

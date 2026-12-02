@@ -21,11 +21,14 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import queue
 import sys
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 # Ensure project root is importable regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -238,6 +241,32 @@ def prepare_uploaded_pdf(
     return upload_path
 
 
+@dataclass(frozen=True)
+class PipelineProgressEvent:
+    """Thread-safe progress payload passed from worker thread to Streamlit main thread."""
+
+    kind: str  # "progress", "heartbeat", "done", "error"
+    fraction: float = 0.0
+    message: str = ""
+    stage_num: int = 0
+    stage_total: int = 4
+    completed_pages: int = 0
+    total_pages: int = 0
+    eta_seconds: float = 0.0
+    page_number: Optional[int] = None
+    original_text: Optional[str] = None
+    translated_text: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[Exception] = None
+
+
+def _truncate_preview(text: Optional[str], limit: int = 1200) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit].rstrip() + " …"
+
+
 def run_web_pipeline(
     *,
     file_bytes: bytes,
@@ -257,6 +286,7 @@ def run_web_pipeline(
     translator: Optional[Any] = None,
     custom_provider: Optional[Any] = None,
     stage_cb: Optional[Callable[[float, str], None]] = None,
+    event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
 ) -> Dict[str, Any]:
     """
     Executes the full headless pipeline (OCR -> Translation -> Enhancement -> PDF Export)
@@ -274,9 +304,36 @@ def run_web_pipeline(
     if norm_mode == "online" and custom_provider is None and not (api_key or "").strip():
         raise ValueError("An API key is required for Online mode.")
 
-    def _report(frac: float, msg: str) -> None:
+    def _emit(
+        frac: float,
+        msg: str,
+        *,
+        stage_num: int = 0,
+        completed: int = 0,
+        total: int = 0,
+        eta: float = 0.0,
+        page_number: Optional[int] = None,
+        original_text: Optional[str] = None,
+        translated_text: Optional[str] = None,
+    ) -> None:
+        clamped = max(0.0, min(1.0, float(frac)))
         if stage_cb is not None:
-            stage_cb(max(0.0, min(1.0, float(frac))), msg)
+            stage_cb(clamped, msg)
+        if event_cb is not None:
+            event_cb(
+                PipelineProgressEvent(
+                    kind="progress",
+                    fraction=clamped,
+                    message=msg,
+                    stage_num=stage_num,
+                    completed_pages=completed,
+                    total_pages=total,
+                    eta_seconds=eta,
+                    page_number=page_number,
+                    original_text=original_text,
+                    translated_text=translated_text,
+                )
+            )
 
     job_recorded = False
     if auth_db is not None and ctx.job_id and ctx.user_id:
@@ -294,7 +351,7 @@ def run_web_pipeline(
 
     try:
         with tenant_job_scope(ctx):
-            _report(0.02, "Validating and storing uploaded document in isolated workspace...")
+            _emit(0.02, "Preparing uploaded document in isolated workspace...", stage_num=1)
             input_pdf_path = prepare_uploaded_pdf(
                 file_bytes,
                 original_filename,
@@ -305,11 +362,22 @@ def run_web_pipeline(
             doc_stem = sanitize_stem(Path(original_filename or "document").stem)
 
             # Stage 1: OCR / Digital Text Extraction (5% -> 25%)
-            _report(0.05, "Stage 1/4: Extracting text and running OCR...")
+            _emit(0.05, "Stage 1 of 4: Running OCR / text extraction...", stage_num=1)
 
             def _ocr_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
                 pct = 0.05 + 0.20 * (completed / max(1, total))
-                _report(pct, f"Stage 1/4 (OCR): Page {completed}/{total} (ETA ~{eta:.0f}s)")
+                p_num = int(page_dict.get("page_number", completed))
+                src_txt = page_dict.get("cleaned_text") or page_dict.get("text") or ""
+                _emit(
+                    pct,
+                    f"Stage 1 of 4: OCR page {completed} of {total}",
+                    stage_num=1,
+                    completed=completed,
+                    total=total,
+                    eta=eta,
+                    page_number=p_num,
+                    original_text=_truncate_preview(src_txt),
+                )
 
             ocr_res = run_ocr_job(
                 pdf_path=str(input_pdf_path),
@@ -323,6 +391,7 @@ def run_web_pipeline(
             if not ocr_res.get("success") or not ocr_res.get("pages"):
                 raise RuntimeError(ocr_res.get("error") or "OCR/extraction produced 0 pages.")
 
+            total_pages_count = len(ocr_res["pages"])
             document_id: Optional[str] = None
             if auth_db is not None and ctx.user_id:
                 document_id = auth_db.record_document(
@@ -331,16 +400,33 @@ def run_web_pipeline(
                     original_filename=original_filename or "document.pdf",
                     sha256=hashlib.sha256(file_bytes).hexdigest(),
                     size_bytes=len(file_bytes),
-                    page_count=len(ocr_res["pages"]),
+                    page_count=total_pages_count,
                     storage_path=str(input_pdf_path),
                 )
 
             # Stage 2: Offline IndicTrans2 Translation (25% -> 70%)
-            _report(0.25, "Stage 2/4: Translating pages locally...")
+            _emit(
+                0.25,
+                f"Stage 2 of 4: Translating page 0 of {total_pages_count}",
+                stage_num=2,
+                completed=0,
+                total=total_pages_count,
+            )
 
             def _trans_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
                 pct = 0.25 + 0.45 * (completed / max(1, total))
-                _report(pct, f"Stage 2/4 (Translation): Page {completed}/{total} (ETA ~{eta:.0f}s)")
+                p_num = int(page_dict.get("page_number", completed))
+                _emit(
+                    pct,
+                    f"Stage 2 of 4: Translating page {completed} of {total}",
+                    stage_num=2,
+                    completed=completed,
+                    total=total,
+                    eta=eta,
+                    page_number=p_num,
+                    original_text=_truncate_preview(page_dict.get("original_text", "")),
+                    translated_text=_truncate_preview(page_dict.get("translated_text", "")),
+                )
 
             trans_res = run_translation_job(
                 pages=ocr_res["pages"],
@@ -358,11 +444,36 @@ def run_web_pipeline(
             translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
 
             # Stage 3: Enhancement (Offline rule-based or Online AI with request-scoped key) (70% -> 85%)
-            _report(0.70, f"Stage 3/4: Enhancing translated text ({norm_mode} mode)...")
+            _emit(
+                0.70,
+                f"Stage 3 of 4: Enhancing page 0 of {len(translated_pages)} ({norm_mode} mode)",
+                stage_num=3,
+                completed=0,
+                total=len(translated_pages),
+            )
+            enh_completed_ref = {"count": 0}
 
-            def _enh_prog(completed: int, total: int, elapsed: float, eta: float) -> None:
-                pct = 0.70 + 0.15 * (completed / max(1, total))
-                _report(pct, f"Stage 3/4 (Enhancement): Page {completed}/{total}")
+            def _enh_page_cb(page_res: Dict[str, Any]) -> None:
+                enh_completed_ref["count"] += 1
+                completed = enh_completed_ref["count"]
+                total = max(1, len(translated_pages))
+                pct = 0.70 + 0.15 * (completed / total)
+                p_num = int(page_res.get("page_number", completed))
+                best_txt = (
+                    page_res.get("enhanced_translation")
+                    if page_res.get("status") == "Done" and page_res.get("enhanced_translation")
+                    else page_res.get("current_translation", "")
+                )
+                _emit(
+                    pct,
+                    f"Stage 3 of 4: Enhancing page {completed} of {total}",
+                    stage_num=3,
+                    completed=completed,
+                    total=total,
+                    page_number=p_num,
+                    original_text=_truncate_preview(page_res.get("source_text", "")),
+                    translated_text=_truncate_preview(best_txt),
+                )
 
             if norm_mode == "online":
                 clean_provider = (provider_name or "openai").strip().lower()
@@ -382,7 +493,7 @@ def run_web_pipeline(
                         custom_provider=custom_provider,
                         tenant_context=ctx,
                         storage_manager=storage_manager,
-                        progress_cb=_enh_prog,
+                        page_completed_cb=_enh_page_cb,
                     )
             else:
                 enh_res = run_book_enhancement_job(
@@ -396,7 +507,7 @@ def run_web_pipeline(
                     allow_online_ai=False,
                     tenant_context=ctx,
                     storage_manager=storage_manager,
-                    progress_cb=_enh_prog,
+                    page_completed_cb=_enh_page_cb,
                 )
 
             # Build checkpoint dict for PDF export, preferring valid enhanced translations
@@ -416,13 +527,26 @@ def run_web_pipeline(
                 }
 
             # Stage 4: PDF Export (85% -> 100%)
-            _report(0.85, "Stage 4/4: Reconstructing and exporting PDF...")
+            _emit(
+                0.85,
+                f"Stage 4 of 4: Exporting PDF page 0 of {len(translated_pages)}",
+                stage_num=4,
+                completed=0,
+                total=len(translated_pages),
+            )
             export_filename = f"{doc_stem}_{target_lang}.pdf"
             export_pdf_path = storage_manager.allocate_export_path(export_filename, context=ctx)
 
             def _exp_prog(completed: int, total: int, eta: float) -> None:
                 pct = 0.85 + 0.15 * (completed / max(1, total))
-                _report(pct, f"Stage 4/4 (PDF Export): Page {completed}/{total}")
+                _emit(
+                    pct,
+                    f"Stage 4 of 4: Exporting PDF page {completed} of {total}",
+                    stage_num=4,
+                    completed=completed,
+                    total=total,
+                    eta=eta,
+                )
 
             export_res = run_pdf_export_job(
                 source_pdf_path=str(input_pdf_path),
@@ -445,7 +569,13 @@ def run_web_pipeline(
                     export_path=str(export_pdf_path),
                 )
 
-            _report(1.0, "Completed! Your translated PDF is ready for download.")
+            _emit(
+                1.0,
+                f"Stage 4 of 4: Completed all {len(translated_pages)} page(s)!",
+                stage_num=4,
+                completed=len(translated_pages),
+                total=len(translated_pages),
+            )
 
             return {
                 "job_id": ctx.job_id,
@@ -466,6 +596,62 @@ def run_web_pipeline(
         if job_recorded and auth_db is not None and ctx.job_id:
             auth_db.fail_job(job_id=ctx.job_id, tenant_id=ctx.tenant_id, error_message=str(exc))
         raise
+
+
+def stream_web_pipeline_events(
+    *,
+    poll_interval: float = 0.4,
+    **pipeline_kwargs: Any,
+) -> Iterator[PipelineProgressEvent]:
+    """
+    Runs `run_web_pipeline(**pipeline_kwargs)` on a background daemon thread and yields
+    `PipelineProgressEvent` objects on the **caller's main thread** (the Streamlit script
+    thread) via a thread-safe `queue.Queue`.
+
+    - Streamlit UI elements are NEVER touched from the background worker thread.
+    - Emits periodic `"heartbeat"` events every `poll_interval` seconds during long pages
+      so the caller can refresh status text and keep the browser WebSocket alive.
+    - Never includes API keys in any event payload.
+    """
+    ev_queue: "queue.Queue[PipelineProgressEvent]" = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            res = run_web_pipeline(event_cb=ev_queue.put, **pipeline_kwargs)
+            ev_queue.put(PipelineProgressEvent(kind="done", fraction=1.0, message="Completed!", result=res))
+        except Exception as exc:
+            ev_queue.put(PipelineProgressEvent(kind="error", message=str(exc), error=exc))
+
+    thread = threading.Thread(target=_worker, name="localai-web-pipeline", daemon=True)
+    thread.start()
+
+    last_fraction = 0.0
+    last_message = "Starting isolated job..."
+    last_stage = 1
+    try:
+        while True:
+            try:
+                ev = ev_queue.get(timeout=max(0.05, float(poll_interval)))
+            except queue.Empty:
+                if not thread.is_alive() and ev_queue.empty():
+                    break
+                yield PipelineProgressEvent(
+                    kind="heartbeat",
+                    fraction=last_fraction,
+                    message=last_message,
+                    stage_num=last_stage,
+                )
+                continue
+
+            if ev.kind == "progress":
+                last_fraction = ev.fraction
+                last_message = ev.message
+                last_stage = ev.stage_num
+            yield ev
+            if ev.kind in ("done", "error"):
+                break
+    finally:
+        thread.join(timeout=2.0)
 
 
 def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> None:
@@ -639,42 +825,89 @@ def render_app() -> None:
                 st.error("Please enter your API key in the sidebar before running in Online mode.")
             else:
                 progress_bar = st.progress(0.0, text="Starting isolated job...")
-                status_box = st.empty()
+                stage_text_placeholder = st.empty()
+                live_pages: Dict[int, Dict[str, str]] = {}
+                started_at = time.monotonic()
 
-                def _ui_stage_cb(frac: float, message: str) -> None:
-                    progress_bar.progress(frac, text=message)
-                    status_box.info(message)
+                def _render_live_feed(feed_placeholder: Any) -> None:
+                    if not live_pages:
+                        return
+                    recent_nums = sorted(live_pages.keys())[-3:]
+                    with feed_placeholder.container():
+                        st.markdown("#### Live Page Preview (Original vs. Translated)")
+                        for p_num in reversed(recent_nums):
+                            entry = live_pages[p_num]
+                            with st.container(border=True):
+                                st.caption(f"Page {p_num}")
+                                col_orig, col_trans = st.columns(2)
+                                with col_orig:
+                                    st.markdown("**Original Text**")
+                                    st.text(entry.get("original_text") or "(extracting...)")
+                                with col_trans:
+                                    st.markdown("**Translated Text**")
+                                    st.text(entry.get("translated_text") or "(pending translation...)")
 
                 try:
                     ctx = auth_db.mint_verified_context_for_session(session_token)
-                    result = run_web_pipeline(
-                        file_bytes=uploaded_file.getvalue(),
-                        original_filename=uploaded_file.name,
-                        source_lang=source_lang,
-                        target_lang=target_lang,
-                        mode=mode_choice,
-                        domain_profile=domain_profile,
-                        provider_name=provider_name,
-                        model_name=model_name,
-                        api_key=api_key,
-                        redaction_enabled=redaction_enabled,
-                        ctx=ctx,
-                        storage_manager=storage_manager,
-                        settings=settings,
-                        auth_db=auth_db,
-                        stage_cb=_ui_stage_cb,
-                    )
-                    st.session_state["last_export_result"] = result
-                    status_box.success(
-                        f"Done! Processed {result['page_count']} page(s) "
-                        f"({result['direct_pages']} digital, {result['ocr_pages']} OCR)."
-                    )
+                    with st.status("Running document pipeline...", expanded=True) as status_widget:
+                        live_feed_placeholder = st.empty()
+                        final_result: Optional[Dict[str, Any]] = None
+
+                        for ev in stream_web_pipeline_events(
+                            poll_interval=0.5,
+                            file_bytes=uploaded_file.getvalue(),
+                            original_filename=uploaded_file.name,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            mode=mode_choice,
+                            domain_profile=domain_profile,
+                            provider_name=provider_name,
+                            model_name=model_name,
+                            api_key=api_key,
+                            redaction_enabled=redaction_enabled,
+                            ctx=ctx,
+                            storage_manager=storage_manager,
+                            settings=settings,
+                            auth_db=auth_db,
+                        ):
+                            elapsed_s = int(time.monotonic() - started_at)
+                            if ev.kind == "progress":
+                                progress_bar.progress(ev.fraction, text=ev.message)
+                                stage_text_placeholder.markdown(f"**{ev.message}** *(elapsed {elapsed_s}s)*")
+                                status_widget.update(label=ev.message, state="running")
+                                if ev.page_number is not None:
+                                    page_entry = live_pages.setdefault(
+                                        ev.page_number,
+                                        {"original_text": "", "translated_text": ""},
+                                    )
+                                    if ev.original_text is not None:
+                                        page_entry["original_text"] = ev.original_text
+                                    if ev.translated_text is not None:
+                                        page_entry["translated_text"] = ev.translated_text
+                                    _render_live_feed(live_feed_placeholder)
+                            elif ev.kind == "heartbeat":
+                                # Keep WebSocket alive during long CPU inference pages
+                                stage_text_placeholder.markdown(f"**{ev.message}** *(working… {elapsed_s}s elapsed)*")
+                            elif ev.kind == "error":
+                                status_widget.update(label=f"Failed: {ev.message}", state="error")
+                                raise ev.error or RuntimeError(ev.message)
+                            elif ev.kind == "done":
+                                final_result = ev.result
+                                progress_bar.progress(1.0, text="Completed! Your translated PDF is ready for download.")
+                                stage_text_placeholder.success(
+                                    f"Done in {elapsed_s}s! Processed {final_result['page_count']} page(s) "
+                                    f"({final_result['direct_pages']} digital, {final_result['ocr_pages']} OCR)."
+                                )
+                                status_widget.update(label="Translation & PDF export complete", state="complete")
+
+                        if final_result is not None:
+                            st.session_state["last_export_result"] = final_result
                 except (AuthError, ValueError, TenantIsolationError, OCRJobError, TranslationJobError, BookEnhancementJobError) as err:
                     progress_bar.empty()
-                    status_box.error(f"Processing failed: {err}")
+                    stage_text_placeholder.error(f"Processing failed: {err}")
                 except Exception as exc:
                     progress_bar.empty()
-                    status_box.error(f"Unexpected error during processing: {exc}")
+                    stage_text_placeholder.error(f"Unexpected error during processing: {exc}")
 
         last_result = st.session_state.get("last_export_result")
         if last_result and last_result.get("export_pdf_bytes"):
