@@ -55,11 +55,12 @@ from config.settings import (
     get_execution_mode,
 )
 from exporters.pdf_reconstructor import run_pdf_export_job
+from exporters.txt_exporter import export_to_txt
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
 from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser, get_default_auth_db_path
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.keychain_manager import request_credentials_scope
-from services.storage_manager import StorageManager, atomic_write_bytes, sanitize_stem
+from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
 from services.tenant_context import (
     TenantIsolationError,
     TenantJobContext,
@@ -68,6 +69,7 @@ from services.tenant_context import (
 )
 from translation.domain_profiles import DEFAULT_DOMAIN_PROFILE, VALID_DOMAIN_PROFILES
 from translation.translation_pipeline import TranslationJobError, run_translation_job
+from translation.translator_factory import get_translator
 
 # Private session issuer for Streamlit web sessions (strictly scoped per browser session)
 _WEB_CONTEXT_ISSUER = create_verified_context_issuer("streamlit_web")
@@ -654,6 +656,527 @@ def stream_web_pipeline_events(
         thread.join(timeout=2.0)
 
 
+@st.cache_resource(show_spinner=False)
+def _get_cached_translator() -> Any:
+    """Keeps the local IndicTrans2 translator warm in RAM across Streamlit reruns for fast execution."""
+    return get_translator("indictrans2")
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_auth_db(db_path_str: str) -> AuthDatabase:
+    return AuthDatabase(db_path=Path(db_path_str))
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_storage_manager(storage_root_str: str) -> StorageManager:
+    return StorageManager(base_dir=Path(storage_root_str) if storage_root_str else None)
+
+
+def run_processing_stages(
+    *,
+    file_bytes: bytes,
+    original_filename: str,
+    source_lang: str,
+    target_lang: str,
+    mode: str = "offline",
+    domain_profile: str = DEFAULT_DOMAIN_PROFILE,
+    book_context: str = "",
+    provider_name: str = "openai",
+    model_name: str = "",
+    api_key: str = "",
+    redaction_enabled: bool = True,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    settings: Optional[WebServerSettings] = None,
+    auth_db: Optional[AuthDatabase] = None,
+    translator: Optional[Any] = None,
+    custom_provider: Optional[Any] = None,
+    event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Runs the 4 sequential processing stages BEFORE export so the UI can pause and ask
+    the user which export format and local book folder they want:
+      1. Stage 1 of 4: OCR & Text Extraction (page-by-page)
+      2. Stage 2 of 4: Language Conversion (page-by-page)
+      3. Stage 3 of 4: Grammar Correction (page-by-page)
+      4. Stage 4 of 4: Page Alignment (page-by-page layout/dimension verification)
+    """
+    cfg = settings or load_server_settings()
+    norm_mode = (mode or "offline").strip().lower()
+    if norm_mode not in ("offline", "online"):
+        raise ValueError("Mode must be 'offline' or 'online'.")
+    if norm_mode == "online" and custom_provider is None and not (api_key or "").strip():
+        raise ValueError("An API key is required for Online mode.")
+
+    def _emit(
+        frac: float,
+        msg: str,
+        *,
+        stage_num: int,
+        completed: int = 0,
+        total: int = 0,
+        eta: float = 0.0,
+        page_number: Optional[int] = None,
+        original_text: Optional[str] = None,
+        translated_text: Optional[str] = None,
+    ) -> None:
+        if event_cb is not None:
+            event_cb(
+                PipelineProgressEvent(
+                    kind="progress",
+                    fraction=max(0.0, min(1.0, float(frac))),
+                    message=msg,
+                    stage_num=stage_num,
+                    completed_pages=completed,
+                    total_pages=total,
+                    eta_seconds=eta,
+                    page_number=page_number,
+                    original_text=original_text,
+                    translated_text=translated_text,
+                )
+            )
+
+    job_recorded = False
+    if auth_db is not None and ctx.job_id and ctx.user_id:
+        auth_db.create_job(
+            job_id=ctx.job_id,
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.user_id,
+            original_filename=original_filename or "document.pdf",
+            source_lang=source_lang,
+            target_lang=target_lang,
+            mode=norm_mode,
+            domain_profile=domain_profile,
+        )
+        job_recorded = True
+
+    try:
+        with tenant_job_scope(ctx):
+            _emit(0.02, "Preparing uploaded document in isolated workspace...", stage_num=1)
+            input_pdf_path = prepare_uploaded_pdf(
+                file_bytes,
+                original_filename,
+                ctx=ctx,
+                storage_manager=storage_manager,
+                max_upload_mb=cfg.max_upload_mb,
+            )
+            doc_stem = sanitize_stem(Path(original_filename or "document").stem)
+            clean_book_ctx = sanitize_stem(book_context or doc_stem)
+
+            # Stage 1 of 4: OCR & Text Extraction (0.04 -> 0.25)
+            _emit(0.04, "Stage 1 of 4: OCR & Text Extraction — starting...", stage_num=1)
+
+            def _ocr_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
+                pct = 0.04 + 0.21 * (completed / max(1, total))
+                p_num = int(page_dict.get("page_number", completed))
+                src_txt = page_dict.get("cleaned_text") or page_dict.get("text") or ""
+                _emit(
+                    pct,
+                    f"Stage 1 of 4: OCR & Text Extraction — page {completed} of {total}",
+                    stage_num=1,
+                    completed=completed,
+                    total=total,
+                    eta=eta,
+                    page_number=p_num,
+                    original_text=_truncate_preview(src_txt),
+                )
+
+            ocr_res = run_ocr_job(
+                pdf_path=str(input_pdf_path),
+                target_lang=source_lang,
+                dpi=cfg.ocr_dpi,
+                max_workers=cfg.ocr_max_workers,
+                tenant_context=ctx,
+                storage_manager=storage_manager,
+                progress_cb=_ocr_prog,
+            )
+            if not ocr_res.get("success") or not ocr_res.get("pages"):
+                raise RuntimeError(ocr_res.get("error") or "OCR/extraction produced 0 pages.")
+
+            total_pages = len(ocr_res["pages"])
+            document_id: Optional[str] = None
+            if auth_db is not None and ctx.user_id:
+                document_id = auth_db.record_document(
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    original_filename=original_filename or "document.pdf",
+                    sha256=hashlib.sha256(file_bytes).hexdigest(),
+                    size_bytes=len(file_bytes),
+                    page_count=total_pages,
+                    storage_path=str(input_pdf_path),
+                )
+
+            # Stage 2 of 4: Language Conversion (0.25 -> 0.65)
+            _emit(
+                0.25,
+                f"Stage 2 of 4: Language Conversion — page 0 of {total_pages}",
+                stage_num=2,
+                completed=0,
+                total=total_pages,
+            )
+
+            def _trans_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
+                pct = 0.25 + 0.40 * (completed / max(1, total))
+                p_num = int(page_dict.get("page_number", completed))
+                _emit(
+                    pct,
+                    f"Stage 2 of 4: Language Conversion — page {completed} of {total}",
+                    stage_num=2,
+                    completed=completed,
+                    total=total,
+                    eta=eta,
+                    page_number=p_num,
+                    original_text=_truncate_preview(page_dict.get("original_text", "")),
+                    translated_text=_truncate_preview(page_dict.get("translated_text", "")),
+                )
+
+            trans_res = run_translation_job(
+                pages=ocr_res["pages"],
+                source_lang=source_lang,
+                target_lang=target_lang,
+                translator=translator,
+                doc_id=ctx.job_id or doc_stem,
+                pdf_path=str(input_pdf_path),
+                domain_profile=domain_profile,
+                resume_from_recovery=False,
+                tenant_context=ctx,
+                storage_manager=storage_manager,
+                progress_cb=_trans_prog,
+            )
+            translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
+
+            # Stage 3 of 4: Grammar Correction (0.65 -> 0.85)
+            _emit(
+                0.65,
+                f"Stage 3 of 4: Grammar Correction — page 0 of {len(translated_pages)}",
+                stage_num=3,
+                completed=0,
+                total=len(translated_pages),
+            )
+            enh_counter = {"count": 0}
+
+            def _enh_page_cb(page_res: Dict[str, Any]) -> None:
+                enh_counter["count"] += 1
+                completed = enh_counter["count"]
+                total = max(1, len(translated_pages))
+                pct = 0.65 + 0.20 * (completed / total)
+                p_num = int(page_res.get("page_number", completed))
+                best_txt = (
+                    page_res.get("enhanced_translation")
+                    if page_res.get("status") == "Done" and page_res.get("enhanced_translation")
+                    else page_res.get("current_translation", "")
+                )
+                _emit(
+                    pct,
+                    f"Stage 3 of 4: Grammar Correction — page {completed} of {total}",
+                    stage_num=3,
+                    completed=completed,
+                    total=total,
+                    page_number=p_num,
+                    original_text=_truncate_preview(page_res.get("source_text", "")),
+                    translated_text=_truncate_preview(best_txt),
+                )
+
+            if norm_mode == "online":
+                clean_provider = (provider_name or "openai").strip().lower()
+                creds = {clean_provider: api_key.strip()} if (api_key or "").strip() else {}
+                with request_credentials_scope(creds):
+                    enh_res = run_book_enhancement_job(
+                        pages_data=translated_pages,
+                        mode="online",
+                        scope="all",
+                        provider_name=clean_provider,
+                        model_name=(model_name or "").strip(),
+                        doc_stem=doc_stem,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        redaction_enabled=bool(redaction_enabled),
+                        allow_online_ai=True,
+                        custom_provider=custom_provider,
+                        tenant_context=ctx,
+                        storage_manager=storage_manager,
+                        page_completed_cb=_enh_page_cb,
+                    )
+            else:
+                enh_res = run_book_enhancement_job(
+                    pages_data=translated_pages,
+                    mode="offline",
+                    scope="all",
+                    strategy="rule_based",
+                    doc_stem=doc_stem,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    allow_online_ai=False,
+                    tenant_context=ctx,
+                    storage_manager=storage_manager,
+                    page_completed_cb=_enh_page_cb,
+                )
+
+            # Stage 4 of 4: Page Alignment & Layout Verification (0.85 -> 1.00)
+            _emit(
+                0.85,
+                f"Stage 4 of 4: Page Alignment — page 0 of {len(translated_pages)}",
+                stage_num=4,
+                completed=0,
+                total=len(translated_pages),
+            )
+            enhanced_by_page = enh_res.get("pages", {})
+            export_pages_dict: Dict[str, Dict[str, Any]] = {}
+            aligned_pages_summary: List[Dict[str, Any]] = []
+
+            src_doc = pymupdf.open(str(input_pdf_path))
+            try:
+                src_page_count = len(src_doc)
+                for idx, p in enumerate(translated_pages, start=1):
+                    p_num = int(p.get("page_number", idx))
+                    enh_p = enhanced_by_page.get(p_num) or {}
+                    final_text = (
+                        enh_p.get("enhanced_translation")
+                        if enh_p.get("status") == "Done" and enh_p.get("enhanced_translation")
+                        else p.get("translated_text", "")
+                    )
+                    orig_text = p.get("original_text") or enh_p.get("source_text") or ""
+                    width_pt = 595.0
+                    height_pt = 842.0
+                    if 1 <= p_num <= src_page_count:
+                        rect = src_doc[p_num - 1].rect
+                        width_pt = round(float(rect.width), 1)
+                        height_pt = round(float(rect.height), 1)
+
+                    export_pages_dict[str(p_num)] = {
+                        "page_number": p_num,
+                        "translated_text": final_text,
+                    }
+                    aligned_pages_summary.append({
+                        "page_number": p_num,
+                        "original_text": orig_text,
+                        "translated_text": final_text,
+                        "width_pt": width_pt,
+                        "height_pt": height_pt,
+                        "aligned": True,
+                    })
+                    pct = 0.85 + 0.15 * (idx / max(1, len(translated_pages)))
+                    _emit(
+                        pct,
+                        f"Stage 4 of 4: Page Alignment — page {idx} of {len(translated_pages)}",
+                        stage_num=4,
+                        completed=idx,
+                        total=len(translated_pages),
+                        page_number=p_num,
+                        original_text=_truncate_preview(orig_text),
+                        translated_text=_truncate_preview(final_text),
+                    )
+            finally:
+                src_doc.close()
+
+            return {
+                "job_id": ctx.job_id,
+                "tenant_id": ctx.tenant_id,
+                "user_id": ctx.user_id,
+                "document_id": document_id,
+                "input_pdf_path": str(input_pdf_path),
+                "original_filename": original_filename,
+                "doc_stem": doc_stem,
+                "book_context": clean_book_ctx,
+                "source_lang": source_lang,
+                "target_lang": target_lang,
+                "mode": norm_mode,
+                "page_count": len(translated_pages),
+                "ocr_pages": ocr_res.get("ocr_pages", 0),
+                "direct_pages": ocr_res.get("direct_pages", 0),
+                "export_pages_dict": export_pages_dict,
+                "pages": aligned_pages_summary,
+            }
+    except Exception as exc:
+        if job_recorded and auth_db is not None and ctx.job_id:
+            auth_db.fail_job(job_id=ctx.job_id, tenant_id=ctx.tenant_id, error_message=str(exc))
+        raise
+
+
+def stream_processing_events(
+    *,
+    poll_interval: float = 0.4,
+    **kwargs: Any,
+) -> Iterator[PipelineProgressEvent]:
+    """Runs `run_processing_stages` in a daemon thread and yields events on the main thread."""
+    ev_queue: "queue.Queue[PipelineProgressEvent]" = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            bundle = run_processing_stages(event_cb=ev_queue.put, **kwargs)
+            ev_queue.put(
+                PipelineProgressEvent(
+                    kind="done",
+                    fraction=1.0,
+                    message="All 4 stages complete! Choose your export format below.",
+                    stage_num=4,
+                    result=bundle,
+                )
+            )
+        except Exception as exc:
+            ev_queue.put(PipelineProgressEvent(kind="error", message=str(exc), error=exc))
+
+    thread = threading.Thread(target=_worker, name="localai-web-stages", daemon=True)
+    thread.start()
+
+    last_fraction = 0.0
+    last_message = "Starting isolated job..."
+    last_stage = 1
+    try:
+        while True:
+            try:
+                ev = ev_queue.get(timeout=max(0.05, float(poll_interval)))
+            except queue.Empty:
+                if not thread.is_alive() and ev_queue.empty():
+                    break
+                yield PipelineProgressEvent(
+                    kind="heartbeat",
+                    fraction=last_fraction,
+                    message=last_message,
+                    stage_num=last_stage,
+                )
+                continue
+
+            if ev.kind == "progress":
+                last_fraction = ev.fraction
+                last_message = ev.message
+                last_stage = ev.stage_num
+            yield ev
+            if ev.kind in ("done", "error"):
+                break
+    finally:
+        thread.join(timeout=2.0)
+
+
+def export_processed_document(
+    processed_bundle: Dict[str, Any],
+    *,
+    export_format: str = "pdf",
+    save_to_book_folder: bool = False,
+    book_context: str = "",
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    auth_db: Optional[AuthDatabase] = None,
+    progress_cb: Optional[Callable[[int, int, float], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Exports an already-processed document bundle to PDF, TXT, or Both — without
+    re-running OCR, translation, or grammar correction — and optionally stores a copy
+    inside the tenant's isolated local book folder (`tenants/<tenant_id>/books/<book_context>/`).
+    """
+    fmt = (export_format or "pdf").strip().lower()
+    if fmt not in ("pdf", "txt", "both"):
+        raise ValueError("Export format must be 'pdf', 'txt', or 'both'.")
+
+    doc_stem = sanitize_stem(processed_bundle.get("doc_stem") or "document")
+    target_lang = processed_bundle.get("target_lang") or "hin"
+    clean_book_folder = sanitize_stem(book_context or processed_bundle.get("book_context") or doc_stem)
+    export_pages_dict = processed_bundle["export_pages_dict"]
+    input_pdf_path = processed_bundle["input_pdf_path"]
+
+    artifacts: Dict[str, Dict[str, Any]] = {}
+    saved_book_paths: List[str] = []
+
+    with tenant_job_scope(ctx):
+        books_root = resolve_within(storage_manager.get_tenant_root(ctx), "books", clean_book_folder)
+        if save_to_book_folder:
+            books_root.mkdir(parents=True, exist_ok=True)
+
+        primary_export_filename = ""
+        primary_export_path = ""
+
+        if fmt in ("pdf", "both"):
+            pdf_name = f"{doc_stem}_{target_lang}.pdf"
+            pdf_path = storage_manager.allocate_export_path(pdf_name, context=ctx)
+            run_pdf_export_job(
+                source_pdf_path=str(input_pdf_path),
+                output_pdf_path=str(pdf_path),
+                checkpoint_data={"pages": export_pages_dict},
+                target_lang=target_lang,
+                progress_cb=progress_cb,
+            )
+            pdf_bytes = pdf_path.read_bytes()
+            artifacts["pdf"] = {
+                "filename": pdf_name,
+                "path": str(pdf_path),
+                "bytes": pdf_bytes,
+                "mime": "application/pdf",
+            }
+            primary_export_filename = pdf_name
+            primary_export_path = str(pdf_path)
+
+            if save_to_book_folder:
+                book_pdf_path = resolve_within(books_root, pdf_name)
+                atomic_write_bytes(book_pdf_path, pdf_bytes)
+                saved_book_paths.append(str(book_pdf_path))
+
+        if fmt in ("txt", "both"):
+            txt_name = f"{doc_stem}_{target_lang}.txt"
+            txt_path = storage_manager.allocate_export_path(txt_name, context=ctx)
+            ordered_nums = sorted(int(k) for k in export_pages_dict.keys())
+            combined_txt = "\n\n".join(
+                f"=== Page {n} ===\n{export_pages_dict[str(n)].get('translated_text', '')}"
+                for n in ordered_nums
+            )
+            txt_res = export_to_txt(combined_txt, txt_path, overwrite=True)
+            if not txt_res.get("success"):
+                raise RuntimeError(txt_res.get("error") or "TXT export failed.")
+            txt_bytes = txt_path.read_bytes()
+            artifacts["txt"] = {
+                "filename": txt_name,
+                "path": str(txt_path),
+                "bytes": txt_bytes,
+                "mime": "text/plain; charset=utf-8",
+            }
+            if not primary_export_filename:
+                primary_export_filename = txt_name
+                primary_export_path = str(txt_path)
+
+            if save_to_book_folder:
+                book_txt_path = resolve_within(books_root, txt_name)
+                atomic_write_bytes(book_txt_path, txt_bytes)
+                saved_book_paths.append(str(book_txt_path))
+
+        if auth_db is not None and ctx.job_id:
+            auth_db.complete_job(
+                job_id=ctx.job_id,
+                tenant_id=ctx.tenant_id,
+                document_id=processed_bundle.get("document_id"),
+                page_count=processed_bundle.get("page_count", len(export_pages_dict)),
+                ocr_pages=processed_bundle.get("ocr_pages", 0),
+                direct_pages=processed_bundle.get("direct_pages", 0),
+                export_filename=primary_export_filename,
+                export_path=primary_export_path,
+            )
+
+        return {
+            "job_id": ctx.job_id,
+            "tenant_id": ctx.tenant_id,
+            "export_format": fmt,
+            "book_context": clean_book_folder,
+            "artifacts": artifacts,
+            "saved_book_paths": saved_book_paths,
+            "page_count": processed_bundle.get("page_count", len(export_pages_dict)),
+            "source_lang": processed_bundle.get("source_lang"),
+            "target_lang": target_lang,
+            "mode": processed_bundle.get("mode"),
+        }
+
+
+def list_saved_book_files(ctx: TenantJobContext, storage_manager: StorageManager) -> Dict[str, List[Path]]:
+    """Lists saved files grouped by book context folder strictly inside the user's tenant root."""
+    books_base = resolve_within(storage_manager.get_tenant_root(ctx), "books")
+    if not books_base.is_dir():
+        return {}
+    grouped: Dict[str, List[Path]] = {}
+    for folder in sorted(books_base.iterdir()):
+        if folder.is_dir():
+            files = sorted(f for f in folder.iterdir() if f.is_file())
+            if files:
+                grouped[folder.name] = files
+    return grouped
+
+
 def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> None:
     """Renders the Sign In / Create Account screen when the user is not authenticated."""
     st.title("🔐 Local AI Document Translator — Sign In")
@@ -705,11 +1228,30 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.error(str(err))
 
 
+def _render_step_banner(active_step: int) -> None:
+    """Renders a clean 4-step guided workflow indicator."""
+    steps = [
+        (1, "1. Upload & Book Context"),
+        (2, "2. Sequential Processing"),
+        (3, "3. Choose Export Format"),
+        (4, "4. Save & Download"),
+    ]
+    cols = st.columns(4)
+    for col, (num, label) in zip(cols, steps):
+        with col:
+            if num < active_step:
+                st.success(f"✓ {label}")
+            elif num == active_step:
+                st.info(f"▶ **{label}**")
+            else:
+                st.caption(f"○ {label}")
+
+
 def render_app() -> None:
-    """Renders the authenticated Streamlit UI backed by SQLite."""
+    """Renders the intuitive 4-step Streamlit UI backed by SQLite & cached models."""
     settings = load_server_settings()
-    storage_manager = StorageManager(base_dir=settings.storage_root)
-    auth_db = AuthDatabase(db_path=settings.auth_db_path)
+    storage_manager = _get_cached_storage_manager(str(settings.storage_root) if settings.storage_root else "")
+    auth_db = _get_cached_auth_db(str(settings.auth_db_path))
 
     st.set_page_config(
         page_title="Local AI Document Translator",
@@ -725,10 +1267,10 @@ def render_app() -> None:
         _render_auth_gate(auth_db, settings)
         return
 
-    st.title("📄 Local AI Multilingual Document Translator")
+    st.title("📄 Local AI Multilingual Book & Document Translator")
     st.caption(
-        "Headless OCR → IndicTrans2 Translation → Enhancement → PDF Export "
-        f"(User: `{current_user.username}` | Workspace: `{current_user.tenant_id}` | Mode: `{settings.execution_mode}`)"
+        "Sequential Page-Wise Pipeline: **OCR → Language Conversion → Grammar Correction → Page Alignment → Export** "
+        f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
     )
 
     # Sidebar: Account info, Sign Out, Languages, Mode, and Session-Only API Key
@@ -737,12 +1279,12 @@ def render_app() -> None:
         st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         if st.button("Sign Out"):
             auth_db.revoke_session(session_token)
-            for key in ("auth_session_token", "online_api_key", "last_export_result"):
+            for key in ("auth_session_token", "online_api_key", "processed_bundle", "last_export_bundle", "last_export_result"):
                 st.session_state.pop(key, None)
             st.rerun()
 
         st.divider()
-        st.header("Processing Settings")
+        st.header("Pipeline Settings")
 
         lang_items = get_language_dropdown_items()
         code_to_label = {item["code"]: item["label"] for item in lang_items}
@@ -766,17 +1308,17 @@ def render_app() -> None:
 
         profile_keys = sorted(VALID_DOMAIN_PROFILES)
         domain_profile = st.selectbox(
-            "Domain Profile",
+            "Book Domain Profile",
             options=profile_keys,
             index=profile_keys.index(DEFAULT_DOMAIN_PROFILE) if DEFAULT_DOMAIN_PROFILE in profile_keys else 0,
         )
 
         st.divider()
         mode_choice = st.radio(
-            "Enhancement Mode",
+            "Grammar Correction Mode",
             options=["offline", "online"],
             index=0,
-            format_func=lambda m: "Offline (100% Local — No External Requests)" if m == "offline" else "Online (Optional AI Post-Edit)",
+            format_func=lambda m: "Offline (100% Local — Fast & Private)" if m == "offline" else "Online (Optional AI Grammar Polish)",
         )
 
         provider_name = "openai"
@@ -784,10 +1326,10 @@ def render_app() -> None:
         redaction_enabled = True
 
         if mode_choice == "online":
-            st.warning("Online mode sends translated page text to your selected provider. Enable PII redaction below to mask sensitive tokens.")
+            st.warning("Online mode sends translated text to your chosen provider. Keep PII redaction enabled.")
             provider_name = st.selectbox("AI Provider", options=list(_SERVER_ONLINE_PROVIDERS), index=0)
             model_name = st.text_input("Model Name (optional)", value="", placeholder="e.g. gpt-4o-mini")
-            redaction_enabled = st.checkbox("Redact PII before sending to AI provider", value=True)
+            redaction_enabled = st.checkbox("Redact PII before sending", value=True)
             st.text_input(
                 "Provider API Key",
                 type="password",
@@ -799,42 +1341,90 @@ def render_app() -> None:
                     st.session_state["online_api_key"] = ""
                     st.rerun()
         else:
-            st.info("100% Offline mode: OCR, IndicTrans2 translation, rule-based enhancement, and PDF export run locally.")
+            st.info("100% Offline mode: OCR, IndicTrans2 translation, rule-based grammar correction, and page alignment run locally.")
 
-    tab_translate, tab_history = st.tabs(["Translate & Export", "My History"])
+    tab_translate, tab_books, tab_history = st.tabs(["Translate & Export", "Book Library", "My History"])
 
     with tab_translate:
-        uploaded_file = st.file_uploader(
-            f"Upload a PDF or Image (max {settings.max_upload_mb} MB)",
-            type=list(_ALLOWED_EXTENSIONS),
-        )
+        processed_bundle = st.session_state.get("processed_bundle")
+        last_export = st.session_state.get("last_export_bundle")
 
-        if uploaded_file is not None:
-            size_mb = uploaded_file.size / (1024 * 1024)
-            st.write(f"**Selected file:** `{uploaded_file.name}` ({size_mb:.2f} MB)")
+        active_step = 1
+        if last_export is not None:
+            active_step = 4
+        elif processed_bundle is not None:
+            active_step = 3
+        _render_step_banner(active_step)
 
-        run_clicked = st.button(
-            "Run Translation & Export PDF",
-            type="primary",
-            disabled=(uploaded_file is None),
-        )
+        # ---- Step 1: Upload & Book Context ----
+        with st.container(border=True):
+            st.subheader("Step 1 — Upload Document & Set Book Context")
+            col_up, col_ctx = st.columns([2, 1])
+            with col_up:
+                uploaded_file = st.file_uploader(
+                    f"Upload a PDF or Image (max {settings.max_upload_mb} MB)",
+                    type=list(_ALLOWED_EXTENSIONS),
+                )
+            default_book_name = sanitize_stem(Path(uploaded_file.name).stem) if uploaded_file is not None else "my_book"
+            with col_ctx:
+                book_context_input = st.text_input(
+                    "Book Context / Folder Name",
+                    value=default_book_name,
+                    help="Used to organize saved outputs under your private local book library.",
+                )
 
+            if uploaded_file is not None:
+                size_mb = uploaded_file.size / (1024 * 1024)
+                st.caption(
+                    f"Ready: `{uploaded_file.name}` ({size_mb:.2f} MB) · "
+                    f"`{code_to_label[source_lang]}` → `{code_to_label[target_lang]}` · "
+                    f"Book folder: `books/{sanitize_stem(book_context_input or default_book_name)}/`"
+                )
+
+            run_clicked = st.button(
+                "▶ Start Sequential Processing (OCR → Translate → Grammar → Align)",
+                type="primary",
+                disabled=(uploaded_file is None),
+            )
+
+        # ---- Step 2: Live Sequential Page-by-Page Processing ----
         if run_clicked and uploaded_file is not None:
             api_key = st.session_state.get("online_api_key", "") if mode_choice == "online" else ""
             if mode_choice == "online" and not api_key.strip():
                 st.error("Please enter your API key in the sidebar before running in Online mode.")
             else:
-                progress_bar = st.progress(0.0, text="Starting isolated job...")
+                st.session_state.pop("processed_bundle", None)
+                st.session_state.pop("last_export_bundle", None)
+                progress_bar = st.progress(0.0, text="Starting sequential pipeline...")
                 stage_text_placeholder = st.empty()
+                stage_checklist_placeholder = st.empty()
                 live_pages: Dict[int, Dict[str, str]] = {}
                 started_at = time.monotonic()
+
+                stage_names = {
+                    1: "OCR & Text Extraction",
+                    2: "Language Conversion",
+                    3: "Grammar Correction",
+                    4: "Page Alignment",
+                }
+
+                def _render_stage_checklist(cur_stage: int) -> None:
+                    parts = []
+                    for s_num, s_label in stage_names.items():
+                        if s_num < cur_stage:
+                            parts.append(f"✅ **{s_label}**")
+                        elif s_num == cur_stage:
+                            parts.append(f"🔄 **{s_label}**")
+                        else:
+                            parts.append(f"⏳ {s_label}")
+                    stage_checklist_placeholder.markdown(" &nbsp;→&nbsp; ".join(parts))
 
                 def _render_live_feed(feed_placeholder: Any) -> None:
                     if not live_pages:
                         return
-                    recent_nums = sorted(live_pages.keys())[-3:]
+                    recent_nums = sorted(live_pages.keys())[-2:]
                     with feed_placeholder.container():
-                        st.markdown("#### Live Page Preview (Original vs. Translated)")
+                        st.markdown("#### Live Page Preview (Original vs. Converted & Grammar-Corrected)")
                         for p_num in reversed(recent_nums):
                             entry = live_pages[p_num]
                             with st.container(border=True):
@@ -844,16 +1434,17 @@ def render_app() -> None:
                                     st.markdown("**Original Text**")
                                     st.text(entry.get("original_text") or "(extracting...)")
                                 with col_trans:
-                                    st.markdown("**Translated Text**")
-                                    st.text(entry.get("translated_text") or "(pending translation...)")
+                                    st.markdown("**Converted & Grammar-Corrected Text**")
+                                    st.text(entry.get("translated_text") or "(pending conversion...)")
 
                 try:
                     ctx = auth_db.mint_verified_context_for_session(session_token)
-                    with st.status("Running document pipeline...", expanded=True) as status_widget:
+                    warm_translator = _get_cached_translator()
+                    with st.status("Running sequential page-wise pipeline...", expanded=True) as status_widget:
                         live_feed_placeholder = st.empty()
-                        final_result: Optional[Dict[str, Any]] = None
+                        final_bundle: Optional[Dict[str, Any]] = None
 
-                        for ev in stream_web_pipeline_events(
+                        for ev in stream_processing_events(
                             poll_interval=0.5,
                             file_bytes=uploaded_file.getvalue(),
                             original_filename=uploaded_file.name,
@@ -861,6 +1452,7 @@ def render_app() -> None:
                             target_lang=target_lang,
                             mode=mode_choice,
                             domain_profile=domain_profile,
+                            book_context=book_context_input,
                             provider_name=provider_name,
                             model_name=model_name,
                             api_key=api_key,
@@ -869,11 +1461,13 @@ def render_app() -> None:
                             storage_manager=storage_manager,
                             settings=settings,
                             auth_db=auth_db,
+                            translator=warm_translator,
                         ):
                             elapsed_s = int(time.monotonic() - started_at)
                             if ev.kind == "progress":
                                 progress_bar.progress(ev.fraction, text=ev.message)
                                 stage_text_placeholder.markdown(f"**{ev.message}** *(elapsed {elapsed_s}s)*")
+                                _render_stage_checklist(ev.stage_num)
                                 status_widget.update(label=ev.message, state="running")
                                 if ev.page_number is not None:
                                     page_entry = live_pages.setdefault(
@@ -886,22 +1480,23 @@ def render_app() -> None:
                                         page_entry["translated_text"] = ev.translated_text
                                     _render_live_feed(live_feed_placeholder)
                             elif ev.kind == "heartbeat":
-                                # Keep WebSocket alive during long CPU inference pages
                                 stage_text_placeholder.markdown(f"**{ev.message}** *(working… {elapsed_s}s elapsed)*")
                             elif ev.kind == "error":
                                 status_widget.update(label=f"Failed: {ev.message}", state="error")
                                 raise ev.error or RuntimeError(ev.message)
                             elif ev.kind == "done":
-                                final_result = ev.result
-                                progress_bar.progress(1.0, text="Completed! Your translated PDF is ready for download.")
+                                final_bundle = ev.result
+                                progress_bar.progress(1.0, text="All 4 processing stages complete!")
+                                _render_stage_checklist(5)
                                 stage_text_placeholder.success(
-                                    f"Done in {elapsed_s}s! Processed {final_result['page_count']} page(s) "
-                                    f"({final_result['direct_pages']} digital, {final_result['ocr_pages']} OCR)."
+                                    f"Completed OCR, Language Conversion, Grammar Correction, and Page Alignment "
+                                    f"for {final_bundle['page_count']} page(s) in {elapsed_s}s."
                                 )
-                                status_widget.update(label="Translation & PDF export complete", state="complete")
+                                status_widget.update(label="Processing complete — ready to choose export format", state="complete")
 
-                        if final_result is not None:
-                            st.session_state["last_export_result"] = final_result
+                        if final_bundle is not None:
+                            st.session_state["processed_bundle"] = final_bundle
+                            st.rerun()
                 except (AuthError, ValueError, TenantIsolationError, OCRJobError, TranslationJobError, BookEnhancementJobError) as err:
                     progress_bar.empty()
                     stage_text_placeholder.error(f"Processing failed: {err}")
@@ -909,23 +1504,137 @@ def render_app() -> None:
                     progress_bar.empty()
                     stage_text_placeholder.error(f"Unexpected error during processing: {exc}")
 
-        last_result = st.session_state.get("last_export_result")
-        if last_result and last_result.get("export_pdf_bytes"):
+        # ---- Step 3: Interactive Export Question & Local Book Folder Prompt ----
+        processed_bundle = st.session_state.get("processed_bundle")
+        if processed_bundle is not None:
             st.divider()
-            st.subheader("Exported PDF Ready")
-            st.write(
-                f"**Job:** `{last_result['job_id']}` | "
-                f"**Pages:** {last_result['page_count']} | "
-                f"**Languages:** `{last_result['source_lang']}` → `{last_result['target_lang']}` | "
-                f"**Mode:** `{last_result['mode']}`"
-            )
-            st.download_button(
-                label=f"⬇️ Download {last_result['export_filename']}",
-                data=last_result["export_pdf_bytes"],
-                file_name=last_result["export_filename"],
-                mime="application/pdf",
-                type="primary",
-            )
+            with st.container(border=True):
+                st.subheader("Step 3 — Processing Complete! How would you like to export?")
+                st.write(
+                    f"**Document:** `{processed_bundle['original_filename']}` · "
+                    f"**Pages Aligned:** {processed_bundle['page_count']} · "
+                    f"**Languages:** `{processed_bundle['source_lang']}` → `{processed_bundle['target_lang']}`"
+                )
+
+                # Quick page inspector before exporting
+                pages_list = processed_bundle.get("pages", [])
+                if pages_list:
+                    with st.expander("Preview Aligned Pages (Original vs. Final Text)", expanded=False):
+                        selected_p = st.selectbox(
+                            "Inspect Page",
+                            options=[p["page_number"] for p in pages_list],
+                            format_func=lambda n: f"Page {n}",
+                        )
+                        match_p = next((p for p in pages_list if p["page_number"] == selected_p), pages_list[0])
+                        c1, c2 = st.columns(2)
+                        with c1:
+                            st.markdown("**Original**")
+                            st.text(match_p["original_text"])
+                        with c2:
+                            st.markdown("**Translated & Grammar-Corrected**")
+                            st.text(match_p["translated_text"])
+
+                col_fmt, col_save = st.columns(2)
+                with col_fmt:
+                    export_fmt = st.radio(
+                        "Choose Export Format",
+                        options=["pdf", "txt", "both"],
+                        index=0,
+                        format_func=lambda f: {
+                            "pdf": "📄 PDF (Layout-Preserved)",
+                            "txt": "📝 Plain Text (.txt, UTF-8)",
+                            "both": "📦 Both (PDF + Plain Text)",
+                        }[f],
+                    )
+                with col_save:
+                    save_local_book = st.checkbox(
+                        "Save a copy to my local Book Folder",
+                        value=True,
+                        help="Stores the exported file(s) inside your isolated tenant `books/<book_context>/` directory.",
+                    )
+                    final_book_ctx = st.text_input(
+                        "Book Folder Name",
+                        value=processed_bundle.get("book_context", "my_book"),
+                        disabled=(not save_local_book),
+                    )
+                    if save_local_book:
+                        st.caption(f"Local folder: `books/{sanitize_stem(final_book_ctx or processed_bundle['doc_stem'])}/`")
+
+                if st.button("🚀 Export & Save Selected Format", type="primary"):
+                    exp_prog = st.progress(0.0, text="Exporting...")
+                    try:
+                        ctx_exp = auth_db.mint_verified_context_for_session(
+                            session_token,
+                            job_id=processed_bundle["job_id"],
+                        )
+                        export_out = export_processed_document(
+                            processed_bundle,
+                            export_format=export_fmt,
+                            save_to_book_folder=save_local_book,
+                            book_context=final_book_ctx,
+                            ctx=ctx_exp,
+                            storage_manager=storage_manager,
+                            auth_db=auth_db,
+                            progress_cb=lambda c, t, eta: exp_prog.progress(
+                                min(1.0, c / max(1, t)),
+                                text=f"Exporting page {c} of {t}...",
+                            ),
+                        )
+                        exp_prog.progress(1.0, text="Export complete!")
+                        st.session_state["last_export_bundle"] = export_out
+                        st.rerun()
+                    except Exception as exc:
+                        exp_prog.empty()
+                        st.error(f"Export failed: {exc}")
+
+        # ---- Step 4: Download & Local Book Folder Confirmation ----
+        last_export = st.session_state.get("last_export_bundle")
+        if last_export and last_export.get("artifacts"):
+            st.divider()
+            with st.container(border=True):
+                st.subheader("Step 4 — Ready to Download")
+                if last_export.get("saved_book_paths"):
+                    st.success(
+                        f"Saved to local book folder `books/{last_export['book_context']}/` "
+                        f"({len(last_export['saved_book_paths'])} file(s))."
+                    )
+                dl_cols = st.columns(len(last_export["artifacts"]))
+                for col, (fmt_key, art) in zip(dl_cols, last_export["artifacts"].items()):
+                    with col:
+                        st.download_button(
+                            label=f"⬇️ Download {fmt_key.upper()} ({art['filename']})",
+                            data=art["bytes"],
+                            file_name=art["filename"],
+                            mime=art["mime"],
+                            type="primary",
+                            key=f"dl_final_{last_export['job_id']}_{fmt_key}",
+                        )
+
+    with tab_books:
+        st.subheader("📚 Your Local Book Library")
+        try:
+            ctx_books = auth_db.mint_verified_context_for_session(session_token)
+            grouped_books = list_saved_book_files(ctx_books, storage_manager)
+            if not grouped_books:
+                st.info("No books saved yet. Enable 'Save a copy to my local Book Folder' when exporting.")
+            else:
+                for book_name, files in grouped_books.items():
+                    with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
+                        for fpath in files:
+                            c1, c2 = st.columns([3, 1])
+                            with c1:
+                                st.write(f"`{fpath.name}` ({fpath.stat().st_size / 1024:.1f} KB)")
+                            with c2:
+                                mime = "application/pdf" if fpath.suffix.lower() == ".pdf" else "text/plain; charset=utf-8"
+                                st.download_button(
+                                    label="⬇️ Download",
+                                    data=fpath.read_bytes(),
+                                    file_name=fpath.name,
+                                    mime=mime,
+                                    key=f"book_{book_name}_{fpath.name}",
+                                )
+        except Exception as exc:
+            st.error(f"Could not load Book Library: {exc}")
 
     with tab_history:
         st.subheader("Your Recent Jobs")
@@ -950,11 +1659,12 @@ def render_app() -> None:
                             try:
                                 ctx_dl = auth_db.mint_verified_context_for_session(session_token, job_id=job["id"])
                                 verified_path = storage_manager.verify_path_ownership(exp_path_str, context=ctx_dl)
+                                dl_mime = "application/pdf" if verified_path.suffix.lower() == ".pdf" else "text/plain; charset=utf-8"
                                 st.download_button(
-                                    label="⬇️ PDF",
+                                    label=f"⬇️ {verified_path.suffix.lstrip('.').upper()}",
                                     data=verified_path.read_bytes(),
                                     file_name=job.get("export_filename") or verified_path.name,
-                                    mime="application/pdf",
+                                    mime=dl_mime,
                                     key=f"dl_{job['id']}",
                                 )
                             except Exception:

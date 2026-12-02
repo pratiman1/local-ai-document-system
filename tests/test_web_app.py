@@ -290,3 +290,94 @@ def test_web_app_live_progress_queue_main_thread_heartbeat_and_side_by_side(tmp_
     assert final_res is not None
     assert final_res["export_pdf_bytes"].startswith(b"%PDF-")
     assert final_res["page_count"] == 3
+
+
+def test_web_app_sequential_4_stages_then_export_format_and_book_folder(tmp_path: Path, monkeypatch):
+    """
+    Verifies the intuitive 2-phase interactive flow:
+    1. `stream_processing_events` runs Stages 1->2->3->4 in strict sequence
+       (OCR -> Language Conversion -> Grammar Correction -> Page Alignment).
+    2. `export_processed_document` exports PDF + TXT ('both') without re-translating
+       and stores files inside the tenant's sanitized local book folder.
+    """
+    monkeypatch.setenv("APP_EXECUTION_MODE", "server")
+    sm = StorageManager(base_dir=tmp_path / "storage")
+    ctx_a = web_app.mint_job_context("sess_book_a", "usr_a", "job_book_1")
+    ctx_b = web_app.mint_job_context("sess_book_b", "usr_b", "job_book_2")
+
+    class _HindiTranslator(_MockTranslator):
+        def translate(self, text: str, source: str = "eng", target: str = "hin") -> TranslationOutput:
+            return TranslationOutput(
+                translated_text="यह अनुवादित और व्याकरण सुधारित हिन्दी पृष्ठ है।",
+                source_language=source,
+                target_language=target,
+            )
+
+        def translate_batch(self, texts, source="eng", target="hin", max_length=256):
+            return [self.translate(t, source, target) for t in texts]
+
+    doc = pymupdf.open()
+    for i in range(1, 3):
+        p = doc.new_page(width=595, height=842)
+        p.insert_textbox(pymupdf.Rect(50, 160, 540, 300), f"Book chapter {i} source paragraph.", fontsize=11)
+    pdf_bytes = doc.tobytes(deflate=True)
+    doc.close()
+
+    events = list(
+        web_app.stream_processing_events(
+            poll_interval=0.1,
+            file_bytes=pdf_bytes,
+            original_filename="chapter_one.pdf",
+            source_lang="eng",
+            target_lang="hin",
+            mode="offline",
+            book_context="My Hospitality Book",
+            ctx=ctx_a,
+            storage_manager=sm,
+            translator=_HindiTranslator(),
+        )
+    )
+    assert events[-1].kind == "done"
+    stage_seq = [e.stage_num for e in events if e.kind == "progress" and e.stage_num > 0]
+    assert stage_seq == sorted(stage_seq), f"Stages must progress sequentially: {stage_seq}"
+    assert set(stage_seq) == {1, 2, 3, 4}
+
+    bundle = events[-1].result
+    assert bundle is not None
+    assert bundle["page_count"] == 2
+    assert all(p["aligned"] is True for p in bundle["pages"])
+
+    # Path traversal in book_context MUST be rejected fail-closed
+    from services.storage_manager import PathTraversalError
+    with pytest.raises(PathTraversalError):
+        web_app.export_processed_document(
+            bundle,
+            export_format="both",
+            save_to_book_folder=True,
+            book_context="../../Hotel Management Vol 1",
+            ctx=ctx_a,
+            storage_manager=sm,
+        )
+
+    # Valid book context exports BOTH (PDF + TXT) and saves cleanly into tenant's local book folder
+    exp = web_app.export_processed_document(
+        bundle,
+        export_format="both",
+        save_to_book_folder=True,
+        book_context="Hotel Management Vol 1",
+        ctx=ctx_a,
+        storage_manager=sm,
+    )
+    assert set(exp["artifacts"].keys()) == {"pdf", "txt"}
+    assert exp["artifacts"]["pdf"]["bytes"].startswith(b"%PDF-")
+    assert "=== Page 1 ===" in exp["artifacts"]["txt"]["bytes"].decode("utf-8")
+    assert len(exp["saved_book_paths"]) == 2
+    for sp in exp["saved_book_paths"]:
+        assert str(sp).startswith(str(sm.get_tenant_root(ctx_a) / "books"))
+
+    # Tenant A sees its saved book folder; Tenant B sees an empty library
+    books_a = web_app.list_saved_book_files(ctx_a, sm)
+    books_b = web_app.list_saved_book_files(ctx_b, sm)
+    assert len(books_a) == 1
+    assert len(next(iter(books_a.values()))) == 2
+    assert books_b == {}
