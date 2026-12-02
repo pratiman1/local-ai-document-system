@@ -1,0 +1,84 @@
+name: CD — Deploy Web App to Linux Server
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to deploy on the target server"
+        required: false
+        default: "pdf-export-fix_2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Streamlit Web App over SSH
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check deployment secrets configuration
+        id: check_secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping CD deployment because DEPLOY_HOST, DEPLOY_USER, or DEPLOY_SSH_KEY secrets are not yet configured in GitHub repository settings."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy over SSH and verify health endpoint
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/local-ai-document-system' }}
+          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE || 'localai-web' }}
+          TARGET_BRANCH: ${{ github.event.inputs.branch || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" <<'REMOTE_EOF'
+            set -euo pipefail
+            APP_DIR="$1"
+            BRANCH="$2"
+            SERVICE_NAME="$3"
+
+            cd "$APP_DIR"
+            git fetch origin "$BRANCH"
+            git checkout "$BRANCH"
+            git pull --ff-only origin "$BRANCH"
+
+            if [ -x "./venv/bin/pip" ]; then
+              ./venv/bin/pip install --disable-pip-version-check -q streamlit pymupdf Pillow pypdf reportlab psutil certifi
+            fi
+
+            if systemctl list-unit-files | grep -q "^${SERVICE_NAME}\.service"; then
+              sudo systemctl restart "$SERVICE_NAME"
+              sleep 3
+              curl -fsS http://127.0.0.1:8501/_stcore/health
+              echo ""
+              echo "Deployment healthy for service $SERVICE_NAME."
+            else
+              echo "Code updated at $APP_DIR (systemd unit ${SERVICE_NAME}.service not installed yet)."
+            fi
+          REMOTE_EOF
+          rm -f ~/.ssh/deploy_key

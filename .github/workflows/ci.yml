@@ -1,0 +1,102 @@
+name: CI — Lint, Headless Imports & Tests
+
+on:
+  push:
+    branches:
+      - main
+      - pdf-export-fix_2
+  pull_request:
+    branches:
+      - main
+      - pdf-export-fix_2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-headless-tests:
+    name: Headless Syntax, Security & Web Tests (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Linux system packages (Tesseract & Noto fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            tesseract-ocr-hin \
+            fonts-noto-core
+
+      - name: Install headless Python dependencies (without PySide6)
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            pytest \
+            pymupdf \
+            Pillow \
+            pypdf \
+            reportlab \
+            streamlit \
+            psutil \
+            certifi \
+            requests
+
+      - name: Syntax check (py_compile)
+        run: |
+          python -m py_compile \
+            web_app.py \
+            services/auth_db.py \
+            services/system_monitor.py \
+            services/tenant_context.py \
+            services/storage_manager.py \
+            services/cache_manager.py \
+            services/audit_logger.py \
+            services/book_enhance_worker.py \
+            ocr/ocr_pipeline.py \
+            translation/translation_pipeline.py \
+            exporters/pdf_reconstructor.py \
+            exporters/reportlab_pdf_exporter.py \
+            exporters/txt_exporter.py
+
+      - name: Verify headless imports (zero PySide6 and zero ui.* imports)
+        run: |
+          python -c "
+          import sys
+          import web_app
+          import services.auth_db
+          import services.system_monitor
+          import services.book_enhance_worker
+          import ocr.ocr_pipeline
+          import translation.translation_pipeline
+          import exporters.pdf_reconstructor
+          assert not any(m == 'PySide6' or m.startswith('PySide6.') for m in sys.modules)
+          assert not any(m == 'ui' or m.startswith('ui.') for m in sys.modules)
+          print('Headless import verification passed.')
+          "
+
+      - name: Run headless web, SQLite auth, security & PDF export test suite
+        env:
+          APP_EXECUTION_MODE: server
+        run: |
+          pytest -v \
+            tests/test_web_app.py \
+            tests/test_auth_sqlite.py \
+            tests/test_phase5b_headless_decoupling.py \
+            tests/test_security_remediations.py \
+            tests/test_reportlab_pdf_exporter.py \
+            -k "not desktop_qthread"
