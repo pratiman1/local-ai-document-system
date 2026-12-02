@@ -19,6 +19,7 @@ Architecture & Isolation Guarantees:
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import io
 import os
 import queue
@@ -61,6 +62,13 @@ from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser, get_def
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.keychain_manager import request_credentials_scope
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
+from services.system_monitor import (
+    check_runtime_dependencies,
+    estimate_task_duration_seconds,
+    format_duration,
+    get_os_performance_metrics,
+    install_missing_python_dependencies,
+)
 from services.tenant_context import (
     TenantIsolationError,
     TenantJobContext,
@@ -1177,6 +1185,429 @@ def list_saved_book_files(ctx: TenantJobContext, storage_manager: StorageManager
     return grouped
 
 
+# Suggested Cloud AI Models for optional MS Word Studio overall document enhancement
+SUGGESTED_AI_MODELS: Dict[str, Dict[str, Any]] = {
+    "anthropic": {
+        "display_name": "Claude (Anthropic)",
+        "recommended": "claude-sonnet-4-20250514",
+        "models": ["claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"],
+        "strength": "Best for natural Indian language prose, book tone & faithful nuance",
+    },
+    "openai": {
+        "display_name": "ChatGPT (OpenAI)",
+        "recommended": "gpt-4o",
+        "models": ["gpt-4o", "gpt-4o-mini"],
+        "strength": "Fast, balanced grammar polish & structured formatting",
+    },
+    "gemini": {
+        "display_name": "Gemini (Google)",
+        "recommended": "gemini-2.5-flash",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+        "strength": "Strong Indic script fluency & long-document speed",
+    },
+    "deepseek": {
+        "display_name": "DeepSeek",
+        "recommended": "deepseek-chat",
+        "models": ["deepseek-chat"],
+        "strength": "Cost-effective general grammar correction",
+    },
+}
+
+VALID_ALIGNMENTS = ("left", "center", "right", "justify")
+MARGIN_PRESETS: Dict[str, str] = {
+    "narrow": "18px 22px",
+    "normal": "32px 42px",
+    "wide": "44px 64px",
+}
+
+
+def apply_page_editor_changes(
+    processed_bundle: Dict[str, Any],
+    page_number: int,
+    *,
+    translated_text: str,
+    alignment: str = "left",
+    font_size: float = 11.5,
+    line_spacing: float = 1.5,
+    margin_preset: str = "normal",
+    apply_layout_to_all: bool = False,
+) -> Dict[str, Any]:
+    """
+    Applies manual Word-editor text corrections and page alignment/typography settings
+    to `processed_bundle` in place and returns the updated page record.
+    """
+    clean_align = alignment if alignment in VALID_ALIGNMENTS else "left"
+    clean_margin = margin_preset if margin_preset in MARGIN_PRESETS else "normal"
+    clean_fs = max(8.0, min(24.0, float(font_size)))
+    clean_ls = max(1.0, min(2.5, float(line_spacing)))
+
+    pages = processed_bundle.get("pages", [])
+    export_dict = processed_bundle.setdefault("export_pages_dict", {})
+    updated_page: Optional[Dict[str, Any]] = None
+
+    for p in pages:
+        p_num = int(p.get("page_number", 0))
+        if apply_layout_to_all or p_num == int(page_number):
+            p["alignment"] = clean_align
+            p["font_size"] = clean_fs
+            p["line_spacing"] = clean_ls
+            p["margin_preset"] = clean_margin
+            exp_entry = export_dict.setdefault(str(p_num), {"page_number": p_num, "translated_text": p.get("translated_text", "")})
+            exp_entry["alignment"] = clean_align
+            exp_entry["font_size"] = clean_fs
+            exp_entry["line_spacing"] = clean_ls
+
+        if p_num == int(page_number):
+            p["translated_text"] = translated_text
+            p["edited"] = True
+            export_dict[str(p_num)]["translated_text"] = translated_text
+            updated_page = p
+
+    if updated_page is None:
+        raise ValueError(f"Page {page_number} not found in processed document.")
+    return updated_page
+
+
+def enhance_bundle_with_ai(
+    processed_bundle: Dict[str, Any],
+    *,
+    provider_name: str,
+    model_name: str,
+    api_key: str,
+    scope: str = "all",
+    target_page: Optional[int] = None,
+    redaction_enabled: bool = True,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    custom_provider: Optional[Any] = None,
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Enhances either the active page (`scope='current'`) or the entire document (`scope='all'`)
+    using the user's chosen suggested AI model (Claude, ChatGPT, Gemini, DeepSeek).
+    Binds `api_key` strictly via `request_credentials_scope()` inside `tenant_job_scope(ctx)`.
+    """
+    clean_provider = (provider_name or "anthropic").strip().lower()
+    if clean_provider not in SUGGESTED_AI_MODELS:
+        raise ValueError(f"Unsupported AI provider '{provider_name}'.")
+    if custom_provider is None and not (api_key or "").strip():
+        raise ValueError("Please enter your API key to enhance with an AI model.")
+
+    norm_scope = "current" if scope == "current" else "all"
+    pages_input = [
+        {
+            "page_number": int(p["page_number"]),
+            "text": p.get("original_text", ""),
+            "translated_text": p.get("translated_text", ""),
+        }
+        for p in processed_bundle.get("pages", [])
+    ]
+    target_list = [int(target_page)] if (norm_scope == "current" and target_page is not None) else []
+    creds = {clean_provider: api_key.strip()} if (api_key or "").strip() else {}
+
+    with tenant_job_scope(ctx):
+        with request_credentials_scope(creds):
+            enh_res = run_book_enhancement_job(
+                pages_data=pages_input,
+                mode="online",
+                scope=norm_scope,
+                provider_name=clean_provider,
+                model_name=(model_name or SUGGESTED_AI_MODELS[clean_provider]["recommended"]).strip(),
+                doc_stem=processed_bundle.get("doc_stem", "document"),
+                source_lang=processed_bundle.get("source_lang", "eng"),
+                target_lang=processed_bundle.get("target_lang", "hin"),
+                redaction_enabled=bool(redaction_enabled),
+                allow_online_ai=True,
+                target_pages=target_list,
+                custom_provider=custom_provider,
+                tenant_context=ctx,
+                storage_manager=storage_manager,
+                progress_cb=progress_cb,
+            )
+
+    enh_pages = enh_res.get("pages", {})
+    updated_count = 0
+    for p in processed_bundle.get("pages", []):
+        p_num = int(p["page_number"])
+        ep = enh_pages.get(p_num)
+        if ep and ep.get("status") == "Done" and ep.get("enhanced_translation"):
+            p["translated_text"] = ep["enhanced_translation"]
+            p["ai_enhanced"] = True
+            p["ai_provider_used"] = f"{SUGGESTED_AI_MODELS[clean_provider]['display_name']} ({model_name})"
+            processed_bundle["export_pages_dict"][str(p_num)]["translated_text"] = ep["enhanced_translation"]
+            updated_count += 1
+
+    return {
+        "updated_pages": updated_count,
+        "total_target": enh_res.get("total_target", 0),
+        "provider": clean_provider,
+        "model": model_name,
+    }
+
+
+def _render_word_studio_tab(
+    *,
+    processed_bundle: Optional[Dict[str, Any]],
+    session_token: str,
+    auth_db: AuthDatabase,
+    storage_manager: StorageManager,
+) -> None:
+    """Renders an MS Word-style ribbon, split-view editor, live paper sheet, and AI Polish panel."""
+    if processed_bundle is None or not processed_bundle.get("pages"):
+        st.info(
+            "Upload and process a document in the **Translate & Export** tab first. "
+            "Once processed, your pages will open here in the MS Word–style Editor for alignment, corrections, and AI enhancement."
+        )
+        return
+
+    pages = processed_bundle["pages"]
+    page_numbers = [int(p["page_number"]) for p in pages]
+    if "word_active_page" not in st.session_state or st.session_state["word_active_page"] not in page_numbers:
+        st.session_state["word_active_page"] = page_numbers[0]
+
+    cur_p_num = int(st.session_state["word_active_page"])
+    cur_idx = page_numbers.index(cur_p_num)
+    cur_page = pages[cur_idx]
+
+    # ---- MS Word Style Ribbon Toolbar ----
+    with st.container(border=True):
+        st.markdown("##### 📝 Document Ribbon — Page Alignment, Typography & Navigation")
+        r1, r2, r3, r4, r5, r6 = st.columns([1.2, 1.4, 1.3, 1.1, 1.1, 1.2])
+        with r1:
+            nav_c1, nav_c2 = st.columns(2)
+            with nav_c1:
+                if st.button("◀ Prev", disabled=(cur_idx <= 0), key="word_prev_btn"):
+                    st.session_state["word_active_page"] = page_numbers[cur_idx - 1]
+                    st.rerun()
+            with nav_c2:
+                if st.button("Next ▶", disabled=(cur_idx >= len(page_numbers) - 1), key="word_next_btn"):
+                    st.session_state["word_active_page"] = page_numbers[cur_idx + 1]
+                    st.rerun()
+        with r2:
+            chosen_p = st.selectbox(
+                "Active Page",
+                options=page_numbers,
+                index=cur_idx,
+                format_func=lambda n: f"Page {n} of {len(page_numbers)}",
+                key="word_page_select",
+            )
+            if chosen_p != cur_p_num:
+                st.session_state["word_active_page"] = chosen_p
+                st.rerun()
+        with r3:
+            align_cur = cur_page.get("alignment", "left")
+            alignment = st.selectbox(
+                "Alignment",
+                options=list(VALID_ALIGNMENTS),
+                index=VALID_ALIGNMENTS.index(align_cur) if align_cur in VALID_ALIGNMENTS else 0,
+                format_func=lambda a: {"left": "⬅ Left", "center": "⬌ Center", "right": "➡ Right", "justify": "☰ Justify"}[a],
+                key=f"word_align_{cur_p_num}",
+            )
+        with r4:
+            font_size = st.slider(
+                "Font (pt)",
+                min_value=9.0,
+                max_value=18.0,
+                value=float(cur_page.get("font_size", 11.5)),
+                step=0.5,
+                key=f"word_fs_{cur_p_num}",
+            )
+        with r5:
+            line_spacing = st.slider(
+                "Line Spacing",
+                min_value=1.1,
+                max_value=2.2,
+                value=float(cur_page.get("line_spacing", 1.5)),
+                step=0.1,
+                key=f"word_ls_{cur_p_num}",
+            )
+        with r6:
+            margin_cur = cur_page.get("margin_preset", "normal")
+            margin_preset = st.selectbox(
+                "Margins",
+                options=list(MARGIN_PRESETS.keys()),
+                index=list(MARGIN_PRESETS.keys()).index(margin_cur) if margin_cur in MARGIN_PRESETS else 1,
+                format_func=lambda m: m.title(),
+                key=f"word_margin_{cur_p_num}",
+            )
+
+        opt_c1, opt_c2, opt_c3 = st.columns([1.5, 1.5, 2.0])
+        with opt_c1:
+            split_view = st.toggle("Split View (Original | Editor)", value=True, key="word_split_view")
+        with opt_c2:
+            apply_all = st.checkbox("Apply alignment/font to all pages", value=False, key="word_apply_all")
+        with opt_c3:
+            st.caption(
+                f"Document: `{processed_bundle['original_filename']}` · "
+                f"`{processed_bundle['source_lang']}` → `{processed_bundle['target_lang']}`"
+            )
+
+    # ---- MS Word Paper Canvas + Editable Text ----
+    if split_view:
+        col_left, col_right = st.columns([1, 1.35])
+        with col_left:
+            st.markdown(f"**Original Source — Page {cur_p_num}**")
+            st.text_area(
+                "Original Reference (read-only)",
+                value=cur_page.get("original_text", ""),
+                height=340,
+                disabled=True,
+                key=f"word_orig_{cur_p_num}",
+                label_visibility="collapsed",
+            )
+        editor_parent = col_right
+    else:
+        editor_parent = st.container()
+
+    with editor_parent:
+        st.markdown(f"**Editable Document — Page {cur_p_num}**")
+        edited_text = st.text_area(
+            "Edit Translated Page",
+            value=cur_page.get("translated_text", ""),
+            height=340,
+            key=f"word_edit_{cur_p_num}",
+            label_visibility="collapsed",
+        )
+        btn_c1, btn_c2 = st.columns([1, 2])
+        with btn_c1:
+            if st.button("💾 Save Page Corrections & Alignment", type="primary", key=f"word_save_{cur_p_num}"):
+                apply_page_editor_changes(
+                    processed_bundle,
+                    cur_p_num,
+                    translated_text=edited_text,
+                    alignment=alignment,
+                    font_size=font_size,
+                    line_spacing=line_spacing,
+                    margin_preset=margin_preset,
+                    apply_layout_to_all=apply_all,
+                )
+                st.session_state["processed_bundle"] = processed_bundle
+                st.success(f"Saved Page {cur_p_num}!" + (" Layout applied to all pages." if apply_all else ""))
+        with btn_c2:
+            wc = len((edited_text or "").split())
+            cc = len(edited_text or "")
+            badges = []
+            if cur_page.get("edited"):
+                badges.append("Edited")
+            if cur_page.get("ai_enhanced"):
+                badges.append(f"AI Polished ({cur_page.get('ai_provider_used', 'AI')})")
+            badge_str = " · ".join(badges) if badges else "Aligned"
+            st.caption(f"Page {cur_p_num}/{len(page_numbers)} · **{wc} words** · {cc} chars · Status: `{badge_str}`")
+
+    # Live MS Word Paper Sheet Preview (XSS-safe HTML escaping)
+    safe_preview_html = html_lib.escape(edited_text or "").replace("\n", "<br>")
+    pad_css = MARGIN_PRESETS.get(margin_preset, "32px 42px")
+    with st.expander(f"📄 Live Word Print Layout Preview — Page {cur_p_num}", expanded=True):
+        st.markdown(
+            f"""
+            <div style="
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #cbd5e1;
+                box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+                border-radius: 6px;
+                padding: {pad_css};
+                text-align: {alignment};
+                font-size: {font_size}pt;
+                line-height: {line_spacing};
+                min-height: 220px;
+                font-family: 'Noto Serif', 'Noto Sans', Georgia, serif;
+            ">{safe_preview_html}</div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # ---- Suggested AI Enhancement Panel (Claude / ChatGPT / Gemini / DeepSeek) ----
+    st.divider()
+    with st.container(border=True):
+        st.subheader("✨ Enhance Overall Document with Suggested AI Models (Claude / ChatGPT / Gemini)")
+        st.caption(
+            "Connect an AI model to polish grammar, flow, and consistency across the active page or the entire document. "
+            "Your API key stays strictly in session memory and is never saved to disk or logs."
+        )
+        ai_c1, ai_c2, ai_c3 = st.columns([1.3, 1.4, 1.5])
+        with ai_c1:
+            ai_prov = st.selectbox(
+                "Suggested AI Provider",
+                options=list(SUGGESTED_AI_MODELS.keys()),
+                format_func=lambda k: SUGGESTED_AI_MODELS[k]["display_name"],
+                key="word_ai_provider",
+            )
+            st.caption(SUGGESTED_AI_MODELS[ai_prov]["strength"])
+        with ai_c2:
+            ai_model = st.selectbox(
+                "Suggested Model",
+                options=SUGGESTED_AI_MODELS[ai_prov]["models"],
+                key=f"word_ai_model_{ai_prov}",
+            )
+            ai_redact = st.checkbox("Redact PII before sending", value=True, key="word_ai_redact")
+        with ai_c3:
+            st.text_input(
+                f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} API Key",
+                type="password",
+                key="online_api_key",
+                help="Kept strictly in browser session memory; never written to disk, SQLite, or logs.",
+            )
+
+        act_c1, act_c2 = st.columns(2)
+        with act_c1:
+            enhance_one = st.button(f"✨ Enhance Current Page (Page {cur_p_num})", key="word_ai_btn_one")
+        with act_c2:
+            enhance_all = st.button(
+                f"✨ Enhance Entire Document ({len(page_numbers)} Pages)",
+                type="primary",
+                key="word_ai_btn_all",
+            )
+
+        if enhance_one or enhance_all:
+            api_key_val = st.session_state.get("online_api_key", "")
+            if not api_key_val.strip():
+                st.error("Please enter your API key above before running AI enhancement.")
+            else:
+                # Save any unsaved manual edits on current page first
+                apply_page_editor_changes(
+                    processed_bundle,
+                    cur_p_num,
+                    translated_text=edited_text,
+                    alignment=alignment,
+                    font_size=font_size,
+                    line_spacing=line_spacing,
+                    margin_preset=margin_preset,
+                    apply_layout_to_all=apply_all,
+                )
+                ai_prog = st.progress(0.0, text="Connecting to AI model...")
+                try:
+                    ctx_ai = auth_db.mint_verified_context_for_session(
+                        session_token,
+                        job_id=processed_bundle["job_id"],
+                    )
+                    res_ai = enhance_bundle_with_ai(
+                        processed_bundle,
+                        provider_name=ai_prov,
+                        model_name=ai_model,
+                        api_key=api_key_val,
+                        scope="current" if enhance_one else "all",
+                        target_page=cur_p_num,
+                        redaction_enabled=ai_redact,
+                        ctx=ctx_ai,
+                        storage_manager=storage_manager,
+                        progress_cb=lambda c, t, el, eta: ai_prog.progress(
+                            min(1.0, c / max(1, t)),
+                            text=f"AI enhancing page {c} of {t}...",
+                        ),
+                    )
+                    ai_prog.progress(1.0, text="AI enhancement complete!")
+                    st.session_state["processed_bundle"] = processed_bundle
+                    st.success(
+                        f"Enhanced {res_ai['updated_pages']} of {res_ai['total_target']} page(s) using "
+                        f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} (`{ai_model}`)."
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    ai_prog.empty()
+                    st.error(f"AI enhancement failed: {exc}")
+
+
 def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> None:
     """Renders the Sign In / Create Account screen when the user is not authenticated."""
     st.title("🔐 Local AI Document Translator — Sign In")
@@ -1343,7 +1774,57 @@ def render_app() -> None:
         else:
             st.info("100% Offline mode: OCR, IndicTrans2 translation, rule-based grammar correction, and page alignment run locally.")
 
-    tab_translate, tab_books, tab_history = st.tabs(["Translate & Export", "Book Library", "My History"])
+        st.divider()
+        st.header("System & Dependencies")
+        show_sys_monitor = st.toggle("📊 Monitor OS CPU / Memory", value=False, key="show_os_monitor")
+        if st.button("🔧 Check & Install Dependencies"):
+            with st.spinner("Checking dependencies..."):
+                dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                if dep_status["missing_python_packages"]:
+                    inst_res = install_missing_python_dependencies(dep_status["missing_python_packages"])
+                    if inst_res["success"]:
+                        st.success(f"Installed: {', '.join(inst_res['installed'])}")
+                    else:
+                        st.error(inst_res["error"])
+                    dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                st.session_state["last_dep_check"] = dep_status
+
+        dep_report = st.session_state.get("last_dep_check")
+        if dep_report:
+            if dep_report["ready"]:
+                st.success("All core dependencies are ready.")
+            else:
+                st.warning("Some dependencies need attention:")
+            for chk in dep_report["checks"]:
+                icon = "✅" if chk["ok"] else "⚠️"
+                st.caption(f"{icon} **{chk['name']}**: {chk['detail']}")
+
+    if show_sys_monitor:
+        with st.container(border=True):
+            hdr_c1, hdr_c2 = st.columns([4, 1])
+            with hdr_c1:
+                st.subheader("📊 Live OS CPU / Memory / Disk Monitor")
+            with hdr_c2:
+                if st.button("🔄 Refresh", key="refresh_os_metrics"):
+                    st.rerun()
+            m = get_os_performance_metrics(storage_path=settings.storage_root)
+            mc1, mc2, mc3, mc4 = st.columns(4)
+            mc1.metric("CPU Usage", f"{m['cpu_percent']}%", f"{m['cpu_count']} cores · load {m['load_avg_1m']}")
+            mc2.metric("System RAM", f"{m['ram_percent']}%", f"{m['ram_used_gb']} / {m['ram_total_gb']} GB")
+            mc3.metric("App Memory (RSS)", f"{m['process_rss_mb']} MB", m["os_name"])
+            mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
+
+    tab_translate, tab_word, tab_books, tab_history = st.tabs(
+        ["Translate & Export", "📝 Word Editor & AI Polish", "📚 Book Library", "My History"]
+    )
+
+    with tab_word:
+        _render_word_studio_tab(
+            processed_bundle=st.session_state.get("processed_bundle"),
+            session_token=session_token,
+            auth_db=auth_db,
+            storage_manager=storage_manager,
+        )
 
     with tab_translate:
         processed_bundle = st.session_state.get("processed_bundle")
@@ -1373,13 +1854,38 @@ def render_app() -> None:
                     help="Used to organize saved outputs under your private local book library.",
                 )
 
+            est_pages = 1
+            is_img_upload = False
             if uploaded_file is not None:
                 size_mb = uploaded_file.size / (1024 * 1024)
-                st.caption(
-                    f"Ready: `{uploaded_file.name}` ({size_mb:.2f} MB) · "
+                up_ext = Path(uploaded_file.name).suffix.lower()
+                if up_ext == ".pdf":
+                    try:
+                        _tmp_doc = pymupdf.open(stream=uploaded_file.getvalue(), filetype="pdf")
+                        est_pages = max(1, len(_tmp_doc))
+                        _tmp_doc.close()
+                    except Exception:
+                        est_pages = 1
+                else:
+                    is_img_upload = True
+                    est_pages = 1
+                eta_est = estimate_task_duration_seconds(
+                    est_pages,
+                    mode=mode_choice,
+                    scanned_ocr=is_img_upload,
+                )
+                st.info(
+                    f"**Ready:** `{uploaded_file.name}` ({size_mb:.2f} MB · **{est_pages} page(s)**) · "
                     f"`{code_to_label[source_lang]}` → `{code_to_label[target_lang]}` · "
+                    f"⏱️ **Estimated time:** `{eta_est['human_range']}` · "
                     f"Book folder: `books/{sanitize_stem(book_context_input or default_book_name)}/`"
                 )
+
+            auto_check_deps = st.checkbox(
+                "Auto-verify & install missing Python dependencies before starting",
+                value=True,
+                help="Ensures all required Python packages are installed before starting Stage 1 (zero network call if already installed).",
+            )
 
             run_clicked = st.button(
                 "▶ Start Sequential Processing (OCR → Translate → Grammar → Align)",
@@ -1393,6 +1899,18 @@ def render_app() -> None:
             if mode_choice == "online" and not api_key.strip():
                 st.error("Please enter your API key in the sidebar before running in Online mode.")
             else:
+                if auto_check_deps:
+                    dep_pre = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                    if dep_pre["missing_python_packages"]:
+                        with st.spinner(
+                            f"Installing missing dependencies: {', '.join(dep_pre['missing_python_packages'])}..."
+                        ):
+                            inst_out = install_missing_python_dependencies(dep_pre["missing_python_packages"])
+                            if not inst_out["success"]:
+                                st.error(f"Dependency preflight failed: {inst_out['error']}")
+                                st.stop()
+                    st.session_state["last_dep_check"] = dep_pre
+
                 st.session_state.pop("processed_bundle", None)
                 st.session_state.pop("last_export_bundle", None)
                 progress_bar = st.progress(0.0, text="Starting sequential pipeline...")
@@ -1463,12 +1981,18 @@ def render_app() -> None:
                             auth_db=auth_db,
                             translator=warm_translator,
                         ):
-                            elapsed_s = int(time.monotonic() - started_at)
+                            elapsed_s = time.monotonic() - started_at
+                            elapsed_lbl = format_duration(elapsed_s)
                             if ev.kind == "progress":
-                                progress_bar.progress(ev.fraction, text=ev.message)
-                                stage_text_placeholder.markdown(f"**{ev.message}** *(elapsed {elapsed_s}s)*")
+                                if ev.fraction > 0.03 and ev.fraction < 1.0:
+                                    est_rem = max(0.0, elapsed_s * (1.0 - ev.fraction) / ev.fraction)
+                                    eta_lbl = f" · ETA ~{format_duration(est_rem)} remaining"
+                                else:
+                                    eta_lbl = ""
+                                progress_bar.progress(ev.fraction, text=f"{ev.message}{eta_lbl}")
+                                stage_text_placeholder.markdown(f"**{ev.message}** *(Elapsed {elapsed_lbl}{eta_lbl})*")
                                 _render_stage_checklist(ev.stage_num)
-                                status_widget.update(label=ev.message, state="running")
+                                status_widget.update(label=f"{ev.message}{eta_lbl}", state="running")
                                 if ev.page_number is not None:
                                     page_entry = live_pages.setdefault(
                                         ev.page_number,
@@ -1480,7 +2004,7 @@ def render_app() -> None:
                                         page_entry["translated_text"] = ev.translated_text
                                     _render_live_feed(live_feed_placeholder)
                             elif ev.kind == "heartbeat":
-                                stage_text_placeholder.markdown(f"**{ev.message}** *(working… {elapsed_s}s elapsed)*")
+                                stage_text_placeholder.markdown(f"**{ev.message}** *(working… Elapsed {elapsed_lbl})*")
                             elif ev.kind == "error":
                                 status_widget.update(label=f"Failed: {ev.message}", state="error")
                                 raise ev.error or RuntimeError(ev.message)

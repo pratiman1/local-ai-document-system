@@ -381,3 +381,123 @@ def test_web_app_sequential_4_stages_then_export_format_and_book_folder(tmp_path
     assert len(books_a) == 1
     assert len(next(iter(books_a.values()))) == 2
     assert books_b == {}
+
+
+def test_system_monitor_eta_and_dependency_preflight(tmp_path: Path):
+    from services.system_monitor import (
+        check_runtime_dependencies,
+        estimate_task_duration_seconds,
+        format_duration,
+        get_os_performance_metrics,
+        install_missing_python_dependencies,
+    )
+
+    metrics = get_os_performance_metrics(storage_path=tmp_path)
+    assert metrics["cpu_count"] >= 1
+    assert 0.0 <= metrics["cpu_percent"] <= 100.0
+    assert metrics["ram_total_gb"] > 0.0
+    assert metrics["process_rss_mb"] > 0.0
+    assert metrics["disk_free_gb"] > 0.0
+
+    eta_small = estimate_task_duration_seconds(5, mode="offline", cpu_count=4)
+    eta_large = estimate_task_duration_seconds(50, mode="offline", cpu_count=4)
+    assert eta_small["min_seconds"] <= eta_small["expected_seconds"] <= eta_small["max_seconds"]
+    assert eta_large["expected_seconds"] > eta_small["expected_seconds"]
+    assert format_duration(45) == "45s"
+    assert format_duration(135) == "2m 15s"
+
+    dep = check_runtime_dependencies(source_lang="eng", target_lang="hin")
+    assert dep["missing_python_packages"] == []
+    assert isinstance(dep["checks"], list) and len(dep["checks"]) >= 9
+
+    # Allowlist security check: non-allowlisted package must be rejected cleanly without executing pip
+    rej = install_missing_python_dependencies(["nonexistent-malicious-pkg"])
+    assert rej["success"] is False
+    assert "Rejected" in (rej["error"] or "")
+
+    # Empty missing list is a clean zero-network no-op
+    noop = install_missing_python_dependencies([])
+    assert noop["success"] is True
+    assert noop["installed"] == []
+
+
+def test_word_editor_alignment_corrections_and_ai_document_enhancement(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("APP_EXECUTION_MODE", "server")
+    sm = StorageManager(base_dir=tmp_path / "storage")
+    ctx = web_app.mint_job_context("sess_word_studio", "usr_w", "job_word_1")
+
+    assert {"anthropic", "openai", "gemini", "deepseek"}.issubset(set(web_app.SUGGESTED_AI_MODELS.keys()))
+
+    bundle = {
+        "job_id": ctx.job_id,
+        "tenant_id": ctx.tenant_id,
+        "doc_stem": "sample_book",
+        "source_lang": "eng",
+        "target_lang": "hin",
+        "pages": [
+            {"page_number": 1, "original_text": "Chapter 1 intro.", "translated_text": "अध्याय 1 परिचय।"},
+            {"page_number": 2, "original_text": "Chapter 2 details.", "translated_text": "अध्याय 2 विवरण।"},
+        ],
+        "export_pages_dict": {
+            "1": {"page_number": 1, "translated_text": "अध्याय 1 परिचय।"},
+            "2": {"page_number": 2, "translated_text": "अध्याय 2 विवरण।"},
+        },
+    }
+
+    # 1. Manual Word-editor text edit + alignment applied to all pages
+    updated = web_app.apply_page_editor_changes(
+        bundle,
+        1,
+        translated_text="अध्याय 1 — संशोधित परिचय।",
+        alignment="justify",
+        font_size=12.5,
+        line_spacing=1.6,
+        margin_preset="wide",
+        apply_layout_to_all=True,
+    )
+    assert updated["edited"] is True
+    assert updated["alignment"] == "justify"
+    assert bundle["pages"][1]["alignment"] == "justify"
+    assert bundle["export_pages_dict"]["1"]["translated_text"] == "अध्याय 1 — संशोधित परिचय।"
+    assert bundle["export_pages_dict"]["2"]["font_size"] == 12.5
+
+    # 2. Suggested AI model enhancement (Claude / Anthropic) across entire document with secret key check
+    secret_claude_key = "sk-ant-test-word-studio-secret-7777"
+
+    class _MockClaudeProvider:
+        model_name = "claude-sonnet-4-20250514"
+        is_local = False
+
+        def __init__(self):
+            self.seen_keys = []
+
+        def name(self) -> str:
+            return "Anthropic Claude"
+
+        def enhance(self, text: str, **kwargs) -> str:
+            from services.keychain_manager import get_api_key
+            self.seen_keys.append(get_api_key("anthropic"))
+            return f"{text} (उन्नत)"
+
+    mock_claude = _MockClaudeProvider()
+    res_ai = web_app.enhance_bundle_with_ai(
+        bundle,
+        provider_name="anthropic",
+        model_name="claude-sonnet-4-20250514",
+        api_key=secret_claude_key,
+        scope="all",
+        redaction_enabled=True,
+        ctx=ctx,
+        storage_manager=sm,
+        custom_provider=mock_claude,
+    )
+    assert res_ai["updated_pages"] == 2
+    assert mock_claude.seen_keys == [secret_claude_key, secret_claude_key]
+    assert "(उन्नत)" in bundle["pages"][0]["translated_text"]
+    assert "(उन्नत)" in bundle["export_pages_dict"]["2"]["translated_text"]
+    assert bundle["pages"][0]["ai_enhanced"] is True
+
+    # Confirm API key never leaked to disk
+    for fpath in (tmp_path / "storage").rglob("*"):
+        if fpath.is_file():
+            assert secret_claude_key.encode("utf-8") not in fpath.read_bytes()
