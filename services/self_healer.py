@@ -1,0 +1,571 @@
+"""
+services/self_healer.py
+-----------------------
+Phase 14: Self-Healing Engine, Config Schema Auto-Repair, Transient Error Auto-Retry,
+and Allowlisted Auto-Dependency Loader.
+
+Guarantees:
+- 100% pure-Python — zero PySide6 and zero `ui/` imports.
+- Startup local self-healing runs with ZERO network calls by default.
+- Automatic `pip install` is strictly allowlisted, never uses `shell=True`, and is
+  opt-in only (`LOCALAI_AUTO_INSTALL_DEPS=1` or explicit Admin button).
+- Never crashes the app when optional packages (`docling`, `ollama`, `google-auth`, etc.)
+  are absent; instead reports structured capability status for graceful UI degradation.
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib
+import importlib.metadata
+import importlib.util
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Type
+
+logger = logging.getLogger(__name__)
+
+_REQUIRED_SPEED_MODE_DEFAULTS: Dict[str, Any] = {
+    "label": "Balanced (Recommended)",
+    "do_sample": False,
+    "temperature": 0.0,
+    "num_beams": 2,
+    "seed": 42,
+    "token_budget": 1536,
+    "max_batch_size": 24,
+    "digital_fast_path": True,
+}
+
+_REQUIRED_SYSTEM_SETTINGS_DEFAULTS: Dict[str, str] = {
+    "allow_online_ai": "1",
+    "allow_self_registration": "1",
+    "max_concurrent_jobs": "1",
+    "default_speed_mode": "balanced",
+}
+
+
+@dataclass(frozen=True)
+class DependencySpec:
+    name: str
+    import_name: str
+    kind: str  # "python_core" | "python_optional" | "binary" | "service"
+    pip_package: Optional[str] = None
+    remediation: str = ""
+    feature: str = ""
+
+
+DEPENDENCY_REGISTRY: Tuple[DependencySpec, ...] = (
+    # Core Python packages
+    DependencySpec("streamlit", "streamlit", "python_core", "streamlit", "pip install streamlit", "Web UI"),
+    DependencySpec("pymupdf", "pymupdf", "python_core", "pymupdf", "pip install pymupdf", "PDF engine"),
+    DependencySpec("Pillow", "PIL", "python_core", "Pillow", "pip install Pillow", "Image processing"),
+    DependencySpec("python-docx", "docx", "python_core", "python-docx", "pip install python-docx", "DOCX intake/export"),
+    DependencySpec("pytesseract", "pytesseract", "python_core", "pytesseract", "pip install pytesseract", "OCR bridge"),
+    DependencySpec("psutil", "psutil", "python_core", "psutil", "pip install psutil", "System telemetry"),
+    DependencySpec("reportlab", "reportlab", "python_core", "reportlab", "pip install reportlab", "PDF synthesis"),
+    # Optional AI / Parser packages
+    DependencySpec("docling", "docling", "python_optional", "docling", "pip install docling", "Advanced layout OCR"),
+    DependencySpec("torch", "torch", "python_optional", "torch", "pip install torch", "Local NMT inference"),
+    DependencySpec("transformers", "transformers", "python_optional", "transformers", "pip install transformers", "IndicTrans2 runtime"),
+    DependencySpec("google-auth", "google.auth", "python_optional", "google-auth", "pip install google-auth", "Google Sign-In"),
+    DependencySpec("requests", "requests", "python_optional", "requests", "pip install requests", "HTTP client"),
+    DependencySpec("python-pptx", "pptx", "python_optional", "python-pptx", "pip install python-pptx", "PPTX intake"),
+    DependencySpec("openpyxl", "openpyxl", "python_optional", "openpyxl", "pip install openpyxl", "XLSX intake"),
+    DependencySpec("beautifulsoup4", "bs4", "python_optional", "beautifulsoup4", "pip install beautifulsoup4", "HTML intake"),
+    DependencySpec("ebooklib", "ebooklib", "python_optional", "ebooklib", "pip install ebooklib", "EPUB intake"),
+    # System binaries & services
+    DependencySpec("tesseract", "tesseract", "binary", None, "brew install tesseract  # or apt install tesseract-ocr", "Tesseract OCR CLI"),
+    DependencySpec("pdftoppm", "pdftoppm", "binary", None, "brew install poppler  # or apt install poppler-utils", "Poppler PDF rasterizer"),
+    DependencySpec("ollama", "ollama", "service", None, "https://ollama.com — run `ollama serve`", "Local AI formatting LLM"),
+)
+
+ALLOWLISTED_PIP_SPECS: Dict[str, DependencySpec] = {
+    spec.pip_package: spec
+    for spec in DEPENDENCY_REGISTRY
+    if spec.pip_package is not None
+}
+ALLOWLISTED_PIP_PACKAGES: frozenset[str] = frozenset(ALLOWLISTED_PIP_SPECS.keys())
+
+
+def retry_on_transient(
+    *,
+    max_attempts: int = 3,
+    base_delay: float = 0.05,
+    retryable_exceptions: Tuple[Type[BaseException], ...] = (
+        sqlite3.OperationalError,
+        OSError,
+        TimeoutError,
+    ),
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """
+    Lightweight exponential-backoff retry decorator for transient SQLite lock contention,
+    temporary file lock errors, and local HTTP timeouts. Fails cleanly after `max_attempts`.
+    """
+    attempts = max(1, int(max_attempts))
+
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            last_exc: Optional[BaseException] = None
+            for attempt in range(1, attempts + 1):
+                try:
+                    return fn(*args, **kwargs)
+                except retryable_exceptions as exc:
+                    last_exc = exc
+                    if attempt >= attempts:
+                        raise
+                    delay = float(base_delay) * (2 ** (attempt - 1))
+                    if delay > 0:
+                        time.sleep(delay)
+            if last_exc is not None:
+                raise last_exc
+            return None
+
+        return _wrapper
+
+    return _decorator
+
+
+def repair_speed_mode_configs(configs: Optional[Dict[str, Dict[str, Any]]] = None) -> List[str]:
+    """
+    Validates `SPEED_MODE_CONFIGS` against required default keys, backfilling missing keys
+    in-place instead of letting callers hit `KeyError`. Returns list of repair warnings.
+    """
+    if configs is None:
+        from translation.batch_optimizer import SPEED_MODE_CONFIGS
+        configs = SPEED_MODE_CONFIGS
+
+    warnings_out: List[str] = []
+    if "balanced" not in configs:
+        configs["balanced"] = dict(_REQUIRED_SPEED_MODE_DEFAULTS)
+        warnings_out.append("Backfilled missing 'balanced' entry in SPEED_MODE_CONFIGS")
+
+    for mode_name, cfg in list(configs.items()):
+        if not isinstance(cfg, dict):
+            configs[mode_name] = dict(_REQUIRED_SPEED_MODE_DEFAULTS)
+            warnings_out.append(f"Replaced invalid SPEED_MODE_CONFIGS['{mode_name}'] with defaults")
+            continue
+        for req_key, default_val in _REQUIRED_SPEED_MODE_DEFAULTS.items():
+            if req_key not in cfg:
+                cfg[req_key] = default_val if req_key != "label" else mode_name.replace("_", " ").title()
+                warnings_out.append(f"Backfilled missing key '{req_key}' in SPEED_MODE_CONFIGS['{mode_name}']")
+                logger.warning("Self-healed SPEED_MODE_CONFIGS['%s'] missing key '%s'", mode_name, req_key)
+    return warnings_out
+
+
+def check_unicode_fonts(extra_dirs: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
+    """
+    Scans local font directories for Noto / Unicode TTF/OTF fonts and selects a safe fallback
+    without ever blocking startup.
+    """
+    candidates: List[Path] = [
+        Path("/System/Library/Fonts"),
+        Path("/Library/Fonts"),
+        Path.home() / "Library" / "Fonts",
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+    ]
+    if extra_dirs:
+        candidates = [Path(d) for d in extra_dirs] + candidates
+
+    noto_fonts: List[str] = []
+    fallback_fonts: List[str] = []
+
+    for root in candidates:
+        if not root.exists() or not root.is_dir():
+            continue
+        try:
+            for p in root.rglob("*"):
+                if p.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                    continue
+                low = p.name.lower()
+                if "noto" in low:
+                    noto_fonts.append(str(p))
+                    if len(noto_fonts) >= 20:
+                        break
+                elif any(tok in low for tok in ("arial", "dejavu", "liberation", "helvetica", "unicode", "kohinoor")):
+                    if len(fallback_fonts) < 10:
+                        fallback_fonts.append(str(p))
+        except OSError:
+            continue
+
+    if noto_fonts:
+        return {
+            "status": "ok",
+            "noto_count": len(noto_fonts),
+            "fallback_font": noto_fonts[0],
+            "warning": "",
+        }
+    if fallback_fonts:
+        return {
+            "status": "missing_optional",
+            "noto_count": 0,
+            "fallback_font": fallback_fonts[0],
+            "warning": "Noto fonts not found; automatically using system Unicode fallback font.",
+        }
+    return {
+        "status": "missing_optional",
+        "noto_count": 0,
+        "fallback_font": "helv",
+        "warning": "No system Noto/Unicode TTF found; using built-in PDF fallback font.",
+    }
+
+
+def _probe_ollama(url: str = "http://127.0.0.1:11434/api/tags", timeout: float = 1.0) -> Tuple[bool, str]:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return True, "reachable"
+            return False, f"HTTP {getattr(resp, 'status', 'error')}"
+    except Exception:
+        return False, "unreachable"
+
+
+class SelfHealingManager:
+    """
+    Centralized startup & on-demand self-healing manager for directories, SQLite health,
+    stale job recovery, config schema repair, font fallback, and allowlisted dependency checks.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_dir: Optional[Path] = None,
+        storage_root: Optional[Path] = None,
+        db_path: Optional[Path] = None,
+        stale_tmp_age_seconds: int = 3600,
+    ) -> None:
+        self.base_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parents[1]
+        self.storage_root = Path(storage_root) if storage_root is not None else (self.base_dir / "storage")
+        self.db_path = Path(db_path) if db_path is not None else None
+        self.stale_tmp_age_seconds = max(0, int(stale_tmp_age_seconds))
+
+    def heal_directories_and_tmp(self) -> Dict[str, Any]:
+        """Auto-creates required local folders and cleans orphaned `*.tmp` files older than threshold."""
+        required_dirs = [
+            self.base_dir / "data",
+            self.storage_root,
+            self.storage_root / "drafts",
+            self.base_dir / "logs",
+        ]
+        created: List[str] = []
+        for d in required_dirs:
+            if not d.exists():
+                d.mkdir(parents=True, exist_ok=True)
+                created.append(str(d))
+
+        now = time.time()
+        cleaned_tmp: List[str] = []
+        for d in required_dirs:
+            try:
+                for p in d.rglob("*.tmp"):
+                    if not p.is_file():
+                        continue
+                    age = now - p.stat().st_mtime
+                    if age >= self.stale_tmp_age_seconds:
+                        try:
+                            p.unlink()
+                            cleaned_tmp.append(str(p))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+        return {
+            "created_dirs": created,
+            "cleaned_tmp_files": cleaned_tmp,
+            "status": "healed" if (created or cleaned_tmp) else "ok",
+        }
+
+    @retry_on_transient(max_attempts=3, base_delay=0.05)
+    def heal_sqlite_database(self, db_path: Optional[Path] = None) -> Dict[str, Any]:
+        """
+        Runs `PRAGMA quick_check`, enforces WAL + foreign_keys + busy_timeout=10000,
+        backfills missing default `system_settings` keys, and reconciles stale `"running"` jobs.
+        """
+        target = Path(db_path) if db_path is not None else self.db_path
+        if target is None or not target.exists():
+            return {
+                "status": "ok",
+                "integrity": "not_initialized",
+                "stale_jobs_healed": 0,
+                "settings_backfilled": [],
+            }
+
+        conn = sqlite3.connect(str(target), timeout=10.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=10000;")
+
+            qc_row = conn.execute("PRAGMA quick_check;").fetchone()
+            integrity = str(qc_row[0]) if qc_row else "unknown"
+
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+            }
+
+            settings_backfilled: List[str] = []
+            if "system_settings" in tables:
+                cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(system_settings);").fetchall()
+                }
+                existing = {
+                    str(r[0])
+                    for r in conn.execute("SELECT key FROM system_settings;").fetchall()
+                }
+                now_iso = datetime.now(timezone.utc).isoformat()
+                for k, v in _REQUIRED_SYSTEM_SETTINGS_DEFAULTS.items():
+                    if k not in existing:
+                        if "updated_at" in cols:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO system_settings(key, value, updated_at) VALUES (?, ?, ?);",
+                                (k, v, now_iso),
+                            )
+                        else:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO system_settings(key, value) VALUES (?, ?);",
+                                (k, v),
+                            )
+                        settings_backfilled.append(k)
+
+            stale_jobs_healed = 0
+            if "jobs" in tables:
+                cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(jobs);").fetchall()
+                }
+                if "status" in cols:
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    if "error_message" in cols and "updated_at" in cols:
+                        cur = conn.execute(
+                            "UPDATE jobs SET status='interrupted', "
+                            "error_message=COALESCE(NULLIF(error_message, ''), 'Recovered after unexpected restart'), "
+                            "updated_at=? WHERE status='running';",
+                            (now_iso,),
+                        )
+                    elif "updated_at" in cols:
+                        cur = conn.execute(
+                            "UPDATE jobs SET status='interrupted', updated_at=? WHERE status='running';",
+                            (now_iso,),
+                        )
+                    else:
+                        cur = conn.execute("UPDATE jobs SET status='interrupted' WHERE status='running';")
+                    stale_jobs_healed = max(0, int(cur.rowcount or 0))
+
+            conn.commit()
+            healed = bool(settings_backfilled or stale_jobs_healed > 0)
+            return {
+                "status": "healed" if healed else ("ok" if integrity == "ok" else "warning"),
+                "integrity": integrity,
+                "stale_jobs_healed": stale_jobs_healed,
+                "settings_backfilled": settings_backfilled,
+            }
+        finally:
+            conn.close()
+
+    def check_all_dependencies(
+        self,
+        *,
+        probe_services: bool = False,
+        import_finder: Optional[Callable[[str], Any]] = None,
+        binary_finder: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Inspects all allowlisted core/optional Python packages, system binaries, services,
+        and Unicode fonts. Zero network calls when `probe_services=False`.
+        """
+        find_spec = import_finder if import_finder is not None else importlib.util.find_spec
+        which_fn = binary_finder if binary_finder is not None else shutil.which
+
+        items: List[Dict[str, Any]] = []
+        missing_required: List[str] = []
+        missing_optional: List[str] = []
+
+        for spec in DEPENDENCY_REGISTRY:
+            status = "ok"
+            version = ""
+            if spec.kind in ("python_core", "python_optional"):
+                try:
+                    found = find_spec(spec.import_name) is not None
+                except (ImportError, ModuleNotFoundError, ValueError):
+                    found = False
+                if found:
+                    try:
+                        version = importlib.metadata.version(spec.pip_package or spec.name)
+                    except Exception:
+                        version = "installed"
+                    status = "ok"
+                else:
+                    status = "missing_required" if spec.kind == "python_core" else "missing_optional"
+                    if status == "missing_required":
+                        missing_required.append(spec.pip_package or spec.name)
+                    else:
+                        missing_optional.append(spec.pip_package or spec.name)
+            elif spec.kind == "binary":
+                path = which_fn(spec.import_name)
+                if path:
+                    status = "ok"
+                    version = path
+                else:
+                    status = "missing_optional"
+                    missing_optional.append(spec.name)
+            elif spec.kind == "service":
+                if probe_services:
+                    ok, detail = _probe_ollama(timeout=1.0)
+                    status = "ok" if ok else "missing_optional"
+                    version = detail
+                else:
+                    status = "missing_optional"
+                    version = "offline_skipped"
+                if status != "ok":
+                    missing_optional.append(spec.name)
+
+            items.append({
+                **asdict(spec),
+                "status": status,
+                "version": version,
+            })
+
+        font_info = check_unicode_fonts()
+        return {
+            "items": items,
+            "missing_required": missing_required,
+            "missing_optional": missing_optional,
+            "fonts": font_info,
+            "all_core_ok": len(missing_required) == 0,
+        }
+
+    def auto_install_missing(
+        self,
+        packages: Optional[Sequence[str]] = None,
+        *,
+        allow_install: bool = False,
+        subprocess_runner: Optional[Callable[..., Any]] = None,
+        importer: Optional[Callable[[str], Any]] = None,
+        auth_db: Optional[Any] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Installs allowlisted missing Python packages via `[sys.executable, "-m", "pip", "install", ...]`.
+        - Raises `ValueError` immediately if any package name is NOT in `ALLOWLISTED_PIP_PACKAGES`.
+        - Never uses `shell=True`.
+        - Opt-in only (`allow_install=True`).
+        """
+        if packages is None:
+            dep_report = self.check_all_dependencies(probe_services=False)
+            target_pkgs = [
+                p for p in (dep_report["missing_required"] + dep_report["missing_optional"])
+                if p in ALLOWLISTED_PIP_PACKAGES
+            ]
+        else:
+            target_pkgs = [str(p).strip() for p in packages if str(p).strip()]
+
+        # Strict allowlist enforcement BEFORE any action
+        for pkg in target_pkgs:
+            if pkg not in ALLOWLISTED_PIP_PACKAGES:
+                raise ValueError(f"Package '{pkg}' is not in the allowlisted dependency registry.")
+
+        if not allow_install:
+            return {
+                "installed": [],
+                "failed": [],
+                "skipped": target_pkgs,
+                "allowed": False,
+                "log": "Auto-install disabled (set LOCALAI_AUTO_INSTALL_DEPS=1 or trigger from Admin Governance).",
+            }
+
+        runner = subprocess_runner if subprocess_runner is not None else subprocess.run
+        import_fn = importer if importer is not None else importlib.import_module
+
+        installed: List[str] = []
+        failed: List[Dict[str, str]] = []
+        logs: List[str] = []
+
+        for pkg in target_pkgs:
+            spec = ALLOWLISTED_PIP_SPECS[pkg]
+            cmd = [sys.executable, "-m", "pip", "install", "--no-input", pkg]
+            try:
+                proc = runner(cmd, capture_output=True, text=True, timeout=180, check=False)
+                rc = getattr(proc, "returncode", 1)
+                if rc == 0:
+                    importlib.invalidate_caches()
+                    import_fn(spec.import_name)
+                    installed.append(pkg)
+                    logs.append(f"Installed & verified {pkg}")
+                else:
+                    err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:300]
+                    failed.append({"package": pkg, "error": err})
+                    logs.append(f"Failed {pkg}: {err}")
+            except Exception as exc:
+                failed.append({"package": pkg, "error": str(exc)[:300]})
+                logs.append(f"Exception installing {pkg}: {exc}")
+
+        if auth_db is not None and hasattr(auth_db, "log_audit_event"):
+            try:
+                auth_db.log_audit_event(
+                    action="auto_install_dependencies",
+                    actor_user_id=actor_user_id,
+                    details=f"installed={installed}; failed={[f['package'] for f in failed]}",
+                )
+            except Exception:
+                pass
+
+        return {
+            "installed": installed,
+            "failed": failed,
+            "skipped": [],
+            "allowed": True,
+            "log": "\n".join(logs) if logs else "No missing allowlisted packages to install.",
+        }
+
+    def run_startup_heal(
+        self,
+        *,
+        db_path: Optional[Path] = None,
+        probe_services: bool = False,
+        allow_auto_install: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes all safe local self-healing steps (zero network by default) and returns
+        a structured startup health report.
+        """
+        t0 = time.perf_counter()
+        dir_report = self.heal_directories_and_tmp()
+        sql_report = self.heal_sqlite_database(db_path=db_path)
+        cfg_warnings = repair_speed_mode_configs()
+        dep_report = self.check_all_dependencies(probe_services=probe_services)
+
+        env_auto = os.environ.get("LOCALAI_AUTO_INSTALL_DEPS", "0").strip().lower() in ("1", "true", "yes")
+        do_install = env_auto if allow_auto_install is None else bool(allow_auto_install)
+        install_report = None
+        if do_install and dep_report["missing_required"]:
+            install_report = self.auto_install_missing(
+                packages=dep_report["missing_required"],
+                allow_install=True,
+            )
+            dep_report = self.check_all_dependencies(probe_services=probe_services)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "elapsed_ms": elapsed_ms,
+            "directories": dir_report,
+            "sqlite": sql_report,
+            "config_warnings": cfg_warnings,
+            "dependencies": dep_report,
+            "auto_install": install_report,
+            "healthy": dep_report["all_core_ok"] and sql_report.get("integrity") in ("ok", "not_initialized"),
+        }

@@ -125,6 +125,7 @@ from services.proofreading_suggester import (
     generate_ai_suggestions,
     generate_offline_suggestions,
 )
+from services.self_healer import ALLOWLISTED_PIP_PACKAGES, SelfHealingManager
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
 from services.system_monitor import (
     check_runtime_dependencies,
@@ -166,7 +167,7 @@ def format_phase13_telemetry_summary(
     rt = router_telemetry or {}
     bt = batch_telemetry or {}
     lt = layout_telemetry or {}
-    cfg = SPEED_MODE_CONFIGS.get(speed_mode, SPEED_MODE_CONFIGS["balanced"])
+    cfg = SPEED_MODE_CONFIGS.get(speed_mode) or SPEED_MODE_CONFIGS.get("balanced") or {}
 
     digital_pages = int(rt.get("digital_pages", 0))
     ocr_pages = int(rt.get("ocr_pages", 0))
@@ -184,7 +185,7 @@ def format_phase13_telemetry_summary(
 
     return {
         "speed_mode": speed_mode,
-        "speed_mode_label": cfg["label"],
+        "speed_mode_label": cfg.get("label", str(speed_mode).replace("_", " ").title()),
         "routing_label": routing_label,
         "digital_pages": digital_pages,
         "ocr_pages": ocr_pages,
@@ -3974,10 +3975,133 @@ def _render_admin_governance_tab(
         else:
             st.dataframe(events, use_container_width=True, hide_index=True)
 
+    st.divider()
+
+    # ---- 4. Phase 14 System Health & Self-Healing Engine ----
+    with st.container(border=True):
+        st.markdown("##### 🩺 System Health & Self-Healing Engine")
+        settings_local = load_server_settings()
+        healer = SelfHealingManager(
+            base_dir=PROJECT_ROOT,
+            storage_root=settings_local.storage_root,
+            db_path=settings_local.auth_db_path,
+        )
+        health_report = st.session_state.get("phase14_health_report")
+        if health_report is None:
+            health_report = _run_startup_self_heal(
+                str(settings_local.storage_root) if settings_local.storage_root else "",
+                str(settings_local.auth_db_path),
+            )
+
+        hc1, hc2, hc3, hc4 = st.columns(4)
+        sql_info = health_report.get("sqlite", {})
+        dep_info = health_report.get("dependencies", {})
+        font_info = dep_info.get("fonts", {})
+        hc1.metric("SQLite Integrity", str(sql_info.get("integrity", "ok")).upper())
+        hc2.metric("Stale Jobs Healed", int(sql_info.get("stale_jobs_healed", 0)))
+        hc3.metric("Core Packages", "OK" if dep_info.get("all_core_ok", True) else "Missing")
+        hc4.metric("Unicode Fonts", f"{font_info.get('noto_count', 0)} Noto", font_info.get("status", "ok"))
+
+        if font_info.get("warning"):
+            st.info(font_info["warning"])
+
+        dep_rows = [
+            {
+                "Package / Tool": item.get("name", ""),
+                "Category": item.get("kind", ""),
+                "Status": item.get("status", ""),
+                "Version / Path": item.get("version", ""),
+                "Feature": item.get("feature", ""),
+            }
+            for item in dep_info.get("items", [])
+        ]
+        if dep_rows:
+            st.dataframe(dep_rows, use_container_width=True, hide_index=True)
+
+        hb1, hb2 = st.columns(2)
+        with hb1:
+            if st.button("🔄 Run Self-Heal Check Now", key="gov_run_self_heal"):
+                fresh = healer.run_startup_heal(probe_services=False, allow_auto_install=False)
+                st.session_state["phase14_health_report"] = fresh
+                st.success(f"Self-heal check complete in {fresh.get('elapsed_ms', 0)} ms.")
+                st.rerun()
+        with hb2:
+            missing_pip = [
+                p
+                for p in (dep_info.get("missing_required", []) + dep_info.get("missing_optional", []))
+                if p in ALLOWLISTED_PIP_PACKAGES
+            ]
+            if st.button(
+                f"📦 Auto-Install Missing Allowlisted Python Packages ({len(missing_pip)})",
+                key="gov_auto_install_deps",
+                disabled=len(missing_pip) == 0,
+            ):
+                with st.spinner("Installing allowlisted Python packages..."):
+                    inst_res = healer.auto_install_missing(
+                        packages=missing_pip,
+                        allow_install=True,
+                        auth_db=auth_db,
+                        actor_user_id=current_user.user_id,
+                    )
+                st.session_state["phase14_health_report"] = healer.run_startup_heal(
+                    probe_services=False,
+                    allow_auto_install=False,
+                )
+                if inst_res.get("installed"):
+                    st.success(f"Installed: {', '.join(inst_res['installed'])}")
+                if inst_res.get("failed"):
+                    st.warning(f"Failed: {inst_res['failed']}")
+                if inst_res.get("log"):
+                    st.code(inst_res["log"], language="text")
+
+
+@st.cache_resource(show_spinner=False)
+def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str, Any]:
+    """Runs Phase 14 safe local self-healing once per server boot (cached, idempotent)."""
+    healer = SelfHealingManager(
+        base_dir=PROJECT_ROOT,
+        storage_root=Path(storage_root_str) if storage_root_str else (PROJECT_ROOT / "storage"),
+        db_path=Path(db_path_str) if db_path_str else None,
+    )
+    return healer.run_startup_heal(probe_services=False)
+
 
 def render_app() -> None:
-    """Renders the Phase 6/7 Universal Multi-Format, Multi-Language, Proofreading & Cloud Advisor UI."""
+    """Top-level Streamlit entrypoint protected by the Phase 14 startup self-healer & error boundary."""
     settings = load_server_settings()
+    _run_startup_self_heal(
+        str(settings.storage_root) if settings.storage_root else "",
+        str(settings.auth_db_path),
+    )
+    try:
+        _render_app_core(settings)
+    except Exception as exc:
+        # Never swallow Streamlit's own control-flow exceptions (st.rerun / st.stop)
+        if type(exc).__name__ in ("RerunException", "StopException", "ScriptControlException"):
+            raise
+        err_id = f"ERR-{uuid.uuid4().hex[:6].upper()}"
+        safe_msg = sanitize_error_message(exc)
+        st.error(
+            f"**Something went wrong while rendering the page.**\n\n"
+            f"- **Error ID:** `{err_id}`\n"
+            f"- **Details:** {safe_msg}"
+        )
+        rc1, rc2 = st.columns(2)
+        with rc1:
+            if st.button("🔄 Retry", key=f"retry_{err_id}"):
+                st.rerun()
+        with rc2:
+            if st.button("🩺 Run Self-Heal", key=f"heal_{err_id}"):
+                _run_startup_self_heal.clear()
+                _run_startup_self_heal(
+                    str(settings.storage_root) if settings.storage_root else "",
+                    str(settings.auth_db_path),
+                )
+                st.rerun()
+
+
+def _render_app_core(settings: WebServerSettings) -> None:
+    """Renders the Phase 6/7/13/14 Universal Multi-Format, Multi-Language, Proofreading & Cloud Advisor UI."""
     storage_manager = _get_cached_storage_manager(str(settings.storage_root) if settings.storage_root else "")
     auth_db = _get_cached_auth_db(str(settings.auth_db_path))
     thread_registry = _get_cached_thread_registry()
@@ -4087,14 +4211,14 @@ def render_app() -> None:
             options=speed_mode_keys,
             index=default_speed_idx,
             key="speed_mode",
-            format_func=lambda k: SPEED_MODE_CONFIGS[k]["label"],
+            format_func=lambda k: SPEED_MODE_CONFIGS.get(k, {}).get("label", str(k)),
             help="Controls deterministic decoding (beam width), digital fast-path routing, and token batching.",
         )
-        _sm_cfg = SPEED_MODE_CONFIGS.get(speed_mode, SPEED_MODE_CONFIGS["balanced"])
+        _sm_cfg = SPEED_MODE_CONFIGS.get(speed_mode) or SPEED_MODE_CONFIGS.get("balanced") or {}
         st.caption(
-            f"Deterministic · `num_beams={_sm_cfg['num_beams']}` · "
-            f"`token_budget={_sm_cfg['token_budget']}` · "
-            f"{'Digital Fast Path ON' if _sm_cfg['digital_fast_path'] else 'Full OCR'}"
+            f"Deterministic · `num_beams={_sm_cfg.get('num_beams', 2)}` · "
+            f"`token_budget={_sm_cfg.get('token_budget', 1536)}` · "
+            f"{'Digital Fast Path ON' if _sm_cfg.get('digital_fast_path', True) else 'Full OCR'}"
         )
 
         st.divider()

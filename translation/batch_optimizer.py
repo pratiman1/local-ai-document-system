@@ -31,6 +31,7 @@ SPEED_MODE_CONFIGS: Dict[str, Dict[str, Any]] = {
         "seed": 42,
         "token_budget": 2048,
         "max_batch_size": 32,
+        "digital_fast_path": True,
     },
     "balanced": {
         "label": "Balanced (Recommended)",
@@ -40,6 +41,7 @@ SPEED_MODE_CONFIGS: Dict[str, Dict[str, Any]] = {
         "seed": 42,
         "token_budget": 1536,
         "max_batch_size": 24,
+        "digital_fast_path": True,
     },
     "high_accuracy": {
         "label": "High Accuracy — Beam Search",
@@ -49,6 +51,7 @@ SPEED_MODE_CONFIGS: Dict[str, Dict[str, Any]] = {
         "seed": 42,
         "token_budget": 1024,
         "max_batch_size": 16,
+        "digital_fast_path": True,  # Set False only if you want High Accuracy to force Full OCR
     },
 }
 
