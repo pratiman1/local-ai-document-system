@@ -421,10 +421,22 @@ def test_hybrid_page_router_digital_vs_ocr_and_cache(tmp_path: Path) -> None:
 
 def test_speed_modes_and_ui_telemetry_summary() -> None:
     assert set(SPEED_MODE_CONFIGS.keys()) == {"fast", "balanced", "high_accuracy"}
+    required_keys = {
+        "label",
+        "do_sample",
+        "temperature",
+        "num_beams",
+        "seed",
+        "token_budget",
+        "max_batch_size",
+        "digital_fast_path",
+    }
     for mode, cfg in SPEED_MODE_CONFIGS.items():
+        assert required_keys.issubset(cfg.keys()), f"Missing keys in {mode}"
         assert cfg["do_sample"] is False
         assert cfg["temperature"] == 0.0
         assert cfg["num_beams"] >= 1
+        assert isinstance(cfg["digital_fast_path"], bool)
 
     summary = format_phase13_telemetry_summary(
         router_telemetry={"digital_pages": 18, "ocr_pages": 2, "ms_per_page": 9.4},
