@@ -531,11 +531,21 @@ class SelfHealingManager:
             })
 
         font_info = check_unicode_fonts()
+        try:
+            from services.translation_models import get_model_disk_checklist
+            model_checklist = get_model_disk_checklist(
+                models_root=self.base_dir / "models",
+                probe_ollama=probe_services,
+            )
+        except Exception:
+            model_checklist = []
+
         return {
             "items": items,
             "missing_required": missing_required,
             "missing_optional": missing_optional,
             "fonts": font_info,
+            "translation_models": model_checklist,
             "all_core_ok": len(missing_required) == 0,
         }
 

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""
+scripts/download_models.py
+--------------------------
+Standalone disk-only CLI helper to inspect and download commercial-safe translation models
+to `models/` (never loads weights into RAM/VRAM).
+
+Examples:
+    ./venv/bin/python scripts/download_models.py --status
+    ./venv/bin/python scripts/download_models.py --all
+    ./venv/bin/python scripts/download_models.py --models indictrans2 tiny_aya_ollama
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Callable, List, Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from services.translation_models import (
+    ALLOWLISTED_DOWNLOAD_MODEL_IDS,
+    download_model_to_disk,
+    get_model_disk_checklist,
+)
+
+
+def _print_status_table(models_root: Path, probe_ollama: bool = True) -> None:
+    rows = get_model_disk_checklist(models_root=models_root, probe_ollama=probe_ollama)
+    print(f"{'Model ID':<18} {'Name':<36} {'Disk Status':<20} {'Size (MB)':>9}")
+    print("-" * 88)
+    for r in rows:
+        print(f"{r['model_id']:<18} {r['name']:<36} {r['disk_badge']:<20} {r['disk_size_mb']:>9.1f}")
+        if r.get("reason"):
+            print(f"    -> {r['reason']}")
+
+
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    hf_downloader: Optional[Callable[[str, Path], Path]] = None,
+    subprocess_runner: Optional[Callable[..., Any]] = None,
+) -> int:
+    parser = argparse.ArgumentParser(
+        description="Disk-only downloader and status checklist for commercial-safe translation models."
+    )
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--status", action="store_true", help="Print the server model disk checklist.")
+    group.add_argument("--all", action="store_true", help="Download all allowlisted models to disk (never loads RAM).")
+    group.add_argument(
+        "--models",
+        nargs="+",
+        metavar="MODEL_ID",
+        help=f"Download specific allowlisted model IDs ({', '.join(sorted(ALLOWLISTED_DOWNLOAD_MODEL_IDS))}).",
+    )
+    parser.add_argument(
+        "--models-root",
+        default=str(PROJECT_ROOT / "models"),
+        help="Target models directory (default: ./models).",
+    )
+    parser.add_argument(
+        "--direction",
+        default="en-indic",
+        choices=("en-indic", "indic-en", "indic-indic"),
+        help="IndicTrans2 direction to download when downloading indictrans2.",
+    )
+    args = parser.parse_args(argv)
+    models_root = Path(args.models_root)
+
+    if args.status:
+        _print_status_table(models_root, probe_ollama=False)
+        return 0
+
+    targets = sorted(ALLOWLISTED_DOWNLOAD_MODEL_IDS) if args.all else list(args.models or [])
+    exit_code = 0
+
+    for mid in targets:
+        if mid not in ALLOWLISTED_DOWNLOAD_MODEL_IDS:
+            print(f"[ERROR] '{mid}' is not in the commercial-safe allowlist: {sorted(ALLOWLISTED_DOWNLOAD_MODEL_IDS)}", file=sys.stderr)
+            exit_code = 1
+            continue
+
+        if mid == "tiny_aya_ollama" and subprocess_runner is None and shutil.which("ollama") is None:
+            print("[SKIP] Ollama CLI not installed on this machine; skipping tiny_aya_ollama.")
+            continue
+
+        try:
+            res = download_model_to_disk(
+                mid,
+                allow_download=True,
+                direction=args.direction,
+                models_root=models_root,
+                hf_downloader=hf_downloader,
+                subprocess_runner=subprocess_runner,
+            )
+            status = res.get("status", "unknown")
+            if status == "requires_hf_token":
+                print(f"[HF_TOKEN REQUIRED] {mid}: {res.get('message')}")
+            else:
+                print(f"[OK] {mid}: {res.get('message')}")
+        except Exception as exc:
+            print(f"[FAILED] {mid}: {exc}", file=sys.stderr)
+            exit_code = 1
+
+    print()
+    _print_status_table(models_root, probe_ollama=False)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

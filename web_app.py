@@ -60,6 +60,11 @@ from config.settings import (
 )
 from exporters.layout_math import reconstruct_pdf_deterministic
 from exporters.pdf_reconstructor import run_pdf_export_job
+from exporters.themed_book_exporter import (
+    build_animated_flipbook_html,
+    build_themed_pdf,
+    extract_book_theme,
+)
 from exporters.txt_exporter import export_to_txt
 from extractors.universal_parser import (
     UNIVERSAL_UPLOAD_TYPES,
@@ -127,6 +132,16 @@ from services.proofreading_suggester import (
 )
 from services.self_healer import ALLOWLISTED_PIP_PACKAGES, SelfHealingManager
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
+from services.translation_models import (
+    ALLOWLISTED_DOWNLOAD_MODEL_IDS,
+    ModelMemoryManager,
+    build_translator_for_selection,
+    download_all_missing_models_background,
+    download_model_to_disk,
+    get_model_disk_checklist,
+    list_available_translation_models,
+    smoke_test_translator,
+)
 from services.system_monitor import (
     check_runtime_dependencies,
     estimate_task_duration_seconds,
@@ -819,9 +834,26 @@ def stream_web_pipeline_events(
 
 
 @st.cache_resource(show_spinner=False)
-def _get_cached_translator() -> Any:
-    """Keeps the local IndicTrans2 translator warm in RAM across Streamlit reruns for fast execution."""
-    return get_translator("indictrans2")
+def _get_model_memory_manager() -> ModelMemoryManager:
+    """Process-wide lazy single-active-model manager (0 MB loaded at startup)."""
+    return ModelMemoryManager(models_root=PROJECT_ROOT / "models")
+
+
+def _resolve_selected_translator(
+    model_id: str,
+    *,
+    api_key: str = "",
+    provider: str = "openai",
+    custom_model_name: str = "",
+) -> Any:
+    """Lazily loads ONLY the confirmed model into memory (unloading any previous heavy model first)."""
+    mgr = _get_model_memory_manager()
+    return mgr.load_model_into_memory(
+        model_id,
+        api_key=api_key,
+        provider=provider,
+        custom_model=custom_model_name,
+    )
 
 
 def execute_with_error_boundary(
@@ -1967,15 +1999,16 @@ def publish_multilang_documents(
     progress_cb: Optional[Callable[[int, int, Any], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Phase 6 Save & Publish Gate:
+    Phase 6 / Phase 17 Save & Publish Gate:
     Exports one or more proofread target languages into any combination of:
-      `pdf`, `docx` (optional `python-docx`), `txt`, `md`, and `zip` (all languages).
+      `pdf`, `themed_pdf` (book-theme-matched PDF with native `/Trans` page transitions),
+      `animated_html` (offline 3D animated interactive flipbook), `docx`, `txt`, `md`, and `zip`.
     Saves strictly under `<tenant_root>/books/<sanitized_book_context>/<target_lang>/`.
     """
-    valid_fmts = {"pdf", "docx", "txt", "md", "zip"}
+    valid_fmts = {"pdf", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"}
     chosen_fmts = [f.strip().lower() for f in (export_formats or []) if f.strip().lower() in valid_fmts]
     if not chosen_fmts:
-        raise ValueError("Please select at least one export format (pdf, docx, txt, md, zip).")
+        raise ValueError("Please select at least one export format (pdf, themed_pdf, animated_html, docx, txt, md, zip).")
 
     langs_map = multi_bundle.get("languages", {})
     selected_langs = list(target_langs or multi_bundle.get("target_langs") or list(langs_map.keys()))
@@ -1998,10 +2031,43 @@ def publish_multilang_documents(
 
     has_python_docx = importlib.util.find_spec("docx") is not None
     need_pdf = ("pdf" in chosen_fmts) or ("zip" in chosen_fmts and len(chosen_fmts) == 1)
+    need_themed_pdf = "themed_pdf" in chosen_fmts
+    need_animated_html = "animated_html" in chosen_fmts
     need_txt = "txt" in chosen_fmts
     need_md = "md" in chosen_fmts
     need_docx = "docx" in chosen_fmts
     need_zip = "zip" in chosen_fmts
+
+    # Extract input book visual theme once (used for themed_pdf & animated_html)
+    book_theme: Optional[Dict[str, Any]] = None
+    if need_themed_pdf or need_animated_html:
+        first_src_pdf = langs_map[selected_langs[0]].get("input_pdf_path")
+        if first_src_pdf and Path(str(first_src_pdf)).is_file():
+            try:
+                book_theme = extract_book_theme(str(first_src_pdf))
+            except Exception as theme_exc:
+                warnings.append(f"Used default editorial theme (could not inspect source PDF theme: {theme_exc}).")
+        if book_theme is None:
+            book_theme = {
+                "theme_id": "classic_literary",
+                "theme_name": "Classic Literary",
+                "description": "Timeless book-first cream typography with subtle accent folios.",
+                "bg_rgb": [0.988, 0.976, 0.953],
+                "bg_hex": "#FCF9F3",
+                "surface_hex": "#FFFFFF",
+                "ink_rgb": [0.13, 0.12, 0.11],
+                "ink_hex": "#211E1C",
+                "muted_hex": "#6B655D",
+                "accent_rgb": [0.12, 0.28, 0.48],
+                "accent_hex": "#1E477A",
+                "accent_soft_hex": "#EBF1F8",
+                "is_dark": False,
+                "heading_font_family": "'Georgia', serif",
+                "body_font_family": "'Inter', system-ui, sans-serif",
+                "pdf_transition_style": "Fade",
+                "pdf_transition_duration": 0.55,
+                "animation_style": "book-curl",
+            }
 
     if need_docx and not has_python_docx:
         warnings.append("Optional package `python-docx` is not installed (`pip install python-docx`); DOCX export skipped.")
@@ -2057,6 +2123,78 @@ def publish_multilang_documents(
                 if save_to_book_folder:
                     bp = resolve_within(lg_dir, pdf_name)
                     atomic_write_bytes(bp, pdf_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_themed_pdf and book_theme is not None:
+                themed_pdf_name = f"{doc_stem}_{lg}_themed.pdf"
+                themed_pdf_path = storage_manager.allocate_export_path(themed_pdf_name, context=lg_ctx)
+                lang_label_str = SUPPORTED_LANGUAGES[lg].name if lg in SUPPORTED_LANGUAGES else lg.upper()
+                page_list_for_theme = [
+                    {
+                        "page_number": n,
+                        "original_text": exp_pages[str(n)].get("original_text", ""),
+                        "translated_text": exp_pages[str(n)].get("translated_text", ""),
+                    }
+                    for n in ordered_nums
+                ]
+                base_pdf_for_theme = per_lang_artifacts[lg].get("pdf", {}).get("bytes")
+                themed_res = build_themed_pdf(
+                    str(lb["input_pdf_path"]),
+                    page_list_for_theme,
+                    target_lang=lg,
+                    book_title=clean_book_ctx.replace("_", " "),
+                    language_label=lang_label_str,
+                    theme=book_theme,
+                    base_rendered_pdf_bytes=base_pdf_for_theme,
+                )
+                themed_bytes = themed_res["pdf_bytes"]
+                atomic_write_bytes(themed_pdf_path, themed_bytes)
+                per_lang_artifacts[lg]["themed_pdf"] = {
+                    "filename": themed_pdf_name,
+                    "path": str(themed_pdf_path),
+                    "bytes": themed_bytes,
+                    "mime": "application/pdf",
+                    "transition": themed_res.get("pdf_transition", {}),
+                }
+                if not primary_name:
+                    primary_name, primary_path = themed_pdf_name, str(themed_pdf_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, themed_pdf_name)
+                    atomic_write_bytes(bp, themed_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_animated_html and book_theme is not None:
+                anim_name = f"{doc_stem}_{lg}_animated.html"
+                anim_path = storage_manager.allocate_export_path(anim_name, context=lg_ctx)
+                lang_label_str = SUPPORTED_LANGUAGES[lg].name if lg in SUPPORTED_LANGUAGES else lg.upper()
+                single_lang_pages = [
+                    {
+                        "page_number": n,
+                        "original_text": exp_pages[str(n)].get("original_text", ""),
+                        "translated_text": exp_pages[str(n)].get("translated_text", ""),
+                    }
+                    for n in ordered_nums
+                ]
+                anim_res = build_animated_flipbook_html(
+                    {lg: single_lang_pages},
+                    book_title=clean_book_ctx.replace("_", " "),
+                    theme=book_theme,
+                    language_labels={lg: lang_label_str},
+                    default_lang=lg,
+                )
+                anim_bytes = anim_res["html_bytes"]
+                atomic_write_bytes(anim_path, anim_bytes)
+                per_lang_artifacts[lg]["animated_html"] = {
+                    "filename": anim_name,
+                    "path": str(anim_path),
+                    "bytes": anim_bytes,
+                    "mime": "text/html; charset=utf-8",
+                }
+                if not primary_name:
+                    primary_name, primary_path = anim_name, str(anim_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, anim_name)
+                    atomic_write_bytes(bp, anim_bytes)
                     saved_paths.append(str(bp))
 
             if need_txt:
@@ -2146,6 +2284,40 @@ def publish_multilang_documents(
             if progress_cb is not None:
                 progress_cb(min(total_publish_steps, completed_before_lang), total_publish_steps, "")
 
+        animated_book_artifact: Optional[Dict[str, Any]] = None
+        if need_animated_html and book_theme is not None:
+            all_lang_pages: Dict[str, List[Dict[str, Any]]] = {}
+            all_lang_labels: Dict[str, str] = {}
+            for lg in selected_langs:
+                ep = langs_map[lg]["export_pages_dict"]
+                all_lang_labels[lg] = SUPPORTED_LANGUAGES[lg].name if lg in SUPPORTED_LANGUAGES else lg.upper()
+                all_lang_pages[lg] = [
+                    {
+                        "page_number": n,
+                        "original_text": ep[str(n)].get("original_text", ""),
+                        "translated_text": ep[str(n)].get("translated_text", ""),
+                    }
+                    for n in sorted(int(k) for k in ep.keys())
+                ]
+            multi_anim = build_animated_flipbook_html(
+                all_lang_pages,
+                book_title=clean_book_ctx.replace("_", " "),
+                theme=book_theme,
+                language_labels=all_lang_labels,
+                default_lang=selected_langs[0],
+            )
+            multi_anim_name = f"{doc_stem}_animated_book.html"
+            animated_book_artifact = {
+                "filename": multi_anim_name,
+                "bytes": multi_anim["html_bytes"],
+                "html": multi_anim["html"],
+                "mime": "text/html; charset=utf-8",
+            }
+            if save_to_book_folder:
+                ap = resolve_within(book_root, multi_anim_name)
+                atomic_write_bytes(ap, multi_anim["html_bytes"])
+                saved_paths.append(str(ap))
+
         zip_artifact: Optional[Dict[str, Any]] = None
         if need_zip:
             zip_name = f"{doc_stem}_multilang.zip"
@@ -2154,6 +2326,8 @@ def publish_multilang_documents(
                 for lg, fmt_map in per_lang_artifacts.items():
                     for _fk, art in fmt_map.items():
                         zf.writestr(f"{clean_book_ctx}/{lg}/{art['filename']}", art["bytes"])
+                if animated_book_artifact is not None:
+                    zf.writestr(f"{clean_book_ctx}/{animated_book_artifact['filename']}", animated_book_artifact["bytes"])
             zip_bytes = zbuf.getvalue()
             zip_artifact = {
                 "filename": zip_name,
@@ -2174,6 +2348,8 @@ def publish_multilang_documents(
             "export_formats": chosen_fmts,
             "per_language": per_lang_artifacts,
             "zip_artifact": zip_artifact,
+            "animated_book_artifact": animated_book_artifact,
+            "book_theme": book_theme,
             "saved_paths": saved_paths,
             "warnings": warnings,
         }
@@ -4162,6 +4338,58 @@ def _render_admin_governance_tab(
                 if inst_res.get("log"):
                     st.code(inst_res["log"], language="text")
 
+        st.divider()
+        st.markdown("##### 📦 Translation Models Server Checklist (Disk-Only — Zero RAM Loaded at Boot)")
+        model_mgr_admin = _get_model_memory_manager()
+        model_rows = get_model_disk_checklist(
+            models_root=PROJECT_ROOT / "models",
+            probe_ollama=False,
+            active_model_id=model_mgr_admin.active_model_id,
+        )
+        st.dataframe(
+            [
+                {
+                    "Model": r["name"],
+                    "License": r["license"],
+                    "Disk Status": r["disk_badge"],
+                    "Memory Status": r["memory_badge"],
+                    "Disk Size (MB)": r["disk_size_mb"],
+                    "Notes": r["reason"],
+                }
+                for r in model_rows
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        dl_choices = [r["model_id"] for r in model_rows if r["model_id"] in ALLOWLISTED_DOWNLOAD_MODEL_IDS]
+        dl_labels = {r["model_id"]: f"{r['name']} ({r['disk_badge']})" for r in model_rows}
+        selected_dl_models = st.multiselect(
+            "Select Commercial-Safe Models to Download to Server Disk",
+            options=dl_choices,
+            default=[r["model_id"] for r in model_rows if not r["downloaded"] and r["model_id"] == "indictrans2"],
+            format_func=lambda mid: dl_labels.get(mid, mid),
+            key="gov_selected_dl_models",
+        )
+        if st.button(
+            "⬇️ Download Selected Models to Server Disk (Disk-Only)",
+            key="gov_download_models_btn",
+            disabled=(len(selected_dl_models) == 0),
+        ):
+            for dl_mid in selected_dl_models:
+                with st.spinner(f"Downloading `{dl_mid}` to server disk (0 MB loaded into RAM)..."):
+                    try:
+                        dl_res = download_model_to_disk(
+                            dl_mid,
+                            allow_download=True,
+                            models_root=PROJECT_ROOT / "models",
+                            auth_db=auth_db,
+                            actor_user_id=current_user.user_id,
+                        )
+                        st.success(dl_res.get("message", f"Downloaded {dl_mid}"))
+                    except Exception as dl_exc:
+                        st.error(f"Failed downloading `{dl_mid}`: {dl_exc}")
+            st.rerun()
+
 
 @st.cache_resource(show_spinner=False)
 def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str, Any]:
@@ -4172,7 +4400,21 @@ def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str,
             storage_root=Path(storage_root_str) if storage_root_str else (PROJECT_ROOT / "storage"),
             db_path=Path(db_path_str) if db_path_str else None,
         )
-        return healer.run_startup_heal(probe_services=False)
+        report = healer.run_startup_heal(probe_services=False)
+        if os.environ.get("LOCALAI_AUTO_DOWNLOAD_MODELS", "0").strip().lower() in ("1", "true", "yes"):
+            try:
+                bg_dl = download_all_missing_models_background(
+                    models_root=PROJECT_ROOT / "models",
+                    thread_registry=get_default_thread_registry(),
+                )
+                report["background_model_download"] = {
+                    "started": bg_dl.get("started", False),
+                    "thread_id": bg_dl.get("thread_id"),
+                    "queued_models": bg_dl.get("queued_models", []),
+                }
+            except Exception:
+                pass
+        return report
     except Exception as exc:
         return {
             "healthy": False,
@@ -4317,6 +4559,83 @@ def _render_app_core(settings: WebServerSettings) -> None:
             format_func=lambda c: code_to_label[c],
             help="Converts your document sequentially into every selected language in one run.",
         )
+
+        # ---- Phase 16/17: Auto-Detected Recommendation, Lazy Model Selection & Memory Controls ----
+        model_mgr = _get_model_memory_manager()
+        primary_tgt_preview = target_langs[0] if target_langs else settings.default_target_lang
+        doc_page_hint = int((st.session_state.get("doc_profile") or {}).get("page_count") or 1)
+        rec_info = model_mgr.detect_and_recommend(
+            source_lang,
+            primary_tgt_preview,
+            page_count=doc_page_hint,
+            allow_online_ai=effective_allow_online_ai,
+            probe_ollama=False,
+            api_key=st.session_state.get("online_api_key", ""),
+        )
+        model_catalog = list_available_translation_models(
+            source_lang,
+            primary_tgt_preview,
+            allow_online_ai=effective_allow_online_ai,
+            probe_ollama=False,
+            api_key=st.session_state.get("online_api_key", ""),
+            models_root=PROJECT_ROOT / "models",
+            active_model_id=model_mgr.active_model_id,
+        )
+        catalog_by_id = {m["model_id"]: m for m in model_catalog}
+        model_ids = [m["model_id"] for m in model_catalog]
+        rec_mid = rec_info.get("recommended_model_id", model_ids[0])
+        default_m_idx = model_ids.index(rec_mid) if rec_mid in model_ids else 0
+
+        st.info(f"💡 **Recommended:** `{rec_mid}` — {rec_info.get('recommendation_reason', '')}")
+        selected_translation_model_id = st.selectbox(
+            "🤖 Translation Model",
+            options=model_ids,
+            index=default_m_idx,
+            key="selected_translation_model_id",
+            format_func=lambda mid: f"{catalog_by_id[mid]['label']} · {catalog_by_id[mid]['status_badge']}",
+            help="Models stay on disk (0 MB RAM) until you click Load & Test or Start Conversion.",
+        )
+        selected_model_meta = catalog_by_id.get(selected_translation_model_id, model_catalog[0])
+        if selected_model_meta.get("ready"):
+            st.caption(f"{selected_model_meta['status_badge']} — {selected_model_meta['reason']}")
+        else:
+            st.warning(f"{selected_model_meta['status_badge']}: {selected_model_meta['reason']}")
+            if selected_model_meta.get("remediation"):
+                st.caption(f"Fix: {selected_model_meta['remediation']}")
+
+        mc_load, mc_unload = st.columns([1.6, 1.0])
+        with mc_load:
+            if st.button("🧠 Load & Test Model", key="smoke_test_model_btn"):
+                if not target_langs or source_lang == primary_tgt_preview:
+                    st.warning("Select a target language different from the source language to test.")
+                else:
+                    try:
+                        test_tr = _resolve_selected_translator(
+                            selected_translation_model_id,
+                            api_key=st.session_state.get("online_api_key", ""),
+                        )
+                        res_smoke = smoke_test_translator(test_tr, source_lang, primary_tgt_preview)
+                        if res_smoke["ok"]:
+                            st.success(
+                                f"✅ **{res_smoke['engine']}** ({res_smoke['elapsed_ms']} ms)\n\n"
+                                f"`{res_smoke['source_text']}` → **{res_smoke['translated_text']}**"
+                            )
+                        else:
+                            st.error(
+                                f"❌ **{res_smoke['engine']}** failed verification:\n\n{res_smoke['error']}"
+                            )
+                    except Exception as smoke_exc:
+                        st.error(f"❌ Model load/test failed: {smoke_exc}")
+        with mc_unload:
+            if st.button(
+                "🧹 Unload",
+                key="unload_model_btn",
+                disabled=(model_mgr.active_model_id is None),
+                help="Unload the active translation model from RAM/VRAM.",
+            ):
+                model_mgr.unload_active_model()
+                st.info("Translation model unloaded from memory.")
+                st.rerun()
 
         profile_keys = sorted(VALID_DOMAIN_PROFILES)
         domain_profile = st.selectbox(
@@ -4563,28 +4882,66 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         key="chunk_workers_select",
                     )
 
+            # ---- Phase 16 Pre-Flight Gate: verify model readiness & source != target ----
+            preflight_issues: List[str] = []
+            if target_langs and source_lang in target_langs:
+                preflight_issues.append(
+                    f"Source language (`{source_lang}`) matches a selected target language. "
+                    "Choose a different target language to translate."
+                )
+            for _chk_lg in (target_langs or []):
+                if _chk_lg == source_lang:
+                    continue
+                _lg_cat = list_available_translation_models(
+                    source_lang,
+                    _chk_lg,
+                    allow_online_ai=effective_allow_online_ai,
+                    probe_ollama=selected_translation_model_id.startswith("ollama:"),
+                    api_key=st.session_state.get("online_api_key", ""),
+                )
+                _lg_meta = next((m for m in _lg_cat if m["model_id"] == selected_translation_model_id), None)
+                if _lg_meta is not None and not _lg_meta.get("ready"):
+                    preflight_issues.append(
+                        f"**{source_lang} → {_chk_lg}** ({_lg_meta['label']}): {_lg_meta['reason']}"
+                        + (f" — {_lg_meta['remediation']}" if _lg_meta.get("remediation") else "")
+                    )
+            preflight_ok = len(preflight_issues) == 0
+            if preflight_issues:
+                st.error(
+                    "⚠️ **Pre-Flight Check Blocked Conversion**\n\n"
+                    + "\n".join(f"- {iss}" for iss in preflight_issues)
+                )
+            else:
+                st.caption(
+                    f"🤖 Active Translation Model: **{selected_model_meta['label']}** ({selected_model_meta['status_badge']})"
+                )
+
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 run_bg_clicked = st.button(
                     "🚀 Start in Background (Keep Proofreading!)",
                     type="primary",
-                    disabled=(uploaded_file is None or not target_langs or not can_submit_job),
+                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
                     help="Runs conversion in the background so you can immediately proofread local files or completed pages.",
                 )
             with btn_col2:
                 run_clicked = st.button(
                     "▶ Run Live Foreground Pipeline (Watch Page-by-Page)",
-                    disabled=(uploaded_file is None or not target_langs or not can_submit_job),
+                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
                 )
 
             if run_bg_clicked and uploaded_file is not None and target_langs:
-                api_key_bg = st.session_state.get("online_api_key", "") if mode_choice == "online" else ""
-                if mode_choice == "online" and not api_key_bg.strip():
+                api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
+                if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) and not api_key_bg.strip():
                     st.error("Please enter your API key in the sidebar before running in Online mode.")
                 elif use_chunked_mode and Path(uploaded_file.name).suffix.lower() == ".pdf":
                     try:
                         ctx_chk = auth_db.mint_verified_context_for_session(session_token)
-                        warm_trans_chk = _get_cached_translator()
+                        warm_trans_chk = _resolve_selected_translator(
+                            selected_translation_model_id,
+                            api_key=api_key_bg,
+                            custom_model_name=model_name,
+                        )
                         raw_pdf_bytes = uploaded_file.getvalue()
 
                         def _launch_chunked() -> None:
@@ -4637,7 +4994,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 else:
                     try:
                         ctx_bg = auth_db.mint_verified_context_for_session(session_token)
-                        warm_trans_bg = _get_cached_translator()
+                        warm_trans_bg = _resolve_selected_translator(
+                            selected_translation_model_id,
+                            api_key=api_key_bg,
+                            custom_model_name=model_name,
+                        )
                         bg_job_id = bg_runner.start_job(
                             tenant_id=current_user.tenant_id,
                             user_id=current_user.user_id,
@@ -4744,7 +5105,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 try:
                     ctx = auth_db.mint_verified_context_for_session(session_token)
-                    warm_translator = _get_cached_translator()
+                    warm_translator = _resolve_selected_translator(
+                        selected_translation_model_id,
+                        api_key=st.session_state.get("online_api_key", ""),
+                        custom_model_name=model_name,
+                    )
                     with st.status(
                         f"Running 5-stage pipeline for {len(target_langs)} language(s)...",
                         expanded=True,
@@ -4883,10 +5248,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     with col_fmt:
                         chosen_formats = st.multiselect(
                             "Select Output Format(s)",
-                            options=["pdf", "docx", "txt", "md", "zip"],
-                            default=["pdf", "zip"] if len(ready_langs) > 1 else ["pdf"],
+                            options=["pdf", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"],
+                            default=["pdf", "themed_pdf", "animated_html", "zip"] if len(ready_langs) > 1 else ["pdf", "themed_pdf", "animated_html"],
                             format_func=lambda f: {
                                 "pdf": "📄 PDF (Layout-Preserved)",
+                                "themed_pdf": "✨ Beautiful Themed PDF (Book Theme + Page Transitions)",
+                                "animated_html": "🎞️ Animated Interactive Book (.html Flipbook)",
                                 "docx": "📝 Word Document (.docx)",
                                 "txt": "📃 Plain Text (.txt, UTF-8)",
                                 "md": "🧾 Markdown (.md)",
@@ -4961,6 +5328,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         type="primary",
                         key=f"dl_pub_zip_{zip_art['filename']}",
                     )
+                pub_theme = last_publish.get("book_theme")
+                if pub_theme:
+                    st.caption(
+                        f"🎨 **Detected Book Theme:** `{pub_theme.get('theme_name', 'Classic')}` · "
+                        f"Accent `{pub_theme.get('accent_hex', '#1E477A')}` · "
+                        f"Paper `{pub_theme.get('bg_hex', '#FCF9F3')}` · "
+                        f"PDF Transition: `{pub_theme.get('pdf_transition_style', 'Fade')}` ({pub_theme.get('pdf_transition_duration', 0.55)}s)"
+                    )
+                anim_book = last_publish.get("animated_book_artifact")
+                if anim_book:
+                    st.download_button(
+                        label=f"🎞️ Download Multi-Language Animated Book ({anim_book['filename']})",
+                        data=anim_book["bytes"],
+                        file_name=anim_book["filename"],
+                        mime=anim_book["mime"],
+                        key=f"dl_pub_anim_{anim_book['filename']}",
+                    )
+                    with st.expander("🎞️ Live Interactive Animated Book Preview", expanded=False):
+                        try:
+                            import streamlit.components.v1 as st_components
+                            st_components.html(anim_book.get("html", ""), height=660, scrolling=True)
+                        except Exception:
+                            st.info("Download the .html file above and open it in any browser for the full 3D animated book.")
                 for lg, fmt_map in last_publish.get("per_language", {}).items():
                     st.markdown(f"**{code_to_label.get(lg, lg)}**")
                     if fmt_map:

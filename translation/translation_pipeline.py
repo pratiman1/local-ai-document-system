@@ -90,6 +90,7 @@ from translation.indic_text_processor import (
     normalize_visarga_colon,
 )
 from translation.hindi_rules import apply_pre_editor_hindi_rules
+from translation.script_guard import verify_target_script
 
 
 def chunk_text(text: str, max_chunk_chars: int = TRANSLATION_CHUNK_SIZE) -> List[str]:
@@ -276,14 +277,18 @@ def translate_units_batch(
                 raw_translations = [out.translated_text for out in batch_outputs]
             else:
                 raw_translations = [
-                    translator.translate(m_txt, source=norm_src, target=norm_tgt).translated_text
+                    translator.translate(m_txt, norm_src, norm_tgt).translated_text
                     for m_txt in masked_batch
                 ]
-        except TenantIsolationError:
+        except (TenantIsolationError, TranslationJobError):
             raise
         except Exception as e:
-            raw_translations = [""] * len(slice_units)
             log_human_review_flag(page_number, "Batch Translation Failed", str(e))
+            raise TranslationJobError(
+                f"Translation failed on page {page_number} ({norm_src} -> {norm_tgt}) "
+                f"using {translator.get_name()}: {e}",
+                "Verify the selected translation model weights are installed or switch to another ready model in the sidebar.",
+            ) from e
 
         # 3. Restore and verify placeholders
         for j, u in enumerate(slice_units):
@@ -308,7 +313,8 @@ def translate_units_batch(
                     pass
 
             # 4. Language-gated deterministic rules & consistency memory
-            if is_hindi_target:
+            # Phase 16: Never apply Hindi danda/post-processing rules to untranslated text
+            if is_hindi_target and verify_target_script(u["english_text"], restored_t, norm_src, norm_tgt)["ok"]:
                 restored_t = apply_pre_editor_hindi_rules(
                     u["english_text"],
                     restored_t,
@@ -469,13 +475,13 @@ def translate_page(
         )
         was_piv = False
         piv_notice = ""
-        trans_kwargs: Dict[str, Any] = {"source": norm_src, "target": norm_tgt}
+        trans_kwargs: Dict[str, Any] = {}
         if context and getattr(engine, "supports_context", False):
             trans_kwargs["context"] = context
 
         try:
             if tag_map:
-                out: TranslationOutput = engine.translate(masked_sent, **trans_kwargs)
+                out: TranslationOutput = engine.translate(masked_sent, norm_src, norm_tgt, **trans_kwargs)
                 if not out.translated_text and sent.strip():
                     raise TranslationError(f"IndicTrans2 returned empty output on page {p_num}")
                 if out.was_pivoted:
@@ -484,7 +490,7 @@ def translate_page(
                 restored, all_found = gm.restore_terms(out.translated_text, tag_map)
                 # Condition 1: If any tag is missing or altered, re-translate without tags and apply safe text replacement
                 if not all_found:
-                    raw_out: TranslationOutput = engine.translate(sent, **trans_kwargs)
+                    raw_out: TranslationOutput = engine.translate(sent, norm_src, norm_tgt, **trans_kwargs)
                     if not raw_out.translated_text and sent.strip():
                         raise TranslationError(f"IndicTrans2 returned empty output on page {p_num}")
                     if raw_out.was_pivoted:
@@ -516,7 +522,7 @@ def translate_page(
                                 )
                 return restored, was_piv, piv_notice
             else:
-                out: TranslationOutput = engine.translate(sent, **trans_kwargs)
+                out: TranslationOutput = engine.translate(sent, norm_src, norm_tgt, **trans_kwargs)
                 if not out.translated_text and sent.strip():
                     raise TranslationError(f"IndicTrans2 returned empty output on page {p_num}")
                 return out.translated_text, out.was_pivoted, out.notice
@@ -642,7 +648,7 @@ def translate_page(
         }
 
         def _polish_block_text(src_txt: str, out_txt: str, block_type: str) -> str:
-            if is_hindi_target:
+            if is_hindi_target and verify_target_script(src_txt, out_txt, norm_src, norm_tgt)["ok"]:
                 out_txt = apply_pre_editor_hindi_rules(
                     src_txt, out_txt, page_number=p_num, target_lang=norm_tgt, domain_profile=profile
                 )
@@ -876,7 +882,7 @@ def translate_page(
 
     full_translated = "".join(translated_parts).strip()
     full_translated = clean_repetitive_phrases(full_translated)
-    if is_hindi_target:
+    if is_hindi_target and verify_target_script(cleaned_text, full_translated, norm_src, norm_tgt)["ok"]:
         full_translated = apply_pre_editor_hindi_rules(
             cleaned_text, full_translated, page_number=p_num, target_lang=norm_tgt, domain_profile=profile
         )
@@ -1569,10 +1575,34 @@ def run_translation_job(
                     if units_data and trans_p.get("units"):
                         units_data["pages"][str(p_num)] = trans_p["units"]
                         units_dirty = True
+                    # Phase 16: Target-Script Guard — fail loudly if non-Latin output stayed untranslated
+                    if norm_source != norm_target and not trans_p.get("skipped"):
+                        script_chk = verify_target_script(
+                            trans_p.get("original_text", page.get("text", "")),
+                            trans_p.get("translated_text", ""),
+                            norm_source,
+                            norm_target,
+                            min_ratio=0.05,
+                        )
+                        if not script_chk["ok"]:
+                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                            raise TranslationJobError(
+                                f"Translation script verification failed on page {p_num} "
+                                f"({norm_source} -> {norm_target}, engine={primary_translator.get_name()}): "
+                                f"{script_chk['reason']}",
+                                "Check that the selected translation model weights are installed or switch to a ready model in the sidebar and run 'Test Translation Model'.",
+                            )
                     newly_translated_since_ckpt += 1
-                except TenantIsolationError:
+                except (TenantIsolationError, TranslationJobError):
                     _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                     raise
+                except TranslationError as te:
+                    _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                    raise TranslationJobError(
+                        f"Translation engine error on page {p_num} ({norm_source} -> {norm_target}, "
+                        f"engine={primary_translator.get_name()}): {te}",
+                        "Verify model weights are installed or switch to another ready translation model.",
+                    ) from te
                 except Exception as e:
                     from services.post_editor import _is_security_provider_error
                     if is_server_mode() and _is_security_provider_error(e):

@@ -88,7 +88,6 @@ class _DummyTranslator(Translator):
             translated_text=f"अनुवादित: {text}",
             source_language=source_lang,
             target_language=target_lang,
-            engine_name=self.get_name(),
         )
 
 

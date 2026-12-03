@@ -48,12 +48,11 @@ class _MockTranslator(Translator):
     def get_installation_instructions(self, pair=None) -> str:
         return ""
 
-    def translate(self, text: str, source_lang: str, target_lang: str) -> TranslationOutput:
+    def translate(self, text: str, source: str, target: str) -> TranslationOutput:
         return TranslationOutput(
             translated_text=f"अनुवाद: {text}",
-            source_language=source_lang,
-            target_language=target_lang,
-            engine_name=self.get_name(),
+            source_language=source,
+            target_language=target,
         )
 
 
