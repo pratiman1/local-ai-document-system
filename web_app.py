@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import html as html_lib
+import importlib.util
 import io
 import os
 import queue
@@ -27,6 +28,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -57,10 +59,21 @@ from config.settings import (
 )
 from exporters.pdf_reconstructor import run_pdf_export_job
 from exporters.txt_exporter import export_to_txt
+from extractors.universal_parser import (
+    UNIVERSAL_UPLOAD_TYPES,
+    analyze_uploaded_document,
+    parse_document_to_pages,
+    synthesize_reference_pdf_from_pages,
+)
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
 from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser, get_default_auth_db_path
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.keychain_manager import request_credentials_scope
+from services.proofreading_suggester import (
+    apply_suggestion_action,
+    generate_ai_suggestions,
+    generate_offline_suggestions,
+)
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
 from services.system_monitor import (
     check_runtime_dependencies,
@@ -1172,17 +1185,705 @@ def export_processed_document(
 
 
 def list_saved_book_files(ctx: TenantJobContext, storage_manager: StorageManager) -> Dict[str, List[Path]]:
-    """Lists saved files grouped by book context folder strictly inside the user's tenant root."""
+    """Lists saved files grouped by book context folder (including per-language subfolders) strictly inside tenant root."""
     books_base = resolve_within(storage_manager.get_tenant_root(ctx), "books")
     if not books_base.is_dir():
         return {}
     grouped: Dict[str, List[Path]] = {}
     for folder in sorted(books_base.iterdir()):
         if folder.is_dir():
-            files = sorted(f for f in folder.iterdir() if f.is_file())
+            files = sorted(f for f in folder.rglob("*") if f.is_file())
             if files:
                 grouped[folder.name] = files
     return grouped
+
+
+def run_multilang_processing_stages(
+    *,
+    file_bytes: bytes,
+    original_filename: str,
+    source_lang: str,
+    target_langs: List[str],
+    mode: str = "offline",
+    domain_profile: str = DEFAULT_DOMAIN_PROFILE,
+    book_context: str = "",
+    provider_name: str = "openai",
+    model_name: str = "",
+    api_key: str = "",
+    redaction_enabled: bool = True,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    settings: Optional[WebServerSettings] = None,
+    auth_db: Optional[AuthDatabase] = None,
+    translator: Optional[Any] = None,
+    custom_provider: Optional[Any] = None,
+    event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
+      Stage 1 of 5: Parse / OCR & Text Extraction (executed ONCE and reused across all target languages)
+      Stage 2 of 5: Language Conversion (local IndicTrans2)
+      Stage 3 of 5: Grammar Check (rule-based + optional AI)
+      Stage 4 of 5: Formatting & Page Alignment
+      Stage 5 of 5: Editing Suggestions & Better Word Choices
+    """
+    cfg = settings or load_server_settings()
+    norm_mode = (mode or "offline").strip().lower()
+    if norm_mode not in ("offline", "online"):
+        raise ValueError("Mode must be 'offline' or 'online'.")
+    if norm_mode == "online" and custom_provider is None and not (api_key or "").strip():
+        raise ValueError("An API key is required for Online mode.")
+
+    clean_targets: List[str] = []
+    for tl in target_langs or []:
+        c = (tl or "").strip().lower()
+        if c in SUPPORTED_LANGUAGES and c not in clean_targets:
+            clean_targets.append(c)
+    if not clean_targets:
+        raise ValueError("Please select at least one valid target language.")
+
+    if len(file_bytes) > cfg.max_upload_mb * 1024 * 1024:
+        raise ValueError(f"Uploaded file exceeds the {cfg.max_upload_mb} MB limit.")
+
+    total_langs = len(clean_targets)
+    doc_stem = sanitize_stem(Path(original_filename or "document").stem)
+    clean_book_ctx = sanitize_stem(book_context or doc_stem)
+    ext = Path(original_filename or "document.pdf").suffix.lower()
+
+    def _emit(
+        frac: float,
+        msg: str,
+        *,
+        stage_num: int,
+        completed: int = 0,
+        total: int = 0,
+        eta: float = 0.0,
+        page_number: Optional[int] = None,
+        original_text: Optional[str] = None,
+        translated_text: Optional[str] = None,
+    ) -> None:
+        if event_cb is not None:
+            event_cb(
+                PipelineProgressEvent(
+                    kind="progress",
+                    fraction=max(0.0, min(1.0, float(frac))),
+                    message=msg,
+                    stage_num=stage_num,
+                    stage_total=5,
+                    completed_pages=completed,
+                    total_pages=total,
+                    eta_seconds=eta,
+                    page_number=page_number,
+                    original_text=original_text,
+                    translated_text=translated_text,
+                )
+            )
+
+    with tenant_job_scope(ctx):
+        # ---- Stage 1 of 5: Universal Parse / OCR (shared across all target languages) ----
+        first_lang_name = SUPPORTED_LANGUAGES[clean_targets[0]].name
+        _emit(
+            0.02,
+            f"Language 1 of {total_langs}: {first_lang_name} — Stage 1 of 5: Parse / OCR & Text Extraction...",
+            stage_num=1,
+        )
+
+        if ext in (".pdf", ".png", ".jpg", ".jpeg"):
+            input_pdf_path = prepare_uploaded_pdf(
+                file_bytes,
+                original_filename,
+                ctx=ctx,
+                storage_manager=storage_manager,
+                max_upload_mb=cfg.max_upload_mb,
+            )
+
+            def _ocr_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
+                pct = 0.02 + 0.14 * (completed / max(1, total))
+                p_num = int(page_dict.get("page_number", completed))
+                src_txt = page_dict.get("cleaned_text") or page_dict.get("text") or ""
+                _emit(
+                    pct,
+                    f"Language 1 of {total_langs}: {first_lang_name} — Stage 1 of 5: Parse / OCR page {completed} of {total}",
+                    stage_num=1,
+                    completed=completed,
+                    total=total,
+                    eta=eta,
+                    page_number=p_num,
+                    original_text=_truncate_preview(src_txt),
+                )
+
+            ocr_res = run_ocr_job(
+                pdf_path=str(input_pdf_path),
+                target_lang=source_lang,
+                dpi=cfg.ocr_dpi,
+                max_workers=cfg.ocr_max_workers,
+                tenant_context=ctx,
+                storage_manager=storage_manager,
+                progress_cb=_ocr_prog,
+            )
+            if not ocr_res.get("success") or not ocr_res.get("pages"):
+                raise RuntimeError(ocr_res.get("error") or "OCR/extraction produced 0 pages.")
+            extracted_pages = ocr_res["pages"]
+            ocr_pages_count = int(ocr_res.get("ocr_pages", 0))
+            direct_pages_count = int(ocr_res.get("direct_pages", 0))
+        else:
+            parsed = parse_document_to_pages(file_bytes, original_filename, prefer_docling=True)
+            extracted_pages = parsed["pages"]
+            ocr_pages_count = int(parsed.get("scanned_pages", 0))
+            direct_pages_count = int(parsed.get("digital_pages", len(extracted_pages)))
+            ref_pdf_path = storage_manager.allocate_upload_path(f"{doc_stem}.pdf", context=ctx)
+            input_pdf_path = synthesize_reference_pdf_from_pages(extracted_pages, ref_pdf_path)
+            for idx, pg_d in enumerate(extracted_pages, start=1):
+                pct = 0.02 + 0.14 * (idx / max(1, len(extracted_pages)))
+                _emit(
+                    pct,
+                    f"Language 1 of {total_langs}: {first_lang_name} — Stage 1 of 5: Parsed section {idx} of {len(extracted_pages)}",
+                    stage_num=1,
+                    completed=idx,
+                    total=len(extracted_pages),
+                    page_number=int(pg_d.get("page_number", idx)),
+                    original_text=_truncate_preview(pg_d.get("text", "")),
+                )
+
+        total_pages = len(extracted_pages)
+        document_id: Optional[str] = None
+        if auth_db is not None and ctx.user_id:
+            document_id = auth_db.record_document(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.user_id,
+                original_filename=original_filename or "document.pdf",
+                sha256=hashlib.sha256(file_bytes).hexdigest(),
+                size_bytes=len(file_bytes),
+                page_count=total_pages,
+                storage_path=str(input_pdf_path),
+            )
+
+        # ---- Iterate each target language sequentially (0.16 -> 1.00) ----
+        languages_out: Dict[str, Dict[str, Any]] = {}
+        lang_span = 0.84 / max(1, total_langs)
+
+        for lang_idx, tgt_lang in enumerate(clean_targets, start=1):
+            lang_name = SUPPORTED_LANGUAGES[tgt_lang].name
+            lang_base = 0.16 + (lang_idx - 1) * lang_span
+            lang_job_id = ctx.job_id if total_langs == 1 else f"{ctx.job_id[:48]}_{tgt_lang}"
+            lang_ctx = ctx.with_job(lang_job_id)
+
+            if auth_db is not None and lang_ctx.user_id:
+                auth_db.create_job(
+                    job_id=lang_job_id,
+                    tenant_id=lang_ctx.tenant_id,
+                    user_id=lang_ctx.user_id,
+                    document_id=document_id,
+                    original_filename=original_filename or "document.pdf",
+                    source_lang=source_lang,
+                    target_lang=tgt_lang,
+                    mode=norm_mode,
+                    domain_profile=domain_profile,
+                )
+
+            try:
+                with tenant_job_scope(lang_ctx):
+                    # Stage 2 of 5: Language Conversion (0% -> 50% of lang_span)
+                    _emit(
+                        lang_base,
+                        f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 2 of 5: Language Conversion — page 0 of {total_pages}",
+                        stage_num=2,
+                        completed=0,
+                        total=total_pages,
+                    )
+
+                    def _trans_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
+                        pct = lang_base + lang_span * (0.50 * (completed / max(1, total)))
+                        p_num = int(page_dict.get("page_number", completed))
+                        _emit(
+                            pct,
+                            f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 2 of 5: Language Conversion — page {completed} of {total}",
+                            stage_num=2,
+                            completed=completed,
+                            total=total,
+                            eta=eta,
+                            page_number=p_num,
+                            original_text=_truncate_preview(page_dict.get("original_text", "")),
+                            translated_text=_truncate_preview(page_dict.get("translated_text", "")),
+                        )
+
+                    # Copy page dicts so each language starts cleanly
+                    pages_copy = [dict(p) for p in extracted_pages]
+                    trans_res = run_translation_job(
+                        pages=pages_copy,
+                        source_lang=source_lang,
+                        target_lang=tgt_lang,
+                        translator=translator,
+                        doc_id=lang_job_id,
+                        pdf_path=str(input_pdf_path),
+                        domain_profile=domain_profile,
+                        resume_from_recovery=False,
+                        tenant_context=lang_ctx,
+                        storage_manager=storage_manager,
+                        progress_cb=_trans_prog,
+                    )
+                    translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
+
+                    # Stage 3 of 5: Grammar Check (50% -> 75% of lang_span)
+                    _emit(
+                        lang_base + lang_span * 0.50,
+                        f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check — page 0 of {len(translated_pages)}",
+                        stage_num=3,
+                        completed=0,
+                        total=len(translated_pages),
+                    )
+                    enh_counter = {"count": 0}
+
+                    def _enh_cb(page_res: Dict[str, Any]) -> None:
+                        enh_counter["count"] += 1
+                        c_n = enh_counter["count"]
+                        tot_n = max(1, len(translated_pages))
+                        pct = lang_base + lang_span * (0.50 + 0.25 * (c_n / tot_n))
+                        p_num = int(page_res.get("page_number", c_n))
+                        best_txt = (
+                            page_res.get("enhanced_translation")
+                            if page_res.get("status") == "Done" and page_res.get("enhanced_translation")
+                            else page_res.get("current_translation", "")
+                        )
+                        _emit(
+                            pct,
+                            f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check — page {c_n} of {tot_n}",
+                            stage_num=3,
+                            completed=c_n,
+                            total=tot_n,
+                            page_number=p_num,
+                            original_text=_truncate_preview(page_res.get("source_text", "")),
+                            translated_text=_truncate_preview(best_txt),
+                        )
+
+                    if norm_mode == "online":
+                        clean_prov = (provider_name or "openai").strip().lower()
+                        creds = {clean_prov: api_key.strip()} if (api_key or "").strip() else {}
+                        with request_credentials_scope(creds):
+                            enh_res = run_book_enhancement_job(
+                                pages_data=translated_pages,
+                                mode="online",
+                                scope="all",
+                                provider_name=clean_prov,
+                                model_name=(model_name or "").strip(),
+                                doc_stem=doc_stem,
+                                source_lang=source_lang,
+                                target_lang=tgt_lang,
+                                redaction_enabled=bool(redaction_enabled),
+                                allow_online_ai=True,
+                                custom_provider=custom_provider,
+                                tenant_context=lang_ctx,
+                                storage_manager=storage_manager,
+                                page_completed_cb=_enh_cb,
+                            )
+                    else:
+                        enh_res = run_book_enhancement_job(
+                            pages_data=translated_pages,
+                            mode="offline",
+                            scope="all",
+                            strategy="rule_based",
+                            doc_stem=doc_stem,
+                            source_lang=source_lang,
+                            target_lang=tgt_lang,
+                            allow_online_ai=False,
+                            tenant_context=lang_ctx,
+                            storage_manager=storage_manager,
+                            page_completed_cb=_enh_cb,
+                        )
+
+                    # Stage 4 of 5: Formatting & Page Alignment (75% -> 88% of lang_span)
+                    _emit(
+                        lang_base + lang_span * 0.75,
+                        f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 4 of 5: Formatting & Page Alignment — page 0 of {len(translated_pages)}",
+                        stage_num=4,
+                        completed=0,
+                        total=len(translated_pages),
+                    )
+                    enhanced_by_page = enh_res.get("pages", {})
+                    export_pages_dict: Dict[str, Dict[str, Any]] = {}
+                    aligned_pages: List[Dict[str, Any]] = []
+
+                    src_doc = pymupdf.open(str(input_pdf_path))
+                    try:
+                        src_cnt = len(src_doc)
+                        for idx, p in enumerate(translated_pages, start=1):
+                            p_num = int(p.get("page_number", idx))
+                            enh_p = enhanced_by_page.get(p_num) or {}
+                            final_text = (
+                                enh_p.get("enhanced_translation")
+                                if enh_p.get("status") == "Done" and enh_p.get("enhanced_translation")
+                                else p.get("translated_text", "")
+                            )
+                            orig_text = p.get("original_text") or enh_p.get("source_text") or ""
+                            w_pt, h_pt = 595.0, 842.0
+                            if 1 <= p_num <= src_cnt:
+                                rect = src_doc[p_num - 1].rect
+                                w_pt, h_pt = round(float(rect.width), 1), round(float(rect.height), 1)
+                            export_pages_dict[str(p_num)] = {"page_number": p_num, "translated_text": final_text}
+                            aligned_pages.append({
+                                "page_number": p_num,
+                                "original_text": orig_text,
+                                "translated_text": final_text,
+                                "width_pt": w_pt,
+                                "height_pt": h_pt,
+                                "alignment": "right" if tgt_lang == "urd" else "left",
+                                "font_size": 11.5,
+                                "line_spacing": 1.5,
+                                "margin_preset": "normal",
+                                "aligned": True,
+                            })
+                            pct = lang_base + lang_span * (0.75 + 0.13 * (idx / max(1, len(translated_pages))))
+                            _emit(
+                                pct,
+                                f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 4 of 5: Formatting & Page Alignment — page {idx} of {len(translated_pages)}",
+                                stage_num=4,
+                                completed=idx,
+                                total=len(translated_pages),
+                                page_number=p_num,
+                                original_text=_truncate_preview(orig_text),
+                                translated_text=_truncate_preview(final_text),
+                            )
+                    finally:
+                        src_doc.close()
+
+                    # Stage 5 of 5: Editing Suggestions & Better Word Choices (88% -> 100% of lang_span)
+                    all_suggestions: List[Dict[str, Any]] = []
+                    for idx, p in enumerate(aligned_pages, start=1):
+                        p_num = int(p["page_number"])
+                        p_suggs = generate_offline_suggestions(
+                            p_num,
+                            p["original_text"],
+                            p["translated_text"],
+                            target_lang=tgt_lang,
+                        )
+                        all_suggestions.extend(p_suggs)
+                        pct = lang_base + lang_span * (0.88 + 0.12 * (idx / max(1, len(aligned_pages))))
+                        _emit(
+                            pct,
+                            f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 5 of 5: Editing Suggestions — page {idx} of {len(aligned_pages)}",
+                            stage_num=5,
+                            completed=idx,
+                            total=len(aligned_pages),
+                            page_number=p_num,
+                        )
+
+                    languages_out[tgt_lang] = {
+                        "job_id": lang_job_id,
+                        "tenant_id": lang_ctx.tenant_id,
+                        "user_id": lang_ctx.user_id,
+                        "document_id": document_id,
+                        "input_pdf_path": str(input_pdf_path),
+                        "original_filename": original_filename,
+                        "doc_stem": doc_stem,
+                        "book_context": clean_book_ctx,
+                        "source_lang": source_lang,
+                        "target_lang": tgt_lang,
+                        "mode": norm_mode,
+                        "page_count": len(aligned_pages),
+                        "ocr_pages": ocr_pages_count,
+                        "direct_pages": direct_pages_count,
+                        "export_pages_dict": export_pages_dict,
+                        "pages": aligned_pages,
+                        "suggestions": all_suggestions,
+                        "proofreading_complete": False,
+                    }
+            except Exception as exc:
+                if auth_db is not None:
+                    auth_db.fail_job(job_id=lang_job_id, tenant_id=lang_ctx.tenant_id, error_message=str(exc))
+                raise
+
+        return {
+            "tenant_id": ctx.tenant_id,
+            "user_id": ctx.user_id,
+            "document_id": document_id,
+            "input_pdf_path": str(input_pdf_path),
+            "original_filename": original_filename,
+            "doc_stem": doc_stem,
+            "book_context": clean_book_ctx,
+            "source_lang": source_lang,
+            "target_langs": clean_targets,
+            "mode": norm_mode,
+            "page_count": total_pages,
+            "ocr_pages": ocr_pages_count,
+            "direct_pages": direct_pages_count,
+            "languages": languages_out,
+        }
+
+
+def stream_multilang_processing_events(
+    *,
+    poll_interval: float = 0.4,
+    **kwargs: Any,
+) -> Iterator[PipelineProgressEvent]:
+    """Runs `run_multilang_processing_stages` in a daemon thread and yields events on the main thread."""
+    ev_queue: "queue.Queue[PipelineProgressEvent]" = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            bundle = run_multilang_processing_stages(event_cb=ev_queue.put, **kwargs)
+            ev_queue.put(
+                PipelineProgressEvent(
+                    kind="done",
+                    fraction=1.0,
+                    message="All 5 stages complete! Review proofreading suggestions in Word Studio.",
+                    stage_num=5,
+                    stage_total=5,
+                    result=bundle,
+                )
+            )
+        except Exception as exc:
+            ev_queue.put(PipelineProgressEvent(kind="error", message=str(exc), error=exc))
+
+    thread = threading.Thread(target=_worker, name="localai-web-multilang", daemon=True)
+    thread.start()
+
+    last_fraction = 0.0
+    last_message = "Starting multi-language pipeline..."
+    last_stage = 1
+    try:
+        while True:
+            try:
+                ev = ev_queue.get(timeout=max(0.05, float(poll_interval)))
+            except queue.Empty:
+                if not thread.is_alive() and ev_queue.empty():
+                    break
+                yield PipelineProgressEvent(
+                    kind="heartbeat",
+                    fraction=last_fraction,
+                    message=last_message,
+                    stage_num=last_stage,
+                    stage_total=5,
+                )
+                continue
+
+            if ev.kind == "progress":
+                last_fraction = ev.fraction
+                last_message = ev.message
+                last_stage = ev.stage_num
+            yield ev
+            if ev.kind in ("done", "error"):
+                break
+    finally:
+        thread.join(timeout=2.0)
+
+
+def mark_language_proofreading_complete(
+    multi_bundle: Dict[str, Any],
+    target_lang: str,
+    *,
+    complete: bool = True,
+) -> Dict[str, Any]:
+    """Marks a converted language bundle as proofreading-complete (unlocking Save & Publish)."""
+    langs = multi_bundle.get("languages", {})
+    if target_lang not in langs:
+        raise ValueError(f"Language '{target_lang}' not found in multi-language bundle.")
+    langs[target_lang]["proofreading_complete"] = bool(complete)
+    return langs[target_lang]
+
+
+def publish_multilang_documents(
+    multi_bundle: Dict[str, Any],
+    *,
+    export_formats: List[str],
+    target_langs: Optional[List[str]] = None,
+    save_to_book_folder: bool = True,
+    book_context: str = "",
+    require_proofreading_complete: bool = True,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    auth_db: Optional[AuthDatabase] = None,
+) -> Dict[str, Any]:
+    """
+    Phase 6 Save & Publish Gate:
+    Exports one or more proofread target languages into any combination of:
+      `pdf`, `docx` (optional `python-docx`), `txt`, `md`, and `zip` (all languages).
+    Saves strictly under `<tenant_root>/books/<sanitized_book_context>/<target_lang>/`.
+    """
+    valid_fmts = {"pdf", "docx", "txt", "md", "zip"}
+    chosen_fmts = [f.strip().lower() for f in (export_formats or []) if f.strip().lower() in valid_fmts]
+    if not chosen_fmts:
+        raise ValueError("Please select at least one export format (pdf, docx, txt, md, zip).")
+
+    langs_map = multi_bundle.get("languages", {})
+    selected_langs = list(target_langs or multi_bundle.get("target_langs") or list(langs_map.keys()))
+    if not selected_langs:
+        raise ValueError("No target languages available to publish.")
+
+    if require_proofreading_complete:
+        incomplete = [lg for lg in selected_langs if not langs_map.get(lg, {}).get("proofreading_complete")]
+        if incomplete:
+            raise ValueError(
+                f"Proofreading is not yet marked complete for: {', '.join(incomplete)}. "
+                "Please review and click 'Mark Proofreading Complete' in Word Studio first."
+            )
+
+    doc_stem = sanitize_stem(multi_bundle.get("doc_stem") or "document")
+    clean_book_ctx = sanitize_stem(book_context or multi_bundle.get("book_context") or doc_stem)
+    per_lang_artifacts: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    saved_paths: List[str] = []
+    warnings: List[str] = []
+
+    has_python_docx = importlib.util.find_spec("docx") is not None
+    need_pdf = ("pdf" in chosen_fmts) or ("zip" in chosen_fmts and len(chosen_fmts) == 1)
+    need_txt = "txt" in chosen_fmts
+    need_md = "md" in chosen_fmts
+    need_docx = "docx" in chosen_fmts
+    need_zip = "zip" in chosen_fmts
+
+    if need_docx and not has_python_docx:
+        warnings.append("Optional package `python-docx` is not installed (`pip install python-docx`); DOCX export skipped.")
+
+    with tenant_job_scope(ctx):
+        book_root = resolve_within(storage_manager.get_tenant_root(ctx), "books", clean_book_ctx)
+        if save_to_book_folder:
+            book_root.mkdir(parents=True, exist_ok=True)
+
+        for lg in selected_langs:
+            lb = langs_map[lg]
+            lg_ctx = ctx.with_job(lb["job_id"])
+            lg_dir = resolve_within(book_root, lg)
+            if save_to_book_folder:
+                lg_dir.mkdir(parents=True, exist_ok=True)
+
+            exp_pages = lb["export_pages_dict"]
+            ordered_nums = sorted(int(k) for k in exp_pages.keys())
+            per_lang_artifacts[lg] = {}
+            primary_name = ""
+            primary_path = ""
+
+            if need_pdf:
+                pdf_name = f"{doc_stem}_{lg}.pdf"
+                pdf_path = storage_manager.allocate_export_path(pdf_name, context=lg_ctx)
+                run_pdf_export_job(
+                    source_pdf_path=str(lb["input_pdf_path"]),
+                    output_pdf_path=str(pdf_path),
+                    checkpoint_data={"pages": exp_pages},
+                    target_lang=lg,
+                )
+                pdf_bytes = pdf_path.read_bytes()
+                per_lang_artifacts[lg]["pdf"] = {
+                    "filename": pdf_name,
+                    "path": str(pdf_path),
+                    "bytes": pdf_bytes,
+                    "mime": "application/pdf",
+                }
+                primary_name, primary_path = pdf_name, str(pdf_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, pdf_name)
+                    atomic_write_bytes(bp, pdf_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_txt:
+                txt_name = f"{doc_stem}_{lg}.txt"
+                txt_path = storage_manager.allocate_export_path(txt_name, context=lg_ctx)
+                combined_txt = "\n\n".join(
+                    f"=== Page {n} ===\n{exp_pages[str(n)].get('translated_text', '')}"
+                    for n in ordered_nums
+                )
+                t_res = export_to_txt(combined_txt, txt_path, overwrite=True)
+                if not t_res.get("success"):
+                    raise RuntimeError(t_res.get("error") or f"TXT export failed for {lg}.")
+                txt_bytes = txt_path.read_bytes()
+                per_lang_artifacts[lg]["txt"] = {
+                    "filename": txt_name,
+                    "path": str(txt_path),
+                    "bytes": txt_bytes,
+                    "mime": "text/plain; charset=utf-8",
+                }
+                if not primary_name:
+                    primary_name, primary_path = txt_name, str(txt_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, txt_name)
+                    atomic_write_bytes(bp, txt_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_md:
+                md_name = f"{doc_stem}_{lg}.md"
+                md_path = storage_manager.allocate_export_path(md_name, context=lg_ctx)
+                lang_title = SUPPORTED_LANGUAGES[lg].name if lg in SUPPORTED_LANGUAGES else lg
+                md_body = f"# {clean_book_ctx} ({lang_title})\n\n" + "\n\n".join(
+                    f"## Page {n}\n\n{exp_pages[str(n)].get('translated_text', '')}"
+                    for n in ordered_nums
+                )
+                md_bytes = md_body.encode("utf-8")
+                atomic_write_bytes(md_path, md_bytes)
+                per_lang_artifacts[lg]["md"] = {
+                    "filename": md_name,
+                    "path": str(md_path),
+                    "bytes": md_bytes,
+                    "mime": "text/markdown; charset=utf-8",
+                }
+                if not primary_name:
+                    primary_name, primary_path = md_name, str(md_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, md_name)
+                    atomic_write_bytes(bp, md_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_docx and has_python_docx:
+                import docx as py_docx  # type: ignore
+                docx_name = f"{doc_stem}_{lg}.docx"
+                docx_path = storage_manager.allocate_export_path(docx_name, context=lg_ctx)
+                d_doc = py_docx.Document()
+                d_doc.add_heading(f"{clean_book_ctx} ({lg})", level=1)
+                for n in ordered_nums:
+                    d_doc.add_heading(f"Page {n}", level=2)
+                    d_doc.add_paragraph(exp_pages[str(n)].get("translated_text", ""))
+                d_doc.save(str(docx_path))
+                docx_bytes = docx_path.read_bytes()
+                per_lang_artifacts[lg]["docx"] = {
+                    "filename": docx_name,
+                    "path": str(docx_path),
+                    "bytes": docx_bytes,
+                    "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                }
+                if not primary_name:
+                    primary_name, primary_path = docx_name, str(docx_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, docx_name)
+                    atomic_write_bytes(bp, docx_bytes)
+                    saved_paths.append(str(bp))
+
+            if auth_db is not None and primary_name:
+                auth_db.complete_job(
+                    job_id=lb["job_id"],
+                    tenant_id=lg_ctx.tenant_id,
+                    document_id=lb.get("document_id"),
+                    page_count=lb.get("page_count", len(ordered_nums)),
+                    ocr_pages=lb.get("ocr_pages", 0),
+                    direct_pages=lb.get("direct_pages", 0),
+                    export_filename=primary_name,
+                    export_path=primary_path,
+                )
+
+        zip_artifact: Optional[Dict[str, Any]] = None
+        if need_zip:
+            zip_name = f"{doc_stem}_multilang.zip"
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for lg, fmt_map in per_lang_artifacts.items():
+                    for _fk, art in fmt_map.items():
+                        zf.writestr(f"{clean_book_ctx}/{lg}/{art['filename']}", art["bytes"])
+            zip_bytes = zbuf.getvalue()
+            zip_artifact = {
+                "filename": zip_name,
+                "bytes": zip_bytes,
+                "mime": "application/zip",
+            }
+            if save_to_book_folder:
+                zp = resolve_within(book_root, zip_name)
+                atomic_write_bytes(zp, zip_bytes)
+                saved_paths.append(str(zp))
+
+        return {
+            "book_context": clean_book_ctx,
+            "target_langs": selected_langs,
+            "export_formats": chosen_fmts,
+            "per_language": per_lang_artifacts,
+            "zip_artifact": zip_artifact,
+            "saved_paths": saved_paths,
+            "warnings": warnings,
+        }
 
 
 # Suggested Cloud AI Models for optional MS Word Studio overall document enhancement
@@ -1348,19 +2049,87 @@ def enhance_bundle_with_ai(
 def _render_word_studio_tab(
     *,
     processed_bundle: Optional[Dict[str, Any]],
+    multi_bundle: Optional[Dict[str, Any]] = None,
+    code_to_label: Optional[Dict[str, str]] = None,
     session_token: str,
     auth_db: AuthDatabase,
     storage_manager: StorageManager,
 ) -> None:
-    """Renders an MS Word-style ribbon, split-view editor, live paper sheet, and AI Polish panel."""
-    if processed_bundle is None or not processed_bundle.get("pages"):
+    """
+    Renders the MS Word–style Proofreading Studio:
+    - Multi-language switcher & Proofreading Complete toggle
+    - Document Ribbon (page nav, alignment, font size, line spacing, margins)
+    - Split-view editor + live paper sheet preview
+    - Editing Suggestions & Better Word Choices (Accept / Reject / AI Suggestions)
+    - Optional Suggested AI Model (Claude / ChatGPT / Gemini / DeepSeek) overall polish
+    """
+    lang_label = lambda code: (code_to_label or {}).get(code, code)
+
+    active_lang: Optional[str] = None
+    active_bundle: Optional[Dict[str, Any]] = processed_bundle
+
+    if multi_bundle and multi_bundle.get("languages"):
+        avail_langs = list(multi_bundle.get("target_langs") or multi_bundle["languages"].keys())
+        if "word_active_lang" not in st.session_state or st.session_state["word_active_lang"] not in avail_langs:
+            st.session_state["word_active_lang"] = avail_langs[0]
+
+        with st.container(border=True):
+            lc1, lc2, lc3 = st.columns([2.0, 2.0, 1.8])
+            with lc1:
+                chosen_lang = st.selectbox(
+                    "Active Target Language",
+                    options=avail_langs,
+                    index=avail_langs.index(st.session_state["word_active_lang"]),
+                    format_func=lambda lg: (
+                        f"{'✅' if multi_bundle['languages'][lg].get('proofreading_complete') else '⏳'} "
+                        f"{lang_label(lg)}"
+                    ),
+                    key="word_lang_select",
+                )
+                if chosen_lang != st.session_state["word_active_lang"]:
+                    st.session_state["word_active_lang"] = chosen_lang
+                    st.session_state.pop("word_active_page", None)
+                    st.rerun()
+                active_lang = chosen_lang
+                active_bundle = multi_bundle["languages"][active_lang]
+
+            completed_count = sum(
+                1 for lg in avail_langs if multi_bundle["languages"][lg].get("proofreading_complete")
+            )
+            is_cur_done = bool(active_bundle.get("proofreading_complete"))
+
+            with lc2:
+                st.metric(
+                    "Proofreading Progress",
+                    f"{completed_count} / {len(avail_langs)} Language(s)",
+                    "Ready to Save & Publish" if completed_count == len(avail_langs) else "Review & Mark Complete",
+                )
+            with lc3:
+                if not is_cur_done:
+                    if st.button(
+                        f"✅ Mark {lang_label(active_lang)} Proofreading Complete",
+                        type="primary",
+                        key=f"mark_proof_done_{active_lang}",
+                    ):
+                        mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
+                        st.session_state["multi_bundle"] = multi_bundle
+                        st.success(f"Marked {lang_label(active_lang)} proofreading complete! Go to Translate & Publish to export.")
+                        st.rerun()
+                else:
+                    st.success(f"✅ {lang_label(active_lang)} Proofreading Complete")
+                    if st.button("🔄 Reopen for Editing", key=f"reopen_proof_{active_lang}"):
+                        mark_language_proofreading_complete(multi_bundle, active_lang, complete=False)
+                        st.session_state["multi_bundle"] = multi_bundle
+                        st.rerun()
+
+    if active_bundle is None or not active_bundle.get("pages"):
         st.info(
-            "Upload and process a document in the **Translate & Export** tab first. "
-            "Once processed, your pages will open here in the MS Word–style Editor for alignment, corrections, and AI enhancement."
+            "Upload and process a document in the **Translate & Publish** tab first. "
+            "Once processed, your pages and editing suggestions will open here in the MS Word–style Proofreading Studio."
         )
         return
 
-    pages = processed_bundle["pages"]
+    pages = active_bundle["pages"]
     page_numbers = [int(p["page_number"]) for p in pages]
     if "word_active_page" not in st.session_state or st.session_state["word_active_page"] not in page_numbers:
         st.session_state["word_active_page"] = page_numbers[0]
@@ -1368,6 +2137,7 @@ def _render_word_studio_tab(
     cur_p_num = int(st.session_state["word_active_page"])
     cur_idx = page_numbers.index(cur_p_num)
     cur_page = pages[cur_idx]
+    lang_key = active_lang or active_bundle.get("target_lang", "tgt")
 
     # ---- MS Word Style Ribbon Toolbar ----
     with st.container(border=True):
@@ -1376,11 +2146,11 @@ def _render_word_studio_tab(
         with r1:
             nav_c1, nav_c2 = st.columns(2)
             with nav_c1:
-                if st.button("◀ Prev", disabled=(cur_idx <= 0), key="word_prev_btn"):
+                if st.button("◀ Prev", disabled=(cur_idx <= 0), key=f"word_prev_{lang_key}"):
                     st.session_state["word_active_page"] = page_numbers[cur_idx - 1]
                     st.rerun()
             with nav_c2:
-                if st.button("Next ▶", disabled=(cur_idx >= len(page_numbers) - 1), key="word_next_btn"):
+                if st.button("Next ▶", disabled=(cur_idx >= len(page_numbers) - 1), key=f"word_next_{lang_key}"):
                     st.session_state["word_active_page"] = page_numbers[cur_idx + 1]
                     st.rerun()
         with r2:
@@ -1389,7 +2159,7 @@ def _render_word_studio_tab(
                 options=page_numbers,
                 index=cur_idx,
                 format_func=lambda n: f"Page {n} of {len(page_numbers)}",
-                key="word_page_select",
+                key=f"word_page_select_{lang_key}",
             )
             if chosen_p != cur_p_num:
                 st.session_state["word_active_page"] = chosen_p
@@ -1401,7 +2171,7 @@ def _render_word_studio_tab(
                 options=list(VALID_ALIGNMENTS),
                 index=VALID_ALIGNMENTS.index(align_cur) if align_cur in VALID_ALIGNMENTS else 0,
                 format_func=lambda a: {"left": "⬅ Left", "center": "⬌ Center", "right": "➡ Right", "justify": "☰ Justify"}[a],
-                key=f"word_align_{cur_p_num}",
+                key=f"word_align_{lang_key}_{cur_p_num}",
             )
         with r4:
             font_size = st.slider(
@@ -1410,7 +2180,7 @@ def _render_word_studio_tab(
                 max_value=18.0,
                 value=float(cur_page.get("font_size", 11.5)),
                 step=0.5,
-                key=f"word_fs_{cur_p_num}",
+                key=f"word_fs_{lang_key}_{cur_p_num}",
             )
         with r5:
             line_spacing = st.slider(
@@ -1419,7 +2189,7 @@ def _render_word_studio_tab(
                 max_value=2.2,
                 value=float(cur_page.get("line_spacing", 1.5)),
                 step=0.1,
-                key=f"word_ls_{cur_p_num}",
+                key=f"word_ls_{lang_key}_{cur_p_num}",
             )
         with r6:
             margin_cur = cur_page.get("margin_preset", "normal")
@@ -1428,7 +2198,7 @@ def _render_word_studio_tab(
                 options=list(MARGIN_PRESETS.keys()),
                 index=list(MARGIN_PRESETS.keys()).index(margin_cur) if margin_cur in MARGIN_PRESETS else 1,
                 format_func=lambda m: m.title(),
-                key=f"word_margin_{cur_p_num}",
+                key=f"word_margin_{lang_key}_{cur_p_num}",
             )
 
         opt_c1, opt_c2, opt_c3 = st.columns([1.5, 1.5, 2.0])
@@ -1438,8 +2208,8 @@ def _render_word_studio_tab(
             apply_all = st.checkbox("Apply alignment/font to all pages", value=False, key="word_apply_all")
         with opt_c3:
             st.caption(
-                f"Document: `{processed_bundle['original_filename']}` · "
-                f"`{processed_bundle['source_lang']}` → `{processed_bundle['target_lang']}`"
+                f"Document: `{active_bundle['original_filename']}` · "
+                f"`{active_bundle['source_lang']}` → `{active_bundle['target_lang']}`"
             )
 
     # ---- MS Word Paper Canvas + Editable Text ----
@@ -1452,7 +2222,7 @@ def _render_word_studio_tab(
                 value=cur_page.get("original_text", ""),
                 height=340,
                 disabled=True,
-                key=f"word_orig_{cur_p_num}",
+                key=f"word_orig_{lang_key}_{cur_p_num}",
                 label_visibility="collapsed",
             )
         editor_parent = col_right
@@ -1465,14 +2235,14 @@ def _render_word_studio_tab(
             "Edit Translated Page",
             value=cur_page.get("translated_text", ""),
             height=340,
-            key=f"word_edit_{cur_p_num}",
+            key=f"word_edit_{lang_key}_{cur_p_num}",
             label_visibility="collapsed",
         )
         btn_c1, btn_c2 = st.columns([1, 2])
         with btn_c1:
-            if st.button("💾 Save Page Corrections & Alignment", type="primary", key=f"word_save_{cur_p_num}"):
+            if st.button("💾 Save Page Corrections & Alignment", type="primary", key=f"word_save_{lang_key}_{cur_p_num}"):
                 apply_page_editor_changes(
-                    processed_bundle,
+                    active_bundle,
                     cur_p_num,
                     translated_text=edited_text,
                     alignment=alignment,
@@ -1481,7 +2251,10 @@ def _render_word_studio_tab(
                     margin_preset=margin_preset,
                     apply_layout_to_all=apply_all,
                 )
-                st.session_state["processed_bundle"] = processed_bundle
+                if multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
                 st.success(f"Saved Page {cur_p_num}!" + (" Layout applied to all pages." if apply_all else ""))
         with btn_c2:
             wc = len((edited_text or "").split())
@@ -1493,6 +2266,97 @@ def _render_word_studio_tab(
                 badges.append(f"AI Polished ({cur_page.get('ai_provider_used', 'AI')})")
             badge_str = " · ".join(badges) if badges else "Aligned"
             st.caption(f"Page {cur_p_num}/{len(page_numbers)} · **{wc} words** · {cc} chars · Status: `{badge_str}`")
+
+    # ---- Editing Suggestions & Better Word Choices Panel ----
+    all_lang_suggestions = active_bundle.setdefault("suggestions", [])
+    page_suggestions = [s for s in all_lang_suggestions if int(s.get("page_number", 0)) == cur_p_num]
+    pending_sugs = [s for s in page_suggestions if s.get("status", "pending") == "pending"]
+    with st.expander(
+        f"💡 Editing Suggestions & Better Word Choices — Page {cur_p_num} ({len(pending_sugs)} pending / {len(page_suggestions)} total)",
+        expanded=bool(pending_sugs),
+    ):
+        if not page_suggestions:
+            st.caption(
+                "No rule-based editing issues flagged on this page. "
+                "You can optionally generate AI better-word suggestions below."
+            )
+        else:
+            for s_idx, sug in enumerate(page_suggestions):
+                s_id = sug.get("suggestion_id", f"s_{s_idx}")
+                s_status = sug.get("status", "pending")
+                with st.container(border=True):
+                    sc1, sc2 = st.columns([3.2, 1.3])
+                    with sc1:
+                        st.markdown(
+                            f"**`{sug.get('original_phrase', '')}`** &nbsp;→&nbsp; "
+                            f"**`{sug.get('suggested_phrase', '')}`** "
+                            f"*({sug.get('source', 'offline')})*"
+                        )
+                        st.caption(f"{sug.get('reason', '')} · Status: `{s_status}`")
+                    with sc2:
+                        if s_status == "pending":
+                            bc1, bc2 = st.columns(2)
+                            with bc1:
+                                if st.button("✅ Accept", key=f"sug_acc_{lang_key}_{cur_p_num}_{s_id}"):
+                                    apply_suggestion_action(active_bundle, s_id, "accept")
+                                    if multi_bundle and active_lang:
+                                        multi_bundle["languages"][active_lang] = active_bundle
+                                        st.session_state["multi_bundle"] = multi_bundle
+                                    st.session_state["processed_bundle"] = active_bundle
+                                    st.rerun()
+                            with bc2:
+                                if st.button("❌ Reject", key=f"sug_rej_{lang_key}_{cur_p_num}_{s_id}"):
+                                    apply_suggestion_action(active_bundle, s_id, "reject")
+                                    if multi_bundle and active_lang:
+                                        multi_bundle["languages"][active_lang] = active_bundle
+                                        st.session_state["multi_bundle"] = multi_bundle
+                                    st.session_state["processed_bundle"] = active_bundle
+                                    st.rerun()
+                        else:
+                            st.caption("✅ Accepted" if s_status == "accepted" else "❌ Rejected")
+
+        if st.button(
+            f"✨ Generate Better Word Suggestions with AI (Page {cur_p_num})",
+            key=f"gen_ai_sugs_{lang_key}_{cur_p_num}",
+        ):
+            api_key_val = st.session_state.get("online_api_key", "")
+            ai_prov_sel = st.session_state.get("word_ai_provider", "anthropic")
+            ai_model_sel = st.session_state.get(
+                f"word_ai_model_{ai_prov_sel}",
+                SUGGESTED_AI_MODELS.get(ai_prov_sel, {}).get("recommended", ""),
+            )
+            if not api_key_val.strip():
+                st.warning("Enter an AI API key in the Suggested AI panel below (or sidebar) to generate AI word suggestions.")
+            else:
+                try:
+                    ctx_sug = auth_db.mint_verified_context_for_session(
+                        session_token,
+                        job_id=active_bundle["job_id"],
+                    )
+                    new_sugs = generate_ai_suggestions(
+                        original_text=cur_page.get("original_text", ""),
+                        translated_text=edited_text,
+                        source_lang=active_bundle.get("source_lang", "eng"),
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        page_number=cur_p_num,
+                        provider_name=ai_prov_sel,
+                        model_name=ai_model_sel,
+                        api_key=api_key_val,
+                        ctx=ctx_sug,
+                        storage_manager=storage_manager,
+                    )
+                    if new_sugs:
+                        active_bundle.setdefault("suggestions", []).extend(new_sugs)
+                        if multi_bundle and active_lang:
+                            multi_bundle["languages"][active_lang] = active_bundle
+                            st.session_state["multi_bundle"] = multi_bundle
+                        st.session_state["processed_bundle"] = active_bundle
+                        st.success(f"Added {len(new_sugs)} AI better-word suggestion(s) for Page {cur_p_num}.")
+                        st.rerun()
+                    else:
+                        st.info("AI found no additional word-choice improvements for this page.")
+                except Exception as exc:
+                    st.error(f"Could not generate AI suggestions: {exc}")
 
     # Live MS Word Paper Sheet Preview (XSS-safe HTML escaping)
     safe_preview_html = html_lib.escape(edited_text or "").replace("\n", "<br>")
@@ -1551,12 +2415,12 @@ def _render_word_studio_tab(
 
         act_c1, act_c2 = st.columns(2)
         with act_c1:
-            enhance_one = st.button(f"✨ Enhance Current Page (Page {cur_p_num})", key="word_ai_btn_one")
+            enhance_one = st.button(f"✨ Enhance Current Page (Page {cur_p_num})", key=f"word_ai_btn_one_{lang_key}")
         with act_c2:
             enhance_all = st.button(
                 f"✨ Enhance Entire Document ({len(page_numbers)} Pages)",
                 type="primary",
-                key="word_ai_btn_all",
+                key=f"word_ai_btn_all_{lang_key}",
             )
 
         if enhance_one or enhance_all:
@@ -1564,9 +2428,8 @@ def _render_word_studio_tab(
             if not api_key_val.strip():
                 st.error("Please enter your API key above before running AI enhancement.")
             else:
-                # Save any unsaved manual edits on current page first
                 apply_page_editor_changes(
-                    processed_bundle,
+                    active_bundle,
                     cur_p_num,
                     translated_text=edited_text,
                     alignment=alignment,
@@ -1579,10 +2442,10 @@ def _render_word_studio_tab(
                 try:
                     ctx_ai = auth_db.mint_verified_context_for_session(
                         session_token,
-                        job_id=processed_bundle["job_id"],
+                        job_id=active_bundle["job_id"],
                     )
                     res_ai = enhance_bundle_with_ai(
-                        processed_bundle,
+                        active_bundle,
                         provider_name=ai_prov,
                         model_name=ai_model,
                         api_key=api_key_val,
@@ -1597,7 +2460,10 @@ def _render_word_studio_tab(
                         ),
                     )
                     ai_prog.progress(1.0, text="AI enhancement complete!")
-                    st.session_state["processed_bundle"] = processed_bundle
+                    if multi_bundle and active_lang:
+                        multi_bundle["languages"][active_lang] = active_bundle
+                        st.session_state["multi_bundle"] = multi_bundle
+                    st.session_state["processed_bundle"] = active_bundle
                     st.success(
                         f"Enhanced {res_ai['updated_pages']} of {res_ai['total_target']} page(s) using "
                         f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} (`{ai_model}`)."
@@ -1662,10 +2528,10 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
 def _render_step_banner(active_step: int) -> None:
     """Renders a clean 4-step guided workflow indicator."""
     steps = [
-        (1, "1. Upload & Book Context"),
-        (2, "2. Sequential Processing"),
-        (3, "3. Choose Export Format"),
-        (4, "4. Save & Download"),
+        (1, "1. Upload & Auto-Detect"),
+        (2, "2. Multi-Lang Pipeline"),
+        (3, "3. Proofreading Studio"),
+        (4, "4. Save & Publish"),
     ]
     cols = st.columns(4)
     for col, (num, label) in zip(cols, steps):
@@ -1678,8 +2544,21 @@ def _render_step_banner(active_step: int) -> None:
                 st.caption(f"○ {label}")
 
 
+def _mime_for_path(fpath: Path) -> str:
+    ext = fpath.suffix.lower()
+    if ext == ".pdf":
+        return "application/pdf"
+    if ext == ".docx":
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if ext == ".md":
+        return "text/markdown; charset=utf-8"
+    if ext == ".zip":
+        return "application/zip"
+    return "text/plain; charset=utf-8"
+
+
 def render_app() -> None:
-    """Renders the intuitive 4-step Streamlit UI backed by SQLite & cached models."""
+    """Renders the Phase 6 Universal Multi-Format, Multi-Language & Proofreading Publish UI."""
     settings = load_server_settings()
     storage_manager = _get_cached_storage_manager(str(settings.storage_root) if settings.storage_root else "")
     auth_db = _get_cached_auth_db(str(settings.auth_db_path))
@@ -1700,7 +2579,7 @@ def render_app() -> None:
 
     st.title("📄 Local AI Multilingual Book & Document Translator")
     st.caption(
-        "Sequential Page-Wise Pipeline: **OCR → Language Conversion → Grammar Correction → Page Alignment → Export** "
+        "Sequential Page-Wise Pipeline: **Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
         f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
     )
 
@@ -1710,7 +2589,19 @@ def render_app() -> None:
         st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         if st.button("Sign Out"):
             auth_db.revoke_session(session_token)
-            for key in ("auth_session_token", "online_api_key", "processed_bundle", "last_export_bundle", "last_export_result"):
+            for key in (
+                "auth_session_token",
+                "online_api_key",
+                "processed_bundle",
+                "multi_bundle",
+                "doc_profile",
+                "doc_profile_key",
+                "last_export_bundle",
+                "last_publish_result",
+                "last_export_result",
+                "word_active_lang",
+                "word_active_page",
+            ):
                 st.session_state.pop(key, None)
             st.rerun()
 
@@ -1721,20 +2612,23 @@ def render_app() -> None:
         code_to_label = {item["code"]: item["label"] for item in lang_items}
         lang_codes = list(code_to_label.keys())
 
-        src_idx = lang_codes.index(settings.default_source_lang) if settings.default_source_lang in lang_codes else 0
-        tgt_idx = lang_codes.index(settings.default_target_lang) if settings.default_target_lang in lang_codes else 1
+        detected_src = (st.session_state.get("doc_profile") or {}).get("detected_source_lang")
+        default_src_code = detected_src if detected_src in lang_codes else settings.default_source_lang
+        src_idx = lang_codes.index(default_src_code) if default_src_code in lang_codes else 0
+        default_tgt_list = [settings.default_target_lang] if settings.default_target_lang in lang_codes else [lang_codes[1]]
 
         source_lang = st.selectbox(
-            "Source Language",
+            "Source Language (Auto-Detected)",
             options=lang_codes,
             index=src_idx,
             format_func=lambda c: code_to_label[c],
         )
-        target_lang = st.selectbox(
-            "Target Language",
+        target_langs = st.multiselect(
+            "Target Languages (Select 1 or more)",
             options=lang_codes,
-            index=tgt_idx,
+            default=default_tgt_list,
             format_func=lambda c: code_to_label[c],
+            help="Converts your document sequentially into every selected language in one run.",
         )
 
         profile_keys = sorted(VALID_DOMAIN_PROFILES)
@@ -1746,7 +2640,7 @@ def render_app() -> None:
 
         st.divider()
         mode_choice = st.radio(
-            "Grammar Correction Mode",
+            "Grammar & Proofreading Mode",
             options=["offline", "online"],
             index=0,
             format_func=lambda m: "Offline (100% Local — Fast & Private)" if m == "offline" else "Online (Optional AI Grammar Polish)",
@@ -1772,21 +2666,22 @@ def render_app() -> None:
                     st.session_state["online_api_key"] = ""
                     st.rerun()
         else:
-            st.info("100% Offline mode: OCR, IndicTrans2 translation, rule-based grammar correction, and page alignment run locally.")
+            st.info("100% Offline mode: Parse/OCR, IndicTrans2 translation, grammar check, alignment, and editing suggestions run locally.")
 
         st.divider()
         st.header("System & Dependencies")
         show_sys_monitor = st.toggle("📊 Monitor OS CPU / Memory", value=False, key="show_os_monitor")
+        primary_tgt_for_deps = target_langs[0] if target_langs else settings.default_target_lang
         if st.button("🔧 Check & Install Dependencies"):
             with st.spinner("Checking dependencies..."):
-                dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=primary_tgt_for_deps)
                 if dep_status["missing_python_packages"]:
                     inst_res = install_missing_python_dependencies(dep_status["missing_python_packages"])
                     if inst_res["success"]:
                         st.success(f"Installed: {', '.join(inst_res['installed'])}")
                     else:
                         st.error(inst_res["error"])
-                    dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                    dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=primary_tgt_for_deps)
                 st.session_state["last_dep_check"] = dep_status
 
         dep_report = st.session_state.get("last_dep_check")
@@ -1815,71 +2710,102 @@ def render_app() -> None:
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
     tab_translate, tab_word, tab_books, tab_history = st.tabs(
-        ["Translate & Export", "📝 Word Editor & AI Polish", "📚 Book Library", "My History"]
+        ["Translate & Publish", "📝 Proofreading Studio (MS Word)", "📚 Book Library", "My History"]
     )
 
     with tab_word:
         _render_word_studio_tab(
             processed_bundle=st.session_state.get("processed_bundle"),
+            multi_bundle=st.session_state.get("multi_bundle"),
+            code_to_label=code_to_label,
             session_token=session_token,
             auth_db=auth_db,
             storage_manager=storage_manager,
         )
 
     with tab_translate:
-        processed_bundle = st.session_state.get("processed_bundle")
-        last_export = st.session_state.get("last_export_bundle")
+        multi_bundle = st.session_state.get("multi_bundle")
+        last_publish = st.session_state.get("last_publish_result")
 
         active_step = 1
-        if last_export is not None:
+        if last_publish is not None:
             active_step = 4
-        elif processed_bundle is not None:
-            active_step = 3
+        elif multi_bundle is not None:
+            any_done = any(
+                b.get("proofreading_complete") for b in multi_bundle.get("languages", {}).values()
+            )
+            active_step = 4 if any_done else 3
         _render_step_banner(active_step)
 
-        # ---- Step 1: Upload & Book Context ----
+        # ---- Step 1: Universal Upload & Auto-Detected Document Profile ----
         with st.container(border=True):
-            st.subheader("Step 1 — Upload Document & Set Book Context")
+            st.subheader("Step 1 — Upload Any Supported Document & Confirm Settings")
             col_up, col_ctx = st.columns([2, 1])
             with col_up:
                 uploaded_file = st.file_uploader(
-                    f"Upload a PDF or Image (max {settings.max_upload_mb} MB)",
-                    type=list(_ALLOWED_EXTENSIONS),
+                    f"Upload PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (max {settings.max_upload_mb} MB)",
+                    type=list(UNIVERSAL_UPLOAD_TYPES),
                 )
-            default_book_name = sanitize_stem(Path(uploaded_file.name).stem) if uploaded_file is not None else "my_book"
+
+            doc_profile: Optional[Dict[str, Any]] = None
+            if uploaded_file is not None:
+                prof_key = (uploaded_file.name, uploaded_file.size, mode_choice)
+                if st.session_state.get("doc_profile_key") != prof_key:
+                    doc_profile = analyze_uploaded_document(
+                        uploaded_file.getvalue(),
+                        uploaded_file.name,
+                        mode=mode_choice,
+                    )
+                    st.session_state["doc_profile"] = doc_profile
+                    st.session_state["doc_profile_key"] = prof_key
+                else:
+                    doc_profile = st.session_state.get("doc_profile")
+
+            default_book_name = (
+                (doc_profile or {}).get("suggested_book_context")
+                or (sanitize_stem(Path(uploaded_file.name).stem) if uploaded_file is not None else "my_book")
+            )
             with col_ctx:
                 book_context_input = st.text_input(
                     "Book Context / Folder Name",
                     value=default_book_name,
-                    help="Used to organize saved outputs under your private local book library.",
+                    help="Used to organize saved outputs under your private `books/<book_context>/<lang>/` library.",
                 )
 
-            est_pages = 1
-            is_img_upload = False
-            if uploaded_file is not None:
+            if uploaded_file is not None and doc_profile is not None:
                 size_mb = uploaded_file.size / (1024 * 1024)
-                up_ext = Path(uploaded_file.name).suffix.lower()
-                if up_ext == ".pdf":
-                    try:
-                        _tmp_doc = pymupdf.open(stream=uploaded_file.getvalue(), filetype="pdf")
-                        est_pages = max(1, len(_tmp_doc))
-                        _tmp_doc.close()
-                    except Exception:
-                        est_pages = 1
-                else:
-                    is_img_upload = True
-                    est_pages = 1
-                eta_est = estimate_task_duration_seconds(
-                    est_pages,
-                    mode=mode_choice,
-                    scanned_ocr=is_img_upload,
-                )
-                st.info(
-                    f"**Ready:** `{uploaded_file.name}` ({size_mb:.2f} MB · **{est_pages} page(s)**) · "
-                    f"`{code_to_label[source_lang]}` → `{code_to_label[target_lang]}` · "
-                    f"⏱️ **Estimated time:** `{eta_est['human_range']}` · "
-                    f"Book folder: `books/{sanitize_stem(book_context_input or default_book_name)}/`"
-                )
+                det_src = doc_profile.get("detected_source_lang", source_lang)
+                det_conf = doc_profile.get("detected_source_lang_confidence", 0.0)
+                est_per_lang = doc_profile.get("estimated_time_per_language") or {}
+                n_tgts = max(1, len(target_langs))
+                total_est_sec = float(est_per_lang.get("expected_seconds", 5.0)) * n_tgts
+
+                with st.container(border=True):
+                    st.markdown("##### 🔍 Auto-Detected Document Profile")
+                    pm1, pm2, pm3, pm4 = st.columns(4)
+                    pm1.metric("Format", doc_profile["file_format"].upper(), f"Parser: {doc_profile.get('parser_engine', 'builtin')}")
+                    pm2.metric(
+                        "Pages / Sections",
+                        str(doc_profile["page_count"]),
+                        f"{doc_profile['digital_pages']} digital · {doc_profile['scanned_pages']} scanned",
+                    )
+                    pm3.metric(
+                        "Detected Source",
+                        code_to_label.get(det_src, det_src),
+                        f"{int(det_conf * 100)}% confidence",
+                    )
+                    pm4.metric(
+                        f"Est. Time ({n_tgts} lang)",
+                        format_duration(total_est_sec),
+                        f"{est_per_lang.get('human_range', '~5s')} / lang",
+                    )
+                    tgt_labels = ", ".join(code_to_label.get(t, t) for t in target_langs) if target_langs else "(select at least 1)"
+                    st.caption(
+                        f"File: `{uploaded_file.name}` ({size_mb:.2f} MB) · "
+                        f"Tables: **{doc_profile['table_count']}** · Images: **{doc_profile['image_count']}** · "
+                        f"Targets: **{tgt_labels}** · "
+                        f"Output root: `books/{sanitize_stem(book_context_input or default_book_name)}/<lang>/`"
+                    )
 
             auto_check_deps = st.checkbox(
                 "Auto-verify & install missing Python dependencies before starting",
@@ -1888,19 +2814,19 @@ def render_app() -> None:
             )
 
             run_clicked = st.button(
-                "▶ Start Sequential Processing (OCR → Translate → Grammar → Align)",
+                "▶ Start Multi-Language Sequential Pipeline (Parse → Convert → Grammar → Align → Suggestions)",
                 type="primary",
-                disabled=(uploaded_file is None),
+                disabled=(uploaded_file is None or not target_langs),
             )
 
-        # ---- Step 2: Live Sequential Page-by-Page Processing ----
-        if run_clicked and uploaded_file is not None:
+        # ---- Step 2: Live Multi-Language 5-Stage Sequential Processing ----
+        if run_clicked and uploaded_file is not None and target_langs:
             api_key = st.session_state.get("online_api_key", "") if mode_choice == "online" else ""
             if mode_choice == "online" and not api_key.strip():
                 st.error("Please enter your API key in the sidebar before running in Online mode.")
             else:
                 if auto_check_deps:
-                    dep_pre = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                    dep_pre = check_runtime_dependencies(source_lang=source_lang, target_lang=target_langs[0])
                     if dep_pre["missing_python_packages"]:
                         with st.spinner(
                             f"Installing missing dependencies: {', '.join(dep_pre['missing_python_packages'])}..."
@@ -1911,19 +2837,23 @@ def render_app() -> None:
                                 st.stop()
                     st.session_state["last_dep_check"] = dep_pre
 
+                st.session_state.pop("multi_bundle", None)
                 st.session_state.pop("processed_bundle", None)
+                st.session_state.pop("last_publish_result", None)
                 st.session_state.pop("last_export_bundle", None)
-                progress_bar = st.progress(0.0, text="Starting sequential pipeline...")
+
+                progress_bar = st.progress(0.0, text="Starting 5-stage multi-language pipeline...")
                 stage_text_placeholder = st.empty()
                 stage_checklist_placeholder = st.empty()
                 live_pages: Dict[int, Dict[str, str]] = {}
                 started_at = time.monotonic()
 
                 stage_names = {
-                    1: "OCR & Text Extraction",
+                    1: "Parse / OCR",
                     2: "Language Conversion",
-                    3: "Grammar Correction",
-                    4: "Page Alignment",
+                    3: "Grammar Check",
+                    4: "Formatting & Alignment",
+                    5: "Editing Suggestions",
                 }
 
                 def _render_stage_checklist(cur_stage: int) -> None:
@@ -1942,7 +2872,7 @@ def render_app() -> None:
                         return
                     recent_nums = sorted(live_pages.keys())[-2:]
                     with feed_placeholder.container():
-                        st.markdown("#### Live Page Preview (Original vs. Converted & Grammar-Corrected)")
+                        st.markdown("#### Live Page Preview (Original vs. Converted & Proofread)")
                         for p_num in reversed(recent_nums):
                             entry = live_pages[p_num]
                             with st.container(border=True):
@@ -1952,22 +2882,25 @@ def render_app() -> None:
                                     st.markdown("**Original Text**")
                                     st.text(entry.get("original_text") or "(extracting...)")
                                 with col_trans:
-                                    st.markdown("**Converted & Grammar-Corrected Text**")
+                                    st.markdown("**Converted & Aligned Text**")
                                     st.text(entry.get("translated_text") or "(pending conversion...)")
 
                 try:
                     ctx = auth_db.mint_verified_context_for_session(session_token)
                     warm_translator = _get_cached_translator()
-                    with st.status("Running sequential page-wise pipeline...", expanded=True) as status_widget:
+                    with st.status(
+                        f"Running 5-stage pipeline for {len(target_langs)} language(s)...",
+                        expanded=True,
+                    ) as status_widget:
                         live_feed_placeholder = st.empty()
-                        final_bundle: Optional[Dict[str, Any]] = None
+                        final_multi: Optional[Dict[str, Any]] = None
 
-                        for ev in stream_processing_events(
+                        for ev in stream_multilang_processing_events(
                             poll_interval=0.5,
                             file_bytes=uploaded_file.getvalue(),
                             original_filename=uploaded_file.name,
                             source_lang=source_lang,
-                            target_lang=target_lang,
+                            target_langs=target_langs,
                             mode=mode_choice,
                             domain_profile=domain_profile,
                             book_context=book_context_input,
@@ -2009,17 +2942,24 @@ def render_app() -> None:
                                 status_widget.update(label=f"Failed: {ev.message}", state="error")
                                 raise ev.error or RuntimeError(ev.message)
                             elif ev.kind == "done":
-                                final_bundle = ev.result
-                                progress_bar.progress(1.0, text="All 4 processing stages complete!")
-                                _render_stage_checklist(5)
+                                final_multi = ev.result
+                                progress_bar.progress(1.0, text="All 5 stages complete across all target languages!")
+                                _render_stage_checklist(6)
                                 stage_text_placeholder.success(
-                                    f"Completed OCR, Language Conversion, Grammar Correction, and Page Alignment "
-                                    f"for {final_bundle['page_count']} page(s) in {elapsed_s}s."
+                                    f"Completed Parse/OCR, Language Conversion, Grammar Check, Formatting, and Editing Suggestions "
+                                    f"for {final_multi['page_count']} page(s) across {len(final_multi['target_langs'])} language(s) "
+                                    f"in {elapsed_lbl}."
                                 )
-                                status_widget.update(label="Processing complete — ready to choose export format", state="complete")
+                                status_widget.update(
+                                    label="Pipeline complete — open Proofreading Studio to review & mark complete",
+                                    state="complete",
+                                )
 
-                        if final_bundle is not None:
-                            st.session_state["processed_bundle"] = final_bundle
+                        if final_multi is not None:
+                            st.session_state["multi_bundle"] = final_multi
+                            first_lg = final_multi["target_langs"][0]
+                            st.session_state["processed_bundle"] = final_multi["languages"][first_lg]
+                            st.session_state["word_active_lang"] = first_lg
                             st.rerun()
                 except (AuthError, ValueError, TenantIsolationError, OCRJobError, TranslationJobError, BookEnhancementJobError) as err:
                     progress_bar.empty()
@@ -2028,111 +2968,143 @@ def render_app() -> None:
                     progress_bar.empty()
                     stage_text_placeholder.error(f"Unexpected error during processing: {exc}")
 
-        # ---- Step 3: Interactive Export Question & Local Book Folder Prompt ----
-        processed_bundle = st.session_state.get("processed_bundle")
-        if processed_bundle is not None:
+        # ---- Step 3 & 4: Proofreading Gate + Save & Publish ----
+        multi_bundle = st.session_state.get("multi_bundle")
+        if multi_bundle is not None and multi_bundle.get("languages"):
             st.divider()
+            avail_langs = multi_bundle["target_langs"]
+            ready_langs = [
+                lg for lg in avail_langs if multi_bundle["languages"][lg].get("proofreading_complete")
+            ]
+
             with st.container(border=True):
-                st.subheader("Step 3 — Processing Complete! How would you like to export?")
+                st.subheader("Step 3 — Proofreading Review & Sign-Off")
                 st.write(
-                    f"**Document:** `{processed_bundle['original_filename']}` · "
-                    f"**Pages Aligned:** {processed_bundle['page_count']} · "
-                    f"**Languages:** `{processed_bundle['source_lang']}` → `{processed_bundle['target_lang']}`"
+                    f"**Document:** `{multi_bundle['original_filename']}` · "
+                    f"**Pages:** {multi_bundle['page_count']} · "
+                    f"**Proofread:** {len(ready_langs)} / {len(avail_langs)} language(s)"
                 )
 
-                # Quick page inspector before exporting
-                pages_list = processed_bundle.get("pages", [])
-                if pages_list:
-                    with st.expander("Preview Aligned Pages (Original vs. Final Text)", expanded=False):
-                        selected_p = st.selectbox(
-                            "Inspect Page",
-                            options=[p["page_number"] for p in pages_list],
-                            format_func=lambda n: f"Page {n}",
-                        )
-                        match_p = next((p for p in pages_list if p["page_number"] == selected_p), pages_list[0])
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            st.markdown("**Original**")
-                            st.text(match_p["original_text"])
-                        with c2:
-                            st.markdown("**Translated & Grammar-Corrected**")
-                            st.text(match_p["translated_text"])
+                pcols = st.columns(max(1, len(avail_langs)))
+                for col, lg in zip(pcols, avail_langs):
+                    lb = multi_bundle["languages"][lg]
+                    is_done = bool(lb.get("proofreading_complete"))
+                    sug_count = len(lb.get("suggestions", []))
+                    with col:
+                        if is_done:
+                            st.success(f"✅ **{code_to_label.get(lg, lg)}** — Proofreading Complete")
+                        else:
+                            st.warning(f"⏳ **{code_to_label.get(lg, lg)}** — {sug_count} suggestion(s)")
+                            if st.button(f"Mark {lg.upper()} Complete", key=f"quick_proof_{lg}"):
+                                mark_language_proofreading_complete(multi_bundle, lg, complete=True)
+                                st.session_state["multi_bundle"] = multi_bundle
+                                st.rerun()
 
-                col_fmt, col_save = st.columns(2)
-                with col_fmt:
-                    export_fmt = st.radio(
-                        "Choose Export Format",
-                        options=["pdf", "txt", "both"],
-                        index=0,
-                        format_func=lambda f: {
-                            "pdf": "📄 PDF (Layout-Preserved)",
-                            "txt": "📝 Plain Text (.txt, UTF-8)",
-                            "both": "📦 Both (PDF + Plain Text)",
-                        }[f],
+                if not ready_langs:
+                    st.info(
+                        "Open the **📝 Proofreading Studio (MS Word)** tab above to review editing suggestions, "
+                        "adjust page alignment, optionally polish with Claude/ChatGPT/Gemini, and click "
+                        "**✅ Mark Proofreading Complete** to unlock Save & Publish."
                     )
-                with col_save:
-                    save_local_book = st.checkbox(
-                        "Save a copy to my local Book Folder",
-                        value=True,
-                        help="Stores the exported file(s) inside your isolated tenant `books/<book_context>/` directory.",
-                    )
-                    final_book_ctx = st.text_input(
-                        "Book Folder Name",
-                        value=processed_bundle.get("book_context", "my_book"),
-                        disabled=(not save_local_book),
-                    )
-                    if save_local_book:
-                        st.caption(f"Local folder: `books/{sanitize_stem(final_book_ctx or processed_bundle['doc_stem'])}/`")
 
-                if st.button("🚀 Export & Save Selected Format", type="primary"):
-                    exp_prog = st.progress(0.0, text="Exporting...")
-                    try:
-                        ctx_exp = auth_db.mint_verified_context_for_session(
-                            session_token,
-                            job_id=processed_bundle["job_id"],
+            if ready_langs:
+                with st.container(border=True):
+                    st.subheader("Step 4 — Save & Publish Proofread Documents")
+                    col_fmt, col_save = st.columns(2)
+                    with col_fmt:
+                        chosen_formats = st.multiselect(
+                            "Select Output Format(s)",
+                            options=["pdf", "docx", "txt", "md", "zip"],
+                            default=["pdf", "zip"] if len(ready_langs) > 1 else ["pdf"],
+                            format_func=lambda f: {
+                                "pdf": "📄 PDF (Layout-Preserved)",
+                                "docx": "📝 Word Document (.docx)",
+                                "txt": "📃 Plain Text (.txt, UTF-8)",
+                                "md": "🧾 Markdown (.md)",
+                                "zip": "📦 ZIP Bundle (All Selected Languages)",
+                            }[f],
                         )
-                        export_out = export_processed_document(
-                            processed_bundle,
-                            export_format=export_fmt,
-                            save_to_book_folder=save_local_book,
-                            book_context=final_book_ctx,
-                            ctx=ctx_exp,
-                            storage_manager=storage_manager,
-                            auth_db=auth_db,
-                            progress_cb=lambda c, t, eta: exp_prog.progress(
-                                min(1.0, c / max(1, t)),
-                                text=f"Exporting page {c} of {t}...",
-                            ),
+                    with col_save:
+                        save_local_book = st.checkbox(
+                            "Save to my local Book Folder",
+                            value=True,
+                            help="Stores files under your isolated tenant `books/<book_context>/<target_lang>/` folder.",
                         )
-                        exp_prog.progress(1.0, text="Export complete!")
-                        st.session_state["last_export_bundle"] = export_out
-                        st.rerun()
-                    except Exception as exc:
-                        exp_prog.empty()
-                        st.error(f"Export failed: {exc}")
+                        final_book_ctx = st.text_input(
+                            "Book Folder Name",
+                            value=multi_bundle.get("book_context", "my_book"),
+                            disabled=(not save_local_book),
+                        )
+                        if save_local_book:
+                            st.caption(
+                                f"Local folder: `books/{sanitize_stem(final_book_ctx or multi_bundle['doc_stem'])}/<lang>/`"
+                            )
 
-        # ---- Step 4: Download & Local Book Folder Confirmation ----
-        last_export = st.session_state.get("last_export_bundle")
-        if last_export and last_export.get("artifacts"):
+                    if st.button(
+                        f"🚀 Save & Publish ({len(ready_langs)} Proofread Language(s))",
+                        type="primary",
+                        disabled=(not chosen_formats),
+                    ):
+                        exp_prog = st.progress(0.0, text="Publishing proofread documents...")
+                        try:
+                            ctx_pub = auth_db.mint_verified_context_for_session(session_token)
+                            pub_out = publish_multilang_documents(
+                                multi_bundle,
+                                export_formats=chosen_formats,
+                                target_langs=ready_langs,
+                                save_to_book_folder=save_local_book,
+                                book_context=final_book_ctx,
+                                ctx=ctx_pub,
+                                storage_manager=storage_manager,
+                                auth_db=auth_db,
+                                progress_cb=lambda c, t, eta: exp_prog.progress(
+                                    min(1.0, c / max(1, t)),
+                                    text=f"Publishing page {c} of {t}...",
+                                ),
+                            )
+                            exp_prog.progress(1.0, text="Publish complete!")
+                            st.session_state["last_publish_result"] = pub_out
+                            st.rerun()
+                        except Exception as exc:
+                            exp_prog.empty()
+                            st.error(f"Publish failed: {exc}")
+
+        # ---- Published Downloads & Warnings ----
+        last_publish = st.session_state.get("last_publish_result")
+        if last_publish:
             st.divider()
             with st.container(border=True):
-                st.subheader("Step 4 — Ready to Download")
-                if last_export.get("saved_book_paths"):
+                st.subheader("✅ Published & Ready to Download")
+                for w in last_publish.get("warnings", []):
+                    st.warning(w)
+                if last_publish.get("saved_paths"):
                     st.success(
-                        f"Saved to local book folder `books/{last_export['book_context']}/` "
-                        f"({len(last_export['saved_book_paths'])} file(s))."
+                        f"Saved {len(last_publish['saved_paths'])} file(s) to local book folder "
+                        f"`books/{last_publish['book_context']}/<lang>/`."
                     )
-                dl_cols = st.columns(len(last_export["artifacts"]))
-                for col, (fmt_key, art) in zip(dl_cols, last_export["artifacts"].items()):
-                    with col:
-                        st.download_button(
-                            label=f"⬇️ Download {fmt_key.upper()} ({art['filename']})",
-                            data=art["bytes"],
-                            file_name=art["filename"],
-                            mime=art["mime"],
-                            type="primary",
-                            key=f"dl_final_{last_export['job_id']}_{fmt_key}",
-                        )
+                zip_art = last_publish.get("zip_artifact")
+                if zip_art:
+                    st.download_button(
+                        label=f"📦 Download All Languages ZIP ({zip_art['filename']})",
+                        data=zip_art["bytes"],
+                        file_name=zip_art["filename"],
+                        mime=zip_art["mime"],
+                        type="primary",
+                        key=f"dl_pub_zip_{zip_art['filename']}",
+                    )
+                for lg, fmt_map in last_publish.get("per_language", {}).items():
+                    st.markdown(f"**{code_to_label.get(lg, lg)}**")
+                    if fmt_map:
+                        dcols = st.columns(len(fmt_map))
+                        for col, (fk, art) in zip(dcols, fmt_map.items()):
+                            with col:
+                                st.download_button(
+                                    label=f"⬇️ {fk.upper()} ({art['filename']})",
+                                    data=art["bytes"],
+                                    file_name=art["filename"],
+                                    mime=art["mime"],
+                                    key=f"dl_pub_{lg}_{fk}_{art['filename']}",
+                                )
 
     with tab_books:
         st.subheader("📚 Your Local Book Library")
@@ -2140,22 +3112,26 @@ def render_app() -> None:
             ctx_books = auth_db.mint_verified_context_for_session(session_token)
             grouped_books = list_saved_book_files(ctx_books, storage_manager)
             if not grouped_books:
-                st.info("No books saved yet. Enable 'Save a copy to my local Book Folder' when exporting.")
+                st.info("No books saved yet. Enable 'Save to my local Book Folder' when publishing.")
             else:
                 for book_name, files in grouped_books.items():
                     with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
                         for fpath in files:
                             c1, c2 = st.columns([3, 1])
+                            rel_label = (
+                                f"{fpath.parent.name}/{fpath.name}"
+                                if fpath.parent.name != book_name
+                                else fpath.name
+                            )
                             with c1:
-                                st.write(f"`{fpath.name}` ({fpath.stat().st_size / 1024:.1f} KB)")
+                                st.write(f"`{rel_label}` ({fpath.stat().st_size / 1024:.1f} KB)")
                             with c2:
-                                mime = "application/pdf" if fpath.suffix.lower() == ".pdf" else "text/plain; charset=utf-8"
                                 st.download_button(
                                     label="⬇️ Download",
                                     data=fpath.read_bytes(),
                                     file_name=fpath.name,
-                                    mime=mime,
-                                    key=f"book_{book_name}_{fpath.name}",
+                                    mime=_mime_for_path(fpath),
+                                    key=f"book_{book_name}_{rel_label}",
                                 )
         except Exception as exc:
             st.error(f"Could not load Book Library: {exc}")
@@ -2183,12 +3159,11 @@ def render_app() -> None:
                             try:
                                 ctx_dl = auth_db.mint_verified_context_for_session(session_token, job_id=job["id"])
                                 verified_path = storage_manager.verify_path_ownership(exp_path_str, context=ctx_dl)
-                                dl_mime = "application/pdf" if verified_path.suffix.lower() == ".pdf" else "text/plain; charset=utf-8"
                                 st.download_button(
                                     label=f"⬇️ {verified_path.suffix.lstrip('.').upper()}",
                                     data=verified_path.read_bytes(),
                                     file_name=job.get("export_filename") or verified_path.name,
-                                    mime=dl_mime,
+                                    mime=_mime_for_path(verified_path),
                                     key=f"dl_{job['id']}",
                                 )
                             except Exception:
