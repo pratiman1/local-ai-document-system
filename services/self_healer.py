@@ -291,7 +291,10 @@ class SelfHealingManager:
     def heal_sqlite_database(self, db_path: Optional[Path] = None) -> Dict[str, Any]:
         """
         Runs `PRAGMA quick_check`, enforces WAL + foreign_keys + busy_timeout=10000,
-        backfills missing default `system_settings` keys, and reconciles stale `"running"` jobs.
+        safely inspects and heals `system_settings` (canonical singleton schema OR
+        legacy key-value schema without ever assuming columns), and reconciles stale
+        `"running"` jobs. Individual sub-steps are isolated so errors are logged and
+        reported without ever crashing startup.
         """
         target = Path(db_path) if db_path is not None else self.db_path
         if target is None or not target.exists():
@@ -300,9 +303,15 @@ class SelfHealingManager:
                 "integrity": "not_initialized",
                 "stale_jobs_healed": 0,
                 "settings_backfilled": [],
+                "warnings": [],
             }
 
         conn = sqlite3.connect(str(target), timeout=10.0)
+        warnings_out: List[str] = []
+        settings_backfilled: List[str] = []
+        stale_jobs_healed = 0
+        integrity = "unknown"
+
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
@@ -316,62 +325,144 @@ class SelfHealingManager:
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
             }
 
-            settings_backfilled: List[str] = []
-            if "system_settings" in tables:
-                cols = {
-                    str(r[1])
-                    for r in conn.execute("PRAGMA table_info(system_settings);").fetchall()
-                }
-                existing = {
-                    str(r[0])
-                    for r in conn.execute("SELECT key FROM system_settings;").fetchall()
-                }
+            # ---- Step A: Schema-aware system_settings healing (isolated try/except) ----
+            try:
                 now_iso = datetime.now(timezone.utc).isoformat()
-                for k, v in _REQUIRED_SYSTEM_SETTINGS_DEFAULTS.items():
-                    if k not in existing:
-                        if "updated_at" in cols:
+                if "system_settings" not in tables:
+                    # Create with repo's canonical singleton schema (matches services/auth_db.py)
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS system_settings (
+                            id                     INTEGER PRIMARY KEY CHECK (id = 1),
+                            max_upload_mb          INTEGER NOT NULL DEFAULT 50,
+                            ocr_dpi                INTEGER NOT NULL DEFAULT 150,
+                            max_concurrent_jobs    INTEGER NOT NULL DEFAULT 1,
+                            chunk_workers          INTEGER NOT NULL DEFAULT 2,
+                            allow_registration     INTEGER NOT NULL DEFAULT 1,
+                            allow_online_ai        INTEGER NOT NULL DEFAULT 1,
+                            retention_days         INTEGER NOT NULL DEFAULT 30,
+                            allowed_signup_domains TEXT NOT NULL DEFAULT '',
+                            updated_by             TEXT,
+                            updated_at             TEXT
+                        );
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO system_settings (
+                            id, max_upload_mb, ocr_dpi, max_concurrent_jobs, chunk_workers,
+                            allow_registration, allow_online_ai, retention_days, allowed_signup_domains, updated_at
+                        ) VALUES (1, 50, 150, 1, 2, 1, 1, 30, '', ?);
+                        """,
+                        (now_iso,),
+                    )
+                    settings_backfilled.append("created_canonical_system_settings")
+                else:
+                    col_rows = conn.execute("PRAGMA table_info(system_settings);").fetchall()
+                    cols = {str(r[1]) for r in col_rows}
+
+                    # Detect key/value column names dynamically if present
+                    key_col = next((c for c in ("key", "setting_key", "name", "config_key") if c in cols), None)
+                    val_col = next((c for c in ("value", "setting_value", "val", "config_value") if c in cols), None)
+
+                    if key_col and val_col:
+                        existing = {
+                            str(r[0])
+                            for r in conn.execute(f"SELECT {key_col} FROM system_settings;").fetchall()
+                        }
+                        for k, v in _REQUIRED_SYSTEM_SETTINGS_DEFAULTS.items():
+                            if k not in existing:
+                                if "updated_at" in cols:
+                                    conn.execute(
+                                        f"INSERT OR IGNORE INTO system_settings({key_col}, {val_col}, updated_at) VALUES (?, ?, ?);",
+                                        (k, v, now_iso),
+                                    )
+                                else:
+                                    conn.execute(
+                                        f"INSERT OR IGNORE INTO system_settings({key_col}, {val_col}) VALUES (?, ?);",
+                                        (k, v),
+                                    )
+                                settings_backfilled.append(k)
+                    elif "id" in cols:
+                        # Canonical singleton wide-row schema (services/auth_db.py)
+                        # Safely add missing Phase-11 column without altering/dropping data
+                        if "allowed_signup_domains" not in cols:
                             conn.execute(
-                                "INSERT OR IGNORE INTO system_settings(key, value, updated_at) VALUES (?, ?, ?);",
-                                (k, v, now_iso),
+                                "ALTER TABLE system_settings ADD COLUMN allowed_signup_domains TEXT NOT NULL DEFAULT '';"
+                            )
+                            cols.add("allowed_signup_domains")
+                            settings_backfilled.append("added_column:allowed_signup_domains")
+
+                        row_count = conn.execute("SELECT COUNT(*) FROM system_settings;").fetchone()[0]
+                        if int(row_count or 0) == 0:
+                            singleton_defaults: Dict[str, Any] = {
+                                "id": 1,
+                                "max_upload_mb": 50,
+                                "ocr_dpi": 150,
+                                "max_concurrent_jobs": 1,
+                                "chunk_workers": 2,
+                                "allow_registration": 1,
+                                "allow_online_ai": 1,
+                                "retention_days": 30,
+                                "allowed_signup_domains": "",
+                                "updated_at": now_iso,
+                            }
+                            insert_cols = [c for c in singleton_defaults if c in cols]
+                            placeholders = ", ".join("?" for _ in insert_cols)
+                            col_list = ", ".join(insert_cols)
+                            conn.execute(
+                                f"INSERT OR IGNORE INTO system_settings ({col_list}) VALUES ({placeholders});",
+                                tuple(singleton_defaults[c] for c in insert_cols),
+                            )
+                            settings_backfilled.append("seeded_singleton_row")
+                    else:
+                        msg = (
+                            f"Skipped system_settings backfill: unrecognized schema columns {sorted(cols)}."
+                        )
+                        logger.warning(msg)
+                        warnings_out.append(msg)
+            except sqlite3.Error as exc:
+                msg = f"system_settings heal skipped due to SQLite error: {exc}"
+                logger.warning(msg)
+                warnings_out.append(msg)
+
+            # ---- Step B: Stale running job reconciliation (isolated try/except) ----
+            try:
+                if "jobs" in tables:
+                    cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(jobs);").fetchall()
+                    }
+                    if "status" in cols:
+                        now_iso = datetime.now(timezone.utc).isoformat()
+                        if "error_message" in cols and "updated_at" in cols:
+                            cur = conn.execute(
+                                "UPDATE jobs SET status='interrupted', "
+                                "error_message=COALESCE(NULLIF(error_message, ''), 'Recovered after unexpected restart'), "
+                                "updated_at=? WHERE status='running';",
+                                (now_iso,),
+                            )
+                        elif "updated_at" in cols:
+                            cur = conn.execute(
+                                "UPDATE jobs SET status='interrupted', updated_at=? WHERE status='running';",
+                                (now_iso,),
                             )
                         else:
-                            conn.execute(
-                                "INSERT OR IGNORE INTO system_settings(key, value) VALUES (?, ?);",
-                                (k, v),
-                            )
-                        settings_backfilled.append(k)
-
-            stale_jobs_healed = 0
-            if "jobs" in tables:
-                cols = {
-                    str(r[1])
-                    for r in conn.execute("PRAGMA table_info(jobs);").fetchall()
-                }
-                if "status" in cols:
-                    now_iso = datetime.now(timezone.utc).isoformat()
-                    if "error_message" in cols and "updated_at" in cols:
-                        cur = conn.execute(
-                            "UPDATE jobs SET status='interrupted', "
-                            "error_message=COALESCE(NULLIF(error_message, ''), 'Recovered after unexpected restart'), "
-                            "updated_at=? WHERE status='running';",
-                            (now_iso,),
-                        )
-                    elif "updated_at" in cols:
-                        cur = conn.execute(
-                            "UPDATE jobs SET status='interrupted', updated_at=? WHERE status='running';",
-                            (now_iso,),
-                        )
-                    else:
-                        cur = conn.execute("UPDATE jobs SET status='interrupted' WHERE status='running';")
-                    stale_jobs_healed = max(0, int(cur.rowcount or 0))
+                            cur = conn.execute("UPDATE jobs SET status='interrupted' WHERE status='running';")
+                        stale_jobs_healed = max(0, int(cur.rowcount or 0))
+            except sqlite3.Error as exc:
+                msg = f"jobs reconciliation skipped due to SQLite error: {exc}"
+                logger.warning(msg)
+                warnings_out.append(msg)
 
             conn.commit()
             healed = bool(settings_backfilled or stale_jobs_healed > 0)
             return {
-                "status": "healed" if healed else ("ok" if integrity == "ok" else "warning"),
+                "status": "warning" if warnings_out else ("healed" if healed else ("ok" if integrity == "ok" else "warning")),
                 "integrity": integrity,
                 "stale_jobs_healed": stale_jobs_healed,
                 "settings_backfilled": settings_backfilled,
+                "warnings": warnings_out,
             }
         finally:
             conn.close()

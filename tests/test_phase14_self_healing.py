@@ -252,3 +252,90 @@ def test_05_streamlit_ui_render_smoke_test(tmp_path: Path, monkeypatch: pytest.M
     assert not at_logged.exception, f"Uncaught exception on Logged-In Admin render: {at_logged.exception}"
     for err_el in at_logged.error:
         assert "Error ID:" not in str(err_el.value), f"Error boundary tripped during smoke render: {err_el.value}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Test: Legacy Singleton & No-'key' system_settings Schemas
+# ---------------------------------------------------------------------------
+
+def test_06_legacy_and_unrecognized_system_settings_schemas(tmp_path: Path) -> None:
+    # Case A: Real pre-Phase-11 production singleton schema (no 'key' column, missing allowed_signup_domains)
+    db_legacy = tmp_path / "legacy_prod.sqlite3"
+    conn = sqlite3.connect(str(db_legacy))
+    conn.execute(
+        """
+        CREATE TABLE system_settings (
+            id                  INTEGER PRIMARY KEY CHECK (id = 1),
+            max_upload_mb       INTEGER NOT NULL DEFAULT 50,
+            ocr_dpi             INTEGER NOT NULL DEFAULT 150,
+            max_concurrent_jobs INTEGER NOT NULL DEFAULT 1,
+            chunk_workers       INTEGER NOT NULL DEFAULT 2,
+            allow_registration  INTEGER NOT NULL DEFAULT 1,
+            allow_online_ai     INTEGER NOT NULL DEFAULT 1,
+            retention_days      INTEGER NOT NULL DEFAULT 30,
+            updated_by          TEXT,
+            updated_at          TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO system_settings (id, max_upload_mb, ocr_dpi, max_concurrent_jobs, chunk_workers, "
+        "allow_registration, allow_online_ai, retention_days, updated_by, updated_at) "
+        "VALUES (1, 120, 200, 1, 2, 0, 1, 14, 'admin-1', '2026-01-01T00:00:00Z');"
+    )
+    conn.commit()
+    conn.close()
+
+    healer_a = SelfHealingManager(base_dir=tmp_path / "root_a", db_path=db_legacy)
+    rep_a = healer_a.run_startup_heal(probe_services=False, allow_auto_install=False)
+    assert rep_a["sqlite"]["integrity"] == "ok"
+    assert rep_a["sqlite"]["warnings"] == []
+    assert "added_column:allowed_signup_domains" in rep_a["sqlite"]["settings_backfilled"]
+
+    # Confirm existing production values were NOT altered or dropped
+    conn = sqlite3.connect(str(db_legacy))
+    row = conn.execute("SELECT max_upload_mb, allow_registration, allowed_signup_domains FROM system_settings WHERE id=1;").fetchone()
+    conn.close()
+    assert row == (120, 0, "")
+
+    # Case B: Real AuthDatabase pre-existing on disk (exact production boot sequence)
+    db_real = tmp_path / "real_auth.sqlite3"
+    AuthDatabase(db_real)
+    healer_b = SelfHealingManager(base_dir=tmp_path / "root_b", db_path=db_real)
+    rep_b = healer_b.run_startup_heal(probe_services=False, allow_auto_install=False)
+    assert rep_b["sqlite"]["integrity"] == "ok"
+    assert rep_b["sqlite"]["warnings"] == []
+
+    # Case C: Unrecognized schema with NO 'key' column and NO 'id' column
+    db_unknown = tmp_path / "unknown_schema.sqlite3"
+    conn = sqlite3.connect(str(db_unknown))
+    conn.execute("CREATE TABLE system_settings (custom_flag TEXT, note TEXT);")
+    conn.execute("INSERT INTO system_settings (custom_flag, note) VALUES ('keep_me', 'do_not_drop');")
+    conn.commit()
+    conn.close()
+
+    healer_c = SelfHealingManager(base_dir=tmp_path / "root_c", db_path=db_unknown)
+    rep_c = healer_c.run_startup_heal(probe_services=False, allow_auto_install=False)
+    assert rep_c["sqlite"]["integrity"] == "ok"
+    assert any("unrecognized schema" in w.lower() for w in rep_c["sqlite"]["warnings"])
+
+    conn = sqlite3.connect(str(db_unknown))
+    preserved = conn.execute("SELECT custom_flag, note FROM system_settings;").fetchall()
+    conn.close()
+    assert preserved == [("keep_me", "do_not_drop")]
+
+    # Case D: Existing SQLite DB where system_settings table is missing -> creates canonical schema
+    db_missing = tmp_path / "missing_table.sqlite3"
+    conn = sqlite3.connect(str(db_missing))
+    conn.execute("CREATE TABLE dummy (x INTEGER);")
+    conn.commit()
+    conn.close()
+
+    healer_d = SelfHealingManager(base_dir=tmp_path / "root_d", db_path=db_missing)
+    rep_d = healer_d.run_startup_heal(probe_services=False, allow_auto_install=False)
+    assert rep_d["sqlite"]["integrity"] == "ok"
+    assert "created_canonical_system_settings" in rep_d["sqlite"]["settings_backfilled"]
+    conn = sqlite3.connect(str(db_missing))
+    canonical_row = conn.execute("SELECT id, max_upload_mb, ocr_dpi FROM system_settings WHERE id=1;").fetchone()
+    conn.close()
+    assert canonical_row == (1, 50, 150)

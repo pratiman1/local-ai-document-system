@@ -4057,22 +4057,35 @@ def _render_admin_governance_tab(
 
 @st.cache_resource(show_spinner=False)
 def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str, Any]:
-    """Runs Phase 14 safe local self-healing once per server boot (cached, idempotent)."""
-    healer = SelfHealingManager(
-        base_dir=PROJECT_ROOT,
-        storage_root=Path(storage_root_str) if storage_root_str else (PROJECT_ROOT / "storage"),
-        db_path=Path(db_path_str) if db_path_str else None,
-    )
-    return healer.run_startup_heal(probe_services=False)
+    """Runs Phase 14 safe local self-healing once per server boot (cached, idempotent, never raises)."""
+    try:
+        healer = SelfHealingManager(
+            base_dir=PROJECT_ROOT,
+            storage_root=Path(storage_root_str) if storage_root_str else (PROJECT_ROOT / "storage"),
+            db_path=Path(db_path_str) if db_path_str else None,
+        )
+        return healer.run_startup_heal(probe_services=False)
+    except Exception as exc:
+        return {
+            "healthy": False,
+            "elapsed_ms": 0.0,
+            "directories": {"status": "warning"},
+            "sqlite": {"status": "warning", "integrity": "skipped", "stale_jobs_healed": 0, "warnings": [sanitize_error_message(exc)]},
+            "config_warnings": [],
+            "dependencies": {"items": [], "missing_required": [], "missing_optional": [], "all_core_ok": True, "fonts": {}},
+        }
 
 
 def render_app() -> None:
     """Top-level Streamlit entrypoint protected by the Phase 14 startup self-healer & error boundary."""
     settings = load_server_settings()
-    _run_startup_self_heal(
-        str(settings.storage_root) if settings.storage_root else "",
-        str(settings.auth_db_path),
-    )
+    try:
+        _run_startup_self_heal(
+            str(settings.storage_root) if settings.storage_root else "",
+            str(settings.auth_db_path),
+        )
+    except Exception:
+        pass
     try:
         _render_app_core(settings)
     except Exception as exc:
