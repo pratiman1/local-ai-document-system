@@ -1964,6 +1964,7 @@ def publish_multilang_documents(
     ctx: TenantJobContext,
     storage_manager: StorageManager,
     auth_db: Optional[AuthDatabase] = None,
+    progress_cb: Optional[Callable[[int, int, Any], None]] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Save & Publish Gate:
@@ -2010,6 +2011,12 @@ def publish_multilang_documents(
         if save_to_book_folder:
             book_root.mkdir(parents=True, exist_ok=True)
 
+        total_publish_steps = max(
+            1,
+            sum(max(1, len(langs_map[lg]["export_pages_dict"])) for lg in selected_langs),
+        )
+        completed_before_lang = 0
+
         for lg in selected_langs:
             lb = langs_map[lg]
             lg_ctx = ctx.with_job(lb["job_id"])
@@ -2019,6 +2026,7 @@ def publish_multilang_documents(
 
             exp_pages = lb["export_pages_dict"]
             ordered_nums = sorted(int(k) for k in exp_pages.keys())
+            lang_step_count = max(1, len(ordered_nums))
             per_lang_artifacts[lg] = {}
             primary_name = ""
             primary_path = ""
@@ -2026,11 +2034,17 @@ def publish_multilang_documents(
             if need_pdf:
                 pdf_name = f"{doc_stem}_{lg}.pdf"
                 pdf_path = storage_manager.allocate_export_path(pdf_name, context=lg_ctx)
+
+                def _pdf_progress(c: int, _t: int, eta: Any, _base: int = completed_before_lang) -> None:
+                    if progress_cb is not None:
+                        progress_cb(min(total_publish_steps, _base + int(c)), total_publish_steps, eta)
+
                 run_pdf_export_job(
                     source_pdf_path=str(lb["input_pdf_path"]),
                     output_pdf_path=str(pdf_path),
                     checkpoint_data={"pages": exp_pages},
                     target_lang=lg,
+                    progress_cb=_pdf_progress if progress_cb is not None else None,
                 )
                 pdf_bytes = pdf_path.read_bytes()
                 per_lang_artifacts[lg]["pdf"] = {
@@ -2128,6 +2142,10 @@ def publish_multilang_documents(
                     export_path=primary_path,
                 )
 
+            completed_before_lang += lang_step_count
+            if progress_cb is not None:
+                progress_cb(min(total_publish_steps, completed_before_lang), total_publish_steps, "")
+
         zip_artifact: Optional[Dict[str, Any]] = None
         if need_zip:
             zip_name = f"{doc_stem}_multilang.zip"
@@ -2146,6 +2164,9 @@ def publish_multilang_documents(
                 zp = resolve_within(book_root, zip_name)
                 atomic_write_bytes(zp, zip_bytes)
                 saved_paths.append(str(zp))
+
+        if progress_cb is not None:
+            progress_cb(total_publish_steps, total_publish_steps, "")
 
         return {
             "book_context": clean_book_ctx,

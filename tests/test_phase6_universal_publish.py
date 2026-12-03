@@ -325,7 +325,8 @@ def test_multilang_sequential_pipeline_and_proofreading_publish(tmp_path: Path) 
             auth_db=auth_db,
         )
 
-    # Publish all formats (PDF, DOCX, TXT, MD, ZIP)
+    # Publish all formats (PDF, DOCX, TXT, MD, ZIP) with live progress_cb
+    progress_ticks = []
     pub = web_app.publish_multilang_documents(
         multi_bundle,
         export_formats=["pdf", "docx", "txt", "md", "zip"],
@@ -334,7 +335,10 @@ def test_multilang_sequential_pipeline_and_proofreading_publish(tmp_path: Path) 
         ctx=ctx_a,
         storage_manager=storage_manager,
         auth_db=auth_db,
+        progress_cb=lambda c, t, eta: progress_ticks.append((c, t)),
     )
+    assert len(progress_ticks) >= 2
+    assert progress_ticks[-1][0] == progress_ticks[-1][1] and progress_ticks[-1][1] >= 2
     assert pub["book_context"] == "Indian_Classics"
     assert set(pub["per_language"].keys()) == {"hin", "tam"}
     for lg in ("hin", "tam"):
