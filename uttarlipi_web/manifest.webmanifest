@@ -1,0 +1,10 @@
+{
+  "name": "UTTARLIPI — Offline Multilingual Reader",
+  "short_name": "UTTARLIPI",
+  "description": "Offline-first responsive multilingual book & scan reader for Indian languages and English.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#FAF8F5",
+  "theme_color": "#1B5E52",
+  "lang": "en"
+}

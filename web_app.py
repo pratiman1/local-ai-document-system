@@ -24,6 +24,7 @@ import importlib.util
 import io
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -57,6 +58,7 @@ from config.settings import (
     SUPPORTED_IMAGE_TYPES,
     get_execution_mode,
 )
+from exporters.layout_math import reconstruct_pdf_deterministic
 from exporters.pdf_reconstructor import run_pdf_export_job
 from exporters.txt_exporter import export_to_txt
 from extractors.universal_parser import (
@@ -65,17 +67,42 @@ from extractors.universal_parser import (
     parse_document_to_pages,
     synthesize_reference_pdf_from_pages,
 )
+from ocr.hybrid_page_router import HybridPageRouter
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
-from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser, get_default_auth_db_path
+from services.auth_db import (
+    AuthDatabase,
+    AuthError,
+    AuthenticatedUser,
+    EmailNotVerifiedError,
+    get_default_auth_db_path,
+    require_admin,
+)
 from services.background_job_runner import BackgroundJobRunner, get_default_background_job_runner
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.cloud_advisor import recommend_cloud_infra
+from services.email_service import EmailConfigError, build_email_sender, is_smtp_configured
+from services.google_auth import (
+    build_authorization_url,
+    handle_oauth_callback,
+    is_google_oauth_configured,
+)
+from services.input_validator import (
+    InputValidationError,
+    InputValidator,
+    InsufficientDiskSpaceError,
+)
 from services.job_coordinator import (
     JobBusyError,
     JobCancelledError,
     JobCoordinator,
     get_default_job_coordinator,
     run_chunked_processing_stages,
+)
+from services.job_recovery import (
+    list_trashed_book_files,
+    reconcile_stale_jobs,
+    restore_trashed_book_file,
+    soft_delete_book_file,
 )
 from services.keychain_manager import request_credentials_scope
 from services.local_ai_formatter import (
@@ -117,10 +144,56 @@ from services.thread_manager import (
     get_default_thread_registry,
     indictrans2_inference_slot,
     sanitize_error_message,
+    stop_thread,
 )
+from translation.batch_optimizer import SPEED_MODE_CONFIGS, OptimizedBatchTranslator
 from translation.domain_profiles import DEFAULT_DOMAIN_PROFILE, VALID_DOMAIN_PROFILES
 from translation.translation_pipeline import TranslationJobError, run_translation_job
 from translation.translator_factory import get_translator
+
+
+def format_phase13_telemetry_summary(
+    router_telemetry: Optional[Dict[str, Any]] = None,
+    batch_telemetry: Optional[Dict[str, Any]] = None,
+    layout_telemetry: Optional[Dict[str, Any]] = None,
+    *,
+    speed_mode: str = "balanced",
+) -> Dict[str, Any]:
+    """
+    Formats Phase 13 speedup, caching, throughput, and deterministic zero-overlap
+    metrics for UI display and unit tests.
+    """
+    rt = router_telemetry or {}
+    bt = batch_telemetry or {}
+    lt = layout_telemetry or {}
+    cfg = SPEED_MODE_CONFIGS.get(speed_mode, SPEED_MODE_CONFIGS["balanced"])
+
+    digital_pages = int(rt.get("digital_pages", 0))
+    ocr_pages = int(rt.get("ocr_pages", 0))
+    routing_label = (
+        f"{digital_pages} Digital · {ocr_pages} OCR"
+        if (digital_pages or ocr_pages)
+        else "Hybrid Fast Path"
+    )
+
+    hit_rate_pct = float(bt.get("hit_rate_pct", 0.0))
+    cache_hits = int(bt.get("cache_hits", 0)) + int(bt.get("dedup_hits", 0))
+    ms_per_page = round(float(lt.get("ms_per_page", rt.get("ms_per_page", 0.0))), 2)
+    pages_per_min = round(float(lt.get("pages_per_min", 0.0)), 1)
+    collision_count = int(lt.get("collision_count", 0))
+
+    return {
+        "speed_mode": speed_mode,
+        "speed_mode_label": cfg["label"],
+        "routing_label": routing_label,
+        "digital_pages": digital_pages,
+        "ocr_pages": ocr_pages,
+        "hit_rate_pct": round(hit_rate_pct, 2),
+        "cache_hits": cache_hits,
+        "ms_per_page": ms_per_page,
+        "pages_per_min": pages_per_min,
+        "collision_count": collision_count,
+    }
 
 # Private session issuer for Streamlit web sessions (strictly scoped per browser session)
 _WEB_CONTEXT_ISSUER = create_verified_context_issuer("streamlit_web")
@@ -750,11 +823,46 @@ def _get_cached_translator() -> Any:
     return get_translator("indictrans2")
 
 
+def execute_with_error_boundary(
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Phase 12 Global UI Error Boundary:
+    Catches unexpected exceptions, logs a sanitized diagnostic server-side with a short
+    unique reference ID (`ERR-XXXXXX`), and returns a calm user-friendly recovery payload
+    without ever exposing raw Python tracebacks or secrets.
+    """
+    try:
+        return {"ok": True, "result": fn(*args, **kwargs), "error_id": None, "user_message": ""}
+    except Exception as exc:
+        error_id = f"ERR-{uuid.uuid4().hex[:6].upper()}"
+        safe_detail = sanitize_error_message(f"{type(exc).__name__}: {exc}")
+        # Server-side structured log (never leaks secrets)
+        sys.stderr.write(f"[UTTARLIPI {error_id}] {safe_detail}\n")
+        return {
+            "ok": False,
+            "result": None,
+            "error_id": error_id,
+            "user_message": f"Something went wrong (Ref: {error_id}). Your saved files are safe.",
+        }
+
+
+def _render_with_error_boundary(section_key: str, render_fn: Callable[[], None]) -> None:
+    out = execute_with_error_boundary(render_fn)
+    if not out["ok"]:
+        with st.container(border=True):
+            st.error(out["user_message"])
+            if st.button("🔄 Try Again", key=f"retry_boundary_{section_key}_{out['error_id']}"):
+                st.rerun()
+
+
 @st.cache_resource(show_spinner=False)
 def _get_cached_auth_db(db_path_str: str) -> AuthDatabase:
     db = AuthDatabase(db_path=Path(db_path_str))
     try:
-        db.mark_stale_running_jobs_failed(stale_after_seconds=3600)
+        reconcile_stale_jobs(db, coordinator=get_default_job_coordinator(), stale_after_seconds=60)
     except Exception:
         pass
     return db
@@ -2146,6 +2254,89 @@ def apply_page_editor_changes(
     return updated_page
 
 
+def find_and_replace_in_bundle(
+    processed_bundle: Dict[str, Any],
+    find_text: str,
+    replace_text: str,
+    *,
+    page_number: Optional[int] = None,
+    case_sensitive: bool = False,
+) -> Dict[str, Any]:
+    """
+    Replaces `find_text` with `replace_text` on either a single `page_number` or
+    across all pages (`page_number=None`), updating both `pages` and `export_pages_dict`.
+    """
+    needle = find_text or ""
+    if not needle:
+        return {"replacements": 0, "pages_modified": 0}
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    pattern = re.compile(re.escape(needle), flags)
+    export_dict = processed_bundle.setdefault("export_pages_dict", {})
+    total_repls = 0
+    pages_mod = 0
+
+    for p in processed_bundle.get("pages", []):
+        pn = int(p.get("page_number", 0))
+        if page_number is not None and pn != int(page_number):
+            continue
+        cur = p.get("translated_text", "") or ""
+        new_txt, count = pattern.subn(lambda _m: replace_text, cur)
+        if count > 0:
+            p["translated_text"] = new_txt
+            p["edited"] = True
+            exp_entry = export_dict.setdefault(str(pn), {"page_number": pn, "translated_text": new_txt})
+            exp_entry["translated_text"] = new_txt
+            total_repls += count
+            pages_mod += 1
+
+    return {"replacements": total_repls, "pages_modified": pages_mod}
+
+
+def set_page_approval(
+    processed_bundle: Dict[str, Any],
+    page_number: int,
+    approved: bool = True,
+) -> Dict[str, Any]:
+    """Marks a page as approved (`✅`) or pending review and returns approval summary."""
+    pages = processed_bundle.get("pages", [])
+    found = False
+    for p in pages:
+        if int(p.get("page_number", 0)) == int(page_number):
+            p["approved"] = bool(approved)
+            found = True
+            break
+    if not found:
+        raise ValueError(f"Page {page_number} not found in processed document.")
+
+    total = len(pages)
+    approved_cnt = sum(1 for p in pages if p.get("approved"))
+    return {
+        "approved_count": approved_cnt,
+        "total_pages": total,
+        "completion_pct": round((approved_cnt / max(1, total)) * 100.0, 1),
+    }
+
+
+def reset_page_to_original(
+    processed_bundle: Dict[str, Any],
+    page_number: int,
+) -> Dict[str, Any]:
+    """Resets a page's edited text back to its original source/initial translation."""
+    export_dict = processed_bundle.setdefault("export_pages_dict", {})
+    for p in processed_bundle.get("pages", []):
+        pn = int(p.get("page_number", 0))
+        if pn == int(page_number):
+            baseline = p.get("initial_translated_text") if p.get("initial_translated_text") is not None else p.get("original_text", "")
+            p["translated_text"] = baseline
+            p["edited"] = False
+            p["approved"] = False
+            exp_entry = export_dict.setdefault(str(pn), {"page_number": pn, "translated_text": baseline})
+            exp_entry["translated_text"] = baseline
+            return p
+    raise ValueError(f"Page {page_number} not found in processed document.")
+
+
 def enhance_bundle_with_ai(
     processed_bundle: Dict[str, Any],
     *,
@@ -2448,6 +2639,7 @@ def _render_word_studio_tab(
     storage_manager: StorageManager,
     current_user: Optional[AuthenticatedUser] = None,
     bg_runner: Optional[BackgroundJobRunner] = None,
+    allow_online_ai: bool = True,
 ) -> None:
     """
     Renders the Phase 8 MS Word–style Live Proofreading Studio:
@@ -2611,10 +2803,29 @@ def _render_word_studio_tab(
     cur_page = pages[cur_idx]
     lang_key = active_lang or active_bundle.get("target_lang", "tgt")
 
+    # ---- Phase 10: Page Approval Progress Strip & Status Navigator ----
+    approved_count = sum(1 for p in pages if p.get("approved"))
+    st.progress(
+        approved_count / max(1, len(pages)),
+        text=f"📋 Page Review Progress: {approved_count} of {len(pages)} page(s) approved",
+    )
+
+    def _page_status_label(pn: int) -> str:
+        pg = next((x for x in pages if int(x["page_number"]) == pn), None)
+        if not pg:
+            return f"Page {pn}"
+        if pg.get("approved"):
+            return f"✅ Page {pn} (Approved)"
+        if pg.get("ai_enhanced"):
+            return f"✨ Page {pn} (AI Polished)"
+        if pg.get("edited"):
+            return f"✏️ Page {pn} (Edited)"
+        return f"⏳ Page {pn} (Pending)"
+
     # ---- MS Word Style Ribbon Toolbar ----
     with st.container(border=True):
         st.markdown("##### 📝 Document Ribbon — Page Alignment, Typography & Navigation")
-        r1, r2, r3, r4, r5, r6 = st.columns([1.2, 1.4, 1.3, 1.1, 1.1, 1.2])
+        r1, r2, r3, r4, r5, r6 = st.columns([1.2, 1.6, 1.2, 1.0, 1.0, 1.1])
         with r1:
             nav_c1, nav_c2 = st.columns(2)
             with nav_c1:
@@ -2630,7 +2841,7 @@ def _render_word_studio_tab(
                 "Active Page",
                 options=page_numbers,
                 index=cur_idx,
-                format_func=lambda n: f"Page {n} of {len(page_numbers)}",
+                format_func=_page_status_label,
                 key=f"word_page_select_{lang_key}",
             )
             if chosen_p != cur_p_num:
@@ -2673,16 +2884,60 @@ def _render_word_studio_tab(
                 key=f"word_margin_{lang_key}_{cur_p_num}",
             )
 
-        opt_c1, opt_c2, opt_c3 = st.columns([1.5, 1.5, 2.0])
+        opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.5, 1.3, 1.1, 1.6])
         with opt_c1:
-            split_view = st.toggle("Split View (Original | Editor)", value=True, key="word_split_view")
+            view_mode = st.selectbox(
+                "Workspace View",
+                options=["split", "focus", "preview"],
+                format_func=lambda v: {
+                    "split": "📄 Split View (Original | Editor)",
+                    "focus": "✏️ Focus Editor (Full Width)",
+                    "preview": "🖨️ Live Print Preview Only",
+                }[v],
+                key="word_view_mode",
+            )
+            split_view = view_mode == "split"
         with opt_c2:
-            apply_all = st.checkbox("Apply alignment/font to all pages", value=False, key="word_apply_all")
+            apply_all = st.checkbox("Apply layout to all pages", value=False, key="word_apply_all")
         with opt_c3:
+            cur_approved = bool(cur_page.get("approved", False))
+            if st.button(
+                "✅ Approved" if cur_approved else "☐ Approve Page",
+                type="primary" if cur_approved else "secondary",
+                key=f"word_approve_{lang_key}_{cur_p_num}",
+            ):
+                set_page_approval(active_bundle, cur_p_num, approved=not cur_approved)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                st.rerun()
+        with opt_c4:
             st.caption(
                 f"Document: `{active_bundle['original_filename']}` · "
                 f"`{active_bundle['source_lang']}` → `{active_bundle['target_lang']}`"
             )
+
+        # ---- Phase 10: Find & Replace Bar ----
+        with st.expander("🔍 Find & Replace (Current Page or Entire Document)", expanded=False):
+            fr1, fr2, fr3, fr4 = st.columns([1.4, 1.4, 1.1, 1.2])
+            with fr1:
+                fr_find = st.text_input("Find", key=f"fr_find_{lang_key}")
+            with fr2:
+                fr_repl = st.text_input("Replace with", key=f"fr_repl_{lang_key}")
+            with fr3:
+                fr_scope = st.selectbox("Scope", options=["page", "all"], format_func=lambda s: "Current Page" if s == "page" else "All Pages", key=f"fr_scope_{lang_key}")
+            with fr4:
+                st.write("")
+                if st.button("🔁 Replace", key=f"fr_btn_{lang_key}", disabled=(not fr_find)):
+                    fr_out = find_and_replace_in_bundle(
+                        active_bundle,
+                        fr_find,
+                        fr_repl,
+                        page_number=cur_p_num if fr_scope == "page" else None,
+                    )
+                    if editing_local_file:
+                        st.session_state["studio_local_bundle"] = active_bundle
+                    st.success(f"Replaced {fr_out['replacements']} occurrence(s) across {fr_out['pages_modified']} page(s).")
+                    st.rerun()
 
         # ---- Expanded MS Word Formatting Row (Font Family, Paragraph Spacing, Header/Footer/Page #) ----
         f1, f2, f3, f4, f5 = st.columns([1.4, 1.2, 1.1, 1.1, 1.0])
@@ -2760,14 +3015,42 @@ def _render_word_studio_tab(
         editor_parent = st.container()
 
     with editor_parent:
+        draft_doc_key = f"{active_bundle.get('doc_stem', 'doc')}_{lang_key}"
+        restored_draft = None
+        if current_user is not None:
+            try:
+                restored_draft = auth_db.load_studio_draft(
+                    tenant_id=current_user.tenant_id,
+                    doc_key=draft_doc_key,
+                    page_number=cur_p_num,
+                )
+            except Exception:
+                restored_draft = None
+        initial_editor_text = cur_page.get("translated_text", "")
+        if restored_draft and restored_draft.get("draft_text") and restored_draft["draft_text"] != initial_editor_text:
+            hhmm = str(restored_draft.get("updated_at") or "")[11:16] or "recent"
+            st.info(f"💾 Restored unsaved draft from {hhmm} UTC (refresh-safe).")
+            initial_editor_text = restored_draft["draft_text"]
+
         st.markdown(f"**Editable Document — Page {cur_p_num}**")
         edited_text = st.text_area(
             "Edit Translated Page",
-            value=cur_page.get("translated_text", ""),
+            value=initial_editor_text,
             height=340,
             key=f"word_edit_{lang_key}_{cur_p_num}",
             label_visibility="collapsed",
         )
+        if current_user is not None and edited_text != cur_page.get("translated_text", ""):
+            try:
+                auth_db.save_studio_draft(
+                    tenant_id=current_user.tenant_id,
+                    doc_key=draft_doc_key,
+                    page_number=cur_p_num,
+                    draft_text=edited_text,
+                    layout={"alignment": alignment, "font_size": font_size, "line_spacing": line_spacing},
+                )
+            except Exception:
+                pass
         btn_c1, btn_c2 = st.columns([1, 2])
         with btn_c1:
             if st.button("💾 Save Page Corrections & Alignment", type="primary", key=f"word_save_{lang_key}_{cur_p_num}"):
@@ -2779,8 +3062,24 @@ def _render_word_studio_tab(
                     font_size=font_size,
                     line_spacing=line_spacing,
                     margin_preset=margin_preset,
+                    font_family=font_family,
+                    paragraph_spacing=paragraph_spacing,
+                    show_header=show_header,
+                    header_text=header_text,
+                    show_footer=show_footer,
+                    footer_text=footer_text,
+                    show_page_numbers=show_page_numbers,
                     apply_layout_to_all=apply_all,
                 )
+                if current_user is not None:
+                    try:
+                        auth_db.clear_studio_draft(
+                            tenant_id=current_user.tenant_id,
+                            doc_key=draft_doc_key,
+                            page_number=cur_p_num,
+                        )
+                    except Exception:
+                        pass
                 if multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
@@ -3060,6 +3359,9 @@ def _render_word_studio_tab(
 
     # ---- Suggested AI Enhancement Panel (Claude / ChatGPT / Gemini / DeepSeek) ----
     st.divider()
+    if not allow_online_ai:
+        st.info("Online Cloud AI Polish is disabled by your administrator. Use the Local Offline AI Assistant above.")
+        return
     with st.container(border=True):
         st.subheader("✨ Enhance Overall Document with Suggested AI Models (Claude / ChatGPT / Gemini)")
         st.caption(
@@ -3152,54 +3454,162 @@ def _render_word_studio_tab(
 
 
 def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> None:
-    """Renders the Sign In / Create Account screen when the user is not authenticated."""
+    """
+    Phase 11 Hardened Landing Page:
+    - Handles Google OAuth 2.0 / OIDC callback (?code=...&state=...) and clears query params.
+    - Default view is strictly Sign In (Email/Username + Password, plus Continue with Google when configured).
+    - No instant unverified signup tab: registration creates an inactive, unverified account,
+      emails a 6-digit OTP code, and directs the user to the Verify Email Code view.
+    """
+    # Handle Google OAuth callback query parameters first and clear them immediately
+    qp_code = st.query_params.get("code")
+    qp_state = st.query_params.get("state")
+    if qp_code and qp_state:
+        code_str = qp_code[0] if isinstance(qp_code, list) else str(qp_code)
+        state_str = qp_state[0] if isinstance(qp_state, list) else str(qp_state)
+        st.query_params.clear()
+        try:
+            _g_user, g_token = handle_oauth_callback(auth_db, code=code_str, state=state_str)
+            st.session_state["auth_session_token"] = g_token
+            st.session_state["last_export_result"] = None
+            st.rerun()
+        except AuthError as err:
+            st.error(f"Google Sign-In failed: {err}")
+
     st.title("🔐 Local AI Document Translator — Sign In")
     st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
 
-    tab_labels = ["Sign In", "Create Account"] if settings.allow_registration else ["Sign In"]
-    tabs = st.tabs(tab_labels)
+    if "auth_gate_view" not in st.session_state:
+        st.session_state["auth_gate_view"] = "signin"
+    view = st.session_state["auth_gate_view"]
 
-    with tabs[0]:
-        with st.form("login_form"):
-            identifier = st.text_input("Username or Email")
-            password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Sign In", type="primary")
-        if submitted:
-            try:
-                user = auth_db.authenticate(identifier=identifier, password=password)
-                token = auth_db.create_session(user)
-                st.session_state["auth_session_token"] = token
-                st.session_state["last_export_result"] = None
+    if st.session_state.get("auth_gate_notice"):
+        st.success(st.session_state.pop("auth_gate_notice"))
+
+    # ---- View 1: Sign In (Default Landing Screen) ----
+    if view == "signin":
+        with st.container(border=True):
+            with st.form("login_form"):
+                identifier = st.text_input("Username or Email")
+                password = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Sign In", type="primary")
+            if submitted:
+                try:
+                    user = auth_db.authenticate(identifier=identifier, password=password)
+                    token = auth_db.create_session(user)
+                    st.session_state["auth_session_token"] = token
+                    st.session_state["last_export_result"] = None
+                    st.rerun()
+                except EmailNotVerifiedError as err:
+                    st.warning(str(err))
+                    if "@" in (identifier or ""):
+                        st.session_state["pending_verify_email"] = identifier.strip().lower()
+                    st.session_state["auth_gate_view"] = "verify"
+                    st.rerun()
+                except AuthError as err:
+                    st.error(str(err))
+
+            if is_google_oauth_configured():
+                st.divider()
+                if st.button("🔵 Continue with Google", key="google_oauth_start_btn"):
+                    try:
+                        auth_url = build_authorization_url(auth_db)
+                        st.link_button("➡️ Open Google Sign-In", auth_url, type="primary")
+                    except AuthError as err:
+                        st.error(str(err))
+
+        nav_c1, nav_c2 = st.columns(2)
+        with nav_c1:
+            if st.button("📧 Have a verification code? Verify Email", key="goto_verify_btn"):
+                st.session_state["auth_gate_view"] = "verify"
                 st.rerun()
-            except AuthError as err:
-                st.error(str(err))
+        with nav_c2:
+            if settings.allow_registration:
+                if st.button("📝 Register New Account", key="goto_register_btn"):
+                    st.session_state["auth_gate_view"] = "register"
+                    st.rerun()
 
-    if settings.allow_registration and len(tabs) > 1:
-        with tabs[1]:
+    # ---- View 2: Verify Email Code (OTP) ----
+    elif view == "verify":
+        with st.container(border=True):
+            st.subheader("📧 Verify Your Email Address")
+            st.caption("Enter the 6-digit verification code sent to your email to activate your account.")
+            default_email = st.session_state.get("pending_verify_email", "")
+            with st.form("verify_code_form"):
+                v_email = st.text_input("Email Address", value=default_email)
+                v_code = st.text_input("6-Digit Verification Code", max_chars=6, placeholder="123456")
+                v_submitted = st.form_submit_button("✅ Verify & Activate Account", type="primary")
+            if v_submitted:
+                try:
+                    auth_db.verify_email_code(email=v_email, code=v_code)
+                    st.session_state["auth_gate_notice"] = (
+                        "Email verified and account activated! You can now sign in with your password."
+                    )
+                    st.session_state["auth_gate_view"] = "signin"
+                    st.rerun()
+                except AuthError as err:
+                    st.error(str(err))
+
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                if st.button("🔄 Resend Verification Code (60s cooldown)", key="resend_otp_btn"):
+                    try:
+                        sender = build_email_sender()
+                        auth_db.resend_verification_code(
+                            email=st.session_state.get("pending_verify_email") or default_email,
+                            email_sender=sender,
+                        )
+                        st.success("A new 6-digit verification code has been emailed.")
+                    except (AuthError, EmailConfigError) as err:
+                        st.error(str(err))
+            with rc2:
+                if st.button("◀ Back to Sign In", key="verify_back_signin"):
+                    st.session_state["auth_gate_view"] = "signin"
+                    st.rerun()
+
+    # ---- View 3: Register New Account (Pending Email Verification) ----
+    elif view == "register" and settings.allow_registration:
+        with st.container(border=True):
+            st.subheader("📝 Register New Account")
+            st.caption(
+                "New accounts require 6-digit email verification before you can sign in. "
+                "Your account will remain inactive until verified."
+            )
             with st.form("register_form"):
                 full_name = st.text_input("Full Name")
                 username = st.text_input("Username (3–40 chars)")
                 email = st.text_input("Email")
                 reg_password = st.text_input("Password (minimum 8 characters)", type="password")
                 reg_confirm = st.text_input("Confirm Password", type="password")
-                reg_submitted = st.form_submit_button("Create Account", type="primary")
+                reg_submitted = st.form_submit_button("Create Account & Send Verification Code", type="primary")
             if reg_submitted:
                 if reg_password != reg_confirm:
                     st.error("Passwords do not match.")
                 else:
                     try:
-                        user = auth_db.register_user(
+                        sender = build_email_sender()
+                        auth_db.register_pending_user(
+                            full_name=full_name,
                             username=username,
                             email=email,
                             password=reg_password,
-                            full_name=full_name,
+                            email_sender=sender,
                         )
-                        token = auth_db.create_session(user)
-                        st.session_state["auth_session_token"] = token
-                        st.session_state["last_export_result"] = None
+                        st.session_state["pending_verify_email"] = (email or "").strip().lower()
+                        st.session_state["auth_gate_notice"] = (
+                            "Account created. Check your email for your 6-digit verification code to activate your account."
+                        )
+                        st.session_state["auth_gate_view"] = "verify"
                         st.rerun()
-                    except AuthError as err:
+                    except (AuthError, EmailConfigError) as err:
                         st.error(str(err))
+
+            if st.button("◀ Back to Sign In", key="reg_back_signin"):
+                st.session_state["auth_gate_view"] = "signin"
+                st.rerun()
+    else:
+        st.session_state["auth_gate_view"] = "signin"
+        st.rerun()
 
 
 def _render_step_banner(active_step: int) -> None:
@@ -3239,13 +3649,23 @@ def _render_threads_and_cloud_advisor_tab(
     current_user: AuthenticatedUser,
     thread_registry: ThreadMonitorRegistry,
     settings: WebServerSettings,
+    auth_db: Optional[AuthDatabase] = None,
+    source_lang: str = "eng",
+    target_lang: str = "hin",
 ) -> None:
     """
-    Renders Phase 7:
-      1. Live Thread & Strict Error Monitor (tenant-scoped; admin can toggle all tenants)
-      2. Load-Based Cloud Infrastructure Sizing Advisor (DigitalOcean Tiers 1 / 2 / 3)
+    Admin-Only System Operations Tab (Phase 7 + Phase 10):
+      1. Live Worker Threads & Strict Error Monitor with per-thread ⏹ Stop Thread buttons
+      2. OS CPU / Memory / Disk Monitor & Dependency Preflight / Installer
+      3. Load-Based Cloud Infrastructure Sizing Advisor (DigitalOcean Tiers 1 / 2 / 3)
     """
-    # ---- Panel 1: Live Thread & Strict Error Monitor ----
+    try:
+        require_admin(current_user)
+    except AuthError as err:
+        st.error(str(err))
+        return
+
+    # ---- Panel 1: Live Thread & Strict Error Monitor (with per-thread Stop) ----
     with st.container(border=True):
         hdr1, hdr2 = st.columns([4, 1])
         with hdr1:
@@ -3258,11 +3678,7 @@ def _render_threads_and_cloud_advisor_tab(
             if st.button("🔄 Refresh", key="refresh_threads_monitor"):
                 st.rerun()
 
-        is_admin = (current_user.role or "").strip().lower() == "admin"
-        include_all = False
-        if is_admin:
-            include_all = st.toggle("Admin: Show threads across all tenants", value=False, key="thr_admin_all")
-
+        include_all = st.toggle("Admin: Show threads across all tenants", value=True, key="thr_admin_all")
         summary = thread_registry.get_summary(tenant_id=current_user.tenant_id, include_all=include_all)
         os_m = get_os_performance_metrics(storage_path=settings.storage_root)
 
@@ -3284,30 +3700,81 @@ def _render_threads_and_cloud_advisor_tab(
             limit=50,
         )
         if not rows:
-            st.info("No background worker threads recorded yet for your workspace. Run a translation job to see live tracking here.")
+            st.info("No background worker threads recorded yet. Run a conversion job to see live tracking here.")
         else:
             status_icons = {
                 "queued": "⏳ Queued",
                 "waiting_ml_lock": "🟡 Waiting ML Lock",
                 "running": "🟢 Running",
+                "cancelling": "🟠 Stopping...",
+                "cancelled": "⏹ Cancelled",
                 "completed": "✅ Completed",
                 "failed": "🔴 Failed",
             }
             for row in rows:
                 with st.container(border=True):
-                    tc1, tc2, tc3 = st.columns([2.2, 2.2, 1.2])
+                    tc1, tc2, tc3, tc4 = st.columns([2.2, 2.0, 0.9, 1.1])
                     with tc1:
                         st.markdown(
                             f"**{status_icons.get(row['status'], row['status'])}** · "
                             f"`{row['task_type']}` · Job `{row['job_id']}`"
                         )
-                        st.caption(f"Thread: `{row['thread_name']}` (id `{row['thread_id']}`) · Started `{row['started_at']}`")
+                        st.caption(
+                            f"Thread: `{row['thread_name']}` (id `{row['thread_id']}`) · "
+                            f"Tenant: `{row['tenant_id']}` · Started `{row['started_at']}`"
+                        )
                     with tc2:
                         st.write(f"**Stage:** {row['stage']}")
                     with tc3:
                         st.metric("Elapsed", f"{row['elapsed_seconds']}s")
+                    with tc4:
+                        if row["status"] in ("queued", "waiting_ml_lock", "running"):
+                            if st.button(
+                                "⏹ Stop Thread",
+                                key=f"stop_thr_{row['record_id']}",
+                                disabled=bool(row.get("cancel_requested")),
+                            ):
+                                try:
+                                    stop_thread(
+                                        row["record_id"],
+                                        actor=current_user,
+                                        registry=thread_registry,
+                                        auth_db=auth_db,
+                                    )
+                                    st.warning(f"Stop requested for thread `{row['record_id']}`.")
+                                    st.rerun()
+                                except Exception as exc:
+                                    st.error(str(exc))
+                        else:
+                            st.caption(status_icons.get(row["status"], row["status"]))
                     if row["status"] == "failed" and row.get("error_message"):
                         st.error(f"**Error Details ({row.get('error_type') or 'Exception'}):** {row['error_message']}")
+
+    st.divider()
+
+    # ---- Panel 1.5: Admin Dependency Check & Installer ----
+    with st.container(border=True):
+        st.subheader("🔧 Runtime Dependencies Preflight (Admin Only)")
+        if st.button("🔧 Check & Install Missing Python Dependencies", key="admin_dep_check_btn"):
+            with st.spinner("Checking runtime dependencies..."):
+                dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                if dep_status["missing_python_packages"]:
+                    inst_res = install_missing_python_dependencies(dep_status["missing_python_packages"])
+                    if inst_res["success"]:
+                        st.success(f"Installed: {', '.join(inst_res['installed'])}")
+                    else:
+                        st.error(inst_res["error"])
+                    dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=target_lang)
+                st.session_state["last_dep_check"] = dep_status
+        dep_report = st.session_state.get("last_dep_check")
+        if dep_report:
+            if dep_report["ready"]:
+                st.success("All core runtime dependencies are ready.")
+            else:
+                st.warning("Some dependencies need attention:")
+            for chk in dep_report["checks"]:
+                icon = "✅" if chk["ok"] else "⚠️"
+                st.caption(f"{icon} **{chk['name']}**: {chk['detail']}")
 
     st.divider()
 
@@ -3368,6 +3835,146 @@ def _render_threads_and_cloud_advisor_tab(
                 st.caption(f"• {tip}")
 
 
+def _render_admin_governance_tab(
+    *,
+    current_user: AuthenticatedUser,
+    auth_db: AuthDatabase,
+) -> None:
+    """
+    Phase 10 Admin-Only Governance Console:
+      1. Runtime System Settings (persisted to SQLite `system_settings`)
+      2. User Management (Role assignment, Activate/Deactivate, Unlock)
+      3. Metadata-Only Audit Log Viewer
+    """
+    try:
+        require_admin(current_user)
+    except AuthError as err:
+        st.error(str(err))
+        return
+
+    st.subheader("🛡️ Admin Governance & System Controls")
+    st.caption("All administrative actions are RBAC-enforced in SQLite and recorded in the metadata-only audit log.")
+
+    # ---- 1. System Settings Form ----
+    with st.container(border=True):
+        st.markdown("##### ⚙️ Runtime System Settings")
+        cur_cfg = auth_db.get_system_settings()
+        with st.form("admin_system_settings_form"):
+            s1, s2, s3 = st.columns(3)
+            with s1:
+                max_up = st.number_input("Max Upload (MB)", min_value=5, max_value=500, value=int(cur_cfg["max_upload_mb"]))
+                ocr_dpi = st.number_input("OCR DPI", min_value=72, max_value=400, value=int(cur_cfg["ocr_dpi"]))
+            with s2:
+                max_conc = st.number_input("Max Concurrent Jobs", min_value=1, max_value=8, value=int(cur_cfg["max_concurrent_jobs"]))
+                chk_workers = st.number_input("Default Chunk Workers", min_value=1, max_value=4, value=int(cur_cfg["chunk_workers"]))
+            with s3:
+                ret_days = st.number_input("Retention Days", min_value=1, max_value=365, value=int(cur_cfg["retention_days"]))
+                allow_reg = st.checkbox("Allow Self-Registration (Email OTP)", value=bool(cur_cfg["allow_self_registration"]))
+                allow_online = st.checkbox("Allow Online Cloud AI Polish", value=bool(cur_cfg["allow_online_ai"]))
+            allowed_domains_txt = st.text_input(
+                "Allowed Signup Email Domains (optional, comma-separated)",
+                value=str(cur_cfg.get("allowed_signup_domains") or ""),
+                placeholder="e.g. company.com, partner.org (leave blank to allow all)",
+            )
+            save_cfg = st.form_submit_button("💾 Save Governance Settings", type="primary")
+        if save_cfg:
+            try:
+                auth_db.update_system_settings(
+                    current_user,
+                    {
+                        "max_upload_mb": int(max_up),
+                        "ocr_dpi": int(ocr_dpi),
+                        "max_concurrent_jobs": int(max_conc),
+                        "chunk_workers": int(chk_workers),
+                        "retention_days": int(ret_days),
+                        "allow_self_registration": bool(allow_reg),
+                        "allow_online_ai": bool(allow_online),
+                        "allowed_signup_domains": allowed_domains_txt,
+                    },
+                )
+                st.success("Governance settings updated and persisted to SQLite.")
+                st.rerun()
+            except AuthError as err:
+                st.error(str(err))
+
+    st.divider()
+
+    # ---- 2. User Management ----
+    with st.container(border=True):
+        st.markdown("##### 👥 User Management (RBAC)")
+        try:
+            users = auth_db.list_all_users(current_user)
+        except AuthError as err:
+            st.error(str(err))
+            users = []
+        for u in users:
+            with st.container(border=True):
+                uc1, uc2, uc3, uc4 = st.columns([2.4, 1.1, 1.1, 1.1])
+                status_lbl = "🟢 Active" if u["is_active"] else "🔴 Disabled"
+                verif_lbl = "✅ Verified" if u.get("email_verified") else "⏳ Unverified"
+                prov_lbl = str(u.get("auth_provider") or "local")
+                lock_lbl = " · 🔒 Locked" if u.get("is_locked") else ""
+                with uc1:
+                    st.markdown(f"**{u['full_name']}** (`{u['username']}`) · `{u['email']}`")
+                    st.caption(
+                        f"Role: **`{u['role']}`** · Provider: `{prov_lbl}` · {verif_lbl} · "
+                        f"{status_lbl}{lock_lbl} · Tenant: `{u['tenant_id']}`"
+                    )
+                with uc2:
+                    new_role = "member" if u["role"] == "admin" else "admin"
+                    if st.button(f"Make {new_role.title()}", key=f"gov_role_{u['id']}"):
+                        try:
+                            auth_db.set_user_role(current_user, u["id"], new_role)
+                            st.success(f"Updated `{u['username']}` to `{new_role}`.")
+                            st.rerun()
+                        except AuthError as err:
+                            st.error(str(err))
+                with uc3:
+                    toggle_lbl = "Deactivate" if u["is_active"] else "Activate"
+                    if st.button(toggle_lbl, key=f"gov_act_{u['id']}"):
+                        try:
+                            auth_db.set_user_active(current_user, u["id"], not u["is_active"])
+                            st.success(f"Updated `{u['username']}` active status.")
+                            st.rerun()
+                        except AuthError as err:
+                            st.error(str(err))
+                with uc4:
+                    if u.get("is_locked") or int(u.get("failed_login_attempts") or 0) > 0:
+                        if st.button("🔓 Unlock", key=f"gov_unl_{u['id']}"):
+                            try:
+                                auth_db.unlock_user(current_user, u["id"])
+                                st.success(f"Unlocked `{u['username']}`.")
+                                st.rerun()
+                            except AuthError as err:
+                                st.error(str(err))
+                    elif not u.get("email_verified") and is_smtp_configured():
+                        if st.button("📧 Resend OTP", key=f"gov_otp_{u['id']}"):
+                            try:
+                                auth_db.resend_verification_code(
+                                    email=u["email"],
+                                    email_sender=build_email_sender(),
+                                    cooldown_seconds=0,
+                                )
+                                st.success(f"Verification code resent to `{u['email']}`.")
+                            except (AuthError, EmailConfigError) as err:
+                                st.error(str(err))
+
+    st.divider()
+
+    # ---- 3. Metadata-Only Audit Log Viewer ----
+    with st.container(border=True):
+        st.markdown("##### 📜 Metadata-Only Governance & Security Audit Log")
+        try:
+            events = auth_db.list_all_audit_events(current_user, limit=100)
+        except AuthError as err:
+            st.error(str(err))
+            events = []
+        if not events:
+            st.info("No audit events recorded yet.")
+        else:
+            st.dataframe(events, use_container_width=True, hide_index=True)
+
+
 def render_app() -> None:
     """Renders the Phase 6/7 Universal Multi-Format, Multi-Language, Proofreading & Cloud Advisor UI."""
     settings = load_server_settings()
@@ -3376,6 +3983,9 @@ def render_app() -> None:
     thread_registry = _get_cached_thread_registry()
     bg_runner = _get_cached_background_job_runner()
     job_coordinator = _get_cached_job_coordinator()
+    gov_settings = auth_db.get_system_settings()
+    effective_allow_registration = bool(settings.allow_registration and gov_settings.get("allow_registration", True))
+    effective_allow_online_ai = bool(gov_settings.get("allow_online_ai", True))
 
     st.set_page_config(
         page_title="Local AI Document Translator",
@@ -3388,8 +3998,21 @@ def render_app() -> None:
     if current_user is None:
         if session_token:
             st.session_state.pop("auth_session_token", None)
-        _render_auth_gate(auth_db, settings)
+        gate_settings = WebServerSettings(
+            execution_mode=settings.execution_mode,
+            storage_root=settings.storage_root,
+            auth_db_path=settings.auth_db_path,
+            allow_registration=effective_allow_registration,
+            max_upload_mb=int(gov_settings.get("max_upload_mb", settings.max_upload_mb)),
+            ocr_dpi=int(gov_settings.get("ocr_dpi", settings.ocr_dpi)),
+            ocr_max_workers=settings.ocr_max_workers,
+            default_source_lang=settings.default_source_lang,
+            default_target_lang=settings.default_target_lang,
+        )
+        _render_auth_gate(auth_db, gate_settings)
         return
+
+    is_admin = (current_user.role or "").strip().lower() == "admin"
 
     st.title("📄 Local AI Multilingual Book & Document Translator")
     st.caption(
@@ -3457,19 +4080,39 @@ def render_app() -> None:
             index=profile_keys.index(DEFAULT_DOMAIN_PROFILE) if DEFAULT_DOMAIN_PROFILE in profile_keys else 0,
         )
 
+        speed_mode_keys = list(SPEED_MODE_CONFIGS.keys())
+        default_speed_idx = speed_mode_keys.index("balanced") if "balanced" in speed_mode_keys else 0
+        speed_mode = st.selectbox(
+            "⚡ Conversion Speed Mode",
+            options=speed_mode_keys,
+            index=default_speed_idx,
+            key="speed_mode",
+            format_func=lambda k: SPEED_MODE_CONFIGS[k]["label"],
+            help="Controls deterministic decoding (beam width), digital fast-path routing, and token batching.",
+        )
+        _sm_cfg = SPEED_MODE_CONFIGS.get(speed_mode, SPEED_MODE_CONFIGS["balanced"])
+        st.caption(
+            f"Deterministic · `num_beams={_sm_cfg['num_beams']}` · "
+            f"`token_budget={_sm_cfg['token_budget']}` · "
+            f"{'Digital Fast Path ON' if _sm_cfg['digital_fast_path'] else 'Full OCR'}"
+        )
+
         st.divider()
+        mode_options = ["offline", "online"] if effective_allow_online_ai else ["offline"]
         mode_choice = st.radio(
             "Grammar & Proofreading Mode",
-            options=["offline", "online"],
+            options=mode_options,
             index=0,
             format_func=lambda m: "Offline (100% Local — Fast & Private)" if m == "offline" else "Online (Optional AI Grammar Polish)",
         )
+        if not effective_allow_online_ai:
+            st.caption("Online Cloud AI is disabled by your administrator. Offline local processing is active.")
 
         provider_name = "openai"
         model_name = ""
         redaction_enabled = True
 
-        if mode_choice == "online":
+        if mode_choice == "online" and effective_allow_online_ai:
             st.warning("Online mode sends translated text to your chosen provider. Keep PII redaction enabled.")
             provider_name = st.selectbox("AI Provider", options=list(_SERVER_ONLINE_PROVIDERS), index=0)
             model_name = st.text_input("Model Name (optional)", value="", placeholder="e.g. gpt-4o-mini")
@@ -3487,33 +4130,14 @@ def render_app() -> None:
         else:
             st.info("100% Offline mode: Parse/OCR, IndicTrans2 translation, grammar check, alignment, and editing suggestions run locally.")
 
-        st.divider()
-        st.header("System & Dependencies")
-        show_sys_monitor = st.toggle("📊 Monitor OS CPU / Memory", value=False, key="show_os_monitor")
-        primary_tgt_for_deps = target_langs[0] if target_langs else settings.default_target_lang
-        if st.button("🔧 Check & Install Dependencies"):
-            with st.spinner("Checking dependencies..."):
-                dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=primary_tgt_for_deps)
-                if dep_status["missing_python_packages"]:
-                    inst_res = install_missing_python_dependencies(dep_status["missing_python_packages"])
-                    if inst_res["success"]:
-                        st.success(f"Installed: {', '.join(inst_res['installed'])}")
-                    else:
-                        st.error(inst_res["error"])
-                    dep_status = check_runtime_dependencies(source_lang=source_lang, target_lang=primary_tgt_for_deps)
-                st.session_state["last_dep_check"] = dep_status
+        # Admin-only quick OS monitor toggle in sidebar (hidden completely from normal users)
+        show_sys_monitor = False
+        if is_admin:
+            st.divider()
+            st.header("Admin System Quick View")
+            show_sys_monitor = st.toggle("📊 Monitor OS CPU / Memory", value=False, key="show_os_monitor")
 
-        dep_report = st.session_state.get("last_dep_check")
-        if dep_report:
-            if dep_report["ready"]:
-                st.success("All core dependencies are ready.")
-            else:
-                st.warning("Some dependencies need attention:")
-            for chk in dep_report["checks"]:
-                icon = "✅" if chk["ok"] else "⚠️"
-                st.caption(f"{icon} **{chk['name']}**: {chk['detail']}")
-
-    if show_sys_monitor:
+    if is_admin and show_sys_monitor:
         with st.container(border=True):
             hdr_c1, hdr_c2 = st.columns([4, 1])
             with hdr_c1:
@@ -3528,33 +4152,55 @@ def render_app() -> None:
             mc3.metric("App Memory (RSS)", f"{m['process_rss_mb']} MB", m["os_name"])
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
-    tab_translate, tab_word, tab_books, tab_history, tab_threads = st.tabs(
-        [
-            "Translate & Publish",
-            "📝 Proofreading Studio (MS Word)",
-            "📚 Book Library",
-            "My History",
-            "🧵 Threads & Cloud Advisor",
-        ]
-    )
-
-    with tab_threads:
-        _render_threads_and_cloud_advisor_tab(
-            current_user=current_user,
-            thread_registry=thread_registry,
-            settings=settings,
+    if is_admin:
+        tab_translate, tab_word, tab_books, tab_history, tab_threads, tab_gov = st.tabs(
+            [
+                "📖 Translate & Convert",
+                "📝 Page Editing Studio",
+                "📚 Book Library",
+                "🕘 My History",
+                "🧵 Threads & System Monitor",
+                "🛡️ Admin Governance",
+            ]
+        )
+        with tab_threads:
+            _render_threads_and_cloud_advisor_tab(
+                current_user=current_user,
+                thread_registry=thread_registry,
+                settings=settings,
+                auth_db=auth_db,
+                source_lang=source_lang,
+                target_lang=target_langs[0] if target_langs else settings.default_target_lang,
+            )
+        with tab_gov:
+            _render_admin_governance_tab(
+                current_user=current_user,
+                auth_db=auth_db,
+            )
+    else:
+        tab_translate, tab_word, tab_books, tab_history = st.tabs(
+            [
+                "📖 Translate & Convert",
+                "📝 Page Editing Studio",
+                "📚 Book Library",
+                "🕘 My History",
+            ]
         )
 
     with tab_word:
-        _render_word_studio_tab(
-            processed_bundle=st.session_state.get("processed_bundle"),
-            multi_bundle=st.session_state.get("multi_bundle"),
-            code_to_label=code_to_label,
-            session_token=session_token,
-            auth_db=auth_db,
-            storage_manager=storage_manager,
-            current_user=current_user,
-            bg_runner=bg_runner,
+        _render_with_error_boundary(
+            "word_studio",
+            lambda: _render_word_studio_tab(
+                processed_bundle=st.session_state.get("processed_bundle"),
+                multi_bundle=st.session_state.get("multi_bundle"),
+                code_to_label=code_to_label,
+                session_token=session_token,
+                auth_db=auth_db,
+                storage_manager=storage_manager,
+                current_user=current_user,
+                bg_runner=bg_runner,
+                allow_online_ai=effective_allow_online_ai,
+            ),
         )
 
     with tab_translate:
@@ -3951,6 +4597,17 @@ def render_app() -> None:
                     f"**Pages:** {multi_bundle['page_count']} · "
                     f"**Proofread:** {len(ready_langs)} / {len(avail_langs)} language(s)"
                 )
+                p13_summary = format_phase13_telemetry_summary(
+                    multi_bundle.get("router_telemetry"),
+                    multi_bundle.get("batch_telemetry"),
+                    multi_bundle.get("layout_telemetry"),
+                    speed_mode=st.session_state.get("speed_mode", "balanced"),
+                )
+                t_c1, t_c2, t_c3, t_c4 = st.columns(4)
+                t_c1.metric("⚡ Routing", p13_summary["routing_label"], p13_summary["speed_mode_label"])
+                t_c2.metric("🧠 TM / Dedup Hit Rate", f"{p13_summary['hit_rate_pct']:.1f}%", f"{p13_summary['cache_hits']} cached")
+                t_c3.metric("🚀 Throughput", f"{p13_summary['pages_per_min']} pg/min", f"{p13_summary['ms_per_page']} ms/pg")
+                t_c4.metric("📐 Graphic Overlap", f"{p13_summary['collision_count']} collisions", "100% deterministic")
 
                 pcols = st.columns(max(1, len(avail_langs)))
                 for col, lg in zip(pcols, avail_langs):
@@ -4084,7 +4741,7 @@ def render_app() -> None:
                 for book_name, files in grouped_books.items():
                     with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
                         for fpath in files:
-                            c1, c2 = st.columns([3, 1])
+                            c1, c2, c3 = st.columns([2.6, 1.0, 1.0])
                             rel_label = (
                                 f"{fpath.parent.name}/{fpath.name}"
                                 if fpath.parent.name != book_name
@@ -4100,6 +4757,25 @@ def render_app() -> None:
                                     mime=_mime_for_path(fpath),
                                     key=f"book_{book_name}_{rel_label}",
                                 )
+                            with c3:
+                                if st.button("🗑️ Trash", key=f"trash_{book_name}_{rel_label}"):
+                                    soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
+                                    st.success(f"Moved `{fpath.name}` to 7-day recoverable Trash.")
+                                    st.rerun()
+
+            trashed = list_trashed_book_files(ctx_books, storage_manager)
+            if trashed:
+                st.divider()
+                with st.expander(f"♻️ Recently Deleted — 7-Day Recoverable Trash ({len(trashed)})", expanded=False):
+                    for item in trashed:
+                        tc1, tc2 = st.columns([3.2, 1.2])
+                        with tc1:
+                            st.write(f"`{item['original_rel_path']}` (Deleted `{item['deleted_at'][:16]}`)")
+                        with tc2:
+                            if st.button("♻️ Restore", key=f"restore_{item['trash_id']}"):
+                                restore_trashed_book_file(item["trash_id"], ctx=ctx_books, storage_manager=storage_manager)
+                                st.success(f"Restored `{item['filename']}`!")
+                                st.rerun()
         except Exception as exc:
             st.error(f"Could not load Book Library: {exc}")
 
