@@ -33,7 +33,7 @@ import shutil
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Callable
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 try:
     from PySide6.QtCore import QThread, Signal
     _HAS_PYSIDE6 = True

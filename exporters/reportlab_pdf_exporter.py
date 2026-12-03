@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Callable
 
-import fitz  # PyMuPDF for text redaction on base page
+import pymupdf as fitz  # PyMuPDF for text redaction on base page
 import pypdf
 from reportlab.lib import colors
 from reportlab.lib.styles import ParagraphStyle

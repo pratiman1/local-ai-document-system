@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import List, Tuple, Dict, Any, Optional, Set
 from pathlib import Path
 import re
-import fitz
+import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
 
