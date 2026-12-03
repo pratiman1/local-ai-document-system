@@ -1,0 +1,476 @@
+"""
+services/local_ai_formatter.py
+------------------------------
+Phase 8: Local Offline AI Proofreading & Page Formatting Assistant (Ollama / Loopback OpenAI-Compatible)
+with Automatic Deterministic Rule-Based Fallback.
+
+Security Guarantees:
+- SSRF Protection: NEVER accepts arbitrary user-supplied URLs. Only connects to an
+  admin-configured loopback URL via `LOCALAI_LOCAL_LLM_URL` (validated strictly to
+  `http://127.0.0.1:...` or `http://localhost:...` or `http://[::1]:...`) when
+  `LOCALAI_ENABLE_LOCAL_LLM=true`.
+- Safety Verification: Every Local AI grammar/formatting output is verified via
+  `EnhanceSafetyChecker.check_safety()` so numbers, dates, and script integrity are preserved.
+- Automatic Fallback: If Ollama is disabled or unreachable, seamlessly falls back to
+  deterministic offline rules (`OfflineEnhancer` + line-wrap/bullet/punctuation cleaners).
+- 100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Callable, Dict, List, Optional
+
+from services.enhance_safety_checker import EnhanceSafetyChecker
+from services.offline_enhancer import OfflineEnhancer
+from services.proofreading_suggester import generate_offline_suggestions
+
+DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:11434/v1"
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+SUGGESTED_LOCAL_MODELS: Dict[str, Dict[str, str]] = {
+    "qwen2.5:3b-instruct": {
+        "label": "Qwen 2.5 3B Instruct (Recommended — 8 GB RAM)",
+        "ram_gb": "~2.5 GB",
+        "strength": "Fast, strong Hindi/Indic & English grammar + clean paragraph formatting",
+    },
+    "gemma2:2b": {
+        "label": "Gemma 2 2B (Ultra-Lightweight)",
+        "ram_gb": "~1.8 GB",
+        "strength": "Ultra-fast line-wrap cleanup and lightweight formatting on 8 GB servers",
+    },
+    "llama3.2:3b": {
+        "label": "Llama 3.2 3B",
+        "ram_gb": "~2.3 GB",
+        "strength": "Balanced English prose structure and bullet/heading formatting",
+    },
+    "qwen2.5:7b-instruct": {
+        "label": "Qwen 2.5 7B Instruct (16 GB+ RAM)",
+        "ram_gb": "~5.2 GB",
+        "strength": "Higher literary accuracy for complex books on 16 GB+ RAM servers",
+    },
+}
+
+
+def validate_local_llm_url(url: str) -> str:
+    """
+    Validates that a local LLM URL is strictly an HTTP loopback address
+    (`127.0.0.1`, `localhost`, or `::1`). Fail-closed against SSRF.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("Local LLM URL cannot be empty.")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() != "http":
+        raise ValueError(f"Local LLM URL must use 'http://' scheme (got '{parsed.scheme}').")
+    if parsed.username or parsed.password:
+        raise ValueError("Credentials in Local LLM URL are forbidden.")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in _ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"SSRF Guard: Local LLM host '{host}' is not a loopback address. "
+            "Only 127.0.0.1, localhost, or ::1 are permitted."
+        )
+    return raw.rstrip("/")
+
+
+def is_local_llm_enabled() -> bool:
+    return os.environ.get("LOCALAI_ENABLE_LOCAL_LLM", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_configured_local_llm_url() -> Optional[str]:
+    """Returns the validated admin-configured loopback URL if enabled, else None."""
+    if not is_local_llm_enabled():
+        return None
+    raw = os.environ.get("LOCALAI_LOCAL_LLM_URL", DEFAULT_LOCAL_LLM_URL).strip() or DEFAULT_LOCAL_LLM_URL
+    return validate_local_llm_url(raw)
+
+
+def check_local_llm_health(
+    base_url: Optional[str] = None,
+    *,
+    timeout: float = 1.5,
+) -> Dict[str, Any]:
+    """
+    Probes `<base_url>/models` with a short timeout (default 1.5s) to check if
+    the local Ollama/OpenAI-compatible server is running. Never raises on network failure.
+    """
+    if base_url is not None:
+        clean_url = validate_local_llm_url(base_url)
+        enabled = True
+    else:
+        enabled = is_local_llm_enabled()
+        if not enabled:
+            return {
+                "available": False,
+                "enabled": False,
+                "endpoint": None,
+                "models": [],
+                "status_label": "⚪ Offline Rules Fallback (Local LLM disabled)",
+            }
+        clean_url = get_configured_local_llm_url()
+        if not clean_url:
+            return {
+                "available": False,
+                "enabled": False,
+                "endpoint": None,
+                "models": [],
+                "status_label": "⚪ Offline Rules Fallback",
+            }
+
+    try:
+        req = urllib.request.Request(f"{clean_url}/models", method="GET")
+        with urllib.request.urlopen(req, timeout=max(0.2, float(timeout))) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            payload = json.loads(body) if body.strip() else {}
+            models = [
+                str(m.get("id") or m.get("name") or "")
+                for m in (payload.get("data") or payload.get("models") or [])
+                if isinstance(m, dict) and (m.get("id") or m.get("name"))
+            ]
+            return {
+                "available": True,
+                "enabled": True,
+                "endpoint": clean_url,
+                "models": models,
+                "status_label": "🟢 Local Ollama Connected",
+            }
+    except Exception:
+        return {
+            "available": False,
+            "enabled": enabled,
+            "endpoint": clean_url,
+            "models": [],
+            "status_label": "⚪ Offline Rules Fallback (Local LLM unreachable)",
+        }
+
+
+# ------------------------------------------------------------------
+# Deterministic Offline Page Formatting Utilities
+# ------------------------------------------------------------------
+
+_BULLET_LINE_RE = re.compile(r"^\s*([-*•●▪]|(?:\d+[.)]))\s+")
+_HEADING_LINE_RE = re.compile(r"^\s*(#{1,6}\s+|Chapter\s+\d+|अध्याय\s+\d+)", re.IGNORECASE)
+
+
+def join_broken_lines(text: str) -> str:
+    """
+    Joins unintended mid-sentence OCR/PDF line wraps while preserving blank-line
+    paragraph breaks, headings, and bullet/numbered lists.
+    """
+    raw = (text or "").replace("\r\n", "\n")
+    paragraphs = re.split(r"\n\s*\n", raw)
+    cleaned_paras: List[str] = []
+    for para in paragraphs:
+        lines = [ln.strip() for ln in para.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        rebuilt: List[str] = []
+        buf = ""
+        for ln in lines:
+            if _BULLET_LINE_RE.match(ln) or _HEADING_LINE_RE.match(ln):
+                if buf:
+                    rebuilt.append(buf)
+                    buf = ""
+                rebuilt.append(ln)
+            else:
+                if not buf:
+                    buf = ln
+                elif buf.endswith("-") and len(buf) > 2:
+                    buf = buf[:-1] + ln
+                else:
+                    buf = f"{buf} {ln}"
+        if buf:
+            rebuilt.append(buf)
+        cleaned_paras.append("\n".join(rebuilt))
+    return "\n\n".join(cleaned_paras).strip()
+
+
+def format_bullet_lists(text: str) -> str:
+    """Normalizes bullet markers (`-`, `*`, `•`) and spacing consistently."""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    out: List[str] = []
+    for ln in lines:
+        m = re.match(r"^\s*[-*•●▪]\s*(.+)$", ln)
+        if m:
+            out.append(f"• {m.group(1).strip()}")
+        else:
+            out.append(ln.rstrip())
+    return "\n".join(out).strip()
+
+
+def fix_indic_punctuation_and_spacing(text: str, target_lang: str = "hin") -> str:
+    """Applies deterministic rule-based punctuation, danda ('।'), and whitespace cleanup."""
+    if not (text or "").strip():
+        return ""
+    enh = OfflineEnhancer()
+    cleaned = enh.apply_rule_based_cleanup(text, target_lang=target_lang)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?।])", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _call_local_chat_completion(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    model_name: str,
+    base_url: Optional[str] = None,
+    timeout: float = 20.0,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Optional[str]:
+    """
+    Calls the admin-configured loopback OpenAI-compatible `/chat/completions` endpoint
+    (or injected `transport_fn` in tests). Returns None if disabled or unreachable.
+    """
+    payload = {
+        "model": model_name,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+    if transport_fn is not None:
+        return transport_fn(payload)
+
+    url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
+    if not url:
+        return None
+
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url}/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(1.0, float(timeout))) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+    except Exception:
+        return None
+    return None
+
+
+# ------------------------------------------------------------------
+# Three Local AI Proofreading & Formatting Actions
+# ------------------------------------------------------------------
+
+def local_ai_fix_grammar(
+    text: str,
+    target_lang: str = "hin",
+    model_name: str = "qwen2.5:3b-instruct",
+    *,
+    base_url: Optional[str] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Fixes grammar, punctuation ('।'), and fluency using the Local AI model when enabled/reachable,
+    verified via `EnhanceSafetyChecker.check_safety()`. Falls back cleanly to `OfflineEnhancer`.
+    """
+    original = (text or "").strip()
+    if not original:
+        return {"text": "", "engine": "offline_rules", "model": model_name, "used_fallback": True, "safety_ok": True, "safety_flags": []}
+
+    sys_prompt = (
+        f"You are a careful {target_lang} book proofreader. Fix grammar, spelling, and punctuation only. "
+        "STRICTLY preserve all numbers, dates, names, and factual meaning. Return ONLY the corrected text."
+    )
+    candidate = _call_local_chat_completion(
+        system_prompt=sys_prompt,
+        user_prompt=original,
+        model_name=model_name,
+        base_url=base_url,
+        transport_fn=transport_fn,
+    )
+
+    if candidate:
+        safety = EnhanceSafetyChecker.check_safety(
+            source_text=original,
+            current_text=original,
+            enhanced_text=candidate,
+            target_lang=target_lang,
+        )
+        num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
+        if safety.get("is_valid") and not num_corrupted:
+            return {
+                "text": candidate,
+                "engine": "local_llm",
+                "model": model_name,
+                "used_fallback": False,
+                "safety_ok": True,
+                "safety_flags": safety.get("flags", []),
+            }
+        # Safety check rejected the LLM output -> fall back to deterministic rules
+        fallback_txt = fix_indic_punctuation_and_spacing(original, target_lang=target_lang)
+        return {
+            "text": fallback_txt,
+            "engine": "offline_rules",
+            "model": model_name,
+            "used_fallback": True,
+            "safety_ok": False,
+            "safety_flags": safety.get("flags", []),
+        }
+
+    fallback_txt = fix_indic_punctuation_and_spacing(original, target_lang=target_lang)
+    return {
+        "text": fallback_txt,
+        "engine": "offline_rules",
+        "model": model_name,
+        "used_fallback": True,
+        "safety_ok": True,
+        "safety_flags": [],
+    }
+
+
+def local_ai_auto_format_page(
+    text: str,
+    target_lang: str = "hin",
+    model_name: str = "qwen2.5:3b-instruct",
+    *,
+    base_url: Optional[str] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Cleans broken line wraps, normalizes headings/paragraphs/bullets, and removes OCR spacing
+    artifacts using Local AI (safety-checked) with automatic deterministic offline fallback.
+    """
+    original = (text or "").strip()
+    if not original:
+        return {"text": "", "engine": "offline_rules", "model": model_name, "used_fallback": True, "safety_ok": True, "safety_flags": []}
+
+    sys_prompt = (
+        f"You are a book typesetter formatting a {target_lang} page. Join broken mid-sentence line wraps, "
+        "format paragraphs, headings, and bullet lists cleanly, and remove OCR spacing artifacts. "
+        "Do NOT alter facts, numbers, or wording. Return ONLY the formatted page text."
+    )
+    candidate = _call_local_chat_completion(
+        system_prompt=sys_prompt,
+        user_prompt=original,
+        model_name=model_name,
+        base_url=base_url,
+        transport_fn=transport_fn,
+    )
+
+    if candidate:
+        safety = EnhanceSafetyChecker.check_safety(
+            source_text=original,
+            current_text=original,
+            enhanced_text=candidate,
+            target_lang=target_lang,
+        )
+        num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
+        if safety.get("is_valid") and not num_corrupted:
+            return {
+                "text": candidate,
+                "engine": "local_llm",
+                "model": model_name,
+                "used_fallback": False,
+                "safety_ok": True,
+                "safety_flags": safety.get("flags", []),
+            }
+
+    # Deterministic offline formatting fallback
+    formatted = join_broken_lines(original)
+    formatted = format_bullet_lists(formatted)
+    formatted = fix_indic_punctuation_and_spacing(formatted, target_lang=target_lang)
+    return {
+        "text": formatted,
+        "engine": "offline_rules",
+        "model": model_name,
+        "used_fallback": True,
+        "safety_ok": True,
+        "safety_flags": [],
+    }
+
+
+def local_ai_suggest_word_improvements(
+    text: str,
+    target_lang: str = "hin",
+    model_name: str = "qwen2.5:3b-instruct",
+    *,
+    page_number: int = 1,
+    base_url: Optional[str] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Returns structured `[{suggestion_id, page_number, original_phrase, suggested_phrase, reason, source, status}]`
+    word-choice improvements from Local AI (or offline rule-based suggestions on fallback).
+    """
+    original = (text or "").strip()
+    if not original:
+        return {"suggestions": [], "engine": "offline_rules", "model": model_name, "used_fallback": True}
+
+    sys_prompt = (
+        f"You are a {target_lang} book editor. Return ONLY a JSON array of up to 5 concrete word-choice "
+        'improvements. Each object must have keys: "original_phrase", "suggested_phrase", "reason". '
+        "Every original_phrase must be an exact substring of the input text."
+    )
+    raw_resp = _call_local_chat_completion(
+        system_prompt=sys_prompt,
+        user_prompt=original,
+        model_name=model_name,
+        base_url=base_url,
+        transport_fn=transport_fn,
+    )
+
+    if raw_resp:
+        parsed_items: List[Dict[str, Any]] = []
+        try:
+            m = re.search(r"\[.*\]", raw_resp, re.DOTALL)
+            data = json.loads(m.group(0) if m else raw_resp)
+            if isinstance(data, list):
+                for item in data[:8]:
+                    if not isinstance(item, dict):
+                        continue
+                    orig_p = str(item.get("original_phrase", "")).strip()
+                    sugg_p = str(item.get("suggested_phrase", "")).strip()
+                    reason = str(item.get("reason", "Better word choice")).strip()
+                    if orig_p and sugg_p and orig_p != sugg_p and orig_p in original:
+                        parsed_items.append({
+                            "suggestion_id": f"loc_{uuid.uuid4().hex[:8]}",
+                            "page_number": int(page_number),
+                            "original_phrase": orig_p,
+                            "suggested_phrase": sugg_p,
+                            "reason": reason,
+                            "source": "local_ai",
+                            "status": "pending",
+                        })
+        except Exception:
+            parsed_items = []
+
+        if parsed_items:
+            return {
+                "suggestions": parsed_items,
+                "engine": "local_llm",
+                "model": model_name,
+                "used_fallback": False,
+            }
+
+    offline_sugs = generate_offline_suggestions(
+        page_number=page_number,
+        original_text=original,
+        translated_text=original,
+        target_lang=target_lang,
+    )
+    return {
+        "suggestions": offline_sugs,
+        "engine": "offline_rules",
+        "model": model_name,
+        "used_fallback": True,
+    }

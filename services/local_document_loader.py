@@ -1,0 +1,399 @@
+"""
+services/local_document_loader.py
+---------------------------------
+Phase 8: Tenant-Isolated Local Book Folder Loader & Saver for the Proofreading Studio.
+
+Allows users to:
+1. Browse editable files (`.pdf`, `.txt`, `.md`, `.json`) strictly inside their own
+   `tenants/<tenant_id>/books/` and `tenants/<tenant_id>/jobs/*/exports/` directories.
+2. Load any verified tenant file into the Proofreading Studio's `processed_bundle` format.
+3. Save edited & formatted pages back into `tenants/<tenant_id>/books/<book_context>/`
+   in PDF, TXT, or Markdown format.
+
+Fail-closed security:
+- Rejects any `..` traversal or cross-tenant path via `storage_manager.verify_path_ownership()`
+  and `resolve_within()`.
+- 100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import pymupdf
+
+from config.languages import DEFAULT_SOURCE_LANGUAGE, DEFAULT_TARGET_LANGUAGE, SUPPORTED_LANGUAGES
+from exporters.pdf_reconstructor import run_pdf_export_job
+from extractors.universal_parser import synthesize_reference_pdf_from_pages
+from services.proofreading_suggester import generate_offline_suggestions
+from services.storage_manager import (
+    PathTraversalError,
+    StorageManager,
+    atomic_write_bytes,
+    resolve_within,
+    sanitize_stem,
+)
+from services.tenant_context import TenantJobContext, tenant_job_scope
+from translation.language_detector import detect_language_from_text
+
+EDITABLE_LOCAL_EXTENSIONS: Tuple[str, ...] = (".pdf", ".txt", ".md", ".json")
+
+_TXT_PAGE_SPLIT_RE = re.compile(r"(?:^|\n)={3,}\s*Page\s+(\d+)\s*={3,}\s*\n", re.IGNORECASE)
+_MD_PAGE_SPLIT_RE = re.compile(r"(?:^|\n)##\s+Page\s+(\d+)\s*\n", re.IGNORECASE)
+
+
+def list_tenant_editable_files(
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+) -> List[Dict[str, Any]]:
+    """
+    Lists editable files inside `tenants/<tenant_id>/books/` and `tenants/<tenant_id>/jobs/*/exports/`
+    strictly verified to belong to `ctx.tenant_id`.
+    """
+    with tenant_job_scope(ctx):
+        tenant_root = storage_manager.get_tenant_root(ctx)
+        entries: List[Dict[str, Any]] = []
+        seen_paths: set[str] = set()
+
+        books_root = resolve_within(tenant_root, "books")
+        if books_root.is_dir():
+            for fpath in sorted(books_root.rglob("*")):
+                if not fpath.is_file():
+                    continue
+                if fpath.suffix.lower() not in EDITABLE_LOCAL_EXTENSIONS:
+                    continue
+                verified = storage_manager.verify_path_ownership(fpath, context=ctx, require_job=False)
+                resolved_str = str(verified)
+                if resolved_str in seen_paths:
+                    continue
+                seen_paths.add(resolved_str)
+                rel = verified.relative_to(books_root)
+                book_ctx = rel.parts[0] if len(rel.parts) > 1 else sanitize_stem(verified.stem)
+                entries.append({
+                    "path": resolved_str,
+                    "display_label": f"📚 books/{rel.as_posix()}",
+                    "filename": verified.name,
+                    "extension": verified.suffix.lower(),
+                    "book_context": book_ctx,
+                    "size_kb": round(verified.stat().st_size / 1024.0, 1),
+                    "source_group": "books",
+                })
+
+        jobs_root = resolve_within(tenant_root, "jobs")
+        if jobs_root.is_dir():
+            for exp_dir in sorted(jobs_root.glob("*/exports")):
+                if not exp_dir.is_dir():
+                    continue
+                for fpath in sorted(exp_dir.iterdir()):
+                    if not fpath.is_file() or fpath.suffix.lower() not in EDITABLE_LOCAL_EXTENSIONS:
+                        continue
+                    verified = storage_manager.verify_path_ownership(fpath, context=ctx, require_job=False)
+                    resolved_str = str(verified)
+                    if resolved_str in seen_paths:
+                        continue
+                    seen_paths.add(resolved_str)
+                    entries.append({
+                        "path": resolved_str,
+                        "display_label": f"📄 exports/{verified.parent.parent.name}/{verified.name}",
+                        "filename": verified.name,
+                        "extension": verified.suffix.lower(),
+                        "book_context": sanitize_stem(verified.stem),
+                        "size_kb": round(verified.stat().st_size / 1024.0, 1),
+                        "source_group": "exports",
+                    })
+
+        return entries
+
+
+def _split_text_pages(raw_text: str, ext: str) -> List[Tuple[int, str]]:
+    text = (raw_text or "").replace("\r\n", "\n").strip()
+    if not text:
+        return [(1, "")]
+
+    pattern = _MD_PAGE_SPLIT_RE if ext == ".md" else _TXT_PAGE_SPLIT_RE
+    matches = list(pattern.finditer(text))
+    if matches:
+        out: List[Tuple[int, str]] = []
+        for idx, m in enumerate(matches):
+            p_num = int(m.group(1))
+            start = m.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            body = text[start:end].strip()
+            out.append((p_num, body))
+        return out
+
+    if "--- Page Break ---" in text:
+        parts = [p.strip() for p in text.split("--- Page Break ---")]
+        return [(i + 1, p) for i, p in enumerate(parts)]
+
+    return [(1, text)]
+
+
+def load_local_file_into_editor_bundle(
+    file_path: Union[str, Path],
+    *,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    target_lang: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Loads a tenant-verified `.pdf`, `.txt`, `.md`, or `.json` file into a Proofreading Studio
+    `processed_bundle` dict. Rejects path traversal (`..`) and cross-tenant paths fail-closed.
+    """
+    raw_path_str = str(file_path or "")
+    if ".." in Path(raw_path_str).parts:
+        raise PathTraversalError("Path traversal ('..') is forbidden.")
+
+    with tenant_job_scope(ctx):
+        verified = storage_manager.verify_path_ownership(raw_path_str, context=ctx, require_job=False)
+        if not verified.is_file():
+            raise FileNotFoundError(f"File not found: {verified.name}")
+
+        ext = verified.suffix.lower()
+        if ext not in EDITABLE_LOCAL_EXTENSIONS:
+            raise ValueError(f"Unsupported editable file type '{ext}'. Supported: {', '.join(EDITABLE_LOCAL_EXTENSIONS)}")
+
+        pages_list: List[Dict[str, Any]] = []
+        input_pdf_path: Optional[str] = None
+        detected_src = DEFAULT_SOURCE_LANGUAGE
+
+        if ext == ".pdf":
+            input_pdf_path = str(verified)
+            doc = pymupdf.open(str(verified))
+            try:
+                for idx in range(len(doc)):
+                    page = doc[idx]
+                    txt = (page.get_text("text") or "").strip()
+                    rect = page.rect
+                    pages_list.append({
+                        "page_number": idx + 1,
+                        "original_text": txt,
+                        "translated_text": txt,
+                        "width_pt": round(float(rect.width), 1),
+                        "height_pt": round(float(rect.height), 1),
+                    })
+            finally:
+                doc.close()
+        elif ext in (".txt", ".md"):
+            raw_txt = verified.read_text(encoding="utf-8", errors="replace")
+            for p_num, body in _split_text_pages(raw_txt, ext):
+                pages_list.append({
+                    "page_number": p_num,
+                    "original_text": body,
+                    "translated_text": body,
+                    "width_pt": 595.0,
+                    "height_pt": 842.0,
+                })
+        elif ext == ".json":
+            payload = json.loads(verified.read_text(encoding="utf-8"))
+            raw_pages = payload.get("pages") if isinstance(payload, dict) else None
+            if isinstance(raw_pages, list):
+                for idx, item in enumerate(raw_pages, start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    pn = int(item.get("page_number", idx))
+                    orig = str(item.get("original_text") or item.get("text") or "")
+                    trans = str(item.get("translated_text") or orig)
+                    pages_list.append({
+                        "page_number": pn,
+                        "original_text": orig,
+                        "translated_text": trans,
+                        "width_pt": float(item.get("width_pt", 595.0)),
+                        "height_pt": float(item.get("height_pt", 842.0)),
+                    })
+            elif isinstance(raw_pages, dict):
+                for k in sorted(raw_pages.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+                    item = raw_pages[k]
+                    if not isinstance(item, dict):
+                        continue
+                    pn = int(item.get("page_number", int(k) if str(k).isdigit() else 1))
+                    orig = str(item.get("original_text") or item.get("text") or "")
+                    trans = str(item.get("translated_text") or orig)
+                    pages_list.append({
+                        "page_number": pn,
+                        "original_text": orig,
+                        "translated_text": trans,
+                        "width_pt": float(item.get("width_pt", 595.0)),
+                        "height_pt": float(item.get("height_pt", 842.0)),
+                    })
+            if isinstance(payload, dict) and payload.get("target_lang") in SUPPORTED_LANGUAGES:
+                target_lang = target_lang or payload["target_lang"]
+
+        if not pages_list:
+            pages_list.append({
+                "page_number": 1,
+                "original_text": "",
+                "translated_text": "",
+                "width_pt": 595.0,
+                "height_pt": 842.0,
+            })
+
+        # Auto-detect language from loaded pages if not explicitly provided
+        sample = "\n\n".join(p.get("translated_text", "") for p in pages_list[:5]).strip()
+        resolved_tgt = target_lang if (target_lang in SUPPORTED_LANGUAGES) else DEFAULT_TARGET_LANGUAGE
+        if sample and not target_lang:
+            det = detect_language_from_text(sample)
+            det_code = getattr(det, "language_code", None)
+            if det_code in SUPPORTED_LANGUAGES:
+                resolved_tgt = det_code
+
+        # Enrich pages with Word Studio formatting defaults & offline suggestions
+        export_pages_dict: Dict[str, Dict[str, Any]] = {}
+        all_suggestions: List[Dict[str, Any]] = []
+        default_align = "right" if resolved_tgt == "urd" else "left"
+        for p in pages_list:
+            pn = int(p["page_number"])
+            p.setdefault("alignment", default_align)
+            p.setdefault("font_family", "Noto Serif")
+            p.setdefault("font_size", 11.5)
+            p.setdefault("line_spacing", 1.5)
+            p.setdefault("paragraph_spacing", 6)
+            p.setdefault("margin_preset", "normal")
+            p.setdefault("show_header", False)
+            p.setdefault("header_text", "")
+            p.setdefault("show_footer", False)
+            p.setdefault("footer_text", "")
+            p.setdefault("show_page_numbers", True)
+            p.setdefault("aligned", True)
+            export_pages_dict[str(pn)] = {
+                "page_number": pn,
+                "translated_text": p["translated_text"],
+                "alignment": p["alignment"],
+                "font_size": p["font_size"],
+                "line_spacing": p["line_spacing"],
+            }
+            all_suggestions.extend(
+                generate_offline_suggestions(
+                    pn,
+                    p["original_text"],
+                    p["translated_text"],
+                    target_lang=resolved_tgt,
+                )
+            )
+
+        # Infer book_context from parent folder under books/ if applicable
+        doc_stem = sanitize_stem(verified.stem)
+        book_context = doc_stem
+        tenant_root = storage_manager.get_tenant_root(ctx)
+        books_root = resolve_within(tenant_root, "books")
+        try:
+            rel = verified.relative_to(books_root)
+            if len(rel.parts) >= 2:
+                book_context = sanitize_stem(rel.parts[0])
+        except ValueError:
+            pass
+
+        return {
+            "job_id": ctx.job_id or f"local_{uuid.uuid4().hex[:12]}",
+            "tenant_id": ctx.tenant_id,
+            "user_id": ctx.user_id,
+            "input_pdf_path": input_pdf_path,
+            "original_filename": verified.name,
+            "doc_stem": doc_stem,
+            "book_context": book_context,
+            "source_lang": detected_src,
+            "target_lang": resolved_tgt,
+            "mode": "offline",
+            "page_count": len(pages_list),
+            "pages": pages_list,
+            "export_pages_dict": export_pages_dict,
+            "suggestions": all_suggestions,
+            "loaded_from_local_path": str(verified),
+            "proofreading_complete": False,
+        }
+
+
+def save_editor_bundle_to_book_folder(
+    bundle: Dict[str, Any],
+    *,
+    book_context: str,
+    export_format: str = "pdf",
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+) -> Dict[str, Any]:
+    """
+    Saves the edited & formatted `bundle` cleanly into
+    `tenants/<tenant_id>/books/<sanitized_book_context>/` in `pdf`, `txt`, or `md` format.
+    Rejects path traversal (`../`) fail-closed.
+    """
+    norm_fmt = (export_format or "pdf").strip().lower()
+    if norm_fmt not in ("pdf", "txt", "md"):
+        raise ValueError("export_format must be 'pdf', 'txt', or 'md'.")
+
+    clean_book_ctx = sanitize_stem(book_context or bundle.get("book_context") or bundle.get("doc_stem") or "my_book")
+    doc_stem = sanitize_stem(bundle.get("doc_stem") or "document")
+    target_lang = str(bundle.get("target_lang") or DEFAULT_TARGET_LANGUAGE)
+    pages = sorted(bundle.get("pages", []), key=lambda p: int(p.get("page_number", 0)))
+    if not pages:
+        raise ValueError("Cannot save an empty document bundle.")
+
+    with tenant_job_scope(ctx):
+        tenant_root = storage_manager.get_tenant_root(ctx)
+        book_dir = resolve_within(tenant_root, "books", clean_book_ctx)
+        book_dir.mkdir(parents=True, exist_ok=True)
+
+        if norm_fmt == "txt":
+            parts = []
+            for p in pages:
+                parts.append(f"=== Page {p['page_number']} ===\n{(p.get('translated_text') or '').strip()}\n")
+            data = "\n".join(parts).encode("utf-8")
+            filename = f"{doc_stem}_{target_lang}_edited.txt"
+            out_path = resolve_within(book_dir, filename)
+            atomic_write_bytes(out_path, data)
+            mime = "text/plain; charset=utf-8"
+        elif norm_fmt == "md":
+            parts = [f"# {doc_stem} ({target_lang})\n"]
+            for p in pages:
+                parts.append(f"## Page {p['page_number']}\n\n{(p.get('translated_text') or '').strip()}\n")
+            data = "\n".join(parts).encode("utf-8")
+            filename = f"{doc_stem}_{target_lang}_edited.md"
+            out_path = resolve_within(book_dir, filename)
+            atomic_write_bytes(out_path, data)
+            mime = "text/markdown; charset=utf-8"
+        else:
+            # PDF export: reuse verified input PDF or synthesize a reference PDF first
+            src_pdf_str = bundle.get("input_pdf_path")
+            src_pdf_path: Optional[Path] = None
+            if src_pdf_str and Path(src_pdf_str).is_file():
+                src_pdf_path = storage_manager.verify_path_ownership(src_pdf_str, context=ctx, require_job=False)
+            else:
+                synth_pages = [
+                    {"page_number": int(p["page_number"]), "text": p.get("translated_text") or p.get("original_text") or ""}
+                    for p in pages
+                ]
+                src_pdf_path = storage_manager.allocate_upload_path(f"{doc_stem}_ref.pdf", context=ctx)
+                synthesize_reference_pdf_from_pages(synth_pages, src_pdf_path)
+
+            export_pages_dict = {
+                str(int(p["page_number"])): {
+                    "page_number": int(p["page_number"]),
+                    "translated_text": p.get("translated_text", ""),
+                    "alignment": p.get("alignment", "left"),
+                    "font_size": p.get("font_size", 11.5),
+                    "line_spacing": p.get("line_spacing", 1.5),
+                }
+                for p in pages
+            }
+            filename = f"{doc_stem}_{target_lang}_edited.pdf"
+            out_path = resolve_within(book_dir, filename)
+            run_pdf_export_job(
+                source_pdf_path=str(src_pdf_path),
+                output_pdf_path=str(out_path),
+                checkpoint_data={"pages": export_pages_dict},
+                target_lang=target_lang,
+            )
+            data = out_path.read_bytes()
+            mime = "application/pdf"
+
+        return {
+            "book_context": clean_book_ctx,
+            "export_format": norm_fmt,
+            "filename": filename,
+            "saved_path": str(out_path),
+            "bytes": data,
+            "mime": mime,
+        }

@@ -221,7 +221,12 @@ class AuthDatabase:
                     export_path           TEXT,
                     error_message         TEXT,
                     created_at            TEXT NOT NULL,
-                    finished_at           TEXT
+                    finished_at           TEXT,
+                    stage_num             INTEGER DEFAULT 0,
+                    stage_message         TEXT DEFAULT '',
+                    completed_pages       INTEGER DEFAULT 0,
+                    progress_pct          INTEGER DEFAULT 0,
+                    updated_at            TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_jobs_tenant ON jobs(tenant_id, created_at DESC);
 
@@ -238,6 +243,20 @@ class AuthDatabase:
                 CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_logs(tenant_id, created_at DESC);
                 """
             )
+            # Safe idempotent migration for pre-Phase-9 SQLite databases
+            existing_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            migrations = (
+                ("stage_num", "INTEGER DEFAULT 0"),
+                ("stage_message", "TEXT DEFAULT ''"),
+                ("completed_pages", "INTEGER DEFAULT 0"),
+                ("progress_pct", "INTEGER DEFAULT 0"),
+                ("updated_at", "TEXT"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
 
     # ------------------------------------------------------------------
     # Users & Authentication
@@ -548,10 +567,14 @@ class AuthDatabase:
                     direct_pages = ?,
                     export_filename = ?,
                     export_path = ?,
+                    progress_pct = 100,
+                    completed_pages = ?,
+                    stage_message = 'Completed',
+                    updated_at = ?,
                     finished_at = ?
                 WHERE id = ? AND tenant_id = ?
                 """,
-                (document_id, int(page_count), int(ocr_pages), int(direct_pages), export_filename[:255], str(export_path), _iso_now(), job_id, tenant_id),
+                (document_id, int(page_count), int(ocr_pages), int(direct_pages), export_filename[:255], str(export_path), int(page_count), _iso_now(), _iso_now(), job_id, tenant_id),
             )
         self.log_event(
             tenant_id=tenant_id,
@@ -563,14 +586,15 @@ class AuthDatabase:
 
     def fail_job(self, *, job_id: str, tenant_id: str, error_message: str) -> None:
         safe_err = (error_message or "Unknown error")[:400]
+        now_s = _iso_now()
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE jobs
-                SET status = 'failed', error_message = ?, finished_at = ?
+                SET status = 'failed', error_message = ?, updated_at = ?, finished_at = ?
                 WHERE id = ? AND tenant_id = ?
                 """,
-                (safe_err, _iso_now(), job_id, tenant_id),
+                (safe_err, now_s, now_s, job_id, tenant_id),
             )
         self.log_event(
             tenant_id=tenant_id,
@@ -580,6 +604,79 @@ class AuthDatabase:
             details={"error_summary": safe_err[:120]},
         )
 
+    def update_job_progress(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        stage_num: int,
+        stage_message: str,
+        completed_pages: int,
+        total_pages: Optional[int] = None,
+        progress_pct: int = 0,
+    ) -> None:
+        """Persists live job stage & page progress (metadata only, never document text)."""
+        pct = max(0, min(100, int(progress_pct)))
+        msg = (stage_message or "")[:240]
+        now_s = _iso_now()
+        with self._connect() as conn:
+            if total_pages is not None and int(total_pages) > 0:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET stage_num = ?, stage_message = ?, completed_pages = ?,
+                        page_count = ?, progress_pct = ?, updated_at = ?
+                    WHERE id = ? AND tenant_id = ? AND status = 'running'
+                    """,
+                    (int(stage_num), msg, int(completed_pages), int(total_pages), pct, now_s, job_id, tenant_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET stage_num = ?, stage_message = ?, completed_pages = ?,
+                        progress_pct = ?, updated_at = ?
+                    WHERE id = ? AND tenant_id = ? AND status = 'running'
+                    """,
+                    (int(stage_num), msg, int(completed_pages), pct, now_s, job_id, tenant_id),
+                )
+
+    def get_active_running_jobs(self) -> List[Dict[str, Any]]:
+        """Returns metadata-only rows for currently active `status = 'running'` jobs."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, tenant_id, status, stage_num, stage_message,
+                       completed_pages, page_count, progress_pct, created_at, updated_at
+                FROM jobs
+                WHERE status = 'running'
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_stale_running_jobs_failed(self, stale_after_seconds: int = 3600) -> int:
+        """
+        Cleans up orphaned `status = 'running'` jobs older than `stale_after_seconds`
+        (e.g., after an unexpected server restart) so the admission lock never stays stuck.
+        """
+        cutoff = (_utc_now() - timedelta(seconds=max(1, int(stale_after_seconds)))).isoformat()
+        now_s = _iso_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    error_message = 'Job marked failed after server restart or inactivity timeout.',
+                    updated_at = ?,
+                    finished_at = ?
+                WHERE status = 'running'
+                  AND COALESCE(updated_at, created_at) < ?
+                """,
+                (now_s, now_s, cutoff),
+            )
+            return int(cur.rowcount or 0)
+
     def list_jobs_for_tenant(self, tenant_id: str, *, limit: int = 50) -> List[Dict[str, Any]]:
         """Returns job history strictly scoped to `tenant_id`."""
         clean_tenant = validate_identifier(tenant_id, "tenant_id")
@@ -588,7 +685,8 @@ class AuthDatabase:
                 """
                 SELECT id, tenant_id, user_id, original_filename, source_lang, target_lang,
                        mode, domain_profile, status, page_count, ocr_pages, direct_pages,
-                       export_filename, export_path, error_message, created_at, finished_at
+                       export_filename, export_path, error_message, created_at, finished_at,
+                       stage_num, stage_message, completed_pages, progress_pct, updated_at
                 FROM jobs
                 WHERE tenant_id = ?
                 ORDER BY created_at DESC
@@ -606,7 +704,8 @@ class AuthDatabase:
                 """
                 SELECT id, tenant_id, user_id, original_filename, source_lang, target_lang,
                        mode, domain_profile, status, page_count, ocr_pages, direct_pages,
-                       export_filename, export_path, error_message, created_at, finished_at
+                       export_filename, export_path, error_message, created_at, finished_at,
+                       stage_num, stage_message, completed_pages, progress_pct, updated_at
                 FROM jobs
                 WHERE id = ? AND tenant_id = ?
                 LIMIT 1

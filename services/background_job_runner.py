@@ -1,0 +1,361 @@
+"""
+services/background_job_runner.py
+---------------------------------
+Phase 8: Non-Blocking Background Job Manager for Live Proofreading During Conversion.
+
+Runs document conversion pipelines (`run_processing_stages` or `run_multilang_processing_stages`)
+in a daemon background thread decoupled from Streamlit's script rerun lifecycle:
+- Tracks per-job progress (`status`, `fraction`, `stage_num`, `message`, `eta_seconds`)
+  and incrementally accumulates `completed_pages` as each page finishes.
+- Allows users to browse and proofread already-completed pages (or any local file from
+  their Book Folder) in the Proofreading Studio while later pages are still converting.
+- Enforces strict `(tenant_id, job_id)` isolation — Tenant A can never read Tenant B's jobs.
+- Integrates with `ThreadMonitorRegistry` and `sanitize_error_message()` for strict error tracking.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import copy
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from services.thread_manager import (
+    ThreadMonitorRegistry,
+    get_default_thread_registry,
+    sanitize_error_message,
+)
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class BackgroundJobRunner:
+    """Thread-safe, tenant-isolated non-blocking background conversion runner."""
+
+    def __init__(self, max_jobs: int = 100) -> None:
+        self._lock = threading.RLock()
+        self._max_jobs = max(10, int(max_jobs))
+        self._jobs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._threads: Dict[Tuple[str, str], threading.Thread] = {}
+        self._order: List[Tuple[str, str]] = []
+
+    def _prune_if_needed(self) -> None:
+        if len(self._order) <= self._max_jobs:
+            return
+        keep: List[Tuple[str, str]] = []
+        excess = len(self._order) - self._max_jobs
+        removed = 0
+        for key in self._order:
+            job = self._jobs.get(key)
+            if removed < excess and job and job["status"] in ("completed", "failed"):
+                self._jobs.pop(key, None)
+                self._threads.pop(key, None)
+                removed += 1
+            else:
+                keep.append(key)
+        self._order = keep
+
+    def start_job(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str = "",
+        job_id: Optional[str] = None,
+        original_filename: str = "document.pdf",
+        source_lang: str = "eng",
+        target_langs: Sequence[str] = ("hin",),
+        book_context: str = "my_book",
+        runner_fn: Callable[..., Dict[str, Any]],
+        runner_kwargs: Optional[Dict[str, Any]] = None,
+        thread_registry: Optional[ThreadMonitorRegistry] = None,
+        auth_db: Optional[Any] = None,
+    ) -> str:
+        """Launches `runner_fn` in a background daemon thread and returns `job_id` immediately."""
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant:
+            raise ValueError("tenant_id is required to launch a background job.")
+        clean_job_id = str(job_id or f"bg_{uuid.uuid4().hex[:12]}").strip()
+        key = (clean_tenant, clean_job_id)
+        targets = [str(t) for t in (target_langs or ("hin",))]
+        reg = thread_registry if thread_registry is not None else get_default_thread_registry()
+
+        rec_id = reg.register_thread(
+            job_id=clean_job_id,
+            tenant_id=clean_tenant,
+            user_id=user_id,
+            task_type="background_conversion",
+            stage="Queued",
+            status="queued",
+            thread_name=f"bg-conv-{clean_job_id[:8]}",
+        )
+
+        now_iso = _iso_now()
+        now_mono = time.monotonic()
+        state: Dict[str, Any] = {
+            "job_id": clean_job_id,
+            "tenant_id": clean_tenant,
+            "user_id": user_id,
+            "original_filename": original_filename,
+            "source_lang": source_lang,
+            "target_langs": targets,
+            "book_context": book_context,
+            "status": "running",
+            "fraction": 0.0,
+            "stage_num": 1,
+            "stage_total": 5 if len(targets) >= 1 else 4,
+            "message": "Starting background conversion...",
+            "started_at": now_iso,
+            "updated_at": now_iso,
+            "finished_at": None,
+            "elapsed_seconds": 0.0,
+            "eta_seconds": None,
+            "completed_pages": {},
+            "result_bundle": None,
+            "error_message": None,
+            "thread_record_id": rec_id,
+            "_started_mono": now_mono,
+        }
+
+        with self._lock:
+            self._jobs[key] = state
+            self._order.append(key)
+            self._prune_if_needed()
+
+        def _on_event(ev: Any) -> None:
+            now_m = time.monotonic()
+            with self._lock:
+                st_rec = self._jobs.get(key)
+                if st_rec is None:
+                    return
+                elapsed = max(0.0, now_m - st_rec["_started_mono"])
+                st_rec["elapsed_seconds"] = round(elapsed, 2)
+                st_rec["updated_at"] = _iso_now()
+                kind = getattr(ev, "kind", "progress")
+                if kind == "progress":
+                    frac = float(getattr(ev, "fraction", st_rec["fraction"]))
+                    msg = str(getattr(ev, "message", st_rec["message"]))
+                    st_num = int(getattr(ev, "stage_num", st_rec["stage_num"]))
+                    st_tot = int(getattr(ev, "stage_total", st_rec["stage_total"]))
+                    st_rec["fraction"] = max(0.0, min(1.0, frac))
+                    st_rec["message"] = msg
+                    st_rec["stage_num"] = st_num
+                    st_rec["stage_total"] = st_tot
+                    if 0.02 < frac < 0.999:
+                        st_rec["eta_seconds"] = round(max(0.0, elapsed * (1.0 - frac) / frac), 1)
+                    else:
+                        st_rec["eta_seconds"] = 0.0 if frac >= 0.999 else None
+
+                    p_num = getattr(ev, "page_number", None)
+                    if p_num is not None:
+                        p_int = int(p_num)
+                        existing = st_rec["completed_pages"].setdefault(
+                            p_int,
+                            {
+                                "page_number": p_int,
+                                "original_text": "",
+                                "translated_text": "",
+                                "stage": st_num,
+                                "width_pt": 595.0,
+                                "height_pt": 842.0,
+                                "alignment": "right" if (targets and targets[0] == "urd") else "left",
+                                "font_size": 11.5,
+                                "line_spacing": 1.5,
+                                "margin_preset": "normal",
+                            },
+                        )
+                        orig_t = getattr(ev, "original_text", None)
+                        trans_t = getattr(ev, "translated_text", None)
+                        if orig_t is not None:
+                            existing["original_text"] = orig_t
+                        if trans_t is not None:
+                            existing["translated_text"] = trans_t
+                        existing["stage"] = st_num
+                    reg.update_thread(rec_id, status="running", stage=msg)
+
+        call_kwargs = dict(runner_kwargs or {})
+
+        def _worker() -> None:
+            cur_t = threading.current_thread()
+            reg.update_thread(
+                rec_id,
+                status="running",
+                stage="Running background conversion",
+                thread_id=cur_t.ident,
+                thread_name=cur_t.name,
+            )
+            try:
+                bundle = runner_fn(
+                    event_cb=_on_event,
+                    thread_registry=reg,
+                    thread_record_id=rec_id,
+                    **call_kwargs,
+                )
+                now_m = time.monotonic()
+                with self._lock:
+                    st_rec = self._jobs.get(key)
+                    if st_rec is not None:
+                        st_rec["status"] = "completed"
+                        st_rec["fraction"] = 1.0
+                        st_rec["eta_seconds"] = 0.0
+                        st_rec["message"] = "Background conversion complete!"
+                        st_rec["finished_at"] = _iso_now()
+                        st_rec["updated_at"] = st_rec["finished_at"]
+                        st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
+                        st_rec["result_bundle"] = bundle
+                        # Populate completed_pages from final bundle for full text fidelity
+                        final_pages = []
+                        if isinstance(bundle, dict):
+                            if "pages" in bundle and isinstance(bundle["pages"], list):
+                                final_pages = bundle["pages"]
+                            elif "languages" in bundle and isinstance(bundle["languages"], dict) and targets:
+                                first_lb = bundle["languages"].get(targets[0]) or next(iter(bundle["languages"].values()), None)
+                                if isinstance(first_lb, dict):
+                                    final_pages = first_lb.get("pages", [])
+                        for fp in final_pages:
+                            pn = int(fp.get("page_number", 0))
+                            if pn > 0:
+                                st_rec["completed_pages"][pn] = dict(fp)
+                reg.complete_thread(rec_id, stage="Background conversion complete", auth_db=auth_db)
+            except Exception as exc:
+                safe_err = sanitize_error_message(exc)
+                now_m = time.monotonic()
+                with self._lock:
+                    st_rec = self._jobs.get(key)
+                    if st_rec is not None:
+                        st_rec["status"] = "failed"
+                        st_rec["eta_seconds"] = None
+                        st_rec["message"] = f"Failed: {safe_err}"
+                        st_rec["error_message"] = safe_err
+                        st_rec["finished_at"] = _iso_now()
+                        st_rec["updated_at"] = st_rec["finished_at"]
+                        st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
+                reg.fail_thread(rec_id, exc, auth_db=auth_db)
+
+        thread = threading.Thread(target=_worker, name=f"bg-conv-{clean_job_id[:8]}", daemon=True)
+        with self._lock:
+            self._threads[key] = thread
+        thread.start()
+        return clean_job_id
+
+    def _public_snapshot(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        snap = {k: v for k, v in rec.items() if not k.startswith("_")}
+        if rec["status"] == "running":
+            snap["elapsed_seconds"] = round(max(0.0, time.monotonic() - rec["_started_mono"]), 2)
+        snap["completed_pages"] = copy.deepcopy(rec["completed_pages"])
+        return snap
+
+    def get_job(self, tenant_id: str, job_id: str) -> Optional[Dict[str, Any]]:
+        """Returns a tenant-isolated snapshot of a single background job, or None."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            rec = self._jobs.get(key)
+            if rec is None:
+                return None
+            return self._public_snapshot(rec)
+
+    def list_jobs(self, tenant_id: str, *, active_only: bool = False) -> List[Dict[str, Any]]:
+        """Lists background jobs newest-first strictly scoped to `tenant_id`."""
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant:
+            return []
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for key in reversed(self._order):
+                if key[0] != clean_tenant:
+                    continue
+                rec = self._jobs.get(key)
+                if rec is None:
+                    continue
+                if active_only and rec["status"] != "running":
+                    continue
+                out.append(self._public_snapshot(rec))
+            return out
+
+    def get_partial_editor_bundle(
+        self,
+        tenant_id: str,
+        job_id: str,
+        *,
+        target_lang: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Builds a Proofreading Studio-compatible bundle from the pages completed so far
+        (while the job is still running) OR returns the completed language bundle once finished.
+        """
+        snap = self.get_job(tenant_id, job_id)
+        if snap is None:
+            return None
+
+        # If complete and has a full result bundle, return the requested language bundle
+        res = snap.get("result_bundle")
+        if snap["status"] == "completed" and isinstance(res, dict):
+            if "languages" in res and isinstance(res["languages"], dict):
+                chosen = target_lang if (target_lang and target_lang in res["languages"]) else (
+                    res.get("target_langs", [None])[0]
+                )
+                if chosen and chosen in res["languages"]:
+                    return res["languages"][chosen]
+            if "pages" in res:
+                return res
+
+        # Otherwise build a live partial bundle from completed_pages so far
+        comp_pages = snap.get("completed_pages") or {}
+        if not comp_pages:
+            return None
+
+        ordered_nums = sorted(int(k) for k in comp_pages.keys())
+        pages_list: List[Dict[str, Any]] = []
+        export_dict: Dict[str, Dict[str, Any]] = {}
+        for pn in ordered_nums:
+            p = dict(comp_pages[pn])
+            pages_list.append(p)
+            export_dict[str(pn)] = {
+                "page_number": pn,
+                "translated_text": p.get("translated_text", ""),
+                "alignment": p.get("alignment", "left"),
+                "font_size": p.get("font_size", 11.5),
+                "line_spacing": p.get("line_spacing", 1.5),
+            }
+
+        active_tgt = target_lang or (snap["target_langs"][0] if snap.get("target_langs") else "hin")
+        return {
+            "job_id": snap["job_id"],
+            "tenant_id": snap["tenant_id"],
+            "user_id": snap.get("user_id", ""),
+            "original_filename": snap["original_filename"],
+            "doc_stem": snap["book_context"],
+            "book_context": snap["book_context"],
+            "source_lang": snap["source_lang"],
+            "target_lang": active_tgt,
+            "mode": "offline",
+            "page_count": len(pages_list),
+            "pages": pages_list,
+            "export_pages_dict": export_dict,
+            "suggestions": [],
+            "is_partial_live": True,
+            "background_status": snap["status"],
+        }
+
+    def wait_for_job(self, tenant_id: str, job_id: str, timeout: float = 10.0) -> bool:
+        """Waits for a background job's thread to finish (primarily for tests)."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            thread = self._threads.get(key)
+        if thread is None:
+            return True
+        thread.join(timeout=timeout)
+        return not thread.is_alive()
+
+
+_DEFAULT_BG_RUNNER = BackgroundJobRunner()
+
+
+def get_default_background_job_runner() -> BackgroundJobRunner:
+    """Returns the process-wide BackgroundJobRunner singleton."""
+    return _DEFAULT_BG_RUNNER
