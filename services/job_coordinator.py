@@ -253,6 +253,11 @@ class JobCoordinator:
             rec["updated_at"] = _iso_now()
             return True
 
+    def get_cancel_event(self, job_id: str) -> Optional[threading.Event]:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            return rec["_cancel_event"] if rec is not None else None
+
     def is_cancelled(self, job_id: str) -> bool:
         with self._lock:
             rec = self._jobs.get(job_id)
@@ -502,6 +507,7 @@ def run_chunked_processing_stages(
         task_type=f"chunked_pipeline ({len(chunks)} chunks / {workers} workers)",
         stage=f"Starting {len(chunks)} parallel chunks",
         status="running",
+        cancel_event=coord.get_cancel_event(job_id),
     )
 
     job_recorded = False
@@ -774,7 +780,7 @@ def run_chunked_processing_stages(
     except JobCancelledError as exc:
         final_status = "cancelled"
         final_err = str(exc)
-        reg.fail_thread(rec_id, exc, auth_db=auth_db)
+        reg.mark_cancelled(rec_id, stage="Stopped by user", auth_db=auth_db)
         raise
     except Exception as exc:
         final_status = "failed"

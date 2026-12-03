@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypeVar
 
+from services.auth_db import AuthError, AuthenticatedUser
 from services.keychain_manager import request_credentials_scope
 from services.tenant_context import TenantJobContext, tenant_job_scope
 
@@ -41,7 +42,15 @@ R = TypeVar("R")
 # Process-wide lock serializing local IndicTrans2 ML inference across concurrent web threads
 INDICTRANS2_LOCK = threading.Lock()
 
-VALID_THREAD_STATUSES = ("queued", "waiting_ml_lock", "running", "completed", "failed")
+VALID_THREAD_STATUSES = (
+    "queued",
+    "waiting_ml_lock",
+    "running",
+    "cancelling",
+    "cancelled",
+    "completed",
+    "failed",
+)
 
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{6,}\b"),
@@ -117,6 +126,7 @@ class ThreadMonitorRegistry:
         stage: str = "Queued",
         status: str = "queued",
         thread_name: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
         clean_status = status if status in VALID_THREAD_STATUSES else "queued"
         record_id = f"thr_{uuid.uuid4().hex[:12]}"
@@ -134,6 +144,7 @@ class ThreadMonitorRegistry:
             "task_type": str(task_type or "worker"),
             "stage": str(stage or "Queued")[:160],
             "status": clean_status,
+            "cancel_requested": False,
             "started_at": now_iso,
             "updated_at": now_iso,
             "finished_at": None,
@@ -141,12 +152,103 @@ class ThreadMonitorRegistry:
             "error_type": None,
             "error_message": None,
             "_started_mono": now_mono,
+            "_cancel_event": cancel_event if cancel_event is not None else threading.Event(),
         }
         with self._lock:
             self._records[record_id] = rec
             self._order.append(record_id)
             self._prune_if_needed()
         return record_id
+
+    def get_cancel_event(self, record_id: str) -> Optional[threading.Event]:
+        with self._lock:
+            rec = self._records.get(record_id)
+            return rec["_cancel_event"] if rec is not None else None
+
+    def is_cancelled(self, record_id: str) -> bool:
+        ev = self.get_cancel_event(record_id)
+        return bool(ev.is_set()) if ev is not None else False
+
+    def mark_cancelled(
+        self,
+        record_id: str,
+        *,
+        stage: str = "Cancelled by user",
+        auth_db: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now_iso = _iso_now()
+        snapshot: Optional[Dict[str, Any]] = None
+        with self._lock:
+            rec = self._records.get(record_id)
+            if rec is None:
+                return None
+            rec["status"] = "cancelled"
+            rec["stage"] = str(stage)[:160]
+            rec["updated_at"] = now_iso
+            rec["finished_at"] = now_iso
+            rec["elapsed_seconds"] = round(max(0.0, time.monotonic() - rec["_started_mono"]), 2)
+            snapshot = self._public_copy(rec)
+        if auth_db is not None and snapshot is not None and snapshot["tenant_id"]:
+            try:
+                auth_db.log_event(
+                    tenant_id=snapshot["tenant_id"],
+                    user_id=snapshot["user_id"] or None,
+                    job_id=snapshot["job_id"] or None,
+                    event_type="thread.stopped",
+                    outcome="cancelled",
+                    details={"record_id": snapshot["record_id"], "task_type": snapshot["task_type"]},
+                )
+            except Exception:
+                pass
+        return snapshot
+
+    def stop_thread(
+        self,
+        record_id: str,
+        *,
+        actor: AuthenticatedUser,
+        auth_db: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cooperatively stops a running/queued thread by setting its `threading.Event`.
+        RBAC + Tenant Authorization: allowed ONLY if `actor.role == 'admin'` OR
+        `record['tenant_id'] == actor.tenant_id`. Raises `AuthError` otherwise.
+        """
+        if actor is None:
+            raise AuthError("Authentication required to stop a thread.")
+        is_admin = (actor.role or "").strip().lower() == "admin"
+
+        with self._lock:
+            rec = self._records.get(record_id)
+            if rec is None:
+                raise ValueError(f"Thread record '{record_id}' not found.")
+            if not is_admin and rec["tenant_id"] != actor.tenant_id:
+                raise AuthError("Access denied: you can only stop threads belonging to your own workspace.")
+            rec["cancel_requested"] = True
+            rec["_cancel_event"].set()
+            if rec["status"] in ("queued", "waiting_ml_lock", "running"):
+                rec["status"] = "cancelling"
+                rec["stage"] = "Stop requested — halting cleanly..."
+            rec["updated_at"] = _iso_now()
+            snapshot = self._public_copy(rec)
+
+        if auth_db is not None:
+            try:
+                auth_db.log_event(
+                    tenant_id=snapshot["tenant_id"] or actor.tenant_id,
+                    user_id=actor.user_id,
+                    job_id=snapshot["job_id"] or None,
+                    event_type="thread.stopped",
+                    outcome="requested",
+                    details={
+                        "record_id": snapshot["record_id"],
+                        "task_type": snapshot["task_type"],
+                        "stopped_by_role": actor.role,
+                    },
+                )
+            except Exception:
+                pass
+        return snapshot
 
     def update_thread(
         self,
@@ -347,6 +449,18 @@ _DEFAULT_REGISTRY = ThreadMonitorRegistry()
 def get_default_thread_registry() -> ThreadMonitorRegistry:
     """Returns the process-wide default ThreadMonitorRegistry singleton."""
     return _DEFAULT_REGISTRY
+
+
+def stop_thread(
+    thread_id: str,
+    *,
+    actor: AuthenticatedUser,
+    registry: Optional[ThreadMonitorRegistry] = None,
+    auth_db: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Convenience helper calling `registry.stop_thread(thread_id, actor=actor, auth_db=auth_db)`."""
+    reg = registry if registry is not None else _DEFAULT_REGISTRY
+    return reg.stop_thread(thread_id, actor=actor, auth_db=auth_db)
 
 
 @contextmanager
