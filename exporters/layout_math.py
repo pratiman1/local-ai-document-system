@@ -1,0 +1,846 @@
+"""
+exporters/layout_math.py
+------------------------
+Phase 13: Mathematical 2D Layout Graph & 100% Deterministic Obstacle-Aware Reflow Engine.
+
+Guarantees:
+1. Exact page count preservation (`output_pages == input_pages`).
+2. Deterministic Recursive XY-Cut reading order across multi-column & figure-heavy pages.
+3. 1D horizontal interval subtraction around inflated graphic obstacles (`delta = 4.0 pt`)
+   so every placed text line has mathematically ZERO intersection (`A_overlap == 0.0`) with
+   embedded images, charts, and vector graphics.
+4. Script-aware line-height multipliers (`Latin=1.25`, `Indic=1.45`, `Arabic/Urdu=1.60`)
+   with 8-iteration binary-search font fitting (`s* in [s_min, s_orig]`).
+5. Background-preserving selective redaction using 2px perimeter median RGB sampling,
+   redacting only obstacle-free sub-rectangles so graphics are never erased.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import statistics
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import pymupdf
+
+RectTuple = Tuple[float, float, float, float]
+
+SCRIPT_LINE_HEIGHT: Dict[str, float] = {
+    "latin": 1.25,
+    "indic": 1.45,
+    "arabic_urdu": 1.60,
+}
+
+_INDIC_LANGS = {
+    "hin", "mar", "tam", "tel", "ben", "mal", "kan", "guj", "pan", "ori", "asm", "nep", "san",
+    "hi", "mr", "ta", "te", "bn", "ml", "kn", "gu", "pa", "or", "as", "ne", "sa",
+    "hindi", "marathi", "tamil", "telugu", "bengali", "malayalam", "kannada", "gujarati", "punjabi",
+    "indic",
+}
+
+_ARABIC_URDU_LANGS = {
+    "ara", "urd", "fas", "prs", "pus", "snd", "ar", "ur", "fa", "ps", "sd",
+    "arabic", "urdu", "persian", "arabic_urdu",
+}
+
+_RTL_LANGS = _ARABIC_URDU_LANGS | {"heb", "he", "hebrew"}
+
+
+def get_script_line_height(target_lang: str) -> float:
+    """Returns script-aware line-height multiplier lambda (1.25 Latin, 1.45 Indic, 1.60 Arabic/Urdu)."""
+    key = (target_lang or "eng").strip().lower().split("_")[0].split("-")[0]
+    if key in _ARABIC_URDU_LANGS:
+        return SCRIPT_LINE_HEIGHT["arabic_urdu"]
+    if key in _INDIC_LANGS:
+        return SCRIPT_LINE_HEIGHT["indic"]
+    return SCRIPT_LINE_HEIGHT["latin"]
+
+
+def is_rtl_language(target_lang: str) -> bool:
+    key = (target_lang or "eng").strip().lower().split("_")[0].split("-")[0]
+    return key in _RTL_LANGS
+
+
+def _as_rect(bbox: Sequence[float]) -> RectTuple:
+    return (
+        round(float(bbox[0]), 2),
+        round(float(bbox[1]), 2),
+        round(float(bbox[2]), 2),
+        round(float(bbox[3]), 2),
+    )
+
+
+def compute_rect_intersection_area(a: Sequence[float], b: Sequence[float]) -> float:
+    """Returns exact intersection area between two axis-aligned rectangles [x0, y0, x1, y1]."""
+    ix0 = max(float(a[0]), float(b[0]))
+    iy0 = max(float(a[1]), float(b[1]))
+    ix1 = min(float(a[2]), float(b[2]))
+    iy1 = min(float(a[3]), float(b[3]))
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    return round((ix1 - ix0) * (iy1 - iy0), 4)
+
+
+def compute_total_graphic_overlap_area(
+    placed_lines: Sequence[Dict[str, Any]],
+    obstacles: Sequence[Dict[str, Any]],
+) -> Tuple[float, int]:
+    """
+    Computes total geometric overlap area and collision count between all placed text lines
+    and all graphic obstacle bounding boxes.
+    """
+    total_area = 0.0
+    collisions = 0
+    for line in placed_lines:
+        lb = line.get("bbox")
+        if not lb or len(lb) != 4:
+            continue
+        for obs in obstacles:
+            ob = obs.get("bbox") if isinstance(obs, dict) else obs
+            if not ob or len(ob) != 4:
+                continue
+            area = compute_rect_intersection_area(lb, ob)
+            if area > 0.0:
+                total_area += area
+                collisions += 1
+    return round(total_area, 4), collisions
+
+
+# ---------------------------------------------------------------------------
+# 1. Deterministic Recursive XY-Cut Reading Order
+# ---------------------------------------------------------------------------
+
+def _find_best_gutter(
+    regions: Sequence[Dict[str, Any]],
+    axis: int,
+    min_gutter: float,
+) -> Optional[Tuple[float, float]]:
+    """
+    Finds the widest empty projection gap along `axis` (0 = X / vertical cut, 1 = Y / horizontal cut).
+    Returns `(gap_width, split_coord)` or None if no gap >= `min_gutter` separates regions.
+    """
+    lo_idx = 0 if axis == 0 else 1
+    hi_idx = 2 if axis == 0 else 3
+
+    intervals = sorted(
+        (float(r["bbox"][lo_idx]), float(r["bbox"][hi_idx]))
+        for r in regions
+    )
+    if len(intervals) < 2:
+        return None
+
+    merged: List[Tuple[float, float]] = [intervals[0]]
+    for s, e in intervals[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+
+    if len(merged) < 2:
+        return None
+
+    best_gap = -1.0
+    best_split = 0.0
+    for idx in range(len(merged) - 1):
+        gap = merged[idx + 1][0] - merged[idx][1]
+        if gap >= min_gutter and gap > best_gap:
+            best_gap = gap
+            best_split = (merged[idx][1] + merged[idx + 1][0]) / 2.0
+
+    if best_gap < min_gutter:
+        return None
+    return (round(best_gap, 4), round(best_split, 4))
+
+
+def recursive_xy_cut_order(
+    text_regions: Sequence[Dict[str, Any]],
+    *,
+    min_gutter: float = 8.0,
+    rtl: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Orders text regions deterministically using Recursive XY-Cut.
+    Separates headers/footers/paragraphs along horizontal gutters and columns along vertical
+    gutters, with deterministic `(y0, x0, region_id)` tie-breaking at leaves.
+    """
+    items = list(text_regions)
+    if len(items) <= 1:
+        return items
+
+    h_cut = _find_best_gutter(items, axis=1, min_gutter=min_gutter)
+    v_cut = _find_best_gutter(items, axis=0, min_gutter=min_gutter)
+
+    chosen_axis: Optional[int] = None
+    split_coord = 0.0
+
+    if h_cut is not None and v_cut is not None:
+        # Prefer wider gutter; break ties deterministically with horizontal cut first
+        if h_cut[0] >= v_cut[0]:
+            chosen_axis, split_coord = 1, h_cut[1]
+        else:
+            chosen_axis, split_coord = 0, v_cut[1]
+    elif h_cut is not None:
+        chosen_axis, split_coord = 1, h_cut[1]
+    elif v_cut is not None:
+        chosen_axis, split_coord = 0, v_cut[1]
+
+    if chosen_axis is None:
+        return sorted(
+            items,
+            key=lambda r: (
+                round(float(r["bbox"][1]), 2),
+                -round(float(r["bbox"][0]), 2) if rtl else round(float(r["bbox"][0]), 2),
+                str(r.get("region_id", "")),
+            ),
+        )
+
+    if chosen_axis == 1:
+        top = [r for r in items if (float(r["bbox"][1]) + float(r["bbox"][3])) / 2.0 < split_coord]
+        bottom = [r for r in items if (float(r["bbox"][1]) + float(r["bbox"][3])) / 2.0 >= split_coord]
+        if not top or not bottom:
+            return sorted(
+                items,
+                key=lambda r: (round(float(r["bbox"][1]), 2), round(float(r["bbox"][0]), 2), str(r.get("region_id", ""))),
+            )
+        return recursive_xy_cut_order(top, min_gutter=min_gutter, rtl=rtl) + recursive_xy_cut_order(
+            bottom, min_gutter=min_gutter, rtl=rtl
+        )
+
+    left = [r for r in items if (float(r["bbox"][0]) + float(r["bbox"][2])) / 2.0 < split_coord]
+    right = [r for r in items if (float(r["bbox"][0]) + float(r["bbox"][2])) / 2.0 >= split_coord]
+    if not left or not right:
+        return sorted(
+            items,
+            key=lambda r: (round(float(r["bbox"][1]), 2), round(float(r["bbox"][0]), 2), str(r.get("region_id", ""))),
+        )
+    if rtl:
+        return recursive_xy_cut_order(right, min_gutter=min_gutter, rtl=rtl) + recursive_xy_cut_order(
+            left, min_gutter=min_gutter, rtl=rtl
+        )
+    return recursive_xy_cut_order(left, min_gutter=min_gutter, rtl=rtl) + recursive_xy_cut_order(
+        right, min_gutter=min_gutter, rtl=rtl
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. 1D Interval Subtraction Around Inflated Graphic Obstacles
+# ---------------------------------------------------------------------------
+
+def compute_available_intervals(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    obstacles: Sequence[Any],
+    *,
+    delta: float = 4.0,
+    min_segment_width: float = 20.0,
+) -> List[Tuple[float, float]]:
+    """
+    Subtracts every graphic obstacle inflated by `delta` pt that vertically overlaps `[y0, y1]`
+    from horizontal span `[x0, x1]`. Returns sorted usable intervals `[(sx0, sx1), ...]`.
+    """
+    if x1 <= x0 or y1 <= y0:
+        return []
+
+    avail: List[Tuple[float, float]] = [(float(x0), float(x1))]
+    for obs in obstacles:
+        ob = obs.get("bbox") if isinstance(obs, dict) else obs
+        if not ob or len(ob) != 4:
+            continue
+        gx0 = float(ob[0]) - delta
+        gy0 = float(ob[1]) - delta
+        gx1 = float(ob[2]) + delta
+        gy1 = float(ob[3]) + delta
+
+        # Vertical overlap check
+        if gy1 <= y0 or gy0 >= y1:
+            continue
+
+        next_avail: List[Tuple[float, float]] = []
+        for ax0, ax1 in avail:
+            if gx1 <= ax0 or gx0 >= ax1:
+                next_avail.append((ax0, ax1))
+            else:
+                if gx0 > ax0:
+                    next_avail.append((ax0, gx0))
+                if gx1 < ax1:
+                    next_avail.append((gx1, ax1))
+        avail = next_avail
+        if not avail:
+            break
+
+    usable = [
+        (round(s, 2), round(e, 2))
+        for s, e in avail
+        if (e - s) >= min_segment_width
+    ]
+    usable.sort(key=lambda seg: (seg[0], seg[1]))
+    return usable
+
+
+def _next_clear_y(
+    y: float,
+    line_h: float,
+    obstacles: Sequence[Any],
+    delta: float,
+) -> float:
+    """When a horizontal strip is fully blocked by obstacles, jumps cleanly past the lowest blocking edge."""
+    blocking_bottoms: List[float] = []
+    for obs in obstacles:
+        ob = obs.get("bbox") if isinstance(obs, dict) else obs
+        if not ob or len(ob) != 4:
+            continue
+        gy0 = float(ob[1]) - delta
+        gy1 = float(ob[3]) + delta
+        if gy0 < y + line_h and gy1 > y:
+            blocking_bottoms.append(gy1)
+    if not blocking_bottoms:
+        return round(y + line_h, 2)
+    return round(min(blocking_bottoms) + 0.5, 2)
+
+
+# ---------------------------------------------------------------------------
+# 3. Deterministic Text Width Measurement & Binary-Search Font Fitting
+# ---------------------------------------------------------------------------
+
+def measure_text_width(text: str, font_size: float, font_name: str = "helv") -> float:
+    """
+    Deterministic width estimation in PDF points.
+    Uses PyMuPDF exact glyph width for ASCII/Latin and deterministic script-aware widths
+    for non-ASCII characters (Indic, Arabic, CJK) so measurement never returns 0.
+    """
+    if not text:
+        return 0.0
+    total = 0.0
+    ascii_buf: List[str] = []
+
+    def _flush_ascii() -> float:
+        if not ascii_buf:
+            return 0.0
+        chunk = "".join(ascii_buf)
+        ascii_buf.clear()
+        try:
+            return float(pymupdf.get_text_length(chunk, fontname=font_name, fontsize=font_size))
+        except Exception:
+            return len(chunk) * font_size * 0.55
+
+    for ch in text:
+        cp = ord(ch)
+        if cp < 128:
+            ascii_buf.append(ch)
+        else:
+            total += _flush_ascii()
+            if ch.isspace():
+                total += font_size * 0.30
+            elif 0x4E00 <= cp <= 0x9FFF or 0x3040 <= cp <= 0x30FF or 0xAC00 <= cp <= 0xD7AF:
+                total += font_size * 0.95
+            else:
+                # Indic / Arabic / Cyrillic / Greek average advance
+                total += font_size * 0.60
+    total += _flush_ascii()
+    return round(total, 3)
+
+
+def _split_word_to_width(word: str, max_width: float, font_size: float, font_name: str) -> Tuple[str, str]:
+    """Deterministically splits an overlong single token to fit within `max_width`."""
+    if not word:
+        return "", ""
+    fit_chars: List[str] = []
+    for idx, ch in enumerate(word):
+        cand = "".join(fit_chars) + ch
+        if measure_text_width(cand, font_size, font_name) <= max_width or idx == 0:
+            fit_chars.append(ch)
+        else:
+            return "".join(fit_chars), word[idx:]
+    return "".join(fit_chars), ""
+
+
+def _layout_text_at_font_size(
+    text: str,
+    region_bbox: RectTuple,
+    obstacles: Sequence[Any],
+    *,
+    font_size: float,
+    line_height_mult: float,
+    delta: float = 4.0,
+    min_segment_width: float = 20.0,
+    alignment: str = "left",
+    rtl: bool = False,
+    font_name: str = "helv",
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """
+    Lays out `text` inside `region_bbox` at `font_size`, wrapping around all `obstacles`
+    using 1D interval subtraction. Returns `(fits_completely, placed_lines)`.
+    """
+    rx0, ry0, rx1, ry1 = region_bbox
+    line_h = round(font_size * line_height_mult, 3)
+    if line_h <= 0.0:
+        return False, []
+
+    paragraphs = [p.strip() for p in (text or "").splitlines() if p.strip()]
+    if not paragraphs:
+        return True, []
+
+    placed: List[Dict[str, Any]] = []
+    y = float(ry0)
+
+    for p_idx, para in enumerate(paragraphs):
+        words = para.split()
+        w_idx = 0
+        while w_idx < len(words):
+            if y + line_h > ry1 + 0.5:
+                return False, placed
+
+            intervals = compute_available_intervals(
+                rx0,
+                rx1,
+                y,
+                y + line_h,
+                obstacles,
+                delta=delta,
+                min_segment_width=min_segment_width,
+            )
+            if not intervals:
+                next_y = _next_clear_y(y, line_h, obstacles, delta)
+                if next_y <= y:
+                    next_y = round(y + line_h, 2)
+                y = next_y
+                continue
+
+            # Deterministic choice of widest interval (tie-break: leftmost LTR / rightmost RTL)
+            intervals.sort(
+                key=lambda seg: (
+                    -(seg[1] - seg[0]),
+                    -seg[0] if rtl else seg[0],
+                )
+            )
+            sx0, sx1 = intervals[0]
+            avail_w = sx1 - sx0
+
+            line_words: List[str] = []
+            while w_idx < len(words):
+                cand_word = words[w_idx]
+                cand_str = (" ".join(line_words) + " " + cand_word) if line_words else cand_word
+                if measure_text_width(cand_str, font_size, font_name) <= avail_w:
+                    line_words.append(cand_word)
+                    w_idx += 1
+                else:
+                    if not line_words:
+                        head, tail = _split_word_to_width(cand_word, avail_w, font_size, font_name)
+                        if head:
+                            line_words.append(head)
+                            if tail:
+                                words[w_idx] = tail
+                            else:
+                                w_idx += 1
+                        else:
+                            w_idx += 1
+                    break
+
+            line_text = " ".join(line_words).strip()
+            if line_text:
+                tw = min(avail_w, measure_text_width(line_text, font_size, font_name))
+                if alignment == "center":
+                    lx0 = round(sx0 + max(0.0, (avail_w - tw) / 2.0), 2)
+                elif alignment == "right" or rtl:
+                    lx0 = round(max(sx0, sx1 - tw), 2)
+                else:
+                    lx0 = round(sx0, 2)
+                lx1 = round(min(sx1, lx0 + tw), 2)
+                ly0 = round(y, 2)
+                ly1 = round(min(ry1, y + line_h), 2)
+                placed.append({
+                    "text": line_text,
+                    "bbox": [lx0, ly0, lx1, ly1],
+                    "x": lx0,
+                    "baseline_y": round(ly0 + font_size * 0.82, 2),
+                    "font_size": round(font_size, 2),
+                    "line_height": round(line_h, 2),
+                    "alignment": "right" if rtl else alignment,
+                })
+            y = round(y + line_h, 2)
+
+        # Small paragraph gap when multiple paragraphs exist in one region
+        if p_idx < len(paragraphs) - 1:
+            y = round(y + font_size * 0.25, 2)
+
+    return True, placed
+
+
+def fit_text_in_region_avoiding_obstacles(
+    text: str,
+    region_bbox: Sequence[float],
+    obstacles: Sequence[Any],
+    *,
+    orig_font_size: float = 11.0,
+    target_lang: str = "eng",
+    s_min: float = 6.0,
+    delta: float = 4.0,
+    min_segment_width: float = 20.0,
+    alignment: str = "left",
+    font_name: str = "helv",
+    binary_search_iters: int = 8,
+) -> Dict[str, Any]:
+    """
+    Finds the largest deterministic font size `s* in [s_min, orig_font_size]` via 8-iteration
+    binary search such that `text` fits inside `region_bbox` with script-aware line-height
+    and ZERO intersection against all inflated `obstacles`.
+    """
+    bbox = _as_rect(region_bbox)
+    line_mult = get_script_line_height(target_lang)
+    rtl = is_rtl_language(target_lang)
+
+    hi = max(float(s_min), float(orig_font_size))
+    lo = float(s_min)
+
+    # Fast check at original font size first
+    fits_hi, lines_hi = _layout_text_at_font_size(
+        text,
+        bbox,
+        obstacles,
+        font_size=hi,
+        line_height_mult=line_mult,
+        delta=delta,
+        min_segment_width=min_segment_width,
+        alignment=alignment,
+        rtl=rtl,
+        font_name=font_name,
+    )
+    if fits_hi:
+        overlap_area, collisions = compute_total_graphic_overlap_area(lines_hi, obstacles)
+        return {
+            "fitted_font_size": round(hi, 2),
+            "fits_strictly": True,
+            "line_height_mult": line_mult,
+            "placed_lines": lines_hi,
+            "overlap_area": overlap_area,
+            "collisions": collisions,
+        }
+
+    best_size = lo
+    best_lines: List[Dict[str, Any]] = []
+    best_fits = False
+
+    for _ in range(max(1, int(binary_search_iters))):
+        mid = (lo + hi) / 2.0
+        fits_mid, lines_mid = _layout_text_at_font_size(
+            text,
+            bbox,
+            obstacles,
+            font_size=mid,
+            line_height_mult=line_mult,
+            delta=delta,
+            min_segment_width=min_segment_width,
+            alignment=alignment,
+            rtl=rtl,
+            font_name=font_name,
+        )
+        if fits_mid:
+            best_fits = True
+            best_size = mid
+            best_lines = lines_mid
+            lo = mid
+        else:
+            hi = mid
+
+    if not best_fits:
+        # Try minimum font size strictly, and if still overflowing, shrink down to 4.0 pt floor
+        for fallback_fs in (float(s_min), max(4.0, float(s_min) * 0.75), 4.0):
+            fits_fb, lines_fb = _layout_text_at_font_size(
+                text,
+                bbox,
+                obstacles,
+                font_size=fallback_fs,
+                line_height_mult=line_mult,
+                delta=delta,
+                min_segment_width=min_segment_width,
+                alignment=alignment,
+                rtl=rtl,
+                font_name=font_name,
+            )
+            best_size = fallback_fs
+            best_lines = lines_fb
+            if fits_fb:
+                best_fits = True
+                break
+
+    overlap_area, collisions = compute_total_graphic_overlap_area(best_lines, obstacles)
+    return {
+        "fitted_font_size": round(best_size, 2),
+        "fits_strictly": best_fits,
+        "line_height_mult": line_mult,
+        "placed_lines": best_lines,
+        "overlap_area": overlap_area,
+        "collisions": collisions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Background-Preserving Selective Redaction & Deterministic Reconstruction
+# ---------------------------------------------------------------------------
+
+def sample_local_background_rgb(
+    page: pymupdf.Page,
+    bbox: Sequence[float],
+    border_px: int = 2,
+) -> Tuple[float, float, float]:
+    """
+    Samples the 2px perimeter ring around `bbox` from a 72-dpi page clip and returns
+    the median RGB tuple in `[0.0, 1.0]`. Defaults to pure white `(1.0, 1.0, 1.0)` on failure.
+    """
+    try:
+        pr = page.rect
+        x0 = max(pr.x0, float(bbox[0]) - border_px)
+        y0 = max(pr.y0, float(bbox[1]) - border_px)
+        x1 = min(pr.x1, float(bbox[2]) + border_px)
+        y1 = min(pr.y1, float(bbox[3]) + border_px)
+        if x1 <= x0 + 1.0 or y1 <= y0 + 1.0:
+            return (1.0, 1.0, 1.0)
+
+        clip = pymupdf.Rect(x0, y0, x1, y1)
+        pix = page.get_pixmap(clip=clip, dpi=72, alpha=False)
+        w, h, n = pix.width, pix.height, pix.n
+        if w < 2 or h < 2 or n < 3:
+            return (1.0, 1.0, 1.0)
+
+        samples = pix.samples
+        rs: List[int] = []
+        gs: List[int] = []
+        bs: List[int] = []
+
+        # Top & bottom perimeter rows
+        for row in set([0, min(1, h - 1), max(0, h - 2), h - 1]):
+            row_off = row * w * n
+            for col in range(w):
+                idx = row_off + col * n
+                rs.append(samples[idx])
+                gs.append(samples[idx + 1])
+                bs.append(samples[idx + 2])
+
+        # Left & right perimeter columns
+        for row in range(h):
+            row_off = row * w * n
+            for col in set([0, min(1, w - 1), max(0, w - 2), w - 1]):
+                idx = row_off + col * n
+                rs.append(samples[idx])
+                gs.append(samples[idx + 1])
+                bs.append(samples[idx + 2])
+
+        if not rs:
+            return (1.0, 1.0, 1.0)
+        return (
+            round(statistics.median(rs) / 255.0, 4),
+            round(statistics.median(gs) / 255.0, 4),
+            round(statistics.median(bs) / 255.0, 4),
+        )
+    except Exception:
+        return (1.0, 1.0, 1.0)
+
+
+def _subtract_rect_2d(base: RectTuple, cut: RectTuple) -> List[RectTuple]:
+    """Subtracts rectangle `cut` from `base`, returning up to 4 non-overlapping remainder rects."""
+    bx0, by0, bx1, by1 = base
+    cx0, cy0, cx1, cy1 = cut
+    ix0, iy0 = max(bx0, cx0), max(by0, cy0)
+    ix1, iy1 = min(bx1, cx1), min(by1, cy1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return [base]
+
+    out: List[RectTuple] = []
+    if iy0 > by0:
+        out.append((bx0, by0, bx1, iy0))
+    if iy1 < by1:
+        out.append((bx0, iy1, bx1, by1))
+    if ix0 > bx0:
+        out.append((bx0, iy0, ix0, iy1))
+    if ix1 < bx1:
+        out.append((ix1, iy0, bx1, iy1))
+    return [(round(a, 2), round(b, 2), round(c, 2), round(d, 2)) for a, b, c, d in out if (c - a) > 0.5 and (d - b) > 0.5]
+
+
+def _obstacle_free_redaction_rects(text_bbox: RectTuple, obstacles: Sequence[Any], pad: float = 1.0) -> List[RectTuple]:
+    """Returns sub-rectangles of `text_bbox` that do not overlap any graphic obstacle."""
+    rects: List[RectTuple] = [text_bbox]
+    for obs in obstacles:
+        ob = obs.get("bbox") if isinstance(obs, dict) else obs
+        if not ob or len(ob) != 4:
+            continue
+        cut: RectTuple = (
+            float(ob[0]) - pad,
+            float(ob[1]) - pad,
+            float(ob[2]) + pad,
+            float(ob[3]) + pad,
+        )
+        next_rects: List[RectTuple] = []
+        for r in rects:
+            next_rects.extend(_subtract_rect_2d(r, cut))
+        rects = next_rects
+        if not rects:
+            break
+    return rects
+
+
+def _draw_line_safe(
+    page: pymupdf.Page,
+    text: str,
+    x: float,
+    baseline_y: float,
+    font_size: float,
+    color_rgb: Sequence[float],
+    bold: bool = False,
+) -> None:
+    """Draws a single line deterministically onto `page`, handling both ASCII and non-Latin Unicode safely."""
+    color = tuple(float(c) for c in (color_rgb or (0.0, 0.0, 0.0))[:3])
+    fontname = "hebo" if bold else "helv"
+    try:
+        if all(ord(ch) < 128 for ch in text):
+            page.insert_text(
+                pymupdf.Point(x, baseline_y),
+                text,
+                fontsize=font_size,
+                fontname=fontname,
+                color=color,
+            )
+            return
+    except Exception:
+        pass
+
+    # Unicode-safe fallback using PyMuPDF built-in htmlbox / TextWriter when non-ASCII glyphs appear
+    try:
+        rect = pymupdf.Rect(x, max(0.0, baseline_y - font_size), page.rect.x1, baseline_y + font_size * 0.6)
+        page.insert_textbox(
+            rect,
+            text,
+            fontsize=font_size,
+            fontname="helv",
+            color=color,
+        )
+    except Exception:
+        pass
+
+
+def reconstruct_pdf_deterministic(
+    pdf_bytes_or_path: Any,
+    page_layouts: Sequence[Dict[str, Any]],
+    translated_texts_by_region: Dict[str, str],
+    *,
+    target_lang: str = "eng",
+    delta: float = 4.0,
+    s_min: float = 6.0,
+) -> Dict[str, Any]:
+    """
+    Reconstructs a PDF with 100% deterministic reading order, obstacle-aware text reflow,
+    background-preserving selective redaction, and exact page count preservation
+    (`output_pages == input_pages`).
+    """
+    t0 = time.perf_counter()
+    if isinstance(pdf_bytes_or_path, (bytes, bytearray)):
+        doc = pymupdf.open(stream=bytes(pdf_bytes_or_path), filetype="pdf")
+    else:
+        doc = pymupdf.open(str(pdf_bytes_or_path))
+
+    input_page_count = len(doc)
+    rtl = is_rtl_language(target_lang)
+    layout_by_page = {int(pl["page_number"]): pl for pl in page_layouts}
+
+    all_placed_lines: List[Dict[str, Any]] = []
+    reading_order_by_page: Dict[int, List[str]] = {}
+    total_overlap_area = 0.0
+    total_collisions = 0
+
+    try:
+        for idx in range(input_page_count):
+            p_num = idx + 1
+            page = doc[idx]
+            pl = layout_by_page.get(p_num)
+            if not pl:
+                reading_order_by_page[p_num] = []
+                continue
+
+            obstacles = pl.get("graphics", [])
+            ordered_regions = recursive_xy_cut_order(pl.get("text_regions", []), rtl=rtl)
+            reading_order_by_page[p_num] = [str(r.get("region_id", "")) for r in ordered_regions]
+
+            # Pass 1: Selective background-preserving redaction ONLY over obstacle-free text rects
+            region_bg_colors: Dict[str, Tuple[float, float, float]] = {}
+            for reg in ordered_regions:
+                rid = str(reg.get("region_id", ""))
+                bbox = _as_rect(reg["bbox"])
+                bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
+                region_bg_colors[rid] = bg_rgb
+                for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
+                    page.draw_rect(
+                        pymupdf.Rect(*sub_rect),
+                        color=bg_rgb,
+                        fill=bg_rgb,
+                        width=0,
+                    )
+
+            # Pass 2: Deterministic obstacle-aware fitting & rendering
+            for reg in ordered_regions:
+                rid = str(reg.get("region_id", ""))
+                t_text = translated_texts_by_region.get(rid, reg.get("text", ""))
+                fit = fit_text_in_region_avoiding_obstacles(
+                    t_text,
+                    reg["bbox"],
+                    obstacles,
+                    orig_font_size=float(reg.get("font_size", 11.0)),
+                    target_lang=target_lang,
+                    s_min=s_min,
+                    delta=delta,
+                    alignment=str(reg.get("alignment", "left")),
+                )
+                total_overlap_area += float(fit["overlap_area"])
+                total_collisions += int(fit["collisions"])
+
+                color_rgb = reg.get("color_rgb", [0.0, 0.0, 0.0])
+                bold = bool(reg.get("bold", False))
+                for ln in fit["placed_lines"]:
+                    ln_record = {
+                        **ln,
+                        "page_number": p_num,
+                        "region_id": rid,
+                    }
+                    all_placed_lines.append(ln_record)
+                    _draw_line_safe(
+                        page,
+                        ln["text"],
+                        float(ln["x"]),
+                        float(ln["baseline_y"]),
+                        float(ln["font_size"]),
+                        color_rgb,
+                        bold=bold,
+                    )
+
+        pdf_bytes = doc.tobytes(garbage=3, deflate=True, clean=True)
+        output_page_count = len(doc)
+    finally:
+        doc.close()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    ms_per_page = round(elapsed_ms / max(1, output_page_count), 2)
+    pages_per_min = round((output_page_count / max(0.001, elapsed_ms / 1000.0)) * 60.0, 1)
+
+    return {
+        "pdf_bytes": pdf_bytes,
+        "input_page_count": input_page_count,
+        "page_count": output_page_count,
+        "placed_lines": all_placed_lines,
+        "reading_order": reading_order_by_page,
+        "total_graphic_overlap_area": round(total_overlap_area, 4),
+        "collision_count": total_collisions,
+        "telemetry": {
+            "input_pages": input_page_count,
+            "output_pages": output_page_count,
+            "placed_line_count": len(all_placed_lines),
+            "total_graphic_overlap_area": round(total_overlap_area, 4),
+            "collision_count": total_collisions,
+            "elapsed_ms": elapsed_ms,
+            "ms_per_page": ms_per_page,
+            "pages_per_min": pages_per_min,
+        },
+    }

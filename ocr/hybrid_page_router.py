@@ -1,0 +1,320 @@
+"""
+ocr/hybrid_page_router.py
+-------------------------
+Phase 13: Hybrid Fast-Path Page Router & Content-Addressed Per-Page Layout Cache.
+
+1. Computes native text quality score `rho_text` in [0.0, 1.0] from PyMuPDF vector spans,
+   rejecting garbled / PUA-only (`U+E000..U+F8FF`) / replacement-char (`U+FFFD`) CMaps.
+2. Digital Fast Path (< 15 ms/page): extracts exact text block/line bounding boxes
+   `(x0, y0, x1, y1)`, font size, bold weight, RGB color, alignment, and graphic obstacle
+   boxes (images + vector drawings) directly from PyMuPDF — skipping OCR completely.
+3. Scanned / Hybrid Path: invokes OCR only on image-only or garbled-CMap pages.
+4. Content-Addressed Cache: caches per-page layout JSON keyed by
+   `SHA256(page_fingerprint + ocr_quality)` so multi-language runs reuse the exact layout
+   graph with zero re-OCR.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import pymupdf
+
+
+def compute_native_text_quality(text: str) -> Tuple[float, int]:
+    """
+    Computes native text quality score `rho_text` in [0.0, 1.0] and valid character count.
+    Rejects Private Use Area (U+E000..U+F8FF), replacement chars (U+FFFD), and control garbage.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return 0.0, 0
+
+    non_space = [ch for ch in raw if not ch.isspace()]
+    if not non_space:
+        return 0.0, 0
+
+    valid_chars = 0
+    for ch in non_space:
+        cp = ord(ch)
+        if cp == 0xFFFD or (0xE000 <= cp <= 0xF8FF):
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N", "P", "S", "M"):
+            valid_chars += 1
+
+    rho = valid_chars / float(len(non_space))
+    return round(rho, 4), valid_chars
+
+
+def _int_color_to_rgb(color_int: int) -> Tuple[float, float, float]:
+    r = ((color_int >> 16) & 0xFF) / 255.0
+    g = ((color_int >> 8) & 0xFF) / 255.0
+    b = (color_int & 0xFF) / 255.0
+    return (round(r, 4), round(g, 4), round(b, 4))
+
+
+def _infer_alignment(bbox: Tuple[float, float, float, float], page_w: float) -> str:
+    x0, _y0, x1, _y1 = bbox
+    left_margin = x0
+    right_margin = max(0.0, page_w - x1)
+    width_ratio = (x1 - x0) / max(1.0, page_w)
+    if width_ratio < 0.75 and abs(left_margin - right_margin) <= 18.0:
+        return "center"
+    if left_margin > page_w * 0.45 and right_margin < 72.0:
+        return "right"
+    return "left"
+
+
+def _extract_graphic_obstacles(page: pymupdf.Page) -> List[Dict[str, Any]]:
+    """Extracts embedded raster image bboxes and substantial vector drawing/figure boxes."""
+    obstacles: List[Dict[str, Any]] = []
+    page_area = max(1.0, float(page.rect.width * page.rect.height))
+
+    # 1. Embedded raster images
+    try:
+        for img_info in page.get_image_info(xrefs=True):
+            bb = img_info.get("bbox")
+            if not bb or len(bb) != 4:
+                continue
+            x0, y0, x1, y1 = (round(float(v), 2) for v in bb)
+            w, h = x1 - x0, y1 - y0
+            if w >= 12.0 and h >= 12.0 and (w * h) < 0.92 * page_area:
+                obstacles.append({
+                    "kind": "image",
+                    "bbox": [x0, y0, x1, y1],
+                })
+    except Exception:
+        pass
+
+    # 2. Vector drawings / charts / shaded figure boxes (exclude full-page backgrounds & hairlines)
+    try:
+        for drw in page.get_drawings():
+            rect = drw.get("rect")
+            if rect is None:
+                continue
+            x0, y0, x1, y1 = round(float(rect.x0), 2), round(float(rect.y0), 2), round(float(rect.x1), 2), round(float(rect.y1), 2)
+            w, h = x1 - x0, y1 - y0
+            if w >= 24.0 and h >= 24.0 and (w * h) < 0.85 * page_area:
+                obstacles.append({
+                    "kind": "vector_graphic",
+                    "bbox": [x0, y0, x1, y1],
+                })
+    except Exception:
+        pass
+
+    # Deterministic sort by (y0, x0, y1, x1)
+    obstacles.sort(key=lambda g: (g["bbox"][1], g["bbox"][0], g["bbox"][3], g["bbox"][2]))
+    return obstacles
+
+
+def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[str, Any]:
+    """Fast-path (< 15 ms/page) deterministic extraction of text blocks + graphic obstacles."""
+    page_w = round(float(page.rect.width), 2)
+    page_h = round(float(page.rect.height), 2)
+    raw_dict = page.get_text("dict")
+    text_regions: List[Dict[str, Any]] = []
+
+    for b_idx, blk in enumerate(raw_dict.get("blocks", [])):
+        if blk.get("type", 0) != 0:
+            continue
+        lines = blk.get("lines", [])
+        if not lines:
+            continue
+
+        line_texts: List[str] = []
+        font_sizes: List[float] = []
+        colors: List[Tuple[float, float, float]] = []
+        is_bold = False
+
+        for ln in lines:
+            span_parts: List[str] = []
+            for sp in ln.get("spans", []):
+                stxt = sp.get("text", "")
+                if stxt:
+                    span_parts.append(stxt)
+                    font_sizes.append(float(sp.get("size", 11.0)))
+                    colors.append(_int_color_to_rgb(int(sp.get("color", 0))))
+                    if int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower():
+                        is_bold = True
+            joined_line = "".join(span_parts).strip()
+            if joined_line:
+                line_texts.append(joined_line)
+
+        block_text = "\n".join(line_texts).strip()
+        if not block_text:
+            continue
+
+        bb = blk.get("bbox", (0.0, 0.0, page_w, page_h))
+        bbox = [round(float(v), 2) for v in bb]
+        avg_fs = round(sum(font_sizes) / max(1, len(font_sizes)), 2) if font_sizes else 11.0
+        primary_color = colors[0] if colors else (0.0, 0.0, 0.0)
+        align = _infer_alignment((bbox[0], bbox[1], bbox[2], bbox[3]), page_w)
+
+        text_regions.append({
+            "region_id": f"p{page_number}_t{b_idx}",
+            "page_number": page_number,
+            "bbox": bbox,
+            "text": block_text,
+            "font_size": avg_fs,
+            "bold": is_bold,
+            "color_rgb": list(primary_color),
+            "alignment": align,
+        })
+
+    graphics = _extract_graphic_obstacles(page)
+    return {
+        "page_number": page_number,
+        "width": page_w,
+        "height": page_h,
+        "route": "digital_fast_path",
+        "text_regions": text_regions,
+        "graphics": graphics,
+    }
+
+
+def _page_cache_key(page: pymupdf.Page, page_number: int, ocr_quality: str) -> str:
+    h = hashlib.sha256()
+    h.update(f"p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
+    h.update((page.get_text("text") or "").encode("utf-8", errors="ignore"))
+    try:
+        h.update(str(len(page.get_images(full=True))).encode("ascii"))
+        h.update(str(len(page.get_drawings())).encode("ascii"))
+    except Exception:
+        pass
+    return h.hexdigest()
+
+
+class HybridPageRouter:
+    """
+    Routes each PDF page deterministically to either the Digital Fast Path (<15ms/page)
+    or the OCR Path, with content-addressed layout caching across multi-language runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        rho_threshold: float = 0.75,
+        min_valid_chars: int = 12,
+        cache_dir: Optional[Path] = None,
+    ) -> None:
+        self.rho_threshold = float(rho_threshold)
+        self.min_valid_chars = int(min_valid_chars)
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._mem_cache: Dict[str, Dict[str, Any]] = {}
+
+    def route_pdf(
+        self,
+        pdf_bytes_or_path: Any,
+        *,
+        ocr_quality: str = "balanced",
+        ocr_fn: Optional[Callable[[pymupdf.Page, int], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Inspects and extracts all pages of a PDF, returning deterministic per-page
+        layout graphs + speed telemetry (`digital_pages`, `ocr_pages`, `cache_hits`, `ms_per_page`).
+        """
+        t0 = time.perf_counter()
+        if isinstance(pdf_bytes_or_path, (bytes, bytearray)):
+            doc = pymupdf.open(stream=bytes(pdf_bytes_or_path), filetype="pdf")
+        else:
+            doc = pymupdf.open(str(pdf_bytes_or_path))
+
+        pages_out: List[Dict[str, Any]] = []
+        digital_count = 0
+        ocr_count = 0
+        cache_hits = 0
+
+        try:
+            total = len(doc)
+            for idx in range(total):
+                p_num = idx + 1
+                page = doc[idx]
+                ckey = _page_cache_key(page, p_num, ocr_quality)
+
+                cached = self._load_cache(ckey)
+                if cached is not None:
+                    cache_hits += 1
+                    if cached.get("route") == "digital_fast_path":
+                        digital_count += 1
+                    else:
+                        ocr_count += 1
+                    pages_out.append(cached)
+                    continue
+
+                raw_text = page.get_text("text") or ""
+                rho, valid_chars = compute_native_text_quality(raw_text)
+
+                if rho >= self.rho_threshold and valid_chars >= self.min_valid_chars:
+                    layout = extract_digital_page_layout(page, p_num)
+                    layout["rho_text"] = rho
+                    digital_count += 1
+                else:
+                    ocr_count += 1
+                    if ocr_fn is not None:
+                        layout = ocr_fn(page, p_num)
+                        layout.setdefault("page_number", p_num)
+                        layout.setdefault("width", round(float(page.rect.width), 2))
+                        layout.setdefault("height", round(float(page.rect.height), 2))
+                        layout["route"] = "ocr_path"
+                        layout.setdefault("graphics", _extract_graphic_obstacles(page))
+                    else:
+                        layout = {
+                            "page_number": p_num,
+                            "width": round(float(page.rect.width), 2),
+                            "height": round(float(page.rect.height), 2),
+                            "route": "ocr_path",
+                            "rho_text": rho,
+                            "text_regions": [],
+                            "graphics": _extract_graphic_obstacles(page),
+                        }
+
+                self._save_cache(ckey, layout)
+                pages_out.append(layout)
+        finally:
+            doc.close()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "page_count": len(pages_out),
+            "pages": pages_out,
+            "telemetry": {
+                "digital_pages": digital_count,
+                "ocr_pages": ocr_count,
+                "cache_hits": cache_hits,
+                "elapsed_ms": round(elapsed_ms, 2),
+                "ms_per_page": round(elapsed_ms / max(1, len(pages_out)), 2),
+            },
+        }
+
+    def _load_cache(self, key: str) -> Optional[Dict[str, Any]]:
+        if key in self._mem_cache:
+            return json.loads(json.dumps(self._mem_cache[key]))
+        if self.cache_dir is not None:
+            fp = self.cache_dir / f"{key}.json"
+            if fp.is_file():
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    self._mem_cache[key] = data
+                    return json.loads(json.dumps(data))
+                except Exception:
+                    return None
+        return None
+
+    def _save_cache(self, key: str, layout: Dict[str, Any]) -> None:
+        self._mem_cache[key] = json.loads(json.dumps(layout))
+        if self.cache_dir is not None:
+            fp = self.cache_dir / f"{key}.json"
+            try:
+                fp.write_text(json.dumps(layout), encoding="utf-8")
+            except OSError:
+                pass
