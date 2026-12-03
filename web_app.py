@@ -67,8 +67,32 @@ from extractors.universal_parser import (
 )
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
 from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser, get_default_auth_db_path
+from services.background_job_runner import BackgroundJobRunner, get_default_background_job_runner
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
+from services.cloud_advisor import recommend_cloud_infra
+from services.job_coordinator import (
+    JobBusyError,
+    JobCancelledError,
+    JobCoordinator,
+    get_default_job_coordinator,
+    run_chunked_processing_stages,
+)
 from services.keychain_manager import request_credentials_scope
+from services.local_ai_formatter import (
+    SUGGESTED_LOCAL_MODELS,
+    check_local_llm_health,
+    fix_indic_punctuation_and_spacing,
+    format_bullet_lists,
+    join_broken_lines,
+    local_ai_auto_format_page,
+    local_ai_fix_grammar,
+    local_ai_suggest_word_improvements,
+)
+from services.local_document_loader import (
+    list_tenant_editable_files,
+    load_local_file_into_editor_bundle,
+    save_editor_bundle_to_book_folder,
+)
 from services.proofreading_suggester import (
     apply_suggestion_action,
     generate_ai_suggestions,
@@ -87,6 +111,12 @@ from services.tenant_context import (
     TenantJobContext,
     create_verified_context_issuer,
     tenant_job_scope,
+)
+from services.thread_manager import (
+    ThreadMonitorRegistry,
+    get_default_thread_registry,
+    indictrans2_inference_slot,
+    sanitize_error_message,
 )
 from translation.domain_profiles import DEFAULT_DOMAIN_PROFILE, VALID_DOMAIN_PROFILES
 from translation.translation_pipeline import TranslationJobError, run_translation_job
@@ -310,6 +340,8 @@ def run_web_pipeline(
     custom_provider: Optional[Any] = None,
     stage_cb: Optional[Callable[[float, str], None]] = None,
     event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
+    thread_record_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes the full headless pipeline (OCR -> Translation -> Enhancement -> PDF Export)
@@ -451,19 +483,26 @@ def run_web_pipeline(
                     translated_text=_truncate_preview(page_dict.get("translated_text", "")),
                 )
 
-            trans_res = run_translation_job(
-                pages=ocr_res["pages"],
-                source_lang=source_lang,
-                target_lang=target_lang,
-                translator=translator,
-                doc_id=ctx.job_id or doc_stem,
-                pdf_path=str(input_pdf_path),
-                domain_profile=domain_profile,
-                resume_from_recovery=False,
-                tenant_context=ctx,
-                storage_manager=storage_manager,
-                progress_cb=_trans_prog,
-            )
+            with indictrans2_inference_slot(
+                job_id=ctx.job_id or doc_stem,
+                tenant_id=ctx.tenant_id,
+                registry=thread_registry,
+                record_id=thread_record_id,
+                stage_label=f"Stage 2 of 4: Translating ({source_lang} -> {target_lang})",
+            ):
+                trans_res = run_translation_job(
+                    pages=ocr_res["pages"],
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    translator=translator,
+                    doc_id=ctx.job_id or doc_stem,
+                    pdf_path=str(input_pdf_path),
+                    domain_profile=domain_profile,
+                    resume_from_recovery=False,
+                    tenant_context=ctx,
+                    storage_manager=storage_manager,
+                    progress_cb=_trans_prog,
+                )
             translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
 
             # Stage 3: Enhancement (Offline rule-based or Online AI with request-scoped key) (70% -> 85%)
@@ -624,6 +663,7 @@ def run_web_pipeline(
 def stream_web_pipeline_events(
     *,
     poll_interval: float = 0.4,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
     **pipeline_kwargs: Any,
 ) -> Iterator[PipelineProgressEvent]:
     """
@@ -634,16 +674,43 @@ def stream_web_pipeline_events(
     - Streamlit UI elements are NEVER touched from the background worker thread.
     - Emits periodic `"heartbeat"` events every `poll_interval` seconds during long pages
       so the caller can refresh status text and keep the browser WebSocket alive.
+    - Strictly registers/tracks lifecycle and errors in `ThreadMonitorRegistry`.
     - Never includes API keys in any event payload.
     """
     ev_queue: "queue.Queue[PipelineProgressEvent]" = queue.Queue()
+    reg = thread_registry if thread_registry is not None else get_default_thread_registry()
+    ctx_arg: Optional[TenantJobContext] = pipeline_kwargs.get("ctx")
+    auth_db_arg = pipeline_kwargs.get("auth_db")
+    rec_id = reg.register_thread(
+        job_id=(ctx_arg.job_id if ctx_arg else "") or "web_pipeline",
+        tenant_id=(ctx_arg.tenant_id if ctx_arg else ""),
+        user_id=(ctx_arg.user_id if ctx_arg else ""),
+        task_type="web_pipeline",
+        stage="Queued",
+        status="queued",
+        thread_name="localai-web-pipeline",
+    )
+
+    def _event_sink(ev: PipelineProgressEvent) -> None:
+        if ev.kind == "progress":
+            reg.update_thread(rec_id, status="running", stage=ev.message)
+        ev_queue.put(ev)
 
     def _worker() -> None:
+        cur_t = threading.current_thread()
+        reg.update_thread(rec_id, status="running", stage="Starting pipeline", thread_id=cur_t.ident, thread_name=cur_t.name)
         try:
-            res = run_web_pipeline(event_cb=ev_queue.put, **pipeline_kwargs)
+            res = run_web_pipeline(
+                event_cb=_event_sink,
+                thread_registry=reg,
+                thread_record_id=rec_id,
+                **pipeline_kwargs,
+            )
+            reg.complete_thread(rec_id, stage="Completed", auth_db=auth_db_arg)
             ev_queue.put(PipelineProgressEvent(kind="done", fraction=1.0, message="Completed!", result=res))
         except Exception as exc:
-            ev_queue.put(PipelineProgressEvent(kind="error", message=str(exc), error=exc))
+            reg.fail_thread(rec_id, exc, auth_db=auth_db_arg)
+            ev_queue.put(PipelineProgressEvent(kind="error", message=sanitize_error_message(exc), error=exc))
 
     thread = threading.Thread(target=_worker, name="localai-web-pipeline", daemon=True)
     thread.start()
@@ -685,12 +752,32 @@ def _get_cached_translator() -> Any:
 
 @st.cache_resource(show_spinner=False)
 def _get_cached_auth_db(db_path_str: str) -> AuthDatabase:
-    return AuthDatabase(db_path=Path(db_path_str))
+    db = AuthDatabase(db_path=Path(db_path_str))
+    try:
+        db.mark_stale_running_jobs_failed(stale_after_seconds=3600)
+    except Exception:
+        pass
+    return db
 
 
 @st.cache_resource(show_spinner=False)
 def _get_cached_storage_manager(storage_root_str: str) -> StorageManager:
     return StorageManager(base_dir=Path(storage_root_str) if storage_root_str else None)
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_thread_registry() -> ThreadMonitorRegistry:
+    return get_default_thread_registry()
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_background_job_runner() -> BackgroundJobRunner:
+    return get_default_background_job_runner()
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_job_coordinator() -> JobCoordinator:
+    return get_default_job_coordinator()
 
 
 def run_processing_stages(
@@ -713,6 +800,8 @@ def run_processing_stages(
     translator: Optional[Any] = None,
     custom_provider: Optional[Any] = None,
     event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
+    thread_record_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Runs the 4 sequential processing stages BEFORE export so the UI can pause and ask
@@ -851,19 +940,26 @@ def run_processing_stages(
                     translated_text=_truncate_preview(page_dict.get("translated_text", "")),
                 )
 
-            trans_res = run_translation_job(
-                pages=ocr_res["pages"],
-                source_lang=source_lang,
-                target_lang=target_lang,
-                translator=translator,
-                doc_id=ctx.job_id or doc_stem,
-                pdf_path=str(input_pdf_path),
-                domain_profile=domain_profile,
-                resume_from_recovery=False,
-                tenant_context=ctx,
-                storage_manager=storage_manager,
-                progress_cb=_trans_prog,
-            )
+            with indictrans2_inference_slot(
+                job_id=ctx.job_id or doc_stem,
+                tenant_id=ctx.tenant_id,
+                registry=thread_registry,
+                record_id=thread_record_id,
+                stage_label=f"Stage 2 of 4: Translating ({source_lang} -> {target_lang})",
+            ):
+                trans_res = run_translation_job(
+                    pages=ocr_res["pages"],
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    translator=translator,
+                    doc_id=ctx.job_id or doc_stem,
+                    pdf_path=str(input_pdf_path),
+                    domain_profile=domain_profile,
+                    resume_from_recovery=False,
+                    tenant_context=ctx,
+                    storage_manager=storage_manager,
+                    progress_cb=_trans_prog,
+                )
             translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
 
             # Stage 3 of 4: Grammar Correction (0.65 -> 0.85)
@@ -1017,14 +1113,40 @@ def run_processing_stages(
 def stream_processing_events(
     *,
     poll_interval: float = 0.4,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
     **kwargs: Any,
 ) -> Iterator[PipelineProgressEvent]:
-    """Runs `run_processing_stages` in a daemon thread and yields events on the main thread."""
+    """Runs `run_processing_stages` in a monitored daemon thread and yields events on the main thread."""
     ev_queue: "queue.Queue[PipelineProgressEvent]" = queue.Queue()
+    reg = thread_registry if thread_registry is not None else get_default_thread_registry()
+    ctx_arg: Optional[TenantJobContext] = kwargs.get("ctx")
+    auth_db_arg = kwargs.get("auth_db")
+    rec_id = reg.register_thread(
+        job_id=(ctx_arg.job_id if ctx_arg else "") or "processing_stages",
+        tenant_id=(ctx_arg.tenant_id if ctx_arg else ""),
+        user_id=(ctx_arg.user_id if ctx_arg else ""),
+        task_type="processing_stages",
+        stage="Queued",
+        status="queued",
+        thread_name="localai-web-stages",
+    )
+
+    def _event_sink(ev: PipelineProgressEvent) -> None:
+        if ev.kind == "progress":
+            reg.update_thread(rec_id, status="running", stage=ev.message)
+        ev_queue.put(ev)
 
     def _worker() -> None:
+        cur_t = threading.current_thread()
+        reg.update_thread(rec_id, status="running", stage="Starting 4-stage pipeline", thread_id=cur_t.ident, thread_name=cur_t.name)
         try:
-            bundle = run_processing_stages(event_cb=ev_queue.put, **kwargs)
+            bundle = run_processing_stages(
+                event_cb=_event_sink,
+                thread_registry=reg,
+                thread_record_id=rec_id,
+                **kwargs,
+            )
+            reg.complete_thread(rec_id, stage="Completed 4 stages", auth_db=auth_db_arg)
             ev_queue.put(
                 PipelineProgressEvent(
                     kind="done",
@@ -1035,7 +1157,8 @@ def stream_processing_events(
                 )
             )
         except Exception as exc:
-            ev_queue.put(PipelineProgressEvent(kind="error", message=str(exc), error=exc))
+            reg.fail_thread(rec_id, exc, auth_db=auth_db_arg)
+            ev_queue.put(PipelineProgressEvent(kind="error", message=sanitize_error_message(exc), error=exc))
 
     thread = threading.Thread(target=_worker, name="localai-web-stages", daemon=True)
     thread.start()
@@ -1218,6 +1341,8 @@ def run_multilang_processing_stages(
     translator: Optional[Any] = None,
     custom_provider: Optional[Any] = None,
     event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
+    thread_record_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1409,19 +1534,26 @@ def run_multilang_processing_stages(
 
                     # Copy page dicts so each language starts cleanly
                     pages_copy = [dict(p) for p in extracted_pages]
-                    trans_res = run_translation_job(
-                        pages=pages_copy,
-                        source_lang=source_lang,
-                        target_lang=tgt_lang,
-                        translator=translator,
-                        doc_id=lang_job_id,
-                        pdf_path=str(input_pdf_path),
-                        domain_profile=domain_profile,
-                        resume_from_recovery=False,
-                        tenant_context=lang_ctx,
-                        storage_manager=storage_manager,
-                        progress_cb=_trans_prog,
-                    )
+                    with indictrans2_inference_slot(
+                        job_id=lang_job_id,
+                        tenant_id=lang_ctx.tenant_id,
+                        registry=thread_registry,
+                        record_id=thread_record_id,
+                        stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — IndicTrans2 Translation",
+                    ):
+                        trans_res = run_translation_job(
+                            pages=pages_copy,
+                            source_lang=source_lang,
+                            target_lang=tgt_lang,
+                            translator=translator,
+                            doc_id=lang_job_id,
+                            pdf_path=str(input_pdf_path),
+                            domain_profile=domain_profile,
+                            resume_from_recovery=False,
+                            tenant_context=lang_ctx,
+                            storage_manager=storage_manager,
+                            progress_cb=_trans_prog,
+                        )
                     translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
 
                     # Stage 3 of 5: Grammar Check (50% -> 75% of lang_span)
@@ -1613,14 +1745,40 @@ def run_multilang_processing_stages(
 def stream_multilang_processing_events(
     *,
     poll_interval: float = 0.4,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
     **kwargs: Any,
 ) -> Iterator[PipelineProgressEvent]:
-    """Runs `run_multilang_processing_stages` in a daemon thread and yields events on the main thread."""
+    """Runs `run_multilang_processing_stages` in a monitored daemon thread and yields events on the main thread."""
     ev_queue: "queue.Queue[PipelineProgressEvent]" = queue.Queue()
+    reg = thread_registry if thread_registry is not None else get_default_thread_registry()
+    ctx_arg: Optional[TenantJobContext] = kwargs.get("ctx")
+    auth_db_arg = kwargs.get("auth_db")
+    rec_id = reg.register_thread(
+        job_id=(ctx_arg.job_id if ctx_arg else "") or "multilang_pipeline",
+        tenant_id=(ctx_arg.tenant_id if ctx_arg else ""),
+        user_id=(ctx_arg.user_id if ctx_arg else ""),
+        task_type="multilang_pipeline",
+        stage="Queued",
+        status="queued",
+        thread_name="localai-web-multilang",
+    )
+
+    def _event_sink(ev: PipelineProgressEvent) -> None:
+        if ev.kind == "progress":
+            reg.update_thread(rec_id, status="running", stage=ev.message)
+        ev_queue.put(ev)
 
     def _worker() -> None:
+        cur_t = threading.current_thread()
+        reg.update_thread(rec_id, status="running", stage="Starting 5-stage multi-language pipeline", thread_id=cur_t.ident, thread_name=cur_t.name)
         try:
-            bundle = run_multilang_processing_stages(event_cb=ev_queue.put, **kwargs)
+            bundle = run_multilang_processing_stages(
+                event_cb=_event_sink,
+                thread_registry=reg,
+                thread_record_id=rec_id,
+                **kwargs,
+            )
+            reg.complete_thread(rec_id, stage="Completed all languages", auth_db=auth_db_arg)
             ev_queue.put(
                 PipelineProgressEvent(
                     kind="done",
@@ -1632,7 +1790,8 @@ def stream_multilang_processing_events(
                 )
             )
         except Exception as exc:
-            ev_queue.put(PipelineProgressEvent(kind="error", message=str(exc), error=exc))
+            reg.fail_thread(rec_id, exc, auth_db=auth_db_arg)
+            ev_queue.put(PipelineProgressEvent(kind="error", message=sanitize_error_message(exc), error=exc))
 
     thread = threading.Thread(target=_worker, name="localai-web-multilang", daemon=True)
     thread.start()
@@ -1915,6 +2074,7 @@ SUGGESTED_AI_MODELS: Dict[str, Dict[str, Any]] = {
 }
 
 VALID_ALIGNMENTS = ("left", "center", "right", "justify")
+VALID_FONT_FAMILIES = ("Noto Serif", "Noto Sans", "Noto Nastaliq Urdu")
 MARGIN_PRESETS: Dict[str, str] = {
     "narrow": "18px 22px",
     "normal": "32px 42px",
@@ -1931,6 +2091,13 @@ def apply_page_editor_changes(
     font_size: float = 11.5,
     line_spacing: float = 1.5,
     margin_preset: str = "normal",
+    font_family: str = "Noto Serif",
+    paragraph_spacing: int = 6,
+    show_header: bool = False,
+    header_text: str = "",
+    show_footer: bool = False,
+    footer_text: str = "",
+    show_page_numbers: bool = True,
     apply_layout_to_all: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1939,8 +2106,10 @@ def apply_page_editor_changes(
     """
     clean_align = alignment if alignment in VALID_ALIGNMENTS else "left"
     clean_margin = margin_preset if margin_preset in MARGIN_PRESETS else "normal"
+    clean_font = font_family if font_family in VALID_FONT_FAMILIES else "Noto Serif"
     clean_fs = max(8.0, min(24.0, float(font_size)))
     clean_ls = max(1.0, min(2.5, float(line_spacing)))
+    clean_ps = max(0, min(18, int(paragraph_spacing)))
 
     pages = processed_bundle.get("pages", [])
     export_dict = processed_bundle.setdefault("export_pages_dict", {})
@@ -1950,11 +2119,19 @@ def apply_page_editor_changes(
         p_num = int(p.get("page_number", 0))
         if apply_layout_to_all or p_num == int(page_number):
             p["alignment"] = clean_align
+            p["font_family"] = clean_font
             p["font_size"] = clean_fs
             p["line_spacing"] = clean_ls
+            p["paragraph_spacing"] = clean_ps
             p["margin_preset"] = clean_margin
+            p["show_header"] = bool(show_header)
+            p["header_text"] = str(header_text or "")[:120]
+            p["show_footer"] = bool(show_footer)
+            p["footer_text"] = str(footer_text or "")[:120]
+            p["show_page_numbers"] = bool(show_page_numbers)
             exp_entry = export_dict.setdefault(str(p_num), {"page_number": p_num, "translated_text": p.get("translated_text", "")})
             exp_entry["alignment"] = clean_align
+            exp_entry["font_family"] = clean_font
             exp_entry["font_size"] = clean_fs
             exp_entry["line_spacing"] = clean_ls
 
@@ -1982,11 +2159,14 @@ def enhance_bundle_with_ai(
     storage_manager: StorageManager,
     custom_provider: Optional[Any] = None,
     progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
+    thread_registry: Optional[ThreadMonitorRegistry] = None,
+    auth_db: Optional[AuthDatabase] = None,
 ) -> Dict[str, Any]:
     """
     Enhances either the active page (`scope='current'`) or the entire document (`scope='all'`)
     using the user's chosen suggested AI model (Claude, ChatGPT, Gemini, DeepSeek).
     Binds `api_key` strictly via `request_credentials_scope()` inside `tenant_job_scope(ctx)`.
+    Strictly records execution and any failures in `ThreadMonitorRegistry`.
     """
     clean_provider = (provider_name or "anthropic").strip().lower()
     if clean_provider not in SUGGESTED_AI_MODELS:
@@ -2006,25 +2186,39 @@ def enhance_bundle_with_ai(
     target_list = [int(target_page)] if (norm_scope == "current" and target_page is not None) else []
     creds = {clean_provider: api_key.strip()} if (api_key or "").strip() else {}
 
-    with tenant_job_scope(ctx):
-        with request_credentials_scope(creds):
-            enh_res = run_book_enhancement_job(
-                pages_data=pages_input,
-                mode="online",
-                scope=norm_scope,
-                provider_name=clean_provider,
-                model_name=(model_name or SUGGESTED_AI_MODELS[clean_provider]["recommended"]).strip(),
-                doc_stem=processed_bundle.get("doc_stem", "document"),
-                source_lang=processed_bundle.get("source_lang", "eng"),
-                target_lang=processed_bundle.get("target_lang", "hin"),
-                redaction_enabled=bool(redaction_enabled),
-                allow_online_ai=True,
-                target_pages=target_list,
-                custom_provider=custom_provider,
-                tenant_context=ctx,
-                storage_manager=storage_manager,
-                progress_cb=progress_cb,
-            )
+    reg = thread_registry if thread_registry is not None else get_default_thread_registry()
+    rec_id = reg.register_thread(
+        job_id=ctx.job_id or processed_bundle.get("job_id", "ai_polish"),
+        tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id,
+        task_type=f"online_ai_polish ({clean_provider})",
+        stage=f"Polishing ({norm_scope})",
+        status="running",
+    )
+    try:
+        with tenant_job_scope(ctx):
+            with request_credentials_scope(creds):
+                enh_res = run_book_enhancement_job(
+                    pages_data=pages_input,
+                    mode="online",
+                    scope=norm_scope,
+                    provider_name=clean_provider,
+                    model_name=(model_name or SUGGESTED_AI_MODELS[clean_provider]["recommended"]).strip(),
+                    doc_stem=processed_bundle.get("doc_stem", "document"),
+                    source_lang=processed_bundle.get("source_lang", "eng"),
+                    target_lang=processed_bundle.get("target_lang", "hin"),
+                    redaction_enabled=bool(redaction_enabled),
+                    allow_online_ai=True,
+                    target_pages=target_list,
+                    custom_provider=custom_provider,
+                    tenant_context=ctx,
+                    storage_manager=storage_manager,
+                    progress_cb=progress_cb,
+                )
+        reg.complete_thread(rec_id, stage="AI Polish Completed", auth_db=auth_db)
+    except Exception as exc:
+        reg.fail_thread(rec_id, exc, auth_db=auth_db)
+        raise
 
     enh_pages = enh_res.get("pages", {})
     updated_count = 0
@@ -2046,6 +2240,204 @@ def enhance_bundle_with_ai(
     }
 
 
+def _render_coordinator_admission_panel(
+    *,
+    current_user: AuthenticatedUser,
+    coordinator: JobCoordinator,
+) -> bool:
+    """
+    Phase 9 Top-of-App Refresh-Safe Active Job Panel & Single-Active-Job Admission Guard.
+    - Runs on every page load / browser refresh (F5).
+    - If the logged-in user owns a running job: automatically re-attaches and renders
+      progress bar, stage, ETA, chunk chips, completed-page preview, Refresh, and Cancel.
+    - If another user owns a running job: shows ONLY a privacy-safe generic busy banner
+      (zero disclosure of the other user's identity, filename, or text).
+    - Returns `can_submit` (True if a new job can be started right now).
+    """
+    adm = coordinator.get_server_admission_status(current_user.tenant_id)
+    own_job = adm.get("own_active_job")
+
+    if own_job is not None:
+        with st.container(border=True):
+            h1, h2, h3 = st.columns([3.6, 1.0, 1.1])
+            eta_s = own_job.get("eta_seconds")
+            eta_str = f" · ETA ~{format_duration(eta_s)}" if eta_s is not None else ""
+            with h1:
+                st.markdown(
+                    f"##### 🔄 Live Running Job — `{own_job['original_filename']}` "
+                    f"(`{own_job['source_lang']}` → `{own_job['target_lang']}`)"
+                )
+            with h2:
+                if st.button("🔄 Refresh Status", key=f"coord_ref_{own_job['job_id']}"):
+                    st.rerun()
+            with h3:
+                if st.button(
+                    "⏹ Cancel Job",
+                    disabled=bool(own_job.get("cancel_requested")),
+                    key=f"coord_can_{own_job['job_id']}",
+                ):
+                    try:
+                        coordinator.request_cancel(own_job["job_id"], current_user.tenant_id)
+                        st.warning("Cancellation requested — stopping safely...")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+
+            pct = int(own_job.get("progress_pct", 0))
+            st.progress(
+                min(1.0, max(0.0, pct / 100.0)),
+                text=(
+                    f"{own_job['stage_message']} · "
+                    f"{own_job['completed_pages']}/{own_job['total_pages']} page(s) ({pct}%){eta_str}"
+                ),
+            )
+
+            # Per-chunk status chips when running in chunked parallel mode
+            chunks = own_job.get("chunk_statuses") or []
+            if chunks:
+                chip_icons = {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌"}
+                chip_parts = [
+                    f"**Chunk {ch['chunk_index']}** (p.{ch['start_page']}–{ch['end_page']}): "
+                    f"{chip_icons.get(ch.get('status', 'pending'), '⏳')}"
+                    for ch in chunks
+                ]
+                st.caption(" &nbsp;|&nbsp; ".join(chip_parts))
+
+            # Completed-page side-by-side preview (survives F5 refresh!)
+            previews = own_job.get("completed_page_previews") or {}
+            if previews:
+                recent_pns = sorted(int(k) for k in previews.keys())[-2:]
+                with st.expander(
+                    f"👀 Live Completed Pages ({len(previews)} ready)",
+                    expanded=False,
+                ):
+                    for pn in reversed(recent_pns):
+                        pv = previews[pn]
+                        pc1, pc2 = st.columns(2)
+                        with pc1:
+                            st.caption(f"Page {pn} — Original")
+                            st.text(pv.get("original_text", ""))
+                        with pc2:
+                            st.caption(f"Page {pn} — Converted")
+                            st.text(pv.get("translated_text", ""))
+        return bool(adm["can_submit"])
+
+    if adm.get("busy_by_other"):
+        with st.container(border=True):
+            bc1, bc2 = st.columns([4.2, 1.3])
+            with bc1:
+                st.warning(f"⏳ {adm['busy_message']}")
+            with bc2:
+                if st.button("🔄 Check Availability", key="coord_check_avail"):
+                    st.rerun()
+        return False
+
+    # Check if the user's most recent coordinator job just completed and can be loaded
+    recent = coordinator.get_recent_job_for_tenant(current_user.tenant_id)
+    if (
+        recent is not None
+        and recent["status"] == "completed"
+        and recent.get("result_bundle") is not None
+        and st.session_state.get("last_loaded_coord_job_id") != recent["job_id"]
+    ):
+        with st.container(border=True):
+            lc1, lc2 = st.columns([4.0, 1.5])
+            with lc1:
+                cs = (recent["result_bundle"].get("chunk_summary") or {})
+                chunk_note = f" ({cs.get('total_chunks')} chunks merged into 1 document)" if cs else ""
+                st.success(
+                    f"✅ Conversion finished for `{recent['original_filename']}`{chunk_note} "
+                    f"in {format_duration(recent['elapsed_seconds'])}!"
+                )
+            with lc2:
+                if st.button("📥 Load Unified Result", type="primary", key=f"coord_load_{recent['job_id']}"):
+                    res = recent["result_bundle"]
+                    st.session_state["processed_bundle"] = res
+                    # Also wrap into multi_bundle so Phase 6 Save & Publish + Proofreading Studio work seamlessly
+                    tgt = res.get("target_lang", "hin")
+                    st.session_state["multi_bundle"] = {
+                        "tenant_id": res["tenant_id"],
+                        "user_id": res["user_id"],
+                        "document_id": res.get("document_id"),
+                        "input_pdf_path": res.get("input_pdf_path"),
+                        "original_filename": res["original_filename"],
+                        "doc_stem": res["doc_stem"],
+                        "book_context": res["book_context"],
+                        "source_lang": res["source_lang"],
+                        "target_langs": [tgt],
+                        "mode": res.get("mode", "offline"),
+                        "page_count": res["page_count"],
+                        "languages": {tgt: res},
+                    }
+                    st.session_state["word_active_lang"] = tgt
+                    st.session_state["last_loaded_coord_job_id"] = recent["job_id"]
+                    st.rerun()
+
+    return True
+
+
+def _render_background_conversion_banner(
+    *,
+    current_user: AuthenticatedUser,
+    bg_runner: BackgroundJobRunner,
+) -> None:
+    """
+    Compact live banner at the top of the app showing any active or recently finished
+    non-blocking background conversion job so the user can proofread freely while it runs.
+    """
+    jobs = bg_runner.list_jobs(current_user.tenant_id)
+    if not jobs:
+        return
+    latest = jobs[0]
+    status = latest["status"]
+    if status == "running":
+        with st.container(border=True):
+            bc1, bc2 = st.columns([4.5, 1.2])
+            eta_s = latest.get("eta_seconds")
+            eta_str = f" · ETA ~{format_duration(eta_s)}" if eta_s is not None else ""
+            done_pgs = len(latest.get("completed_pages") or {})
+            with bc1:
+                st.progress(
+                    latest["fraction"],
+                    text=f"🔄 Background Job (`{latest['original_filename']}`): {latest['message']}{eta_str} · {done_pgs} page(s) ready to preview",
+                )
+            with bc2:
+                if st.button("🔄 Refresh Progress", key=f"bg_refresh_{latest['job_id']}"):
+                    st.rerun()
+    elif status == "completed" and st.session_state.get("last_loaded_bg_job_id") != latest["job_id"]:
+        with st.container(border=True):
+            bc1, bc2 = st.columns([4.2, 1.5])
+            with bc1:
+                st.success(
+                    f"✅ Background conversion finished for `{latest['original_filename']}` "
+                    f"in {format_duration(latest['elapsed_seconds'])}!"
+                )
+            with bc2:
+                if st.button("📥 Load Completed Job", type="primary", key=f"bg_load_{latest['job_id']}"):
+                    res = latest.get("result_bundle")
+                    if isinstance(res, dict) and "languages" in res:
+                        st.session_state["multi_bundle"] = res
+                        first_lg = res["target_langs"][0]
+                        st.session_state["processed_bundle"] = res["languages"][first_lg]
+                        st.session_state["word_active_lang"] = first_lg
+                    elif isinstance(res, dict) and "pages" in res:
+                        st.session_state["processed_bundle"] = res
+                    st.session_state["last_loaded_bg_job_id"] = latest["job_id"]
+                    st.rerun()
+    elif status == "failed" and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
+        with st.container(border=True):
+            bc1, bc2 = st.columns([4.5, 1.0])
+            with bc1:
+                st.error(
+                    f"❌ Background conversion failed (`{latest['original_filename']}`): "
+                    f"{latest.get('error_message') or 'Unknown error'}"
+                )
+            with bc2:
+                if st.button("Dismiss", key=f"bg_dismiss_{latest['job_id']}"):
+                    st.session_state["dismissed_bg_err_id"] = latest["job_id"]
+                    st.rerun()
+
+
 def _render_word_studio_tab(
     *,
     processed_bundle: Optional[Dict[str, Any]],
@@ -2054,73 +2446,153 @@ def _render_word_studio_tab(
     session_token: str,
     auth_db: AuthDatabase,
     storage_manager: StorageManager,
+    current_user: Optional[AuthenticatedUser] = None,
+    bg_runner: Optional[BackgroundJobRunner] = None,
 ) -> None:
     """
-    Renders the MS Word–style Proofreading Studio:
+    Renders the Phase 8 MS Word–style Live Proofreading Studio:
+    - Source Picker: Active/Completed Conversion Job (including live partial pages while running!)
+      OR any file from the user's tenant-isolated Local Book Folder
     - Multi-language switcher & Proofreading Complete toggle
-    - Document Ribbon (page nav, alignment, font size, line spacing, margins)
-    - Split-view editor + live paper sheet preview
-    - Editing Suggestions & Better Word Choices (Accept / Reject / AI Suggestions)
-    - Optional Suggested AI Model (Claude / ChatGPT / Gemini / DeepSeek) overall polish
+    - Expanded MS Word Document Ribbon (alignment, font family, size, line/paragraph spacing,
+      margins, header/footer, page numbers, quick cleanup buttons, Save to Book Folder)
+    - Split-view editor + live Word paper print preview
+    - Editing Suggestions & Better Word Choices (Accept / Reject)
+    - Local Offline AI Formatting & Proofreading Assistant (Ollama loopback + offline fallback)
+    - Optional Suggested Cloud AI Model (Claude / ChatGPT / Gemini / DeepSeek) overall polish
     """
     lang_label = lambda code: (code_to_label or {}).get(code, code)
 
-    active_lang: Optional[str] = None
-    active_bundle: Optional[Dict[str, Any]] = processed_bundle
-
-    if multi_bundle and multi_bundle.get("languages"):
-        avail_langs = list(multi_bundle.get("target_langs") or multi_bundle["languages"].keys())
-        if "word_active_lang" not in st.session_state or st.session_state["word_active_lang"] not in avail_langs:
-            st.session_state["word_active_lang"] = avail_langs[0]
-
-        with st.container(border=True):
-            lc1, lc2, lc3 = st.columns([2.0, 2.0, 1.8])
-            with lc1:
-                chosen_lang = st.selectbox(
-                    "Active Target Language",
-                    options=avail_langs,
-                    index=avail_langs.index(st.session_state["word_active_lang"]),
-                    format_func=lambda lg: (
-                        f"{'✅' if multi_bundle['languages'][lg].get('proofreading_complete') else '⏳'} "
-                        f"{lang_label(lg)}"
-                    ),
-                    key="word_lang_select",
-                )
-                if chosen_lang != st.session_state["word_active_lang"]:
-                    st.session_state["word_active_lang"] = chosen_lang
-                    st.session_state.pop("word_active_page", None)
-                    st.rerun()
-                active_lang = chosen_lang
-                active_bundle = multi_bundle["languages"][active_lang]
-
-            completed_count = sum(
-                1 for lg in avail_langs if multi_bundle["languages"][lg].get("proofreading_complete")
+    # ---- Source Picker: Active Conversion / Completed Job vs Local Book Folder ----
+    with st.container(border=True):
+        st.markdown("##### 📂 Proofreading Source — Active Job or Local Book Folder")
+        sp1, sp2 = st.columns([1.4, 2.6])
+        with sp1:
+            source_mode = st.radio(
+                "Choose what to proofread right now",
+                options=["conversion", "local_file"],
+                index=1 if (st.session_state.get("studio_local_bundle") is not None and processed_bundle is None and multi_bundle is None) else 0,
+                format_func=lambda m: "🔄 Active / Completed Conversion" if m == "conversion" else "📂 Local Book Folder File",
+                horizontal=True,
+                key="studio_source_mode",
             )
-            is_cur_done = bool(active_bundle.get("proofreading_complete"))
 
-            with lc2:
-                st.metric(
-                    "Proofreading Progress",
-                    f"{completed_count} / {len(avail_langs)} Language(s)",
-                    "Ready to Save & Publish" if completed_count == len(avail_langs) else "Review & Mark Complete",
-                )
-            with lc3:
-                if not is_cur_done:
-                    if st.button(
-                        f"✅ Mark {lang_label(active_lang)} Proofreading Complete",
-                        type="primary",
-                        key=f"mark_proof_done_{active_lang}",
-                    ):
-                        mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
-                        st.session_state["multi_bundle"] = multi_bundle
-                        st.success(f"Marked {lang_label(active_lang)} proofreading complete! Go to Translate & Publish to export.")
-                        st.rerun()
+        with sp2:
+            if source_mode == "local_file":
+                try:
+                    ctx_list = auth_db.mint_verified_context_for_session(session_token)
+                    editable_files = list_tenant_editable_files(ctx_list, storage_manager)
+                except Exception as exc:
+                    editable_files = []
+                    st.error(f"Could not list local files: {exc}")
+
+                if not editable_files:
+                    st.info("No editable files (.pdf, .txt, .md, .json) found in your Book Folder yet. Export or save a book first.")
                 else:
-                    st.success(f"✅ {lang_label(active_lang)} Proofreading Complete")
-                    if st.button("🔄 Reopen for Editing", key=f"reopen_proof_{active_lang}"):
-                        mark_language_proofreading_complete(multi_bundle, active_lang, complete=False)
-                        st.session_state["multi_bundle"] = multi_bundle
+                    fc1, fc2 = st.columns([3.0, 1.2])
+                    with fc1:
+                        chosen_file = st.selectbox(
+                            "Select File from Your Private Book Folder",
+                            options=editable_files,
+                            format_func=lambda f: f"{f['display_label']} ({f['size_kb']} KB)",
+                            key="studio_local_file_select",
+                        )
+                    with fc2:
+                        st.write("")
+                        if st.button("📂 Load into Studio", type="primary", key="studio_load_local_btn"):
+                            try:
+                                ctx_ld = auth_db.mint_verified_context_for_session(session_token)
+                                loaded = load_local_file_into_editor_bundle(
+                                    chosen_file["path"],
+                                    ctx=ctx_ld,
+                                    storage_manager=storage_manager,
+                                )
+                                st.session_state["studio_local_bundle"] = loaded
+                                st.session_state.pop("word_active_page", None)
+                                st.success(f"Loaded `{loaded['original_filename']}` ({loaded['page_count']} page(s)).")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Failed to load file: {exc}")
+            elif bg_runner is not None and current_user is not None:
+                active_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=True)
+                if active_bg:
+                    bg_job = active_bg[0]
+                    done_cnt = len(bg_job.get("completed_pages") or {})
+                    bc1, bc2 = st.columns([3.0, 1.4])
+                    with bc1:
+                        st.info(
+                            f"🔄 Live conversion running (`{bg_job['original_filename']}`): "
+                            f"**{done_cnt} page(s)** completed so far."
+                        )
+                    with bc2:
+                        if st.button("👀 Inspect Completed Pages", disabled=(done_cnt == 0), key="studio_load_partial_btn"):
+                            partial = bg_runner.get_partial_editor_bundle(current_user.tenant_id, bg_job["job_id"])
+                            if partial:
+                                st.session_state["processed_bundle"] = partial
+                                st.session_state.pop("studio_local_bundle", None)
+                                st.rerun()
+
+    active_lang: Optional[str] = None
+    active_bundle: Optional[Dict[str, Any]] = None
+    editing_local_file = (source_mode == "local_file" and st.session_state.get("studio_local_bundle") is not None)
+
+    if editing_local_file:
+        active_bundle = st.session_state["studio_local_bundle"]
+    else:
+        active_bundle = processed_bundle
+        if multi_bundle and multi_bundle.get("languages"):
+            avail_langs = list(multi_bundle.get("target_langs") or multi_bundle["languages"].keys())
+            if "word_active_lang" not in st.session_state or st.session_state["word_active_lang"] not in avail_langs:
+                st.session_state["word_active_lang"] = avail_langs[0]
+
+            with st.container(border=True):
+                lc1, lc2, lc3 = st.columns([2.0, 2.0, 1.8])
+                with lc1:
+                    chosen_lang = st.selectbox(
+                        "Active Target Language",
+                        options=avail_langs,
+                        index=avail_langs.index(st.session_state["word_active_lang"]),
+                        format_func=lambda lg: (
+                            f"{'✅' if multi_bundle['languages'][lg].get('proofreading_complete') else '⏳'} "
+                            f"{lang_label(lg)}"
+                        ),
+                        key="word_lang_select",
+                    )
+                    if chosen_lang != st.session_state["word_active_lang"]:
+                        st.session_state["word_active_lang"] = chosen_lang
+                        st.session_state.pop("word_active_page", None)
                         st.rerun()
+                    active_lang = chosen_lang
+                    active_bundle = multi_bundle["languages"][active_lang]
+
+                completed_count = sum(
+                    1 for lg in avail_langs if multi_bundle["languages"][lg].get("proofreading_complete")
+                )
+                is_cur_done = bool(active_bundle.get("proofreading_complete"))
+
+                with lc2:
+                    st.metric(
+                        "Proofreading Progress",
+                        f"{completed_count} / {len(avail_langs)} Language(s)",
+                        "Ready to Save & Publish" if completed_count == len(avail_langs) else "Review & Mark Complete",
+                    )
+                with lc3:
+                    if not is_cur_done:
+                        if st.button(
+                            f"✅ Mark {lang_label(active_lang)} Proofreading Complete",
+                            type="primary",
+                            key=f"mark_proof_done_{active_lang}",
+                        ):
+                            mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
+                            st.session_state["multi_bundle"] = multi_bundle
+                            st.success(f"Marked {lang_label(active_lang)} proofreading complete! Go to Translate & Publish to export.")
+                            st.rerun()
+                    else:
+                        st.success(f"✅ {lang_label(active_lang)} Proofreading Complete")
+                        if st.button("🔄 Reopen for Editing", key=f"reopen_proof_{active_lang}"):
+                            mark_language_proofreading_complete(multi_bundle, active_lang, complete=False)
+                            st.session_state["multi_bundle"] = multi_bundle
+                            st.rerun()
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -2211,6 +2683,64 @@ def _render_word_studio_tab(
                 f"Document: `{active_bundle['original_filename']}` · "
                 f"`{active_bundle['source_lang']}` → `{active_bundle['target_lang']}`"
             )
+
+        # ---- Expanded MS Word Formatting Row (Font Family, Paragraph Spacing, Header/Footer/Page #) ----
+        f1, f2, f3, f4, f5 = st.columns([1.4, 1.2, 1.1, 1.1, 1.0])
+        with f1:
+            font_cur = cur_page.get("font_family", "Noto Serif")
+            font_family = st.selectbox(
+                "Font Family",
+                options=list(VALID_FONT_FAMILIES),
+                index=VALID_FONT_FAMILIES.index(font_cur) if font_cur in VALID_FONT_FAMILIES else 0,
+                key=f"word_ff_{lang_key}_{cur_p_num}",
+            )
+        with f2:
+            paragraph_spacing = st.slider(
+                "Para Spacing (pt)",
+                min_value=0,
+                max_value=18,
+                value=int(cur_page.get("paragraph_spacing", 6)),
+                step=2,
+                key=f"word_ps_{lang_key}_{cur_p_num}",
+            )
+        with f3:
+            show_header = st.checkbox("Header", value=bool(cur_page.get("show_header", False)), key=f"word_hdr_{lang_key}_{cur_p_num}")
+            header_text = st.text_input("Header text", value=cur_page.get("header_text", active_bundle.get("book_context", "")), disabled=not show_header, label_visibility="collapsed", key=f"word_hdr_txt_{lang_key}_{cur_p_num}")
+        with f4:
+            show_footer = st.checkbox("Footer", value=bool(cur_page.get("show_footer", False)), key=f"word_ftr_{lang_key}_{cur_p_num}")
+            footer_text = st.text_input("Footer text", value=cur_page.get("footer_text", ""), disabled=not show_footer, label_visibility="collapsed", key=f"word_ftr_txt_{lang_key}_{cur_p_num}")
+        with f5:
+            show_page_numbers = st.checkbox("Page #", value=bool(cur_page.get("show_page_numbers", True)), key=f"word_pgnum_{lang_key}_{cur_p_num}")
+
+        # Quick Cleanup & Save to Book Folder Row
+        qc1, qc2, qc3, qc4 = st.columns(4)
+        with qc1:
+            if st.button("🔗 Join Broken Lines", key=f"qc_join_{lang_key}_{cur_p_num}"):
+                cleaned = join_broken_lines(cur_page.get("translated_text", ""))
+                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                st.rerun()
+        with qc2:
+            if st.button("✨ Fix Punctuation / Spacing", key=f"qc_punct_{lang_key}_{cur_p_num}"):
+                cleaned = fix_indic_punctuation_and_spacing(cur_page.get("translated_text", ""), target_lang=active_bundle.get("target_lang", "hin"))
+                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                st.rerun()
+        with qc3:
+            if st.button("• Format Bullets", key=f"qc_bullets_{lang_key}_{cur_p_num}"):
+                cleaned = format_bullet_lists(cur_page.get("translated_text", ""))
+                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                st.rerun()
+        with qc4:
+            if st.button("↩️ Revert Page", key=f"qc_revert_{lang_key}_{cur_p_num}"):
+                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cur_page.get("original_text", ""), alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                st.rerun()
 
     # ---- MS Word Paper Canvas + Editable Text ----
     if split_view:
@@ -2359,7 +2889,26 @@ def _render_word_studio_tab(
                     st.error(f"Could not generate AI suggestions: {exc}")
 
     # Live MS Word Paper Sheet Preview (XSS-safe HTML escaping)
-    safe_preview_html = html_lib.escape(edited_text or "").replace("\n", "<br>")
+    safe_paragraphs = [
+        f"<p style='margin: 0 0 {paragraph_spacing}pt 0;'>{html_lib.escape(para).replace(chr(10), '<br>')}</p>"
+        for para in (edited_text or "").split("\n\n")
+    ]
+    safe_preview_html = "".join(safe_paragraphs)
+    hdr_html = (
+        f"<div style='font-size: 9pt; color: #64748b; border-bottom: 1px solid #e2e8f0; margin-bottom: 10px; padding-bottom: 4px;'>{html_lib.escape(header_text)}</div>"
+        if show_header and header_text
+        else ""
+    )
+    ftr_parts = []
+    if show_footer and footer_text:
+        ftr_parts.append(html_lib.escape(footer_text))
+    if show_page_numbers:
+        ftr_parts.append(f"Page {cur_p_num} of {len(page_numbers)}")
+    ftr_html = (
+        f"<div style='font-size: 9pt; color: #64748b; border-top: 1px solid #e2e8f0; margin-top: 14px; padding-top: 4px; text-align: right;'>{' · '.join(ftr_parts)}</div>"
+        if ftr_parts
+        else ""
+    )
     pad_css = MARGIN_PRESETS.get(margin_preset, "32px 42px")
     with st.expander(f"📄 Live Word Print Layout Preview — Page {cur_p_num}", expanded=True):
         st.markdown(
@@ -2375,11 +2924,139 @@ def _render_word_studio_tab(
                 font-size: {font_size}pt;
                 line-height: {line_spacing};
                 min-height: 220px;
-                font-family: 'Noto Serif', 'Noto Sans', Georgia, serif;
-            ">{safe_preview_html}</div>
+                font-family: '{font_family}', 'Noto Serif', 'Noto Sans', Georgia, serif;
+            ">{hdr_html}{safe_preview_html}{ftr_html}</div>
             """,
             unsafe_allow_html=True,
         )
+
+    # ---- Quick Save / Export Edited Document Back to Local Book Folder ----
+    with st.container(border=True):
+        st.markdown("##### 💾 Save Formatted Document to Local Book Folder")
+        sv1, sv2, sv3 = st.columns([1.8, 1.2, 1.4])
+        with sv1:
+            save_ctx_name = st.text_input(
+                "Target Book Folder",
+                value=active_bundle.get("book_context", "my_book"),
+                key=f"studio_save_ctx_{lang_key}",
+            )
+        with sv2:
+            save_fmt = st.selectbox(
+                "Format",
+                options=["pdf", "txt", "md"],
+                format_func=lambda f: {"pdf": "📄 PDF", "txt": "📃 TXT", "md": "🧾 Markdown"}[f],
+                key=f"studio_save_fmt_{lang_key}",
+            )
+        with sv3:
+            st.write("")
+            if st.button("💾 Save to Book Folder", type="primary", key=f"studio_save_book_btn_{lang_key}"):
+                try:
+                    apply_page_editor_changes(
+                        active_bundle,
+                        cur_p_num,
+                        translated_text=edited_text,
+                        alignment=alignment,
+                        font_size=font_size,
+                        line_spacing=line_spacing,
+                        margin_preset=margin_preset,
+                        font_family=font_family,
+                        paragraph_spacing=paragraph_spacing,
+                        show_header=show_header,
+                        header_text=header_text,
+                        show_footer=show_footer,
+                        footer_text=footer_text,
+                        show_page_numbers=show_page_numbers,
+                        apply_layout_to_all=apply_all,
+                    )
+                    ctx_sv = auth_db.mint_verified_context_for_session(session_token)
+                    saved_res = save_editor_bundle_to_book_folder(
+                        active_bundle,
+                        book_context=save_ctx_name,
+                        export_format=save_fmt,
+                        ctx=ctx_sv,
+                        storage_manager=storage_manager,
+                    )
+                    st.success(f"Saved `{saved_res['filename']}` into `books/{saved_res['book_context']}/`!")
+                except Exception as exc:
+                    st.error(f"Could not save to Book Folder: {exc}")
+
+    # ---- Local Offline AI Proofreading & Formatting Assistant (Ollama + Offline Fallback) ----
+    st.divider()
+    with st.container(border=True):
+        loc_health = check_local_llm_health()
+        st.subheader("🤖 Local Offline AI Proofreading & Formatting Assistant (Zero Paid APIs)")
+        st.caption(
+            f"Status: **{loc_health['status_label']}** · Uses your local loopback Ollama model when enabled "
+            "(`LOCALAI_ENABLE_LOCAL_LLM=true`), or falls back automatically to deterministic offline rules."
+        )
+        lm1, lm2 = st.columns([2.2, 2.0])
+        with lm1:
+            local_model = st.selectbox(
+                "Suggested Local Model",
+                options=list(SUGGESTED_LOCAL_MODELS.keys()),
+                format_func=lambda k: SUGGESTED_LOCAL_MODELS[k]["label"],
+                key="studio_local_llm_model",
+            )
+        with lm2:
+            st.caption(
+                f"RAM: **{SUGGESTED_LOCAL_MODELS[local_model]['ram_gb']}** · "
+                f"{SUGGESTED_LOCAL_MODELS[local_model]['strength']}"
+            )
+
+        la1, la2, la3 = st.columns(3)
+        with la1:
+            if st.button("🪄 Fix Grammar (Local AI)", key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
+                res_g = local_ai_fix_grammar(
+                    edited_text,
+                    target_lang=active_bundle.get("target_lang", "hin"),
+                    model_name=local_model,
+                )
+                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_g["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.success(f"Grammar fixed via `{res_g['engine']}`.")
+                st.rerun()
+        with la2:
+            if st.button("📐 Auto-Format Page & Paragraphs (Local AI)", key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
+                res_f = local_ai_auto_format_page(
+                    edited_text,
+                    target_lang=active_bundle.get("target_lang", "hin"),
+                    model_name=local_model,
+                )
+                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_f["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.success(f"Page auto-formatted via `{res_f['engine']}`.")
+                st.rerun()
+        with la3:
+            if st.button("💡 Suggest Better Words (Local AI)", key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
+                res_s = local_ai_suggest_word_improvements(
+                    edited_text,
+                    target_lang=active_bundle.get("target_lang", "hin"),
+                    model_name=local_model,
+                    page_number=cur_p_num,
+                )
+                new_sugs = res_s.get("suggestions", [])
+                if new_sugs:
+                    active_bundle.setdefault("suggestions", []).extend(new_sugs)
+                    if editing_local_file:
+                        st.session_state["studio_local_bundle"] = active_bundle
+                    elif multi_bundle and active_lang:
+                        multi_bundle["languages"][active_lang] = active_bundle
+                        st.session_state["multi_bundle"] = multi_bundle
+                    st.session_state["processed_bundle"] = active_bundle
+                    st.success(f"Added {len(new_sugs)} suggestion(s) via `{res_s['engine']}` (review above).")
+                    st.rerun()
+                else:
+                    st.info("No additional word-choice improvements found for this page.")
 
     # ---- Suggested AI Enhancement Panel (Claude / ChatGPT / Gemini / DeepSeek) ----
     st.divider()
@@ -2557,11 +3234,148 @@ def _mime_for_path(fpath: Path) -> str:
     return "text/plain; charset=utf-8"
 
 
+def _render_threads_and_cloud_advisor_tab(
+    *,
+    current_user: AuthenticatedUser,
+    thread_registry: ThreadMonitorRegistry,
+    settings: WebServerSettings,
+) -> None:
+    """
+    Renders Phase 7:
+      1. Live Thread & Strict Error Monitor (tenant-scoped; admin can toggle all tenants)
+      2. Load-Based Cloud Infrastructure Sizing Advisor (DigitalOcean Tiers 1 / 2 / 3)
+    """
+    # ---- Panel 1: Live Thread & Strict Error Monitor ----
+    with st.container(border=True):
+        hdr1, hdr2 = st.columns([4, 1])
+        with hdr1:
+            st.subheader("🧵 Live Worker Threads & Strict Error Monitor")
+            st.caption(
+                "Tracks active and recent background threads, IndicTrans2 ML lock contention, and sanitized errors. "
+                "API keys, passwords, and raw document text are never logged or shown."
+            )
+        with hdr2:
+            if st.button("🔄 Refresh", key="refresh_threads_monitor"):
+                st.rerun()
+
+        is_admin = (current_user.role or "").strip().lower() == "admin"
+        include_all = False
+        if is_admin:
+            include_all = st.toggle("Admin: Show threads across all tenants", value=False, key="thr_admin_all")
+
+        summary = thread_registry.get_summary(tenant_id=current_user.tenant_id, include_all=include_all)
+        os_m = get_os_performance_metrics(storage_path=settings.storage_root)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Active Threads", str(summary["active"]))
+        c2.metric("Waiting on ML Lock", str(summary["waiting_ml_lock"]))
+        c3.metric("Completed", str(summary["completed"]))
+        c4.metric("Failed (Errors)", str(summary["failed"]))
+
+        oc1, oc2, oc3, oc4 = st.columns(4)
+        oc1.metric("OS CPU", f"{os_m['cpu_percent']}%", f"{os_m['cpu_count']} cores")
+        oc2.metric("System RAM", f"{os_m['ram_percent']}%", f"{os_m['ram_used_gb']} / {os_m['ram_total_gb']} GB")
+        oc3.metric("App RSS", f"{os_m['process_rss_mb']} MB")
+        oc4.metric("Disk Free", f"{os_m['disk_free_gb']} GB")
+
+        rows = thread_registry.list_threads(
+            tenant_id=current_user.tenant_id,
+            include_all=include_all,
+            limit=50,
+        )
+        if not rows:
+            st.info("No background worker threads recorded yet for your workspace. Run a translation job to see live tracking here.")
+        else:
+            status_icons = {
+                "queued": "⏳ Queued",
+                "waiting_ml_lock": "🟡 Waiting ML Lock",
+                "running": "🟢 Running",
+                "completed": "✅ Completed",
+                "failed": "🔴 Failed",
+            }
+            for row in rows:
+                with st.container(border=True):
+                    tc1, tc2, tc3 = st.columns([2.2, 2.2, 1.2])
+                    with tc1:
+                        st.markdown(
+                            f"**{status_icons.get(row['status'], row['status'])}** · "
+                            f"`{row['task_type']}` · Job `{row['job_id']}`"
+                        )
+                        st.caption(f"Thread: `{row['thread_name']}` (id `{row['thread_id']}`) · Started `{row['started_at']}`")
+                    with tc2:
+                        st.write(f"**Stage:** {row['stage']}")
+                    with tc3:
+                        st.metric("Elapsed", f"{row['elapsed_seconds']}s")
+                    if row["status"] == "failed" and row.get("error_message"):
+                        st.error(f"**Error Details ({row.get('error_type') or 'Exception'}):** {row['error_message']}")
+
+    st.divider()
+
+    # ---- Panel 2: Load-Based Cloud Infrastructure Sizing Advisor ----
+    with st.container(border=True):
+        st.subheader("☁️ Cloud Infrastructure Sizing Advisor (DigitalOcean)")
+        st.caption(
+            "Adjust your expected user load and document profile below to get deterministic Droplet, RAM, "
+            "OCR/ML worker concurrency, storage, and architecture tier recommendations."
+        )
+
+        f1, f2, f3 = st.columns(3)
+        with f1:
+            concurrent_users = st.slider("Concurrent Users", min_value=1, max_value=200, value=5, key="adv_users")
+            avg_pages = st.slider("Avg Pages / Document", min_value=1, max_value=500, value=25, key="adv_pages")
+        with f2:
+            docs_per_day = st.number_input("Documents / Day", min_value=1, max_value=10000, value=20, step=5, key="adv_docs")
+            scanned_ocr_pct = st.slider("Scanned OCR %", min_value=0, max_value=100, value=30, key="adv_ocr")
+        with f3:
+            langs_per_job = st.slider("Target Languages / Job", min_value=1, max_value=10, value=2, key="adv_langs")
+            use_docling = st.toggle("Docling Parser Enabled", value=False, key="adv_docling")
+            use_online_ai = st.toggle("Online AI Polish Enabled", value=False, key="adv_online_ai")
+
+        rec = recommend_cloud_infra(
+            concurrent_users=concurrent_users,
+            avg_pages_per_doc=avg_pages,
+            docs_per_day=int(docs_per_day),
+            scanned_ocr_percent=scanned_ocr_pct,
+            target_languages_per_job=langs_per_job,
+            use_docling_parser=use_docling,
+            use_online_ai_polish=use_online_ai,
+        )
+
+        st.markdown(f"#### 🏆 Recommended Tier: **{rec['tier_name']}**")
+        st.info(f"**DigitalOcean Spec:** {rec['droplet_spec']}\n\n**Architecture:** {rec['architecture']}")
+
+        rm1, rm2, rm3, rm4, rm5 = st.columns(5)
+        rm1.metric("Peak RAM", f"{rec['peak_ram_gb']} GB")
+        rm2.metric("Est. Monthly Cost", rec["estimated_monthly_usd_range"])
+        rm3.metric("OCR / ML Workers", f"{rec['recommended_ocr_workers']} / {rec['recommended_ml_workers']}")
+        rm4.metric("30-Day Storage", f"{rec['recommended_storage_gb']} GB")
+        rm5.metric("Est. Doc Turnaround", format_duration(rec["estimated_doc_turnaround_seconds"]))
+
+        st.caption(
+            f"Daily volume: **{rec['daily_pages']:,} pages/day** "
+            f"({rec['daily_ocr_pages']:,} OCR pages · {rec['daily_translation_pages']:,} translated page-runs/day) · "
+            f"Recommended vCPUs: **{rec['recommended_vcpus']}**"
+        )
+
+        if rec["bottleneck_warnings"]:
+            st.markdown("##### ⚠️ Bottleneck Warnings")
+            for w in rec["bottleneck_warnings"]:
+                st.warning(w)
+
+        if rec["optimization_tips"]:
+            st.markdown("##### 💡 Optimization Tips")
+            for tip in rec["optimization_tips"]:
+                st.caption(f"• {tip}")
+
+
 def render_app() -> None:
-    """Renders the Phase 6 Universal Multi-Format, Multi-Language & Proofreading Publish UI."""
+    """Renders the Phase 6/7 Universal Multi-Format, Multi-Language, Proofreading & Cloud Advisor UI."""
     settings = load_server_settings()
     storage_manager = _get_cached_storage_manager(str(settings.storage_root) if settings.storage_root else "")
     auth_db = _get_cached_auth_db(str(settings.auth_db_path))
+    thread_registry = _get_cached_thread_registry()
+    bg_runner = _get_cached_background_job_runner()
+    job_coordinator = _get_cached_job_coordinator()
 
     st.set_page_config(
         page_title="Local AI Document Translator",
@@ -2582,6 +3396,11 @@ def render_app() -> None:
         "Sequential Page-Wise Pipeline: **Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
         f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
     )
+    can_submit_job = _render_coordinator_admission_panel(
+        current_user=current_user,
+        coordinator=job_coordinator,
+    )
+    _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
 
     # Sidebar: Account info, Sign Out, Languages, Mode, and Session-Only API Key
     with st.sidebar:
@@ -2709,9 +3528,22 @@ def render_app() -> None:
             mc3.metric("App Memory (RSS)", f"{m['process_rss_mb']} MB", m["os_name"])
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
-    tab_translate, tab_word, tab_books, tab_history = st.tabs(
-        ["Translate & Publish", "📝 Proofreading Studio (MS Word)", "📚 Book Library", "My History"]
+    tab_translate, tab_word, tab_books, tab_history, tab_threads = st.tabs(
+        [
+            "Translate & Publish",
+            "📝 Proofreading Studio (MS Word)",
+            "📚 Book Library",
+            "My History",
+            "🧵 Threads & Cloud Advisor",
+        ]
     )
+
+    with tab_threads:
+        _render_threads_and_cloud_advisor_tab(
+            current_user=current_user,
+            thread_registry=thread_registry,
+            settings=settings,
+        )
 
     with tab_word:
         _render_word_studio_tab(
@@ -2721,6 +3553,8 @@ def render_app() -> None:
             session_token=session_token,
             auth_db=auth_db,
             storage_manager=storage_manager,
+            current_user=current_user,
+            bg_runner=bg_runner,
         )
 
     with tab_translate:
@@ -2813,11 +3647,143 @@ def render_app() -> None:
                 help="Ensures all required Python packages are installed before starting Stage 1 (zero network call if already installed).",
             )
 
-            run_clicked = st.button(
-                "▶ Start Multi-Language Sequential Pipeline (Parse → Convert → Grammar → Align → Suggestions)",
-                type="primary",
-                disabled=(uploaded_file is None or not target_langs),
+            use_chunked_mode = st.toggle(
+                "⚡ Process pages in parallel chunks (merge into one unified output)",
+                value=False,
+                help="Splits PDF pages into contiguous chunks processed across worker threads (with serialized IndicTrans2 ML lock), then merges pages 1..N into one single document.",
+                key="use_chunked_parallel_mode",
             )
+            chunk_size_val = 10
+            chunk_workers_val = 2
+            if use_chunked_mode:
+                ch1, ch2 = st.columns(2)
+                with ch1:
+                    chunk_size_val = st.selectbox(
+                        "Pages per chunk",
+                        options=[5, 10, 20],
+                        index=1,
+                        key="chunk_size_select",
+                    )
+                with ch2:
+                    chunk_workers_val = st.selectbox(
+                        "Worker threads",
+                        options=[2, 3, 4],
+                        index=0,
+                        key="chunk_workers_select",
+                    )
+
+            btn_col1, btn_col2 = st.columns([1.4, 1.4])
+            with btn_col1:
+                run_bg_clicked = st.button(
+                    "🚀 Start in Background (Keep Proofreading!)",
+                    type="primary",
+                    disabled=(uploaded_file is None or not target_langs or not can_submit_job),
+                    help="Runs conversion in the background so you can immediately proofread local files or completed pages.",
+                )
+            with btn_col2:
+                run_clicked = st.button(
+                    "▶ Run Live Foreground Pipeline (Watch Page-by-Page)",
+                    disabled=(uploaded_file is None or not target_langs or not can_submit_job),
+                )
+
+            if run_bg_clicked and uploaded_file is not None and target_langs:
+                api_key_bg = st.session_state.get("online_api_key", "") if mode_choice == "online" else ""
+                if mode_choice == "online" and not api_key_bg.strip():
+                    st.error("Please enter your API key in the sidebar before running in Online mode.")
+                elif use_chunked_mode and Path(uploaded_file.name).suffix.lower() == ".pdf":
+                    try:
+                        ctx_chk = auth_db.mint_verified_context_for_session(session_token)
+                        warm_trans_chk = _get_cached_translator()
+                        raw_pdf_bytes = uploaded_file.getvalue()
+
+                        def _launch_chunked() -> None:
+                            try:
+                                run_chunked_processing_stages(
+                                    file_bytes=raw_pdf_bytes,
+                                    original_filename=uploaded_file.name,
+                                    source_lang=source_lang,
+                                    target_lang=target_langs[0],
+                                    mode=mode_choice,
+                                    domain_profile=domain_profile,
+                                    book_context=book_context_input or default_book_name,
+                                    chunk_size=int(chunk_size_val),
+                                    chunk_workers=int(chunk_workers_val),
+                                    provider_name=provider_name,
+                                    model_name=model_name,
+                                    api_key=api_key_bg,
+                                    redaction_enabled=redaction_enabled,
+                                    ctx=ctx_chk,
+                                    storage_manager=storage_manager,
+                                    auth_db=auth_db,
+                                    translator=warm_trans_chk,
+                                    coordinator=job_coordinator,
+                                    thread_registry=thread_registry,
+                                    ocr_dpi=settings.ocr_dpi,
+                                )
+                            except Exception:
+                                pass
+
+                        # Quick admission pre-check so UI reports JobBusyError immediately
+                        adm_now = job_coordinator.get_server_admission_status(current_user.tenant_id)
+                        if not adm_now["can_submit"]:
+                            st.warning(adm_now["busy_message"])
+                        else:
+                            threading.Thread(
+                                target=_launch_chunked,
+                                name=f"chunk-main-{ctx_chk.job_id[:8]}",
+                                daemon=True,
+                            ).start()
+                            time.sleep(0.05)
+                            st.success(
+                                f"⚡ Chunked parallel job `{ctx_chk.job_id}` started ({chunk_size_val} pages/chunk, "
+                                f"{chunk_workers_val} workers)! Refresh-safe progress is shown above."
+                            )
+                            st.rerun()
+                    except JobBusyError as busy_err:
+                        st.warning(str(busy_err))
+                    except Exception as exc:
+                        st.error(f"Could not start chunked job: {exc}")
+                else:
+                    try:
+                        ctx_bg = auth_db.mint_verified_context_for_session(session_token)
+                        warm_trans_bg = _get_cached_translator()
+                        bg_job_id = bg_runner.start_job(
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.user_id,
+                            job_id=ctx_bg.job_id,
+                            original_filename=uploaded_file.name,
+                            source_lang=source_lang,
+                            target_langs=target_langs,
+                            book_context=book_context_input or default_book_name,
+                            runner_fn=run_multilang_processing_stages,
+                            runner_kwargs={
+                                "file_bytes": uploaded_file.getvalue(),
+                                "original_filename": uploaded_file.name,
+                                "source_lang": source_lang,
+                                "target_langs": target_langs,
+                                "mode": mode_choice,
+                                "domain_profile": domain_profile,
+                                "book_context": book_context_input or default_book_name,
+                                "provider_name": provider_name,
+                                "model_name": model_name,
+                                "api_key": api_key_bg,
+                                "redaction_enabled": redaction_enabled,
+                                "ctx": ctx_bg,
+                                "storage_manager": storage_manager,
+                                "settings": settings,
+                                "auth_db": auth_db,
+                                "translator": warm_trans_bg,
+                            },
+                            thread_registry=thread_registry,
+                            auth_db=auth_db,
+                        )
+                        st.success(
+                            f"🚀 Background job `{bg_job_id}` started! You can now switch to **📝 Proofreading Studio** "
+                            "to edit any local Book Folder file or inspect completed pages while it runs."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not start background job: {exc}")
 
         # ---- Step 2: Live Multi-Language 5-Stage Sequential Processing ----
         if run_clicked and uploaded_file is not None and target_langs:
@@ -2897,6 +3863,7 @@ def render_app() -> None:
 
                         for ev in stream_multilang_processing_events(
                             poll_interval=0.5,
+                            thread_registry=thread_registry,
                             file_bytes=uploaded_file.getvalue(),
                             original_filename=uploaded_file.name,
                             source_lang=source_lang,
