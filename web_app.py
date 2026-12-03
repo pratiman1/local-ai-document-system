@@ -863,6 +863,10 @@ def _render_with_error_boundary(section_key: str, render_fn: Callable[[], None])
 def _get_cached_auth_db(db_path_str: str) -> AuthDatabase:
     db = AuthDatabase(db_path=Path(db_path_str))
     try:
+        db.seed_initial_admin_from_env()
+    except Exception:
+        pass
+    try:
         reconcile_stale_jobs(db, coordinator=get_default_job_coordinator(), stale_after_seconds=60)
     except Exception:
         pass
@@ -3477,6 +3481,40 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
         except AuthError as err:
             st.error(f"Google Sign-In failed: {err}")
 
+    # ---- Phase 15: One-Time Initial Administrator Setup (only when 0 users exist) ----
+    if not auth_db.has_any_users():
+        st.title("🚀 Initial Administrator Setup")
+        st.info(
+            "Welcome! No accounts exist yet on this server. Create the first **System Administrator** "
+            "account below (no SMTP configuration required). Once created, this setup screen disappears permanently."
+        )
+        with st.container(border=True):
+            with st.form("initial_admin_setup_form"):
+                setup_user = st.text_input("Admin Username", placeholder="e.g. admin")
+                setup_email = st.text_input("Admin Email", placeholder="e.g. admin@yourdomain.com")
+                setup_name = st.text_input("Full Name", value="System Administrator")
+                setup_pw = st.text_input("Password (min 8 chars, upper/lower/digit)", type="password")
+                setup_pw2 = st.text_input("Confirm Password", type="password")
+                setup_submit = st.form_submit_button("Create Administrator & Sign In", type="primary")
+            if setup_submit:
+                if setup_pw != setup_pw2:
+                    st.error("Passwords do not match.")
+                else:
+                    try:
+                        admin_user = auth_db.register_user(
+                            username=setup_user,
+                            email=setup_email,
+                            password=setup_pw,
+                            full_name=setup_name,
+                        )
+                        token = auth_db.create_session(admin_user)
+                        st.session_state["auth_session_token"] = token
+                        st.session_state["last_export_result"] = None
+                        st.rerun()
+                    except AuthError as err:
+                        st.error(str(err))
+        return
+
     st.title("🔐 Local AI Document Translator — Sign In")
     st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
 
@@ -3903,6 +3941,55 @@ def _render_admin_governance_tab(
     # ---- 2. User Management ----
     with st.container(border=True):
         st.markdown("##### 👥 User Management (RBAC)")
+        with st.expander("➕ Create New User", expanded=False):
+            import secrets as _secrets
+
+            with st.form("admin_create_user_form", clear_on_submit=True):
+                cu_c1, cu_c2 = st.columns(2)
+                with cu_c1:
+                    new_username = st.text_input("Username", placeholder="e.g. jane.doe")
+                    new_full_name = st.text_input("Full Name", placeholder="e.g. Jane Doe")
+                    new_role = st.selectbox("Role", options=["member", "admin"], index=0)
+                with cu_c2:
+                    new_email = st.text_input("Email", placeholder="e.g. jane@company.com")
+                    gen_strong_pw = st.checkbox("Auto-generate strong temporary password", value=False)
+                    new_password = st.text_input(
+                        "Password (required unless auto-generating)",
+                        type="password",
+                    )
+                force_verified = st.checkbox("Pre-verify email (allow immediate sign-in without SMTP)", value=True)
+                create_submitted = st.form_submit_button("➕ Create User Account", type="primary")
+
+            if create_submitted:
+                chosen_pw = new_password
+                if gen_strong_pw:
+                    chosen_pw = f"Aa1!{_secrets.token_urlsafe(12)}"
+                try:
+                    created = auth_db.create_user_by_admin(
+                        current_user,
+                        username=new_username,
+                        email=new_email,
+                        password=chosen_pw,
+                        full_name=new_full_name,
+                        role=new_role,
+                        force_verified=bool(force_verified),
+                    )
+                    if gen_strong_pw:
+                        st.session_state["admin_last_created_pw_notice"] = (
+                            f"Created `{created.username}` ({created.role}). "
+                            f"One-time generated password (copy now): `{chosen_pw}`"
+                        )
+                    else:
+                        st.session_state["admin_last_created_pw_notice"] = (
+                            f"Created `{created.username}` ({created.role}) in isolated tenant `{created.tenant_id}`."
+                        )
+                    st.rerun()
+                except AuthError as err:
+                    st.error(str(err))
+
+        if st.session_state.get("admin_last_created_pw_notice"):
+            st.success(st.session_state.pop("admin_last_created_pw_notice"))
+
         try:
             users = auth_db.list_all_users(current_user)
         except AuthError as err:

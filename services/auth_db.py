@@ -492,6 +492,170 @@ class AuthDatabase:
             role=clean_role,
         )
 
+    def has_any_users(self) -> bool:
+        """Returns True if at least one user account exists in the database."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+            return row is not None
+
+    def has_any_admin(self) -> bool:
+        """Returns True if at least one active admin account exists in the database."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE LOWER(role) = 'admin' AND is_active = 1 LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def seed_initial_admin_from_env(self) -> Optional[AuthenticatedUser]:
+        """
+        Phase 15: Optional idempotent admin bootstrap from environment variables:
+        `LOCALAI_ADMIN_USERNAME`, `LOCALAI_ADMIN_EMAIL`, `LOCALAI_ADMIN_PASSWORD`
+        (plus optional `LOCALAI_ADMIN_FULL_NAME`).
+        Only runs when `has_any_admin()` is False and all three required env vars are set.
+        Never overwrites an existing admin and never logs passwords.
+        """
+        if self.has_any_admin():
+            return None
+
+        username = os.environ.get("LOCALAI_ADMIN_USERNAME", "").strip()
+        email = os.environ.get("LOCALAI_ADMIN_EMAIL", "").strip().lower()
+        password = os.environ.get("LOCALAI_ADMIN_PASSWORD", "")
+        full_name = os.environ.get("LOCALAI_ADMIN_FULL_NAME", "").strip()
+
+        if not (username and email and password):
+            return None
+
+        if not _USERNAME_RE.fullmatch(username):
+            raise AuthError("LOCALAI_ADMIN_USERNAME must be 3–40 characters (letters, digits, '_', '-', '.').")
+        if not _EMAIL_RE.fullmatch(email):
+            raise AuthError("LOCALAI_ADMIN_EMAIL must be a valid email address.")
+
+        clean_name = (full_name or username)[:120]
+        pw_hash = hash_password(password)
+        user_id = validate_identifier(f"usr_{uuid.uuid4().hex[:16]}", "user_id")
+        tenant_id = validate_identifier(f"ten_{uuid.uuid4().hex[:16]}", "tenant_id")
+        now_iso = _iso_now()
+
+        try:
+            with self._connect() as conn:
+                if conn.execute(
+                    "SELECT 1 FROM users WHERE LOWER(role) = 'admin' AND is_active = 1 LIMIT 1"
+                ).fetchone():
+                    return None
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, tenant_id, username, email, full_name, password_hash,
+                        role, is_active, email_verified, auth_provider, failed_login_attempts, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'admin', 1, 1, 'local', 0, ?)
+                    """,
+                    (user_id, tenant_id, username, email, clean_name, pw_hash, now_iso),
+                )
+        except sqlite3.IntegrityError:
+            return None
+
+        self.log_event(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            event_type="auth.admin_env_seed",
+            outcome="success",
+            details={"username": username, "role": "admin"},
+        )
+        return AuthenticatedUser(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            username=username,
+            email=email,
+            full_name=clean_name,
+            role="admin",
+        )
+
+    def create_user_by_admin(
+        self,
+        actor: AuthenticatedUser,
+        *,
+        username: str,
+        email: str,
+        password: str,
+        full_name: str = "",
+        role: str = "member",
+        tenant_id: Optional[str] = None,
+        force_verified: bool = True,
+    ) -> AuthenticatedUser:
+        """
+        Phase 15: RBAC-protected Admin user provisioning.
+        Strictly enforces `require_admin(actor)` and allows creating `member` or `admin`
+        accounts directly (optionally pre-verified) without requiring SMTP.
+        """
+        require_admin(actor)
+        clean_role = (role or "member").strip().lower()
+        if clean_role not in ("member", "admin"):
+            raise AuthError("Role must be either 'member' or 'admin'.")
+
+        clean_user = (username or "").strip()
+        clean_email = (email or "").strip().lower()
+        clean_name = (full_name or clean_user).strip()[:120]
+
+        if not _USERNAME_RE.fullmatch(clean_user):
+            raise AuthError("Username must be 3–40 characters (letters, digits, '_', '-', '.').")
+        if not _EMAIL_RE.fullmatch(clean_email):
+            raise AuthError("Please enter a valid email address.")
+
+        pw_hash = hash_password(password)
+        user_id = validate_identifier(f"usr_{uuid.uuid4().hex[:16]}", "user_id")
+        resolved_tenant = validate_identifier(
+            tenant_id if tenant_id else f"ten_{uuid.uuid4().hex[:16]}",
+            "tenant_id",
+        )
+        verified_flag = 1 if force_verified else 0
+        now_iso = _iso_now()
+
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, tenant_id, username, email, full_name, password_hash,
+                        role, is_active, email_verified, auth_provider, failed_login_attempts, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'local', 0, ?)
+                    """,
+                    (
+                        user_id,
+                        resolved_tenant,
+                        clean_user,
+                        clean_email,
+                        clean_name,
+                        pw_hash,
+                        clean_role,
+                        verified_flag,
+                        now_iso,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise AuthError("An account with that username or email already exists.") from exc
+
+        self.log_event(
+            tenant_id=actor.tenant_id,
+            user_id=actor.user_id,
+            event_type="admin.create_user",
+            outcome="success",
+            details={
+                "target_user_id": user_id,
+                "target_username": clean_user,
+                "target_tenant_id": resolved_tenant,
+                "role": clean_role,
+                "email_verified": bool(verified_flag),
+            },
+        )
+        return AuthenticatedUser(
+            user_id=user_id,
+            tenant_id=resolved_tenant,
+            username=clean_user,
+            email=clean_email,
+            full_name=clean_name,
+            role=clean_role,
+        )
+
     def authenticate(self, *, identifier: str, password: str) -> AuthenticatedUser:
         """Authenticates by username or email with brute-force lockout protection."""
         clean_id = (identifier or "").strip()
