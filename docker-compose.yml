@@ -1,0 +1,55 @@
+services:
+  # 1. Local IndicTrans2 OpenAI-Compatible Loopback Bridge (stdlib ThreadingHTTPServer)
+  indictrans-bridge:
+    image: python:3.12-slim
+    working_dir: /app
+    command: >
+      sh -c "OMP_NUM_THREADS=1 python scripts/indictrans_server.py --port 8099"
+    environment:
+      - OMP_NUM_THREADS=1
+      - LOCALAI_BRIDGE_PORT=8099
+      - LOCALAI_BRIDGE_SOURCE_LANG=eng
+      - LOCALAI_BRIDGE_TARGET_LANG=hin
+    ports:
+      - "127.0.0.1:8099:8099"
+    volumes:
+      - .:/app:ro
+      - ./models:/app/models:ro
+    restart: unless-stopped
+
+  # 2. Main Multi-Tenant Streamlit Web Application
+  web-app:
+    image: python:3.12-slim
+    working_dir: /app
+    command: >
+      sh -c "OMP_NUM_THREADS=1 streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0"
+    environment:
+      - OMP_NUM_THREADS=1
+      - APP_EXECUTION_MODE=server
+      - LOCALAI_BRIDGE_PORT=8099
+      - LOCALAI_AUTO_INSTALL_DEPS=0
+      - LOCALAI_AUTO_DOWNLOAD_MODELS=0
+    ports:
+      - "8501:8501"
+    volumes:
+      - .:/app
+      - ./models:/app/models
+      - ./storage:/app/storage
+      - ./data:/app/data
+    depends_on:
+      - indictrans-bridge
+    restart: unless-stopped
+
+  # 3. Optional Isolated Tier 2 Layout Worker (DocTranslater / Yanfu) — opt-in via `--profile tier2`
+  layout-worker:
+    image: python:3.11-slim
+    profiles: ["tier2"]
+    working_dir: /work
+    environment:
+      - OPENAI_BASE_URL=http://indictrans-bridge:8099/v1
+      - OPENAI_API_KEY=local-indictrans2
+    volumes:
+      - ./storage:/work/storage
+    depends_on:
+      - indictrans-bridge
+    command: ["sleep", "infinity"]

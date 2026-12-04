@@ -74,6 +74,7 @@ from config.settings import (
     get_execution_mode,
 )
 from exporters.layout_math import reconstruct_pdf_deterministic
+from exporters.layout_pdf_engine import export_precision_layout_pdf
 from exporters.pdf_reconstructor import run_pdf_export_job
 from exporters.seamless_copy_exporter import (
     align_pages_to_source_geometry,
@@ -1895,12 +1896,57 @@ def run_multilang_processing_stages(
                             page_number=p_num,
                         )
 
+                    # Auto-persist an editable draft JSON + TXT copy to the user's Book Folder
+                    # so the converted output is ALWAYS visible for editing (even across refreshes/restarts)
+                    draft_saved_path = ""
+                    draft_saved_name = ""
+                    try:
+                        import json as _json_mod
+                        book_root_draft = resolve_within(
+                            storage_manager.get_tenant_root(lang_ctx), "books", clean_book_ctx, tgt_lang
+                        )
+                        book_root_draft.mkdir(parents=True, exist_ok=True)
+                        draft_json_name = f"{doc_stem}_{tgt_lang}_editable.json"
+                        draft_json_path = resolve_within(book_root_draft, draft_json_name)
+                        draft_payload = {
+                            "original_filename": original_filename,
+                            "doc_stem": doc_stem,
+                            "book_context": clean_book_ctx,
+                            "source_lang": source_lang,
+                            "target_lang": tgt_lang,
+                            "pages": aligned_pages,
+                        }
+                        atomic_write_bytes(
+                            draft_json_path,
+                            _json_mod.dumps(draft_payload, ensure_ascii=False, indent=2).encode("utf-8"),
+                        )
+                        draft_saved_path = str(draft_json_path)
+                        draft_saved_name = draft_json_name
+                    except Exception:
+                        pass
+
+                    if auth_db is not None:
+                        try:
+                            auth_db.complete_job(
+                                job_id=lang_job_id,
+                                tenant_id=lang_ctx.tenant_id,
+                                document_id=document_id,
+                                page_count=len(aligned_pages),
+                                ocr_pages=ocr_pages_count,
+                                direct_pages=direct_pages_count,
+                                export_filename=draft_saved_name or original_filename,
+                                export_path=draft_saved_path or str(input_pdf_path),
+                            )
+                        except Exception:
+                            pass
+
                     languages_out[tgt_lang] = {
                         "job_id": lang_job_id,
                         "tenant_id": lang_ctx.tenant_id,
                         "user_id": lang_ctx.user_id,
                         "document_id": document_id,
                         "input_pdf_path": str(input_pdf_path),
+                        "editable_draft_path": draft_saved_path,
                         "original_filename": original_filename,
                         "doc_stem": doc_stem,
                         "book_context": clean_book_ctx,
@@ -2057,10 +2103,23 @@ def publish_multilang_documents(
       `animated_html` (offline 3D animated interactive flipbook), `docx`, `txt`, `md`, and `zip`.
     Saves strictly under `<tenant_root>/books/<sanitized_book_context>/<target_lang>/`.
     """
-    valid_fmts = {"pdf", "seamless_copy", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"}
+    valid_fmts = {
+        "pdf",
+        "precision_layout_pdf",
+        "seamless_copy",
+        "themed_pdf",
+        "animated_html",
+        "docx",
+        "txt",
+        "md",
+        "zip",
+    }
     chosen_fmts = [f.strip().lower() for f in (export_formats or []) if f.strip().lower() in valid_fmts]
     if not chosen_fmts:
-        raise ValueError("Please select at least one export format (pdf, seamless_copy, themed_pdf, animated_html, docx, txt, md, zip).")
+        raise ValueError(
+            "Please select at least one export format "
+            "(pdf, precision_layout_pdf, seamless_copy, themed_pdf, animated_html, docx, txt, md, zip)."
+        )
 
     langs_map = multi_bundle.get("languages", {})
     selected_langs = list(target_langs or multi_bundle.get("target_langs") or list(langs_map.keys()))
@@ -2083,6 +2142,7 @@ def publish_multilang_documents(
 
     has_python_docx = importlib.util.find_spec("docx") is not None
     need_pdf = ("pdf" in chosen_fmts) or ("zip" in chosen_fmts and len(chosen_fmts) == 1)
+    need_precision_layout_pdf = "precision_layout_pdf" in chosen_fmts
     need_seamless_copy = "seamless_copy" in chosen_fmts
     need_themed_pdf = "themed_pdf" in chosen_fmts
     need_animated_html = "animated_html" in chosen_fmts
@@ -2176,6 +2236,35 @@ def publish_multilang_documents(
                 if save_to_book_folder:
                     bp = resolve_within(lg_dir, pdf_name)
                     atomic_write_bytes(bp, pdf_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_precision_layout_pdf:
+                prec_name = f"{doc_stem}_{lg}_precision_layout.pdf"
+                prec_path = storage_manager.allocate_export_path(prec_name, context=lg_ctx)
+                prec_res = export_precision_layout_pdf(
+                    source_pdf_path=str(lb["input_pdf_path"]),
+                    output_pdf_path=str(prec_path),
+                    source_lang=str(multi_bundle.get("source_lang") or "eng"),
+                    target_lang=lg,
+                    translated_pages=exp_pages,
+                    engine_preference="auto",
+                )
+                prec_bytes = prec_res["pdf_bytes"]
+                per_lang_artifacts[lg]["precision_layout_pdf"] = {
+                    "filename": prec_name,
+                    "path": str(prec_path),
+                    "bytes": prec_bytes,
+                    "mime": "application/pdf",
+                    "engine_used": prec_res["engine_used"],
+                    "preserved_images": prec_res["preserved_images"],
+                    "preserved_formulas": prec_res["preserved_formulas"],
+                    "collision_count": prec_res["collision_count"],
+                }
+                if not primary_name:
+                    primary_name, primary_path = prec_name, str(prec_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, prec_name)
+                    atomic_write_bytes(bp, prec_bytes)
                     saved_paths.append(str(bp))
 
             if need_seamless_copy:
@@ -5607,9 +5696,20 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     with col_fmt:
                         chosen_formats = st.multiselect(
                             "Select Output Format(s)",
-                            options=["seamless_copy", "pdf", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"],
+                            options=[
+                                "precision_layout_pdf",
+                                "seamless_copy",
+                                "pdf",
+                                "themed_pdf",
+                                "animated_html",
+                                "docx",
+                                "txt",
+                                "md",
+                                "zip",
+                            ],
                             default=["seamless_copy", "themed_pdf", "animated_html", "zip"] if len(ready_langs) > 1 else ["seamless_copy", "themed_pdf", "animated_html"],
                             format_func=lambda f: {
+                                "precision_layout_pdf": "📐 Precision Layout PDF (Formulas + Images + Columns)",
                                 "seamless_copy": "📎 Seamless Copy (Exact Input Format + Page Alignment)",
                                 "pdf": "📄 PDF (Layout-Preserved)",
                                 "themed_pdf": "✨ Beautiful Themed PDF (Book Theme + Page Transitions)",
@@ -5678,6 +5778,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         f"Saved {len(last_publish['saved_paths'])} file(s) to local book folder "
                         f"`books/{last_publish['book_context']}/<lang>/`."
                     )
+                for _pl_lg, _pl_map in (last_publish.get("per_language") or {}).items():
+                    _prec_art = _pl_map.get("precision_layout_pdf")
+                    if _prec_art:
+                        st.info(
+                            f"📐 **Precision Layout PDF (`{_pl_lg}`):** "
+                            f"engine=`{_prec_art.get('engine_used', 'native_formula_math')}` · "
+                            f"preserved images=`{_prec_art.get('preserved_images', 0)}` · "
+                            f"preserved formulas=`{_prec_art.get('preserved_formulas', 0)}` · "
+                            f"collisions=`{_prec_art.get('collision_count', 0)}`"
+                        )
                 zip_art = last_publish.get("zip_artifact")
                 if zip_art:
                     st.download_button(

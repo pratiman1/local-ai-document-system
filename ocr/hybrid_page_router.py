@@ -20,12 +20,98 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pymupdf
+
+_MATH_FONT_TOKENS: Tuple[str, ...] = (
+    "cmmi",
+    "cmsy",
+    "cmex",
+    "cambriamath",
+    "cambria math",
+    "stix",
+    "mtextra",
+    "symbol",
+    "asana-math",
+    "latinmodernmath",
+    "lmmath",
+    "mathjax",
+    "texgyre",
+    "xitsmath",
+    "dejavumath",
+)
+
+_UNICODE_MATH_CHARS = set(
+    "∑∫∬∭∮√∛∜≤≥≠≈≡≢∞∂∇±∓×÷∈∉∋∀∃∄∅∏∐⊂⊃⊆⊇∪∩∧∨¬⇒⇔→←↔↦∝∠⊥∥⋅∘⊗⊕"
+    "αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩ"
+)
+
+_DISPLAY_LATEX_RE = re.compile(r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\))")
+_EQUATION_LINE_RE = re.compile(
+    r"^\s*(?:[A-Za-zα-ωΑ-Ω][A-Za-z0-9_'\(\),\s]{0,18})\s*[=≈≠≤≥<>]\s*[^\n]{1,120}$"
+)
+_MATH_OP_RE = re.compile(r"[+\-*/^=±×÷∑∫√≤≥≠≈∞∂∈∀∃]")
+
+
+def is_formula_span_or_block(blk: Dict[str, Any]) -> bool:
+    """
+    Phase 19: Detects mathematical equations / formula blocks from PyMuPDF block dicts using:
+      1. Math font families (`CMMI`, `CMSY`, `CMEX`, `CambriaMath`, `STIX`, `MTExtra`,
+         `Symbol`, `Asana-Math`, `LatinModernMath`).
+      2. High density of Unicode math operators/symbols & Greek math letters.
+      3. Display equation patterns (`$$...$$`, `\\[...\\]`, standalone `f(x) = ...` / `E = mc^2`).
+    """
+    lines = blk.get("lines") or []
+    all_text_parts: List[str] = []
+    math_font_chars = 0
+    total_non_space = 0
+
+    for ln in lines:
+        for sp in ln.get("spans") or []:
+            stxt = str(sp.get("text") or "")
+            if not stxt:
+                continue
+            all_text_parts.append(stxt)
+            font_low = str(sp.get("font") or "").lower()
+            is_mfont = any(tok in font_low for tok in _MATH_FONT_TOKENS)
+            ns = sum(1 for ch in stxt if not ch.isspace())
+            total_non_space += ns
+            if is_mfont:
+                math_font_chars += ns
+
+    block_text = " ".join(all_text_parts).strip()
+    if not block_text or total_non_space == 0:
+        return False
+
+    # 1. Math font family dominance (>= 35% of non-space characters)
+    if (math_font_chars / float(total_non_space)) >= 0.35 and total_non_space >= 2:
+        return True
+
+    # 2. Explicit LaTeX display/inline equation blocks
+    if _DISPLAY_LATEX_RE.search(block_text):
+        return True
+
+    # 3. Unicode math operator / Greek symbol density
+    uni_math_count = sum(1 for ch in block_text if ch in _UNICODE_MATH_CHARS)
+    if uni_math_count >= 2 and (uni_math_count / float(total_non_space)) >= 0.12:
+        return True
+    if uni_math_count >= 1 and "=" in block_text and total_non_space <= 80:
+        return True
+
+    # 4. Compact standalone algebraic equation (e.g. `E = mc^2`, `f(x) = ax^2 + bx + c`)
+    # Guard against normal prose sentences by requiring low long-English-word count
+    words = re.findall(r"[A-Za-z]{4,}", block_text)
+    if len(words) <= 1 and len(lines) <= 3 and _EQUATION_LINE_RE.match(block_text):
+        ops = _MATH_OP_RE.findall(block_text)
+        if len(ops) >= 2 or ("^" in block_text or "_" in block_text or "(" in block_text):
+            return True
+
+    return False
 
 
 def compute_native_text_quality(text: str) -> Tuple[float, int]:
@@ -121,6 +207,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     page_h = round(float(page.rect.height), 2)
     raw_dict = page.get_text("dict")
     text_regions: List[Dict[str, Any]] = []
+    formula_obstacles: List[Dict[str, Any]] = []
 
     for b_idx, blk in enumerate(raw_dict.get("blocks", [])):
         if blk.get("type", 0) != 0:
@@ -154,6 +241,16 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
         bb = blk.get("bbox", (0.0, 0.0, page_w, page_h))
         bbox = [round(float(v), 2) for v in bb]
+
+        # Phase 19: Protect formula/math blocks as non-redacted obstacles (pixel-preserved!)
+        if is_formula_span_or_block(blk):
+            formula_obstacles.append({
+                "kind": "formula",
+                "bbox": bbox,
+                "text": block_text,
+            })
+            continue
+
         avg_fs = round(sum(font_sizes) / max(1, len(font_sizes)), 2) if font_sizes else 11.0
         primary_color = colors[0] if colors else (0.0, 0.0, 0.0)
         align = _infer_alignment((bbox[0], bbox[1], bbox[2], bbox[3]), page_w)
@@ -169,7 +266,8 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "alignment": align,
         })
 
-    graphics = _extract_graphic_obstacles(page)
+    graphics = _extract_graphic_obstacles(page) + formula_obstacles
+    graphics.sort(key=lambda g: (g["bbox"][1], g["bbox"][0], g["bbox"][3], g["bbox"][2]))
     return {
         "page_number": page_number,
         "width": page_w,

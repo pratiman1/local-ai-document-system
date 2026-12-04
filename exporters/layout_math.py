@@ -908,6 +908,19 @@ def reconstruct_pdf_deterministic(
     ms_per_page = round(elapsed_ms / max(1, output_page_count), 2)
     pages_per_min = round((output_page_count / max(0.001, elapsed_ms / 1000.0)) * 60.0, 1)
 
+    preserved_images = sum(
+        1
+        for pl in page_layouts
+        for g in pl.get("graphics", [])
+        if g.get("kind") in ("image", "vector_graphic")
+    )
+    preserved_formulas = sum(
+        1
+        for pl in page_layouts
+        for g in pl.get("graphics", [])
+        if g.get("kind") == "formula"
+    )
+
     return {
         "pdf_bytes": pdf_bytes,
         "input_page_count": input_page_count,
@@ -916,12 +929,16 @@ def reconstruct_pdf_deterministic(
         "reading_order": reading_order_by_page,
         "total_graphic_overlap_area": round(total_overlap_area, 4),
         "collision_count": total_collisions,
+        "preserved_images": preserved_images,
+        "preserved_formulas": preserved_formulas,
         "telemetry": {
             "input_pages": input_page_count,
             "output_pages": output_page_count,
             "placed_line_count": len(all_placed_lines),
             "total_graphic_overlap_area": round(total_overlap_area, 4),
             "collision_count": total_collisions,
+            "preserved_images": preserved_images,
+            "preserved_formulas": preserved_formulas,
             "elapsed_ms": elapsed_ms,
             "ms_per_page": ms_per_page,
             "pages_per_min": pages_per_min,

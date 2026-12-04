@@ -569,6 +569,20 @@ class SelfHealingManager:
         except Exception:
             model_checklist = []
 
+        try:
+            from exporters.layout_pdf_engine import detect_external_layout_engines
+            layout_engines = detect_external_layout_engines(
+                probe_bridge=probe_services,
+                which_fn=which_fn,
+            )
+        except Exception:
+            layout_engines = {
+                "tier2_ready": False,
+                "bridge_healthy": False,
+                "doctranslater_bin": None,
+                "yanfu_bin": None,
+            }
+
         return {
             "items": items,
             "missing_required": missing_required,
@@ -576,6 +590,7 @@ class SelfHealingManager:
             "fonts": font_info,
             "torchvision_abi": tv_abi,
             "translation_models": model_checklist,
+            "layout_engines": layout_engines,
             "all_core_ok": len(missing_required) == 0,
         }
 
