@@ -2822,6 +2822,27 @@ def _render_coordinator_admission_panel(
         and recent.get("result_bundle") is not None
         and st.session_state.get("last_loaded_coord_job_id") != recent["job_id"]
     ):
+        # Auto-load unified chunked result into Step 3 & Proofreading Studio immediately
+        res_c = recent["result_bundle"]
+        if st.session_state.get("multi_bundle") is None and isinstance(res_c, dict):
+            tgt_c = res_c.get("target_lang", "hin")
+            st.session_state["processed_bundle"] = res_c
+            st.session_state["multi_bundle"] = {
+                "tenant_id": res_c["tenant_id"],
+                "user_id": res_c["user_id"],
+                "document_id": res_c.get("document_id"),
+                "input_pdf_path": res_c.get("input_pdf_path"),
+                "original_filename": res_c["original_filename"],
+                "doc_stem": res_c["doc_stem"],
+                "book_context": res_c["book_context"],
+                "source_lang": res_c["source_lang"],
+                "target_langs": [tgt_c],
+                "mode": res_c.get("mode", "offline"),
+                "page_count": res_c["page_count"],
+                "languages": {tgt_c: res_c},
+            }
+            st.session_state["word_active_lang"] = tgt_c
+            st.session_state["last_loaded_coord_job_id"] = recent["job_id"]
         with st.container(border=True):
             lc1, lc2 = st.columns([4.0, 1.5])
             with lc1:
@@ -3192,7 +3213,9 @@ def _render_word_studio_tab(
                             except Exception as exc:
                                 st.error(f"Failed to load file: {exc}")
             elif bg_runner is not None and current_user is not None:
-                active_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=True)
+                all_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=False)
+                active_bg = [j for j in all_bg if j.get("status") == "running"]
+                completed_bg = [j for j in all_bg if j.get("status") == "completed" and j.get("result_bundle")]
                 if active_bg:
                     bg_job = active_bg[0]
                     done_cnt = len(bg_job.get("completed_pages") or {})
@@ -3209,6 +3232,42 @@ def _render_word_studio_tab(
                                 st.session_state["processed_bundle"] = partial
                                 st.session_state.pop("studio_local_bundle", None)
                                 st.rerun()
+                elif completed_bg:
+                    # Auto-attach latest completed conversion so the output file is ALWAYS visible for editing
+                    latest_done = completed_bg[0]
+                    if processed_bundle is None and multi_bundle is None:
+                        res_done = latest_done["result_bundle"]
+                        if isinstance(res_done, dict) and "languages" in res_done:
+                            multi_bundle = res_done
+                            first_lg = res_done["target_langs"][0]
+                            processed_bundle = res_done["languages"][first_lg]
+                            st.session_state["multi_bundle"] = multi_bundle
+                            st.session_state["processed_bundle"] = processed_bundle
+                            st.session_state["word_active_lang"] = first_lg
+                        elif isinstance(res_done, dict) and "pages" in res_done:
+                            processed_bundle = res_done
+                            st.session_state["processed_bundle"] = processed_bundle
+                    cc1, cc2 = st.columns([3.0, 1.4])
+                    with cc1:
+                        picked_done = st.selectbox(
+                            "Completed Conversion Jobs Ready to Edit",
+                            options=completed_bg,
+                            format_func=lambda j: f"✅ {j['original_filename']} ({', '.join(j.get('target_langs') or [])})",
+                            key="studio_completed_job_select",
+                        )
+                    with cc2:
+                        st.write("")
+                        if st.button("📝 Open for Editing", type="primary", key="studio_open_completed_btn"):
+                            res_p = picked_done["result_bundle"]
+                            if isinstance(res_p, dict) and "languages" in res_p:
+                                st.session_state["multi_bundle"] = res_p
+                                first_lg = res_p["target_langs"][0]
+                                st.session_state["processed_bundle"] = res_p["languages"][first_lg]
+                                st.session_state["word_active_lang"] = first_lg
+                            elif isinstance(res_p, dict) and "pages" in res_p:
+                                st.session_state["processed_bundle"] = res_p
+                            st.session_state.pop("studio_local_bundle", None)
+                            st.rerun()
 
     active_lang: Optional[str] = None
     active_bundle: Optional[Dict[str, Any]] = None
