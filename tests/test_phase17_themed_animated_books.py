@@ -240,3 +240,56 @@ def test_06_anti_oom_decoding_config_and_torchvision_abi_check(tmp_path: Path) -
 
     abi = check_torchvision_abi()
     assert "ok" in abi and "status" in abi and "remediation" in abi
+
+
+def test_07_persistent_workflow_stepper_and_language_telemetry() -> None:
+    from services.background_job_runner import BackgroundJobRunner
+
+    html_run = web_app.build_workflow_stepper_html(
+        stage_num=2,
+        status="running",
+        source_lang="eng",
+        target_langs=["hin", "tam"],
+        language_status={"hin": "running", "tam": "pending"},
+    )
+    assert "Parse / OCR" in html_run
+    assert "Convert Language" in html_run
+    assert "Proofread &amp; Publish" in html_run
+    assert "Hindi" in html_run and "Tamil" in html_run
+
+    runner = BackgroundJobRunner()
+
+    class _Ev:
+        def __init__(self, frac: float, msg: str, stage_num: int, page_number: int = 1) -> None:
+            self.kind = "progress"
+            self.fraction = frac
+            self.message = msg
+            self.stage_num = stage_num
+            self.stage_total = 5
+            self.completed = page_number
+            self.total = 2
+            self.page_number = page_number
+            self.original_text = "Hello"
+            self.translated_text = "नमस्ते"
+
+    def _fake_runner(event_cb=None, **_kwargs):
+        if event_cb:
+            event_cb(_Ev(0.3, "Language 1 of 2: Hindi — Stage 2 of 5: Language Conversion", 2, 1))
+            event_cb(_Ev(0.7, "Language 2 of 2: Tamil — Stage 2 of 5: Language Conversion", 2, 2))
+        return {"target_langs": ["hin", "tam"], "languages": {"hin": {"pages": []}, "tam": {"pages": []}}}
+
+    jid = runner.start_job(
+        tenant_id="ten_vis",
+        user_id="usr_vis",
+        original_filename="book.pdf",
+        source_lang="eng",
+        target_langs=["hin", "tam"],
+        runner_fn=_fake_runner,
+    )
+    assert runner.wait_for_job("ten_vis", jid, timeout=5.0) is True
+    done = runner.get_job("ten_vis", jid)
+    assert done is not None
+    assert done["status"] == "completed"
+    assert done["stage_num"] == 6
+    assert done["language_status"] == {"hin": "done", "tam": "done"}
+    assert len(done["recent_events"]) >= 2

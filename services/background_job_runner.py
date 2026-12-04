@@ -18,6 +18,7 @@ in a daemon background thread decoupled from Streamlit's script rerun lifecycle:
 from __future__ import annotations
 
 import copy
+import re
 import threading
 import time
 import uuid
@@ -109,6 +110,11 @@ class BackgroundJobRunner:
             "fraction": 0.0,
             "stage_num": 1,
             "stage_total": 5 if len(targets) >= 1 else 4,
+            "completed_count": 0,
+            "total_count": 0,
+            "current_lang": targets[0] if targets else "",
+            "language_status": {t: ("running" if idx == 0 else "pending") for idx, t in enumerate(targets)},
+            "recent_events": [f"[{now_iso[11:19]}] Started conversion for {', '.join(targets)}"],
             "message": "Starting background conversion...",
             "started_at": now_iso,
             "updated_at": now_iso,
@@ -146,6 +152,30 @@ class BackgroundJobRunner:
                     st_rec["message"] = msg
                     st_rec["stage_num"] = st_num
                     st_rec["stage_total"] = st_tot
+                    st_rec["completed_count"] = int(getattr(ev, "completed", st_rec.get("completed_count", 0)) or 0)
+                    st_rec["total_count"] = int(getattr(ev, "total", st_rec.get("total_count", 0)) or 0)
+
+                    # Track per-language progress from "Language X of Y: ..." stage messages
+                    m_lang = re.search(r"Language\s+(\d+)\s+of\s+(\d+)", msg)
+                    if m_lang and targets:
+                        l_idx = max(0, min(len(targets) - 1, int(m_lang.group(1)) - 1))
+                        st_rec["current_lang"] = targets[l_idx]
+                        lang_st = st_rec.setdefault("language_status", {})
+                        for i_t, t_code in enumerate(targets):
+                            if i_t < l_idx:
+                                lang_st[t_code] = "done"
+                            elif i_t == l_idx:
+                                lang_st[t_code] = "running"
+                            else:
+                                lang_st[t_code] = "pending"
+
+                    ev_log = st_rec.setdefault("recent_events", [])
+                    stamp = st_rec["updated_at"][11:19]
+                    entry = f"[{stamp}] {msg}"
+                    if not ev_log or ev_log[-1] != entry:
+                        ev_log.append(entry)
+                        if len(ev_log) > 8:
+                            del ev_log[:-8]
                     if 0.02 < frac < 0.999:
                         st_rec["eta_seconds"] = round(max(0.0, elapsed * (1.0 - frac) / frac), 1)
                     else:
@@ -202,8 +232,10 @@ class BackgroundJobRunner:
                     if st_rec is not None:
                         st_rec["status"] = "completed"
                         st_rec["fraction"] = 1.0
+                        st_rec["stage_num"] = 6
                         st_rec["eta_seconds"] = 0.0
-                        st_rec["message"] = "Background conversion complete!"
+                        st_rec["message"] = "All 5 stages complete — ready for Proofreading & Publish!"
+                        st_rec["language_status"] = {t: "done" for t in targets}
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]
                         st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)

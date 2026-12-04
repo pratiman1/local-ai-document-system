@@ -2795,52 +2795,197 @@ def _render_coordinator_admission_panel(
     return True
 
 
-def _render_background_conversion_banner(
+def build_workflow_stepper_html(
+    *,
+    stage_num: int,
+    status: str,
+    source_lang: str,
+    target_langs: Sequence[str],
+    language_status: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    Renders a clean, self-contained HTML visual workflow stepper (6 stages) plus
+    per-language conversion pills so users always see exact pipeline & language status.
+    """
+    steps = [
+        (1, "📄 Parse / OCR"),
+        (2, "🌐 Convert Language"),
+        (3, "✍️ Grammar Check"),
+        (4, "📐 Format & Align"),
+        (5, "💡 Suggestions"),
+        (6, "🚀 Proofread & Publish"),
+    ]
+    step_pills: List[str] = []
+    for num, label in steps:
+        if status == "completed" or num < stage_num:
+            bg, fg, border, icon = "#DCFCE7", "#166534", "#86EFAC", "✓"
+        elif status == "failed" and num == stage_num:
+            bg, fg, border, icon = "#FEE2E2", "#991B1B", "#FCA5A5", "✕"
+        elif num == stage_num:
+            bg, fg, border, icon = "#DBEAFE", "#1E40AF", "#60A5FA", "●"
+        else:
+            bg, fg, border, icon = "#F3F4F6", "#6B7280", "#E5E7EB", "○"
+        step_pills.append(
+            f"<span style='display:inline-flex;align-items:center;gap:5px;padding:4px 10px;"
+            f"border-radius:999px;font-size:12px;font-weight:600;background:{bg};color:{fg};"
+            f"border:1px solid {border};white-space:nowrap;'>{icon} {html_lib.escape(label)}</span>"
+        )
+
+    src_name = SUPPORTED_LANGUAGES[source_lang].name if source_lang in SUPPORTED_LANGUAGES else source_lang.upper()
+    lang_st = language_status or {}
+    lang_pills: List[str] = []
+    for lg in (target_langs or []):
+        lg_name = SUPPORTED_LANGUAGES[lg].name if lg in SUPPORTED_LANGUAGES else lg.upper()
+        st_val = "done" if status == "completed" else lang_st.get(lg, "pending")
+        if st_val == "done":
+            lbg, lfg, lbd, lic = "#DCFCE7", "#166534", "#86EFAC", "✅"
+        elif st_val == "running":
+            lbg, lfg, lbd, lic = "#FEF3C7", "#92400E", "#FCD34D", "🔄"
+        else:
+            lbg, lfg, lbd, lic = "#F3F4F6", "#4B5563", "#E5E7EB", "⏳"
+        lang_pills.append(
+            f"<span style='display:inline-flex;align-items:center;gap:4px;padding:3px 9px;"
+            f"border-radius:999px;font-size:12px;font-weight:600;background:{lbg};color:{lfg};"
+            f"border:1px solid {lbd};'>{lic} {html_lib.escape(lg_name)}</span>"
+        )
+
+    return (
+        "<div style='display:flex;flex-direction:column;gap:8px;margin:4px 0 10px 0;'>"
+        "<div style='display:flex;flex-wrap:wrap;align-items:center;gap:6px;'>"
+        + " <span style='color:#9CA3AF;font-size:12px;'>→</span> ".join(step_pills)
+        + "</div>"
+        "<div style='display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12px;color:#4B5563;'>"
+        f"<strong>Translation Route:</strong> <span>{html_lib.escape(src_name)}</span> "
+        "<span style='color:#9CA3AF;'>➜</span> "
+        + " ".join(lang_pills)
+        + "</div></div>"
+    )
+
+
+def _render_bg_tracker_body(
     *,
     current_user: AuthenticatedUser,
     bg_runner: BackgroundJobRunner,
+    in_fragment: bool = False,
 ) -> None:
-    """
-    Compact live banner at the top of the app showing any active or recently finished
-    non-blocking background conversion job so the user can proofread freely while it runs.
-    """
+    """Renders the persistent live visual workflow & language conversion panel."""
     jobs = bg_runner.list_jobs(current_user.tenant_id)
     if not jobs:
         return
     latest = jobs[0]
     status = latest["status"]
+    stage_num = int(latest.get("stage_num", 1))
+    targets = latest.get("target_langs") or []
+    lang_status = latest.get("language_status") or {}
+
     if status == "running":
         with st.container(border=True):
-            bc1, bc2 = st.columns([4.5, 1.2])
+            hdr_c1, hdr_c2 = st.columns([4.6, 1.1])
             eta_s = latest.get("eta_seconds")
             eta_str = f" · ETA ~{format_duration(eta_s)}" if eta_s is not None else ""
             done_pgs = len(latest.get("completed_pages") or {})
-            with bc1:
-                st.progress(
-                    latest["fraction"],
-                    text=f"🔄 Background Job (`{latest['original_filename']}`): {latest['message']}{eta_str} · {done_pgs} page(s) ready to preview",
+            pct_int = int(round(float(latest.get("fraction", 0.0)) * 100))
+            with hdr_c1:
+                st.markdown(
+                    f"#### 🔄 Live Conversion Workflow — `{latest['original_filename']}` "
+                    f"({pct_int}% · Elapsed {format_duration(latest.get('elapsed_seconds', 0.0))}{eta_str})"
                 )
-            with bc2:
-                if st.button("🔄 Refresh Progress", key=f"bg_refresh_{latest['job_id']}"):
+            with hdr_c2:
+                if st.button("🔄 Refresh", key=f"bg_refresh_{latest['job_id']}"):
                     st.rerun()
+
+            st.markdown(
+                build_workflow_stepper_html(
+                    stage_num=stage_num,
+                    status="running",
+                    source_lang=latest.get("source_lang", "eng"),
+                    target_langs=targets,
+                    language_status=lang_status,
+                ),
+                unsafe_allow_html=True,
+            )
+            st.progress(
+                float(latest.get("fraction", 0.0)),
+                text=f"{latest.get('message', 'Working...')} · {done_pgs} page(s) ready",
+            )
+
+            comp_pages = latest.get("completed_pages") or {}
+            ev_log = latest.get("recent_events") or []
+            if comp_pages or ev_log:
+                with st.expander(
+                    f"👀 Live Conversion Preview & Activity ({done_pgs} page(s) converted so far — stays visible across all tabs)",
+                    expanded=False,
+                ):
+                    if comp_pages:
+                        latest_pn = max(comp_pages.keys())
+                        p_obj = comp_pages[latest_pn]
+                        st.caption(f"Latest converted page: **Page {latest_pn}**")
+                        pc1, pc2 = st.columns(2)
+                        with pc1:
+                            st.markdown("**Original Source**")
+                            st.text_area(
+                                "orig_live_prev",
+                                value=str(p_obj.get("original_text", ""))[:1200],
+                                height=150,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"live_orig_{latest['job_id']}_{latest_pn}",
+                            )
+                        with pc2:
+                            st.markdown("**Converted Target Language**")
+                            st.text_area(
+                                "trans_live_prev",
+                                value=str(p_obj.get("translated_text", ""))[:1200],
+                                height=150,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"live_trans_{latest['job_id']}_{latest_pn}",
+                            )
+                    if ev_log:
+                        st.caption("Recent workflow events:")
+                        st.code("\n".join(ev_log[-5:]), language="text")
+
     elif status == "completed" and st.session_state.get("last_loaded_bg_job_id") != latest["job_id"]:
-        # Auto-attach completed multi-language bundle if no bundle is currently loaded in Step 3/4
+        # Auto-attach completed multi-language bundle so Step 3 & Step 4 appear immediately
         res_auto = latest.get("result_bundle")
-        if st.session_state.get("multi_bundle") is None and isinstance(res_auto, dict) and "languages" in res_auto:
+        attached_now = False
+        if isinstance(res_auto, dict) and "languages" in res_auto:
             st.session_state["multi_bundle"] = res_auto
             first_lg = res_auto["target_langs"][0]
             st.session_state["processed_bundle"] = res_auto["languages"][first_lg]
             st.session_state["word_active_lang"] = first_lg
             st.session_state["last_loaded_bg_job_id"] = latest["job_id"]
+            attached_now = True
+        elif isinstance(res_auto, dict) and "pages" in res_auto:
+            st.session_state["processed_bundle"] = res_auto
+            st.session_state["last_loaded_bg_job_id"] = latest["job_id"]
+            attached_now = True
+
+        if attached_now and in_fragment:
+            try:
+                st.rerun(scope="app")
+            except TypeError:
+                st.rerun()
+
         with st.container(border=True):
+            st.markdown(
+                build_workflow_stepper_html(
+                    stage_num=6,
+                    status="completed",
+                    source_lang=latest.get("source_lang", "eng"),
+                    target_langs=targets,
+                    language_status={t: "done" for t in targets},
+                ),
+                unsafe_allow_html=True,
+            )
             bc1, bc2 = st.columns([4.2, 1.5])
             with bc1:
                 st.success(
-                    f"✅ Background conversion finished for `{latest['original_filename']}` "
-                    f"in {format_duration(latest['elapsed_seconds'])}!"
+                    f"✅ Conversion finished for `{latest['original_filename']}` "
+                    f"in {format_duration(latest['elapsed_seconds'])} — ready for Proofreading & Publish!"
                 )
             with bc2:
-                if st.button("📥 Load Completed Job", type="primary", key=f"bg_load_{latest['job_id']}"):
+                if st.button("📥 Load into Step 3 / Studio", type="primary", key=f"bg_load_{latest['job_id']}"):
                     res = latest.get("result_bundle")
                     if isinstance(res, dict) and "languages" in res:
                         st.session_state["multi_bundle"] = res
@@ -2853,16 +2998,58 @@ def _render_background_conversion_banner(
                     st.rerun()
     elif status == "failed" and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
         with st.container(border=True):
+            st.markdown(
+                build_workflow_stepper_html(
+                    stage_num=stage_num,
+                    status="failed",
+                    source_lang=latest.get("source_lang", "eng"),
+                    target_langs=targets,
+                    language_status=lang_status,
+                ),
+                unsafe_allow_html=True,
+            )
             bc1, bc2 = st.columns([4.5, 1.0])
             with bc1:
                 st.error(
-                    f"❌ Background conversion failed (`{latest['original_filename']}`): "
+                    f"❌ Conversion failed (`{latest['original_filename']}`): "
                     f"{latest.get('error_message') or 'Unknown error'}"
                 )
             with bc2:
                 if st.button("Dismiss", key=f"bg_dismiss_{latest['job_id']}"):
                     st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                     st.rerun()
+
+
+def _render_background_conversion_banner(
+    *,
+    current_user: AuthenticatedUser,
+    bg_runner: BackgroundJobRunner,
+) -> None:
+    """
+    Persistent, auto-refreshing visual workflow tracker rendered above all tabs.
+    Uses `@st.fragment(run_every="2s")` while a job is actively running so switching
+    or working in other tabs NEVER loses progress view or resets user edits.
+    """
+    jobs = bg_runner.list_jobs(current_user.tenant_id)
+    if not jobs:
+        return
+    latest_status = jobs[0].get("status")
+    if latest_status == "running" and hasattr(st, "fragment"):
+        @st.fragment(run_every="2s")
+        def _live_poll_fragment() -> None:
+            _render_bg_tracker_body(
+                current_user=current_user,
+                bg_runner=bg_runner,
+                in_fragment=True,
+            )
+
+        _live_poll_fragment()
+    else:
+        _render_bg_tracker_body(
+            current_user=current_user,
+            bg_runner=bg_runner,
+            in_fragment=False,
+        )
 
 
 def _render_word_studio_tab(
@@ -4953,10 +5140,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 run_bg_clicked = st.button(
-                    "🚀 Start in Background (Keep Proofreading!)",
+                    "🚀 Start Conversion (Live Across All Tabs — Recommended)",
                     type="primary",
                     disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
-                    help="Runs conversion in the background so you can immediately proofread local files or completed pages.",
+                    help="Runs the full 5-stage workflow in the background with an auto-refreshing visual progress tracker pinned across all tabs.",
                 )
             with btn_col2:
                 run_clicked = st.button(
