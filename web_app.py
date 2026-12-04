@@ -75,6 +75,10 @@ from config.settings import (
 )
 from exporters.layout_math import reconstruct_pdf_deterministic
 from exporters.pdf_reconstructor import run_pdf_export_job
+from exporters.seamless_copy_exporter import (
+    align_pages_to_source_geometry,
+    build_seamless_converted_copy,
+)
 from exporters.themed_book_exporter import (
     build_animated_flipbook_html,
     build_themed_pdf,
@@ -125,6 +129,7 @@ from services.job_recovery import (
     soft_delete_book_file,
 )
 from services.keychain_manager import request_credentials_scope
+from services.language_grammar_checker import check_and_fix_language_grammar
 from services.local_ai_formatter import (
     SUGGESTED_LOCAL_MODELS,
     check_local_llm_health,
@@ -1812,24 +1817,33 @@ def run_multilang_processing_stages(
                         for idx, p in enumerate(translated_pages, start=1):
                             p_num = int(p.get("page_number", idx))
                             enh_p = enhanced_by_page.get(p_num) or {}
-                            final_text = (
+                            final_text_raw = (
                                 enh_p.get("enhanced_translation")
                                 if enh_p.get("status") == "Done" and enh_p.get("enhanced_translation")
                                 else p.get("translated_text", "")
                             )
+                            # Goal 2: Respective target-language grammar, punctuation & script hygiene pass
+                            gram_res = check_and_fix_language_grammar(final_text_raw, target_lang=tgt_lang)
+                            final_text = gram_res["corrected_text"]
                             orig_text = p.get("original_text") or enh_p.get("source_text") or ""
                             w_pt, h_pt = 595.0, 842.0
                             if 1 <= p_num <= src_cnt:
                                 rect = src_doc[p_num - 1].rect
                                 w_pt, h_pt = round(float(rect.width), 1), round(float(rect.height), 1)
-                            export_pages_dict[str(p_num)] = {"page_number": p_num, "translated_text": final_text}
+                            export_pages_dict[str(p_num)] = {
+                                "page_number": p_num,
+                                "original_text": orig_text,
+                                "translated_text": final_text,
+                            }
                             aligned_pages.append({
                                 "page_number": p_num,
                                 "original_text": orig_text,
                                 "translated_text": final_text,
+                                "grammar_corrections": gram_res["corrections_count"],
+                                "grammar_rules_applied": gram_res["applied_rules"],
                                 "width_pt": w_pt,
                                 "height_pt": h_pt,
-                                "alignment": "right" if tgt_lang == "urd" else "left",
+                                "alignment": "right" if tgt_lang in ("urd", "ara") else "left",
                                 "font_size": 11.5,
                                 "line_spacing": 1.5,
                                 "margin_preset": "normal",
@@ -1848,6 +1862,17 @@ def run_multilang_processing_stages(
                             )
                     finally:
                         src_doc.close()
+
+                    # Goal 3a: Enrich aligned pages with exact source PDF geometry & obstacle counts
+                    try:
+                        geo_aligned = align_pages_to_source_geometry(
+                            str(input_pdf_path),
+                            aligned_pages,
+                            target_lang=tgt_lang,
+                        )
+                        aligned_pages = geo_aligned["pages"]
+                    except Exception:
+                        pass
 
                     # Stage 5 of 5: Editing Suggestions & Better Word Choices (88% -> 100% of lang_span)
                     all_suggestions: List[Dict[str, Any]] = []
@@ -1901,6 +1926,7 @@ def run_multilang_processing_stages(
             "document_id": document_id,
             "input_pdf_path": str(input_pdf_path),
             "original_filename": original_filename,
+            "original_upload_bytes": file_bytes if ext != ".pdf" else None,
             "doc_stem": doc_stem,
             "book_context": clean_book_ctx,
             "source_lang": source_lang,
@@ -2031,10 +2057,10 @@ def publish_multilang_documents(
       `animated_html` (offline 3D animated interactive flipbook), `docx`, `txt`, `md`, and `zip`.
     Saves strictly under `<tenant_root>/books/<sanitized_book_context>/<target_lang>/`.
     """
-    valid_fmts = {"pdf", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"}
+    valid_fmts = {"pdf", "seamless_copy", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"}
     chosen_fmts = [f.strip().lower() for f in (export_formats or []) if f.strip().lower() in valid_fmts]
     if not chosen_fmts:
-        raise ValueError("Please select at least one export format (pdf, themed_pdf, animated_html, docx, txt, md, zip).")
+        raise ValueError("Please select at least one export format (pdf, seamless_copy, themed_pdf, animated_html, docx, txt, md, zip).")
 
     langs_map = multi_bundle.get("languages", {})
     selected_langs = list(target_langs or multi_bundle.get("target_langs") or list(langs_map.keys()))
@@ -2057,6 +2083,7 @@ def publish_multilang_documents(
 
     has_python_docx = importlib.util.find_spec("docx") is not None
     need_pdf = ("pdf" in chosen_fmts) or ("zip" in chosen_fmts and len(chosen_fmts) == 1)
+    need_seamless_copy = "seamless_copy" in chosen_fmts
     need_themed_pdf = "themed_pdf" in chosen_fmts
     need_animated_html = "animated_html" in chosen_fmts
     need_txt = "txt" in chosen_fmts
@@ -2149,6 +2176,42 @@ def publish_multilang_documents(
                 if save_to_book_folder:
                     bp = resolve_within(lg_dir, pdf_name)
                     atomic_write_bytes(bp, pdf_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_seamless_copy:
+                page_list_seamless = [
+                    {
+                        "page_number": n,
+                        "original_text": exp_pages[str(n)].get("original_text", ""),
+                        "translated_text": exp_pages[str(n)].get("translated_text", ""),
+                    }
+                    for n in ordered_nums
+                ]
+                seamless_res = build_seamless_converted_copy(
+                    original_filename=str(multi_bundle.get("original_filename") or f"{doc_stem}.pdf"),
+                    source_pdf_path=str(lb.get("input_pdf_path") or ""),
+                    translated_pages=page_list_seamless,
+                    target_lang=lg,
+                    doc_stem=doc_stem,
+                    original_file_bytes=multi_bundle.get("original_upload_bytes"),
+                )
+                s_name = seamless_res["filename"]
+                s_bytes = seamless_res["bytes"]
+                s_path = storage_manager.allocate_export_path(s_name, context=lg_ctx)
+                atomic_write_bytes(s_path, s_bytes)
+                per_lang_artifacts[lg]["seamless_copy"] = {
+                    "filename": s_name,
+                    "path": str(s_path),
+                    "bytes": s_bytes,
+                    "mime": seamless_res["mime"],
+                    "preserved_original_format": seamless_res["preserved_original_format"],
+                    "collision_count": seamless_res.get("collision_count", 0),
+                }
+                if not primary_name:
+                    primary_name, primary_path = s_name, str(s_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, s_name)
+                    atomic_write_bytes(bp, s_bytes)
                     saved_paths.append(str(bp))
 
             if need_themed_pdf and book_theme is not None:
@@ -5485,9 +5548,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     with col_fmt:
                         chosen_formats = st.multiselect(
                             "Select Output Format(s)",
-                            options=["pdf", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"],
-                            default=["pdf", "themed_pdf", "animated_html", "zip"] if len(ready_langs) > 1 else ["pdf", "themed_pdf", "animated_html"],
+                            options=["seamless_copy", "pdf", "themed_pdf", "animated_html", "docx", "txt", "md", "zip"],
+                            default=["seamless_copy", "themed_pdf", "animated_html", "zip"] if len(ready_langs) > 1 else ["seamless_copy", "themed_pdf", "animated_html"],
                             format_func=lambda f: {
+                                "seamless_copy": "📎 Seamless Copy (Exact Input Format + Page Alignment)",
                                 "pdf": "📄 PDF (Layout-Preserved)",
                                 "themed_pdf": "✨ Beautiful Themed PDF (Book Theme + Page Transitions)",
                                 "animated_html": "🎞️ Animated Interactive Book (.html Flipbook)",

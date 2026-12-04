@@ -21,9 +21,73 @@ from __future__ import annotations
 
 import statistics
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
+
+_SCRIPT_FONT_CACHE: Dict[str, Optional[str]] = {}
+
+_SCRIPT_FONT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "hin": ("notosansdevanagari", "devanagari", "kohinoordevanagari", "mangal"),
+    "mar": ("notosansdevanagari", "devanagari", "kohinoordevanagari"),
+    "nep": ("notosansdevanagari", "devanagari"),
+    "san": ("notosansdevanagari", "devanagari"),
+    "tam": ("notosanstamil", "tamil", "inamaitamil"),
+    "tel": ("notosanstelugu", "telugu", "kohinoortelugu"),
+    "ben": ("notosansbengali", "bengali", "kohinoorbangla"),
+    "asm": ("notosansbengali", "bengali", "kohinoorbangla"),
+    "mal": ("notosansmalayalam", "malayalam"),
+    "kan": ("notosanskannada", "kannada"),
+    "guj": ("notosansgujarati", "gujarati", "kohinoorgujarati"),
+    "pan": ("notosansgurmukhi", "gurmukhi", "mukta"),
+    "ori": ("notosansoriya", "odia", "oriya"),
+    "ara": ("notonaskharabic", "notosansarabic", "geeza", "amiri"),
+    "urd": ("notonastaliqurdu", "notonaskharabic", "notosansarabic", "geeza"),
+}
+
+
+def resolve_script_font_path(target_lang: str) -> Optional[str]:
+    """Finds the best local TTF/OTF font for `target_lang` (cached, zero network)."""
+    key = (target_lang or "eng").strip().lower().split("_")[0].split("-")[0]
+    if key in _SCRIPT_FONT_CACHE:
+        return _SCRIPT_FONT_CACHE[key]
+    keywords = _SCRIPT_FONT_KEYWORDS.get(key)
+    if not keywords:
+        _SCRIPT_FONT_CACHE[key] = None
+        return None
+
+    repo_fonts = Path(__file__).resolve().parents[1] / "fonts"
+    search_dirs = [
+        repo_fonts,
+        Path("/System/Library/Fonts"),
+        Path("/System/Library/Fonts/Supplemental"),
+        Path("/Library/Fonts"),
+        Path.home() / "Library" / "Fonts",
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+    ]
+    found_path: Optional[str] = None
+    for kw in keywords:
+        for root in search_dirs:
+            if not root.is_dir():
+                continue
+            try:
+                for p in root.rglob("*"):
+                    if p.suffix.lower() not in (".ttf", ".otf"):
+                        continue
+                    if kw in p.name.lower().replace("-", "").replace("_", "").replace(" ", ""):
+                        found_path = str(p)
+                        break
+            except OSError:
+                continue
+            if found_path:
+                break
+        if found_path:
+            break
+
+    _SCRIPT_FONT_CACHE[key] = found_path
+    return found_path
 
 RectTuple = Tuple[float, float, float, float]
 
@@ -692,8 +756,9 @@ def _draw_line_safe(
     font_size: float,
     color_rgb: Sequence[float],
     bold: bool = False,
+    target_lang: str = "eng",
 ) -> None:
-    """Draws a single line deterministically onto `page`, handling both ASCII and non-Latin Unicode safely."""
+    """Draws a single line deterministically onto `page`, embedding a script TTF for non-Latin Unicode."""
     color = tuple(float(c) for c in (color_rgb or (0.0, 0.0, 0.0))[:3])
     fontname = "hebo" if bold else "helv"
     try:
@@ -709,7 +774,24 @@ def _draw_line_safe(
     except Exception:
         pass
 
-    # Unicode-safe fallback using PyMuPDF built-in htmlbox / TextWriter when non-ASCII glyphs appear
+    # Embed matched script TTF/OTF font if installed on system/repo
+    font_path = resolve_script_font_path(target_lang)
+    if font_path:
+        try:
+            lang_key = (target_lang or "uni").strip().lower()[:6]
+            page.insert_text(
+                pymupdf.Point(x, baseline_y),
+                text,
+                fontsize=font_size,
+                fontname=f"f_{lang_key}",
+                fontfile=font_path,
+                color=color,
+            )
+            return
+        except Exception:
+            pass
+
+    # Fallback when no external TTF is installed
     try:
         rect = pymupdf.Rect(x, max(0.0, baseline_y - font_size), page.rect.x1, baseline_y + font_size * 0.6)
         page.insert_textbox(
@@ -814,6 +896,7 @@ def reconstruct_pdf_deterministic(
                         float(ln["font_size"]),
                         color_rgb,
                         bold=bold,
+                        target_lang=target_lang,
                     )
 
         pdf_bytes = doc.tobytes(garbage=3, deflate=True, clean=True)

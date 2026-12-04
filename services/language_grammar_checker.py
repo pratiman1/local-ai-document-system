@@ -1,0 +1,264 @@
+"""
+services/language_grammar_checker.py
+------------------------------------
+Respective Language-Specific Grammar, Punctuation & Script Hygiene Checker.
+
+Applies deterministic, script-accurate grammar & typography rules tailored to the
+user's chosen target language (never slapping Devanagari `।` onto English/Tamil/Urdu):
+- Devanagari (`hin`, `mar`, `nep`, `san`, `mai`, `kok`, `doi`, `brx`):
+  NFC normalization, zero-width cleanup, Devanagari danda `।` normalization ONLY on
+  Devanagari sentences, space-before-punctuation removal, repeated-word deduplication.
+- Bengali / Assamese / Odia / Gurmukhi (`ben`, `asm`, `ori`, `pan`):
+  NFC normalization, Indic danda `।` spacing hygiene, punctuation cleanup, duplicate-word fix.
+- South Indian Dravidian & Gujarati (`tam`, `tel`, `mal`, `kan`, `guj`):
+  NFC normalization, standard `.` terminator hygiene (strips stray Devanagari `।` -> `.`),
+  space-before-punctuation removal, repeated-word deduplication.
+- Arabic / Urdu RTL (`urd`, `ara`, `fas`, `snd`, `kas`):
+  NFC normalization, Arabic/Urdu punctuation (`،`, `؟`, `۔` for Urdu), strips stray
+  Devanagari `।`, RTL spacing hygiene, repeated-word deduplication.
+- Latin (`eng`, `spa`, `fra`, `deu`, etc.):
+  Double-space cleanup, space-before-punctuation removal, sentence-initial capitalization,
+  strips stray Devanagari `।` -> `.`, repeated-word deduplication.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any, Dict, List, Sequence, Tuple
+
+_DANDA_INDIC_LANGS = {"hin", "mar", "nep", "san", "mai", "kok", "doi", "brx", "ben", "asm", "ori", "pan"}
+_PERIOD_INDIC_LANGS = {"tam", "tel", "mal", "kan", "guj"}
+_RTL_ARABIC_LANGS = {"urd", "ara", "fas", "snd", "kas"}
+
+_LANG_ALIASES = {
+    "hi": "hin", "hindi": "hin",
+    "mr": "mar", "marathi": "mar",
+    "bn": "ben", "bengali": "ben",
+    "as": "asm", "assamese": "asm",
+    "pa": "pan", "punjabi": "pan",
+    "or": "ori", "odia": "ori",
+    "ta": "tam", "tamil": "tam",
+    "te": "tel", "telugu": "tel",
+    "ml": "mal", "malayalam": "mal",
+    "kn": "kan", "kannada": "kan",
+    "gu": "guj", "gujarati": "guj",
+    "ur": "urd", "urdu": "urd",
+    "ar": "ara", "arabic": "ara",
+    "en": "eng", "english": "eng",
+    "es": "spa", "spanish": "spa",
+    "fr": "fra", "french": "fra",
+}
+
+
+def normalize_grammar_lang(lang: str) -> str:
+    key = (lang or "eng").strip().lower().split("_")[0].split("-")[0]
+    return _LANG_ALIASES.get(key, key)
+
+
+def _has_non_ascii_letters(text: str) -> bool:
+    return any(ord(ch) > 127 and ch.isalpha() for ch in text)
+
+
+def _collapse_repeated_words(text: str) -> Tuple[str, int]:
+    """Removes immediate accidental duplicate words (e.g., 'the the', 'और और')."""
+    count = 0
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal count
+        count += 1
+        return match.group(1)
+
+    cleaned = re.sub(r"(?<!\S)([^\s.,?!।॥،؟۔:;()\[\]\"']{2,})(\s+\1)+(?!\S)", _repl, text)
+    return cleaned, count
+
+
+def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any]:
+    """
+    Runs respective language-specific grammar & punctuation checks on `text`.
+    Returns:
+        {
+            "corrected_text": str,
+            "target_lang": str,
+            "rule_family": str,
+            "corrections_count": int,
+            "applied_rules": List[str],
+        }
+    """
+    raw = text or ""
+    if not raw.strip():
+        return {
+            "corrected_text": raw,
+            "target_lang": normalize_grammar_lang(target_lang),
+            "rule_family": "empty",
+            "corrections_count": 0,
+            "applied_rules": [],
+        }
+
+    lang = normalize_grammar_lang(target_lang)
+    applied: List[str] = []
+    fixes = 0
+
+    # 1. Universal Unicode NFC normalization & line-ending hygiene
+    out = unicodedata.normalize("NFC", raw).replace("\r\n", "\n").replace("\r", "\n")
+    # Remove stray zero-width spaces (keep ZWNJ/ZWJ which Indic & Arabic scripts legitimately need)
+    zw_fixed = out.replace("\u200b", "").replace("\ufeff", "")
+    if zw_fixed != out:
+        fixes += 1
+        applied.append("removed_zero_width_artifacts")
+        out = zw_fixed
+
+    # Collapse excessive horizontal spaces per line while preserving paragraph structure
+    lines_clean: List[str] = []
+    space_changes = 0
+    for ln in out.split("\n"):
+        new_ln = re.sub(r"[ \t]{2,}", " ", ln).strip()
+        if new_ln != ln.strip():
+            space_changes += 1
+        lines_clean.append(new_ln)
+    if space_changes:
+        fixes += space_changes
+        applied.append("normalized_horizontal_spacing")
+    out = "\n".join(lines_clean)
+    # Collapse 3+ consecutive blank lines into at most 2
+    blank_fixed = re.sub(r"\n{3,}", "\n\n", out)
+    if blank_fixed != out:
+        fixes += 1
+        applied.append("normalized_paragraph_breaks")
+        out = blank_fixed
+
+    # 2. Language-family specific grammar & punctuation rules
+    if lang in _DANDA_INDIC_LANGS:
+        rule_family = f"indic_danda:{lang}"
+        # Remove erroneous spaces before Indic/standard punctuation first (e.g. `है .` -> `है.`)
+        sp_punct = re.sub(r"\s+([.।॥,?!;:])", r"\1", out)
+        if sp_punct != out:
+            fixes += 1
+            applied.append("indic_punctuation_spacing")
+            out = sp_punct
+        # Only convert sentence-ending ASCII periods to danda `।` if text actually has Indic letters
+        if _has_non_ascii_letters(out):
+            # Replace period after Indic letters (not decimals like 1.2 or abbreviations) with `।`
+            danda_fixed = re.sub(r"(?<=[^\x00-\x7F])\.(?=\s|$)", "।", out)
+            if danda_fixed != out:
+                fixes += 1
+                applied.append("indic_sentence_danda")
+                out = danda_fixed
+        # Ensure single space after danda when followed directly by a word
+        after_danda = re.sub(r"([।॥])([^\s\n\"'\)\]])", r"\1 \2", out)
+        if after_danda != out:
+            fixes += 1
+            applied.append("space_after_danda")
+            out = after_danda
+
+    elif lang in _PERIOD_INDIC_LANGS:
+        rule_family = f"indic_period:{lang}"
+        # South Indian & Gujarati use `.` — replace any stray Devanagari `।`
+        no_danda = out.replace("।", ".").replace("॥", ".")
+        if no_danda != out:
+            fixes += 1
+            applied.append("replaced_stray_danda_with_period")
+            out = no_danda
+        sp_punct = re.sub(r"\s+([.,?!;:])", r"\1", out)
+        if sp_punct != out:
+            fixes += 1
+            applied.append("dravidian_gujarati_punctuation_spacing")
+            out = sp_punct
+        after_p = re.sub(r"([.?!])([^\s\n0-9\"'\)\]])", r"\1 \2", out)
+        if after_p != out:
+            fixes += 1
+            applied.append("space_after_sentence_terminator")
+            out = after_p
+
+    elif lang in _RTL_ARABIC_LANGS:
+        rule_family = f"rtl_arabic_urdu:{lang}"
+        # Strip any stray Devanagari danda
+        if "।" in out or "॥" in out:
+            term = "۔" if lang == "urd" else "."
+            out = out.replace("॥", term).replace("।", term)
+            fixes += 1
+            applied.append("replaced_stray_danda_for_rtl")
+        if lang == "urd" and _has_non_ascii_letters(out):
+            # Convert ASCII `?` / `,` to Urdu `؟` / `،` when surrounded by Arabic/Urdu letters
+            ur_fixed = re.sub(r"(?<=[\u0600-\u06FF])\?", "؟", out)
+            ur_fixed = re.sub(r"(?<=[\u0600-\u06FF]),", "،", ur_fixed)
+            if ur_fixed != out:
+                fixes += 1
+                applied.append("urdu_native_punctuation")
+                out = ur_fixed
+        sp_punct = re.sub(r"\s+([۔،؟!.:;])", r"\1", out)
+        if sp_punct != out:
+            fixes += 1
+            applied.append("rtl_punctuation_spacing")
+            out = sp_punct
+
+    else:
+        rule_family = f"latin:{lang}"
+        # Strip any stray Devanagari danda on Latin scripts
+        if "।" in out or "॥" in out:
+            out = out.replace("॥", ".").replace("।", ".")
+            fixes += 1
+            applied.append("replaced_stray_danda_with_period")
+        sp_punct = re.sub(r"\s+([.,?!;:])", r"\1", out)
+        if sp_punct != out:
+            fixes += 1
+            applied.append("latin_punctuation_spacing")
+            out = sp_punct
+        # Capitalize first letter after sentence terminator `. ` / `? ` / `! `
+        def _cap_sentence(m: re.Match[str]) -> str:
+            return m.group(1) + m.group(2).upper()
+
+        cap_fixed = re.sub(r"([.?!]\s+)([a-z])", _cap_sentence, out)
+        if cap_fixed != out:
+            fixes += 1
+            applied.append("latin_sentence_capitalization")
+            out = cap_fixed
+
+    # 3. Duplicate adjacent word removal
+    deduped, dup_cnt = _collapse_repeated_words(out)
+    if dup_cnt > 0:
+        fixes += dup_cnt
+        applied.append("removed_duplicate_words")
+        out = deduped
+
+    return {
+        "corrected_text": out.strip(),
+        "target_lang": lang,
+        "rule_family": rule_family,
+        "corrections_count": fixes,
+        "applied_rules": applied,
+    }
+
+
+def run_language_grammar_pass(
+    pages: Sequence[Dict[str, Any]],
+    *,
+    target_lang: str,
+) -> Dict[str, Any]:
+    """
+    Applies `check_and_fix_language_grammar` across all pages of a translated document,
+    returning updated page dicts and a summary telemetry report.
+    """
+    updated_pages: List[Dict[str, Any]] = []
+    total_fixes = 0
+    rules_seen: set[str] = set()
+
+    for p in pages:
+        p_copy = dict(p)
+        src_txt = str(p_copy.get("translated_text") or p_copy.get("edited_text") or p_copy.get("text") or "")
+        res = check_and_fix_language_grammar(src_txt, target_lang=target_lang)
+        p_copy["translated_text"] = res["corrected_text"]
+        p_copy["grammar_corrections"] = res["corrections_count"]
+        p_copy["grammar_rules_applied"] = res["applied_rules"]
+        total_fixes += int(res["corrections_count"])
+        rules_seen.update(res["applied_rules"])
+        updated_pages.append(p_copy)
+
+    return {
+        "pages": updated_pages,
+        "target_lang": normalize_grammar_lang(target_lang),
+        "total_corrections": total_fixes,
+        "rules_applied": sorted(rules_seen),
+    }
