@@ -35,6 +35,16 @@ DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:11434/v1"
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 SUGGESTED_LOCAL_MODELS: Dict[str, Dict[str, str]] = {
+    "qwen2.5:1.5b-instruct": {
+        "label": "Qwen 2.5 1.5B Instruct (Fast CPU VPS — 2–4 GB RAM)",
+        "ram_gb": "~1.1 GB",
+        "strength": "Fast Indic & English grammar/formatting on CPU-only servers",
+    },
+    "qwen2.5:0.5b": {
+        "label": "Qwen 2.5 0.5B (Ultra-Fast Low-RAM VPS)",
+        "ram_gb": "~0.4 GB",
+        "strength": "Instant CPU response on 2 GB RAM servers without swap",
+    },
     "qwen2.5:3b-instruct": {
         "label": "Qwen 2.5 3B Instruct (Recommended — 8 GB RAM)",
         "ram_gb": "~2.5 GB",
@@ -216,13 +226,22 @@ def fix_indic_punctuation_and_spacing(text: str, target_lang: str = "hin") -> st
     return cleaned.strip()
 
 
+def get_local_llm_timeout() -> float:
+    """Reads `LOCALAI_LOCAL_LLM_TIMEOUT` (default 45s, clamped to 5–300s) for CPU VPS inference."""
+    try:
+        val = float(os.environ.get("LOCALAI_LOCAL_LLM_TIMEOUT", "45").strip())
+        return max(5.0, min(300.0, val))
+    except (ValueError, TypeError):
+        return 45.0
+
+
 def _call_local_chat_completion(
     *,
     system_prompt: str,
     user_prompt: str,
     model_name: str,
     base_url: Optional[str] = None,
-    timeout: float = 20.0,
+    timeout: Optional[float] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Optional[str]:
     """
@@ -252,8 +271,9 @@ def _call_local_chat_completion(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    eff_timeout = get_local_llm_timeout() if timeout is None else max(1.0, float(timeout))
     try:
-        with urllib.request.urlopen(req, timeout=max(1.0, float(timeout))) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
             choices = data.get("choices") or []
