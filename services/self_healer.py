@@ -220,6 +220,34 @@ def check_unicode_fonts(extra_dirs: Optional[Sequence[Path]] = None) -> Dict[str
     }
 
 
+def check_torchvision_abi() -> Dict[str, Any]:
+    """
+    Detects mismatched `torch` vs `torchvision` ABI builds (which otherwise crash
+    `transformers` at runtime with `operator torchvision::nms does not exist`).
+    """
+    if importlib.util.find_spec("torchvision") is None:
+        return {"ok": True, "status": "not_installed", "warning": "", "remediation": ""}
+    try:
+        import torch  # type: ignore
+        import torchvision  # type: ignore
+        _ = getattr(torch.ops.torchvision, "nms")
+        return {
+            "ok": True,
+            "status": "ok",
+            "torch_version": getattr(torch, "__version__", ""),
+            "torchvision_version": getattr(torchvision, "__version__", ""),
+            "warning": "",
+            "remediation": "",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "abi_mismatch",
+            "warning": f"PyTorch / TorchVision ABI mismatch detected ({exc}).",
+            "remediation": "pip install --upgrade --force-reinstall --no-cache-dir torch torchvision",
+        }
+
+
 def _probe_ollama(url: str = "http://127.0.0.1:11434/api/tags", timeout: float = 1.0) -> Tuple[bool, str]:
     try:
         req = urllib.request.Request(url, method="GET")
@@ -531,6 +559,7 @@ class SelfHealingManager:
             })
 
         font_info = check_unicode_fonts()
+        tv_abi = check_torchvision_abi()
         try:
             from services.translation_models import get_model_disk_checklist
             model_checklist = get_model_disk_checklist(
@@ -545,6 +574,7 @@ class SelfHealingManager:
             "missing_required": missing_required,
             "missing_optional": missing_optional,
             "fonts": font_info,
+            "torchvision_abi": tv_abi,
             "translation_models": model_checklist,
             "all_core_ok": len(missing_required) == 0,
         }

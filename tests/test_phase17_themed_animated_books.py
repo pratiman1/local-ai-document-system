@@ -225,3 +225,18 @@ def test_05_publish_multilang_documents_themed_pdf_and_animated_html(tmp_path: P
         assert any(n.endswith("hotel_ops_hin_themed.pdf") for n in names)
         assert any(n.endswith("hotel_ops_tam_themed.pdf") for n in names)
         assert any(n.endswith("hotel_ops_animated_book.html") for n in names)
+
+
+def test_06_anti_oom_decoding_config_and_torchvision_abi_check(tmp_path: Path) -> None:
+    from services.self_healer import check_torchvision_abi
+    from translation.indictrans2_translator import IndicTrans2Translator
+
+    tr = IndicTrans2Translator(models_root=tmp_path / "models")
+    assert 1 <= tr._num_beams <= 5
+    assert 1 <= tr._batch_size <= 8
+    tr.configure_decoding(num_beams=1, batch_size=2)
+    assert tr._num_beams == 1
+    assert tr._batch_size == 2
+
+    abi = check_torchvision_abi()
+    assert "ok" in abi and "status" in abi and "remediation" in abi

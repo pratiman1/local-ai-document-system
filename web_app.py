@@ -41,6 +41,21 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # Default to server mode for multi-tenant isolation unless explicitly overridden
 os.environ.setdefault("APP_EXECUTION_MODE", "server")
+# Anti-OOM CPU thread caps for PyTorch / BLAS / HuggingFace tokenizers on modest servers
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+# Enable faulthandler crash trace logging so native OOM/segfault signals are never silent
+try:
+    import faulthandler as _faulthandler
+    _crash_log_dir = PROJECT_ROOT / "logs"
+    _crash_log_dir.mkdir(parents=True, exist_ok=True)
+    _crash_log_fh = open(_crash_log_dir / "crash.log", "a", encoding="utf-8")
+    _faulthandler.enable(file=_crash_log_fh, all_threads=True)
+except Exception:
+    pass
 
 import pymupdf
 from PIL import Image
@@ -845,15 +860,26 @@ def _resolve_selected_translator(
     api_key: str = "",
     provider: str = "openai",
     custom_model_name: str = "",
+    speed_mode: str = "balanced",
 ) -> Any:
     """Lazily loads ONLY the confirmed model into memory (unloading any previous heavy model first)."""
     mgr = _get_model_memory_manager()
-    return mgr.load_model_into_memory(
+    translator = mgr.load_model_into_memory(
         model_id,
         api_key=api_key,
         provider=provider,
         custom_model=custom_model_name,
     )
+    if hasattr(translator, "configure_decoding"):
+        sm_cfg = SPEED_MODE_CONFIGS.get(speed_mode) or SPEED_MODE_CONFIGS.get("balanced") or {}
+        try:
+            translator.configure_decoding(
+                num_beams=int(sm_cfg.get("num_beams", 2)),
+                batch_size=2,
+            )
+        except Exception:
+            pass
+    return translator
 
 
 def execute_with_error_boundary(
@@ -2798,6 +2824,14 @@ def _render_background_conversion_banner(
                 if st.button("🔄 Refresh Progress", key=f"bg_refresh_{latest['job_id']}"):
                     st.rerun()
     elif status == "completed" and st.session_state.get("last_loaded_bg_job_id") != latest["job_id"]:
+        # Auto-attach completed multi-language bundle if no bundle is currently loaded in Step 3/4
+        res_auto = latest.get("result_bundle")
+        if st.session_state.get("multi_bundle") is None and isinstance(res_auto, dict) and "languages" in res_auto:
+            st.session_state["multi_bundle"] = res_auto
+            first_lg = res_auto["target_langs"][0]
+            st.session_state["processed_bundle"] = res_auto["languages"][first_lg]
+            st.session_state["word_active_lang"] = first_lg
+            st.session_state["last_loaded_bg_job_id"] = latest["job_id"]
         with st.container(border=True):
             bc1, bc2 = st.columns([4.2, 1.5])
             with bc1:
@@ -4934,13 +4968,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
                 if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) and not api_key_bg.strip():
                     st.error("Please enter your API key in the sidebar before running in Online mode.")
-                elif use_chunked_mode and Path(uploaded_file.name).suffix.lower() == ".pdf":
+                elif use_chunked_mode and len(target_langs) == 1 and Path(uploaded_file.name).suffix.lower() == ".pdf":
                     try:
                         ctx_chk = auth_db.mint_verified_context_for_session(session_token)
                         warm_trans_chk = _resolve_selected_translator(
                             selected_translation_model_id,
                             api_key=api_key_bg,
                             custom_model_name=model_name,
+                            speed_mode=speed_mode,
                         )
                         raw_pdf_bytes = uploaded_file.getvalue()
 
@@ -4968,8 +5003,20 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     thread_registry=thread_registry,
                                     ocr_dpi=settings.ocr_dpi,
                                 )
-                            except Exception:
-                                pass
+                            except Exception as chunk_exc:
+                                safe_err = sanitize_error_message(chunk_exc)
+                                try:
+                                    job_coordinator.fail_job(ctx_chk.job_id, safe_err)
+                                except Exception:
+                                    pass
+                                try:
+                                    auth_db.fail_job(
+                                        job_id=ctx_chk.job_id,
+                                        tenant_id=ctx_chk.tenant_id,
+                                        error_message=safe_err,
+                                    )
+                                except Exception:
+                                    pass
 
                         # Quick admission pre-check so UI reports JobBusyError immediately
                         adm_now = job_coordinator.get_server_admission_status(current_user.tenant_id)
@@ -4998,6 +5045,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             selected_translation_model_id,
                             api_key=api_key_bg,
                             custom_model_name=model_name,
+                            speed_mode=speed_mode,
                         )
                         bg_job_id = bg_runner.start_job(
                             tenant_id=current_user.tenant_id,
@@ -5039,9 +5087,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
         # ---- Step 2: Live Multi-Language 5-Stage Sequential Processing ----
         if run_clicked and uploaded_file is not None and target_langs:
-            api_key = st.session_state.get("online_api_key", "") if mode_choice == "online" else ""
-            if mode_choice == "online" and not api_key.strip():
-                st.error("Please enter your API key in the sidebar before running in Online mode.")
+            needs_online_key = (mode_choice == "online" or selected_translation_model_id.startswith("online:"))
+            api_key = st.session_state.get("online_api_key", "") if needs_online_key else ""
+            if needs_online_key and not api_key.strip():
+                st.error("Please enter your API key in the sidebar before running with an Online AI provider.")
             else:
                 if auto_check_deps:
                     dep_pre = check_runtime_dependencies(source_lang=source_lang, target_lang=target_langs[0])
@@ -5109,6 +5158,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         selected_translation_model_id,
                         api_key=st.session_state.get("online_api_key", ""),
                         custom_model_name=model_name,
+                        speed_mode=speed_mode,
                     )
                     with st.status(
                         f"Running 5-stage pipeline for {len(target_langs)} language(s)...",

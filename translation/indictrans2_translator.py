@@ -110,6 +110,30 @@ class IndicTrans2Translator(Translator):
         self._tokenizer = None
         self._ip = None  # IndicProcessor instance
         self._device = None
+        # Low-RAM safe defaults (configurable via configure_decoding / env vars)
+        try:
+            self._num_beams: int = max(1, min(5, int(os.environ.get("LOCALAI_INDICTRANS_NUM_BEAMS", "2"))))
+        except ValueError:
+            self._num_beams = 2
+        try:
+            self._batch_size: int = max(1, min(8, int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "2"))))
+        except ValueError:
+            self._batch_size = 2
+
+        # Cap PyTorch CPU threads to prevent OpenMP thread explosion & Linux OOM kills
+        if _TORCH_AVAILABLE and torch is not None:
+            try:
+                max_threads = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "2")))
+                torch.set_num_threads(max_threads)
+            except Exception:
+                pass
+
+    def configure_decoding(self, *, num_beams: Optional[int] = None, batch_size: Optional[int] = None) -> None:
+        """Configures beam width and micro-batch size dynamically (e.g. from UI Speed Mode)."""
+        if num_beams is not None:
+            self._num_beams = max(1, min(5, int(num_beams)))
+        if batch_size is not None:
+            self._batch_size = max(1, min(8, int(batch_size)))
 
     def get_name(self) -> str:
         return "IndicTrans2 (AI4Bharat Offline Engine)"
@@ -567,8 +591,9 @@ class IndicTrans2Translator(Translator):
             sentences.append(cur)
 
         try:
-            # Process in small chunks of 2 sentences to protect 8 GB RAM and avoid monolithic memory spikes
-            batch_size = 2
+            # Process in small low-RAM micro-batches to prevent Linux OOM kills on modest servers
+            batch_size = max(1, int(getattr(self, "_batch_size", 2)))
+            num_beams = max(1, int(getattr(self, "_num_beams", 2)))
             final_translations = []
 
             for i in range(0, len(sentences), batch_size):
@@ -586,14 +611,15 @@ class IndicTrans2Translator(Translator):
                 )
                 inputs = {k: v.to(device=torch.device("cpu")) for k, v in inputs.items()}
 
-                # Generate
+                # Generate with deterministic low-RAM decoding
                 with torch.inference_mode():
                     outputs = self._model.generate(
                         **inputs,
                         use_cache=True,
+                        do_sample=False,
                         min_length=0,
                         max_length=256,
-                        num_beams=5,
+                        num_beams=num_beams,
                         num_return_sequences=1,
                     )
 
@@ -603,6 +629,8 @@ class IndicTrans2Translator(Translator):
                 # Postprocess using IndicProcessor
                 translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
                 final_translations.extend(translated_slice)
+                del inputs, outputs
+            gc.collect()
 
             translated_result = " ".join(final_translations)
 
@@ -656,7 +684,8 @@ class IndicTrans2Translator(Translator):
         self._load_model_for_direction(direction)
 
         results: List[TranslationOutput] = []
-        batch_size = 4
+        batch_size = max(1, int(getattr(self, "_batch_size", 2)))
+        num_beams = max(1, int(getattr(self, "_num_beams", 2)))
         try:
             for i in range(0, len(texts), batch_size):
                 slice_texts = texts[i : i + batch_size]
@@ -682,13 +711,15 @@ class IndicTrans2Translator(Translator):
                     outputs = self._model.generate(
                         **inputs,
                         use_cache=True,
+                        do_sample=False,
                         min_length=0,
                         max_length=max_length,
-                        num_beams=5,
+                        num_beams=num_beams,
                         num_return_sequences=1,
                     )
                 decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
                 translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
+                del inputs, outputs
 
                 out_idx = 0
                 for idx in range(len(slice_texts)):
