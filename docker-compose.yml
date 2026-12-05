@@ -53,3 +53,52 @@ services:
     depends_on:
       - indictrans-bridge
     command: ["sleep", "infinity"]
+
+  # 4. Optional Bounded Microservices — opt-in via `--profile microservices`
+  ocr-service:
+    image: python:3.12-slim
+    profiles: ["microservices"]
+    working_dir: /app
+    command: >
+      sh -c "OMP_NUM_THREADS=1 python scripts/run_microservice.py --service ocr --port 8091"
+    environment:
+      - OMP_NUM_THREADS=1
+      - LOCALAI_INTERNAL_TOKEN=${LOCALAI_INTERNAL_TOKEN:-localai-dev-token}
+    ports:
+      - "127.0.0.1:8091:8091"
+    volumes:
+      - .:/app:ro
+      - ./storage:/app/storage
+    restart: unless-stopped
+
+  grammar-rag-service:
+    image: python:3.12-slim
+    profiles: ["microservices"]
+    working_dir: /app
+    command: >
+      sh -c "OMP_NUM_THREADS=1 python scripts/run_microservice.py --service grammar_rag --port 8092"
+    environment:
+      - OMP_NUM_THREADS=1
+      - LOCALAI_INTERNAL_TOKEN=${LOCALAI_INTERNAL_TOKEN:-localai-dev-token}
+    ports:
+      - "127.0.0.1:8092:8092"
+    volumes:
+      - .:/app:ro
+      - ./storage:/app/storage
+    restart: unless-stopped
+
+  export-service:
+    image: python:3.12-slim
+    profiles: ["microservices"]
+    working_dir: /app
+    command: >
+      sh -c "OMP_NUM_THREADS=1 python scripts/run_microservice.py --service export --port 8093"
+    environment:
+      - OMP_NUM_THREADS=1
+      - LOCALAI_INTERNAL_TOKEN=${LOCALAI_INTERNAL_TOKEN:-localai-dev-token}
+    ports:
+      - "127.0.0.1:8093:8093"
+    volumes:
+      - .:/app:ro
+      - ./storage:/app/storage
+    restart: unless-stopped

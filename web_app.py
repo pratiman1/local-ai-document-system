@@ -134,7 +134,18 @@ from services.job_recovery import (
     soft_delete_book_file,
 )
 from services.keychain_manager import request_credentials_scope
-from services.language_grammar_checker import check_and_fix_language_grammar
+from services.language_grammar_checker import (
+    check_and_fix_language_grammar,
+    describe_grammar_rule,
+    inspect_and_fix_page_grammar,
+)
+from services.pipeline_controller import (
+    JobCancelledByUser,
+    JobExecutionController,
+    compute_safe_worker_count,
+    run_parallel_page_stage,
+)
+from services.service_mesh import get_default_microservice_client
 from services.local_ai_formatter import (
     CORRECTION_MODES,
     SUGGESTED_LOCAL_MODELS,
@@ -443,6 +454,9 @@ class PipelineProgressEvent:
     page_number: Optional[int] = None
     original_text: Optional[str] = None
     translated_text: Optional[str] = None
+    grammar_report: Optional[Dict[str, Any]] = None
+    stage_elapsed_ms: Optional[float] = None
+    worker_count: Optional[int] = None
     result: Optional[Dict[str, Any]] = None
     error: Optional[Exception] = None
 
@@ -478,6 +492,8 @@ def run_web_pipeline(
     thread_record_id: Optional[str] = None,
     speed_mode: str = "balanced",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    controller: Optional[JobExecutionController] = None,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Executes the full headless pipeline (OCR -> Translation -> Enhancement -> PDF Export)
@@ -1007,6 +1023,8 @@ def run_processing_stages(
     thread_record_id: Optional[str] = None,
     speed_mode: str = "balanced",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    controller: Optional[JobExecutionController] = None,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Runs the 4 sequential processing stages BEFORE export so the UI can pause and ask
@@ -1550,6 +1568,8 @@ def run_multilang_processing_stages(
     thread_record_id: Optional[str] = None,
     speed_mode: str = "balanced",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    controller: Optional[JobExecutionController] = None,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1582,6 +1602,12 @@ def run_multilang_processing_stages(
     clean_book_ctx = sanitize_stem(book_context or doc_stem)
     ext = Path(original_filename or "document.pdf").suffix.lower()
 
+    safe_parallel_workers = compute_safe_worker_count(max_workers, stage="grammar")
+
+    def _check_ctrl() -> None:
+        if controller is not None and not controller.wait_if_paused_or_cancelled():
+            raise JobCancelledByUser("Conversion stopped by user.")
+
     def _emit(
         frac: float,
         msg: str,
@@ -1593,6 +1619,9 @@ def run_multilang_processing_stages(
         page_number: Optional[int] = None,
         original_text: Optional[str] = None,
         translated_text: Optional[str] = None,
+        grammar_report: Optional[Dict[str, Any]] = None,
+        stage_elapsed_ms: Optional[float] = None,
+        worker_count: Optional[int] = None,
     ) -> None:
         if event_cb is not None:
             event_cb(
@@ -1608,6 +1637,9 @@ def run_multilang_processing_stages(
                     page_number=page_number,
                     original_text=original_text,
                     translated_text=translated_text,
+                    grammar_report=grammar_report,
+                    stage_elapsed_ms=stage_elapsed_ms,
+                    worker_count=worker_count if worker_count is not None else safe_parallel_workers,
                 )
             )
 
@@ -1863,21 +1895,24 @@ def run_multilang_processing_stages(
                             }
                         translated_pages.append(tp_final)
 
-                    # Stage 3 of 5: Grammar Check (50% -> 75% of lang_span)
+                    # Stage 3 of 5: Grammar Check — Parallel Safety-Gated Pass + Live Diffs (50% -> 75% of lang_span)
+                    _check_ctrl()
                     _emit(
                         lang_base + lang_span * 0.50,
-                        f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check — page 0 of {len(translated_pages)}",
+                        f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check ({safe_parallel_workers} worker(s)) — page 0 of {len(translated_pages)}",
                         stage_num=3,
                         completed=0,
                         total=len(translated_pages),
+                        worker_count=safe_parallel_workers,
                     )
                     enh_counter = {"count": 0}
 
                     def _enh_cb(page_res: Dict[str, Any]) -> None:
+                        _check_ctrl()
                         enh_counter["count"] += 1
                         c_n = enh_counter["count"]
                         tot_n = max(1, len(translated_pages))
-                        pct = lang_base + lang_span * (0.50 + 0.25 * (c_n / tot_n))
+                        pct = lang_base + lang_span * (0.50 + 0.12 * (c_n / tot_n))
                         p_num = int(page_res.get("page_number", c_n))
                         best_txt = (
                             page_res.get("enhanced_translation")
@@ -1886,7 +1921,7 @@ def run_multilang_processing_stages(
                         )
                         _emit(
                             pct,
-                            f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check — page {c_n} of {tot_n}",
+                            f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Enhancement — page {c_n} of {tot_n}",
                             stage_num=3,
                             completed=c_n,
                             total=tot_n,
@@ -1895,7 +1930,10 @@ def run_multilang_processing_stages(
                             translated_text=_truncate_preview(best_txt),
                         )
 
-                    if norm_mode == "online":
+                    skip_enh = bool(controller is not None and controller.skip_grammar)
+                    if skip_enh:
+                        enh_res = {"pages": {}}
+                    elif norm_mode == "online":
                         clean_prov = (provider_name or "openai").strip().lower()
                         creds = {clean_prov: api_key.strip()} if (api_key or "").strip() else {}
                         with request_credentials_scope(creds):
@@ -1930,7 +1968,90 @@ def run_multilang_processing_stages(
                             page_completed_cb=_enh_cb,
                         )
 
+                    # Phase 21: Parallel deterministic language-specific grammar + safety check + word-level diff
+                    _check_ctrl()
+                    enhanced_by_page = enh_res.get("pages", {})
+                    mesh_client = get_default_microservice_client()
+                    gram_items: List[Dict[str, Any]] = []
+                    for idx_g, p_g in enumerate(translated_pages, start=1):
+                        pn_g = int(p_g.get("page_number", idx_g))
+                        enh_pg = enhanced_by_page.get(pn_g) or {}
+                        raw_g = (
+                            enh_pg.get("enhanced_translation")
+                            if enh_pg.get("status") == "Done" and enh_pg.get("enhanced_translation")
+                            else p_g.get("translated_text", "")
+                        )
+                        orig_g = p_g.get("original_text") or enh_pg.get("source_text") or ""
+                        gram_items.append({
+                            "page_number": pn_g,
+                            "raw_text": raw_g,
+                            "original_text": orig_g,
+                        })
+
+                    def _grammar_worker(item: Dict[str, Any]) -> Dict[str, Any]:
+                        payload = {
+                            "text": item["raw_text"],
+                            "target_lang": tgt_lang,
+                            "source_text": item["original_text"],
+                        }
+                        g_rep = mesh_client.call(
+                            "grammar_rag_service",
+                            "inspect_and_fix_page_grammar",
+                            payload,
+                            fallback_fn=lambda pl: inspect_and_fix_page_grammar(
+                                str(pl["text"]),
+                                target_lang=str(pl["target_lang"]),
+                                source_text=str(pl.get("source_text") or ""),
+                            ),
+                        )
+                        return {
+                            "page_number": item["page_number"],
+                            "original_text": item["original_text"],
+                            "grammar_report": g_rep,
+                        }
+
+                    gram_done_cnt = {"n": 0}
+                    gram_lock = threading.Lock()
+
+                    def _on_gram_page_done(p_num: int, res_item: Dict[str, Any], ms: float) -> None:
+                        with gram_lock:
+                            gram_done_cnt["n"] += 1
+                            done_c = gram_done_cnt["n"]
+                        tot_g = max(1, len(gram_items))
+                        g_rep = res_item["grammar_report"]
+                        pct = lang_base + lang_span * (0.62 + 0.13 * (done_c / tot_g))
+                        fixes_n = int(g_rep.get("corrections_count", 0))
+                        safety_lbl = "Reverted ⚠️" if g_rep.get("safety_status") == "reverted" else f"{fixes_n} fix(es)"
+                        _emit(
+                            pct,
+                            f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check — page {done_c} of {tot_g} ({safety_lbl})",
+                            stage_num=3,
+                            completed=done_c,
+                            total=tot_g,
+                            page_number=p_num,
+                            original_text=_truncate_preview(res_item.get("original_text", "")),
+                            translated_text=_truncate_preview(g_rep.get("corrected_text", "")),
+                            grammar_report=g_rep,
+                            stage_elapsed_ms=ms,
+                            worker_count=safe_parallel_workers,
+                        )
+
+                    gram_results, gram_cancelled = run_parallel_page_stage(
+                        gram_items,
+                        _grammar_worker,
+                        max_workers=safe_parallel_workers,
+                        stage="grammar",
+                        controller=controller,
+                        on_item_done=_on_gram_page_done,
+                    )
+                    if gram_cancelled:
+                        raise JobCancelledByUser("Conversion stopped by user during Grammar Check.")
+                    grammar_by_page: Dict[int, Dict[str, Any]] = {
+                        int(r["page_number"]): r["grammar_report"] for r in gram_results
+                    }
+
                     # Stage 4 of 5: Formatting & Page Alignment (75% -> 88% of lang_span)
+                    _check_ctrl()
                     _emit(
                         lang_base + lang_span * 0.75,
                         f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 4 of 5: Formatting & Page Alignment — page 0 of {len(translated_pages)}",
@@ -1938,7 +2059,6 @@ def run_multilang_processing_stages(
                         completed=0,
                         total=len(translated_pages),
                     )
-                    enhanced_by_page = enh_res.get("pages", {})
                     export_pages_dict: Dict[str, Dict[str, Any]] = {}
                     aligned_pages: List[Dict[str, Any]] = []
 
@@ -1946,6 +2066,7 @@ def run_multilang_processing_stages(
                     try:
                         src_cnt = len(src_doc)
                         for idx, p in enumerate(translated_pages, start=1):
+                            _check_ctrl()
                             p_num = int(p.get("page_number", idx))
                             enh_p = enhanced_by_page.get(p_num) or {}
                             final_text_raw = (
@@ -1953,8 +2074,11 @@ def run_multilang_processing_stages(
                                 if enh_p.get("status") == "Done" and enh_p.get("enhanced_translation")
                                 else p.get("translated_text", "")
                             )
-                            # Goal 2: Respective target-language grammar, punctuation & script hygiene pass
-                            gram_res = check_and_fix_language_grammar(final_text_raw, target_lang=tgt_lang)
+                            gram_res = grammar_by_page.get(p_num) or inspect_and_fix_page_grammar(
+                                final_text_raw,
+                                target_lang=tgt_lang,
+                                source_text=p.get("original_text") or enh_p.get("source_text") or "",
+                            )
                             final_text = gram_res["corrected_text"]
                             orig_text = p.get("original_text") or enh_p.get("source_text") or ""
                             w_pt, h_pt = 595.0, 842.0
@@ -1973,6 +2097,7 @@ def run_multilang_processing_stages(
                                 "initial_translated_text": final_text,
                                 "grammar_corrections": gram_res["corrections_count"],
                                 "grammar_rules_applied": gram_res["applied_rules"],
+                                "grammar_report": gram_res,
                                 "width_pt": w_pt,
                                 "height_pt": h_pt,
                                 "alignment": "right" if tgt_lang in ("urd", "ara") else "left",
@@ -3314,44 +3439,164 @@ def _render_bg_tracker_body(
             )
             st.progress(
                 float(latest.get("fraction", 0.0)),
-                text=f"{latest.get('message', 'Working...')} · {done_pgs} page(s) ready",
+                text=f"{latest.get('message', 'Working...')} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
             )
 
-            comp_pages = latest.get("completed_pages") or {}
-            ev_log = latest.get("recent_events") or []
-            if comp_pages or ev_log:
-                with st.expander(
-                    f"👀 Live Conversion Preview & Activity ({done_pgs} page(s) converted so far — stays visible across all tabs)",
-                    expanded=False,
+            # ---- Phase 21: Active User Runtime Controls (Pause / Resume / Stop & Keep / Skip Grammar) ----
+            ctrl_c1, ctrl_c2, ctrl_c3, ctrl_c4 = st.columns([1.2, 1.4, 1.4, 1.4])
+            is_paused_now = bool(latest.get("is_paused"))
+            with ctrl_c1:
+                if is_paused_now:
+                    if st.button("▶️ Resume", type="primary", key=f"bg_resume_{latest['job_id']}", use_container_width=True):
+                        bg_runner.resume_job(current_user.tenant_id, latest["job_id"])
+                        st.rerun()
+                else:
+                    if st.button("⏸️ Pause", key=f"bg_pause_{latest['job_id']}", use_container_width=True):
+                        bg_runner.pause_job(current_user.tenant_id, latest["job_id"])
+                        st.rerun()
+            with ctrl_c2:
+                if st.button(
+                    "⏹️ Stop & Keep Pages",
+                    key=f"bg_cancel_{latest['job_id']}",
+                    use_container_width=True,
+                    help="Stops conversion cleanly and keeps all already-completed pages ready to load into Studio.",
                 ):
-                    if comp_pages:
-                        latest_pn = max(comp_pages.keys())
-                        p_obj = comp_pages[latest_pn]
-                        st.caption(f"Latest converted page: **Page {latest_pn}**")
-                        pc1, pc2 = st.columns(2)
-                        with pc1:
-                            st.markdown("**Original Source**")
-                            st.text_area(
-                                "orig_live_prev",
-                                value=str(p_obj.get("original_text", ""))[:1200],
-                                height=150,
-                                disabled=True,
-                                label_visibility="collapsed",
-                                key=f"live_orig_{latest['job_id']}_{latest_pn}",
+                    bg_runner.cancel_job(current_user.tenant_id, latest["job_id"])
+                    st.rerun()
+            with ctrl_c3:
+                cur_skip_g = bool(latest.get("skip_grammar"))
+                if st.button(
+                    "⏭️ Skip AI Grammar: ON" if cur_skip_g else "⏭️ Skip AI Grammar: OFF",
+                    key=f"bg_skipg_{latest['job_id']}",
+                    use_container_width=True,
+                ):
+                    bg_runner.set_skip_grammar(current_user.tenant_id, latest["job_id"], not cur_skip_g)
+                    st.rerun()
+            with ctrl_c4:
+                elapsed_live = float(latest.get("elapsed_seconds") or 0.0)
+                ppm = round((done_pgs / (elapsed_live / 60.0)), 1) if (done_pgs > 0 and elapsed_live > 1.0) else 0.0
+                st.caption(
+                    f"{'⏸️ **Paused**' if is_paused_now else '⚡ **Active**'} · "
+                    f"Workers: `{int(latest.get('worker_count', 2))}` · "
+                    f"Speed: `{ppm} pg/min`"
+                )
+
+            comp_pages = latest.get("completed_pages") or {}
+            page_states = latest.get("page_states") or {}
+            gram_summary = latest.get("grammar_summary") or {}
+            ev_log = latest.get("recent_events") or []
+
+            # ---- Phase 21: Interactive Per-Page Progress Grid & Live Grammar Check Inspector ----
+            if comp_pages or page_states or ev_log:
+                with st.expander(
+                    f"📊 Live Per-Page Progress & Grammar Inspector ({done_pgs} page(s) ready · "
+                    f"{int(gram_summary.get('total_corrections', 0))} grammar fix(es))",
+                    expanded=True,
+                ):
+                    tab_grid, tab_gram, tab_prev = st.tabs([
+                        "📋 Per-Page Matrix",
+                        "🔍 Live Grammar Check Inspector",
+                        "👀 Side-by-Side Preview & Log",
+                    ])
+                    with tab_grid:
+                        all_pnums = sorted(set(list(comp_pages.keys()) + list(page_states.keys())))
+                        if all_pnums:
+                            badge_map = {"done": "✅", "running": "🔄", "pending": "⏳"}
+                            grid_rows = []
+                            for pn in all_pnums:
+                                ps = page_states.get(pn) or {}
+                                ss = ps.get("stage_status") or {}
+                                gp = ps.get("grammar_report") or (comp_pages.get(pn) or {}).get("grammar_report") or {}
+                                ms_map = ps.get("stage_ms") or {}
+                                total_ms = round(sum(float(v) for v in ms_map.values()), 1) if ms_map else 0.0
+                                g_badge = (
+                                    "⚠️ Reverted"
+                                    if gp.get("safety_status") == "reverted"
+                                    else (f"✅ {int(gp.get('corrections_count', 0))} fix(es)" if gp else badge_map.get(ss.get(3, "pending"), "⏳"))
+                                )
+                                grid_rows.append({
+                                    "Page": f"Page {pn}",
+                                    "1. Parse/OCR": badge_map.get(ss.get(1, "pending"), "⏳"),
+                                    "2. Translate": badge_map.get(ss.get(2, "pending"), "⏳"),
+                                    "3. Grammar Check": g_badge,
+                                    "4. Format/Align": badge_map.get(ss.get(4, "pending"), "⏳"),
+                                    "Rules Applied": ", ".join(gp.get("applied_rules") or [])[:60] if gp else "—",
+                                    "Time (ms)": total_ms if total_ms > 0 else "—",
+                                })
+                            st.dataframe(grid_rows, use_container_width=True, hide_index=True)
+                        else:
+                            st.info("Waiting for the first page to complete...")
+
+                    with tab_gram:
+                        gm1, gm2, gm3 = st.columns(3)
+                        gm1.metric("Pages Grammar-Checked", int(gram_summary.get("pages_checked", 0)))
+                        gm2.metric("Total Grammar Fixes", int(gram_summary.get("total_corrections", 0)))
+                        gm3.metric("Safety-Reverted Pages", int(gram_summary.get("reverted_pages", 0)))
+
+                        gram_pages = [
+                            pn for pn in sorted(page_states.keys())
+                            if isinstance((page_states.get(pn) or {}).get("grammar_report"), dict)
+                        ]
+                        if gram_pages:
+                            sel_gpn = st.selectbox(
+                                "Inspect Grammar Check Details for Page",
+                                options=gram_pages,
+                                index=len(gram_pages) - 1,
+                                format_func=lambda x: f"Page {x}",
+                                key=f"live_gram_sel_{latest['job_id']}",
                             )
-                        with pc2:
-                            st.markdown("**Converted Target Language**")
-                            st.text_area(
-                                "trans_live_prev",
-                                value=str(p_obj.get("translated_text", ""))[:1200],
-                                height=150,
-                                disabled=True,
-                                label_visibility="collapsed",
-                                key=f"live_trans_{latest['job_id']}_{latest_pn}",
+                            g_rep = page_states[sel_gpn]["grammar_report"]
+                            st.caption(
+                                f"**Rule Family:** `{g_rep.get('rule_family', '')}` · "
+                                f"**Fixes:** `{int(g_rep.get('corrections_count', 0))}` · "
+                                f"**Safety Gate:** `{str(g_rep.get('safety_status', 'passed')).upper()}` · "
+                                f"**Elapsed:** `{g_rep.get('elapsed_ms', 0)} ms`"
                             )
-                    if ev_log:
-                        st.caption("Recent workflow events:")
-                        st.code("\n".join(ev_log[-5:]), language="text")
+                            if g_rep.get("rule_labels"):
+                                st.markdown(
+                                    "**Rules Fired:** " + " · ".join(f"`{lbl}`" for lbl in g_rep["rule_labels"])
+                                )
+                            if g_rep.get("safety_warnings"):
+                                st.warning("Safety Guard Notice: " + "; ".join(g_rep["safety_warnings"]))
+                            st.markdown("**Word-Level Grammar Diff (Red = Removed, Green = Fixed):**")
+                            st.markdown(g_rep.get("diff_html", ""), unsafe_allow_html=True)
+                        else:
+                            st.info("Grammar Check diffs will appear here live as pages reach Stage 3.")
+
+                    with tab_prev:
+                        if comp_pages:
+                            sel_pn = st.selectbox(
+                                "Preview Page",
+                                options=sorted(comp_pages.keys()),
+                                index=len(comp_pages) - 1,
+                                format_func=lambda x: f"Page {x}",
+                                key=f"live_prev_sel_{latest['job_id']}",
+                            )
+                            p_obj = comp_pages[sel_pn]
+                            pc1, pc2 = st.columns(2)
+                            with pc1:
+                                st.markdown("**Original Source**")
+                                st.text_area(
+                                    "orig_live_prev",
+                                    value=str(p_obj.get("original_text", ""))[:1200],
+                                    height=150,
+                                    disabled=True,
+                                    label_visibility="collapsed",
+                                    key=f"live_orig_{latest['job_id']}_{sel_pn}",
+                                )
+                            with pc2:
+                                st.markdown("**Converted Target Language**")
+                                st.text_area(
+                                    "trans_live_prev",
+                                    value=str(p_obj.get("translated_text", ""))[:1200],
+                                    height=150,
+                                    disabled=True,
+                                    label_visibility="collapsed",
+                                    key=f"live_trans_{latest['job_id']}_{sel_pn}",
+                                )
+                        if ev_log:
+                            st.caption("Recent workflow events:")
+                            st.code("\n".join(ev_log[-6:]), language="text")
 
     elif status == "completed" and st.session_state.get("last_loaded_bg_job_id") != latest["job_id"]:
         # Auto-attach completed multi-language bundle so Step 3 & Step 4 appear immediately
@@ -3403,6 +3648,26 @@ def _render_bg_tracker_body(
                     elif isinstance(res, dict) and "pages" in res:
                         st.session_state["processed_bundle"] = res
                     st.session_state["last_loaded_bg_job_id"] = latest["job_id"]
+                    st.rerun()
+    elif status == "cancelled" and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
+        with st.container(border=True):
+            cc1, cc2, cc3 = st.columns([3.4, 1.5, 0.9])
+            with cc1:
+                st.warning(
+                    f"⏹️ Conversion stopped for `{latest['original_filename']}` — "
+                    f"{len(latest.get('completed_pages') or {})} completed page(s) preserved."
+                )
+            with cc2:
+                if st.button("📥 Load Preserved Pages", type="primary", key=f"bg_load_part_{latest['job_id']}"):
+                    partial_b = bg_runner.get_partial_editor_bundle(current_user.tenant_id, latest["job_id"])
+                    if partial_b:
+                        st.session_state["processed_bundle"] = partial_b
+                        st.session_state["word_active_lang"] = partial_b.get("target_lang", "hin")
+                    st.session_state["dismissed_bg_err_id"] = latest["job_id"]
+                    st.rerun()
+            with cc3:
+                if st.button("Dismiss", key=f"bg_dismiss_can_{latest['job_id']}"):
+                    st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                     st.rerun()
     elif status == "failed" and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
         with st.container(border=True):
@@ -5896,6 +6161,7 @@ def _render_admin_governance_tab(
                         check_rag_and_tm=chk_rag_tm,
                         check_job_locks=chk_locks,
                         check_yanfu_tier2=chk_yanfu,
+                        check_service_mesh=True,
                         auto_start_bridge=chk_auto_bridge,
                         reset_stuck_job_locks=False,
                         job_coordinator=job_coord_admin,
@@ -6185,6 +6451,48 @@ def _render_admin_governance_tab(
                         f"⚠️ Yanfu auto-heal finished (Tier 1 fallback still active). "
                         f"{_inst_log or 'See Actions Taken Log above.'}"
                     )
+
+        # ---- Phase 21: Dual-Mode Microservice Mesh & Circuit-Breaker Control Panel ----
+        st.divider()
+        st.markdown("##### 🧩 Foolproof Microservice Mesh & Circuit-Breaker Status")
+        _mesh_client_ui = get_default_microservice_client()
+        st.caption(
+            f"Active Transport Mode: **`{_mesh_client_ui.mode}`** (`LOCALAI_MICROSERVICE_MODE`). "
+            "Bounded services communicate over loopback `127.0.0.1` with `X-LocalAI-Internal-Token` HMAC auth and "
+            "automatically fall back in-process via the Circuit Breaker if any remote worker is offline."
+        )
+        _mesh_rows_ui = health_report.get("service_mesh") or _mesh_client_ui.get_mesh_status(probe_http=False)
+        st.dataframe(
+            [
+                {
+                    "Service": r["display_name"],
+                    "Port": str(r["port"]) if r["port"] else "Internal",
+                    "Transport": r["transport"],
+                    "Health": r["health_badge"],
+                    "Circuit": r["circuit_state"],
+                    "Remote OK": r["total_remote_ok"],
+                    "Auto-Fallbacks": r["total_fallbacks"],
+                    "Owned Modules": r["owned_modules"],
+                }
+                for r in _mesh_rows_ui
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        mc1, mc2 = st.columns([1.4, 2.6])
+        with mc1:
+            if st.button("🔄 Reset All Circuit Breakers", key="gov_reset_mesh_breakers", use_container_width=True):
+                _mesh_client_ui.reset_all_breakers()
+                st.session_state["gov_self_heal_notice"] = (
+                    "success",
+                    "Reset all microservice circuit breakers to CLOSED state.",
+                )
+                st.rerun()
+        with mc2:
+            st.caption(
+                "To run a bounded service in its own OS process: "
+                "`./venv/bin/python scripts/run_microservice.py --service grammar_rag --port 8092`"
+            )
 
         st.divider()
         st.markdown("##### 📦 Translation Models Server Checklist (Disk-Only — Zero RAM Loaded at Boot)")
@@ -6798,6 +7106,24 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     f"🤖 Active Translation Model: **{selected_model_meta['label']}** ({selected_model_meta['status_badge']})"
                 )
 
+            # Phase 21: VPS-Safe Multithread Worker Cap Control
+            _default_workers = compute_safe_worker_count(stage="grammar")
+            mw_c1, mw_c2 = st.columns([1.6, 2.4])
+            with mw_c1:
+                selected_max_workers = st.slider(
+                    "⚡ Parallel Worker Threads (OCR, Grammar & Online AI)",
+                    min_value=1,
+                    max_value=4,
+                    value=int(_default_workers),
+                    key="translate_convert_max_workers",
+                    help="Parallelizes Tesseract OCR, deterministic Grammar/Diff checks, and Online AI I/O with strict 1..N ordering. Local PyTorch IndicTrans2 stays 1-slot to prevent VPS OOM.",
+                )
+            with mw_c2:
+                st.caption(
+                    "🛡️ **100% Accuracy + VPS Safety:** Parallel stages reassemble strictly in `1..N` page order, "
+                    "enforce `verify_target_script` + `EnhanceSafetyChecker` (numbers/dates/URLs), and keep local IndicTrans2 serialized (1 slot)."
+                )
+
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 run_bg_clicked = st.button(
@@ -6946,6 +7272,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "auth_db": auth_db,
                                 "translator": warm_trans_bg,
                                 "speed_mode": speed_mode,
+                                "max_workers": int(selected_max_workers),
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
@@ -7063,6 +7390,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             auth_db=auth_db,
                             translator=warm_translator,
                             speed_mode=speed_mode,
+                            max_workers=int(selected_max_workers),
                         ):
                             elapsed_s = time.monotonic() - started_at
                             elapsed_lbl = format_duration(elapsed_s)

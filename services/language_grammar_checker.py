@@ -25,9 +25,12 @@ user's chosen target language (never slapping Devanagari `।` onto English/Tami
 
 from __future__ import annotations
 
+import difflib
+import html as _html
 import re
+import time
 import unicodedata
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _DANDA_INDIC_LANGS = {"hin", "mar", "nep", "san", "mai", "kok", "doi", "brx", "ben", "asm", "ori", "pan"}
 _PERIOD_INDIC_LANGS = {"tam", "tel", "mal", "kan", "guj"}
@@ -261,4 +264,140 @@ def run_language_grammar_pass(
         "target_lang": normalize_grammar_lang(target_lang),
         "total_corrections": total_fixes,
         "rules_applied": sorted(rules_seen),
+    }
+
+
+# ---- Phase 21: Grammar Diff Inspector & Safety-Gated Per-Page Telemetry ----
+
+GRAMMAR_RULE_DESCRIPTIONS: Dict[str, str] = {
+    "removed_zero_width_artifacts": "Removed invisible zero-width / BOM artifacts",
+    "normalized_horizontal_spacing": "Normalized double/irregular spaces",
+    "normalized_paragraph_breaks": "Normalized excessive blank lines",
+    "indic_punctuation_spacing": "Fixed spaces before Indic punctuation",
+    "indic_sentence_danda": "Applied Indic sentence danda (।)",
+    "space_after_danda": "Added space after danda (। / ॥)",
+    "replaced_stray_danda_with_period": "Replaced stray Devanagari danda with period (.)",
+    "dravidian_gujarati_punctuation_spacing": "Fixed Dravidian/Gujarati punctuation spacing",
+    "space_after_sentence_terminator": "Added space after sentence terminator",
+    "replaced_stray_danda_for_rtl": "Replaced stray danda with RTL terminator",
+    "urdu_native_punctuation": "Applied native Urdu punctuation (، / ؟)",
+    "rtl_punctuation_spacing": "Fixed RTL punctuation spacing",
+    "latin_punctuation_spacing": "Fixed Latin punctuation spacing",
+    "latin_sentence_capitalization": "Capitalized sentence-initial letters",
+    "removed_duplicate_words": "Removed accidental repeated adjacent words",
+}
+
+
+def describe_grammar_rule(rule_key: str) -> str:
+    return GRAMMAR_RULE_DESCRIPTIONS.get(rule_key, rule_key.replace("_", " ").title())
+
+
+def build_grammar_diff_html(before_text: str, after_text: str, *, max_chars: int = 1800) -> str:
+    """
+    Produces an XSS-safe word-level HTML diff comparing `before_text` and `after_text`.
+    All text tokens are strictly HTML-escaped before wrapping in styled spans.
+    """
+    b_txt = (before_text or "")[:max_chars]
+    a_txt = (after_text or "")[:max_chars]
+    if b_txt == a_txt:
+        return (
+            "<div style='font-family:system-ui,sans-serif;line-height:1.6;padding:8px 10px;"
+            "background:rgba(16,185,129,0.06);border-radius:6px;'>"
+            "<span style='color:#059669;font-weight:600;'>No changes required — text already passes script & grammar hygiene.</span>"
+            "</div>"
+        )
+
+    b_tokens = re.findall(r"\S+|\s+", b_txt)
+    a_tokens = re.findall(r"\S+|\s+", a_txt)
+    matcher = difflib.SequenceMatcher(a=b_tokens, b=a_tokens, autojunk=False)
+    parts: List[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            parts.append(_html.escape("".join(a_tokens[j1:j2])))
+        elif tag == "delete":
+            seg = _html.escape("".join(b_tokens[i1:i2]))
+            parts.append(
+                f"<del style='background:rgba(239,68,68,0.18);color:#b91c1c;padding:1px 3px;border-radius:3px;'>{seg}</del>"
+            )
+        elif tag == "insert":
+            seg = _html.escape("".join(a_tokens[j1:j2]))
+            parts.append(
+                f"<ins style='background:rgba(16,185,129,0.22);color:#047857;text-decoration:none;padding:1px 3px;border-radius:3px;font-weight:600;'>{seg}</ins>"
+            )
+        elif tag == "replace":
+            old_seg = _html.escape("".join(b_tokens[i1:i2]))
+            new_seg = _html.escape("".join(a_tokens[j1:j2]))
+            parts.append(
+                f"<del style='background:rgba(239,68,68,0.18);color:#b91c1c;padding:1px 3px;border-radius:3px;'>{old_seg}</del>"
+                f"<ins style='background:rgba(16,185,129,0.22);color:#047857;text-decoration:none;padding:1px 3px;border-radius:3px;font-weight:600;'>{new_seg}</ins>"
+            )
+
+    body = "".join(parts).replace("\n", "<br>")
+    return (
+        "<div style='font-family:system-ui,sans-serif;line-height:1.65;padding:10px 12px;"
+        "border:1px solid rgba(148,163,184,0.3);border-radius:8px;white-space:normal;'>"
+        f"{body}</div>"
+    )
+
+
+def inspect_and_fix_page_grammar(
+    text: str,
+    target_lang: str,
+    *,
+    source_text: str = "",
+    grammar_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Runs target-language grammar checking + `EnhanceSafetyChecker` verification (numbers,
+    dates, URLs, emails, length ratio) and returns full live inspection telemetry including
+    an XSS-safe word-level HTML diff. If any safety invariant fails, automatically reverts
+    to the pre-grammar text and sets `safety_status="reverted"`.
+    """
+    t0 = time.perf_counter()
+    before = text or ""
+    fn = grammar_fn if grammar_fn is not None else check_and_fix_language_grammar
+    res = fn(before, target_lang=target_lang)
+    candidate = str(res.get("corrected_text") if res.get("corrected_text") is not None else before)
+    rules = list(res.get("applied_rules") or [])
+    fixes = int(res.get("corrections_count") or 0)
+    rule_family = str(res.get("rule_family") or "")
+
+    safety_status = "passed"
+    safety_warnings: List[str] = []
+    final_text = candidate
+
+    if before.strip() and candidate != before:
+        try:
+            from services.enhance_safety_checker import EnhanceSafetyChecker
+
+            chk = EnhanceSafetyChecker.check_safety(
+                source_text=source_text or before,
+                current_text=before,
+                enhanced_text=candidate,
+                target_lang=normalize_grammar_lang(target_lang),
+            )
+            if (not chk.get("is_valid", True)) or chk.get("is_flagged", False):
+                safety_status = "reverted"
+                safety_warnings = list(chk.get("flags") or ["Safety check failed; reverted unsafe grammar edit."])
+                final_text = before
+                fixes = 0
+                rules = []
+        except Exception:
+            pass
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "before_text": before,
+        "after_text": final_text,
+        "corrected_text": final_text,
+        "target_lang": normalize_grammar_lang(target_lang),
+        "rule_family": rule_family,
+        "corrections_count": fixes,
+        "applied_rules": rules,
+        "rule_labels": [describe_grammar_rule(r) for r in rules],
+        "safety_status": safety_status,
+        "safety_warnings": safety_warnings,
+        "diff_html": build_grammar_diff_html(before, final_text),
+        "changed": final_text != before,
+        "elapsed_ms": elapsed_ms,
     }

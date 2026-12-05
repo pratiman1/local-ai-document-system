@@ -1105,6 +1105,7 @@ class SelfHealingManager:
         check_rag_and_tm: bool = True,
         check_job_locks: bool = True,
         check_yanfu_tier2: bool = False,
+        check_service_mesh: bool = False,
         auto_start_bridge: bool = False,
         reset_stuck_job_locks: bool = False,
         job_coordinator: Optional[Any] = None,
@@ -1313,6 +1314,29 @@ class SelfHealingManager:
                     "detail": f"Check warning: {exc}",
                 })
 
+        # 10. Dual-Mode Microservice Mesh & Circuit-Breaker Health
+        service_mesh_report: List[Dict[str, Any]] = []
+        if check_service_mesh:
+            try:
+                from services.service_mesh import get_default_microservice_client
+
+                mesh_client = get_default_microservice_client()
+                service_mesh_report = mesh_client.get_mesh_status(probe_http=bool(probe_ollama))
+                open_cnt = sum(1 for s in service_mesh_report if s.get("circuit_state") == "OPEN")
+                actions_taken.append({
+                    "aspect": "Microservice Mesh & Circuit Breakers",
+                    "status": "warning" if open_cnt > 0 else "ok",
+                    "action": "Inspected 6 bounded services & circuit-breaker states",
+                    "detail": f"Mode={mesh_client.mode} · Services={len(service_mesh_report)} · Open circuits={open_cnt}.",
+                })
+            except Exception as exc:
+                actions_taken.append({
+                    "aspect": "Microservice Mesh & Circuit Breakers",
+                    "status": "warning",
+                    "action": "Inspected bounded microservice mesh",
+                    "detail": f"Check warning: {exc}",
+                })
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         has_error = any(a["status"] == "error" for a in actions_taken)
         return {
@@ -1326,6 +1350,7 @@ class SelfHealingManager:
             "rag_tm": rag_tm_report,
             "job_locks": job_lock_report,
             "yanfu_tier2": yanfu_report,
+            "service_mesh": service_mesh_report,
             "actions_taken": actions_taken,
             "healthy": (not has_error) and dep_report.get("all_core_ok", True),
         }

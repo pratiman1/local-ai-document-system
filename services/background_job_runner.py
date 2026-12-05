@@ -18,6 +18,7 @@ in a daemon background thread decoupled from Streamlit's script rerun lifecycle:
 from __future__ import annotations
 
 import copy
+import inspect
 import re
 import threading
 import time
@@ -25,6 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from services.pipeline_controller import JobCancelledByUser, JobExecutionController
 from services.thread_manager import (
     ThreadMonitorRegistry,
     get_default_thread_registry,
@@ -44,6 +46,7 @@ class BackgroundJobRunner:
         self._max_jobs = max(10, int(max_jobs))
         self._jobs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._threads: Dict[Tuple[str, str], threading.Thread] = {}
+        self._controllers: Dict[Tuple[str, str], JobExecutionController] = {}
         self._order: List[Tuple[str, str]] = []
 
     def _prune_if_needed(self) -> None:
@@ -54,9 +57,10 @@ class BackgroundJobRunner:
         removed = 0
         for key in self._order:
             job = self._jobs.get(key)
-            if removed < excess and job and job["status"] in ("completed", "failed"):
+            if removed < excess and job and job["status"] in ("completed", "failed", "cancelled"):
                 self._jobs.pop(key, None)
                 self._threads.pop(key, None)
+                self._controllers.pop(key, None)
                 removed += 1
             else:
                 keep.append(key)
@@ -111,6 +115,7 @@ class BackgroundJobRunner:
 
         now_iso = _iso_now()
         now_mono = time.monotonic()
+        controller = JobExecutionController()
         state: Dict[str, Any] = {
             "job_id": clean_job_id,
             "tenant_id": clean_tenant,
@@ -120,6 +125,10 @@ class BackgroundJobRunner:
             "target_langs": targets,
             "book_context": book_context,
             "status": "running",
+            "is_paused": False,
+            "is_cancelled": False,
+            "skip_grammar": False,
+            "worker_count": int((runner_kwargs or {}).get("max_workers") or 2),
             "fraction": 0.0,
             "stage_num": 1,
             "stage_total": 5 if len(targets) >= 1 else 4,
@@ -137,6 +146,13 @@ class BackgroundJobRunner:
             "eta_seconds": None,
             "completed_pages": {},
             "completed_pages_by_lang": {},
+            "page_states": {},
+            "grammar_summary": {
+                "pages_checked": 0,
+                "total_corrections": 0,
+                "reverted_pages": 0,
+                "rules_counts": {},
+            },
             "result_bundle": None,
             "error_message": None,
             "thread_record_id": rec_id,
@@ -145,6 +161,7 @@ class BackgroundJobRunner:
 
         with self._lock:
             self._jobs[key] = state
+            self._controllers[key] = controller
             self._order.append(key)
             self._prune_if_needed()
 
@@ -231,6 +248,45 @@ class BackgroundJobRunner:
                             existing_lg["translated_text"] = trans_t
                         existing["stage"] = st_num
                         existing_lg["stage"] = st_num
+                        # Phase 21: Per-page stage ledger & live Grammar Check report
+                        ps_map = st_rec.setdefault("page_states", {})
+                        p_state = ps_map.setdefault(
+                            p_int,
+                            {
+                                "page_number": p_int,
+                                "stage_status": {1: "pending", 2: "pending", 3: "pending", 4: "pending", 5: "pending"},
+                                "stage_ms": {},
+                                "grammar_report": None,
+                            },
+                        )
+                        for s_i in range(1, min(6, st_num + 1)):
+                            p_state["stage_status"][s_i] = "done"
+                        st_ms = getattr(ev, "stage_elapsed_ms", None)
+                        if st_ms is not None:
+                            p_state["stage_ms"][st_num] = round(float(st_ms), 1)
+                        w_cnt = getattr(ev, "worker_count", None)
+                        if w_cnt is not None:
+                            st_rec["worker_count"] = int(w_cnt)
+                        g_rep = getattr(ev, "grammar_report", None)
+                        if isinstance(g_rep, dict):
+                            prev_g = p_state.get("grammar_report")
+                            p_state["grammar_report"] = dict(g_rep)
+                            existing["grammar_report"] = dict(g_rep)
+                            existing_lg["grammar_report"] = dict(g_rep)
+                            if prev_g is None:
+                                g_sum = st_rec.setdefault(
+                                    "grammar_summary",
+                                    {"pages_checked": 0, "total_corrections": 0, "reverted_pages": 0, "rules_counts": {}},
+                                )
+                                g_sum["pages_checked"] = int(g_sum.get("pages_checked", 0)) + 1
+                                g_sum["total_corrections"] = int(g_sum.get("total_corrections", 0)) + int(
+                                    g_rep.get("corrections_count", 0)
+                                )
+                                if g_rep.get("safety_status") == "reverted":
+                                    g_sum["reverted_pages"] = int(g_sum.get("reverted_pages", 0)) + 1
+                                r_counts = g_sum.setdefault("rules_counts", {})
+                                for rk in (g_rep.get("applied_rules") or []):
+                                    r_counts[rk] = int(r_counts.get(rk, 0)) + 1
                         st_rec["translated_pages_count"] = sum(
                             1
                             for _lg_pages in st_rec["completed_pages_by_lang"].values()
@@ -240,6 +296,14 @@ class BackgroundJobRunner:
                     reg.update_thread(rec_id, status="running", stage=msg)
 
         call_kwargs = dict(runner_kwargs or {})
+        try:
+            sig = inspect.signature(runner_fn)
+            if "controller" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                call_kwargs.setdefault("controller", controller)
+        except Exception:
+            pass
 
         def _worker() -> None:
             cur_t = threading.current_thread()
@@ -307,6 +371,31 @@ class BackgroundJobRunner:
                         slot_released = True
                     except Exception:
                         pass
+            except JobCancelledByUser:
+                now_m = time.monotonic()
+                with self._lock:
+                    st_rec = self._jobs.get(key)
+                    if st_rec is not None:
+                        st_rec["status"] = "cancelled"
+                        st_rec["is_paused"] = False
+                        st_rec["is_cancelled"] = True
+                        st_rec["eta_seconds"] = None
+                        done_n = len(st_rec.get("completed_pages") or {})
+                        st_rec["message"] = f"Stopped by user — preserved {done_n} completed page(s)."
+                        st_rec["finished_at"] = _iso_now()
+                        st_rec["updated_at"] = st_rec["finished_at"]
+                        st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
+                reg.complete_thread(rec_id, stage="Cancelled by user (partial pages preserved)", auth_db=auth_db)
+                if job_coordinator is not None:
+                    try:
+                        job_coordinator.release_job_slot(
+                            clean_job_id,
+                            clean_tenant,
+                            status="cancelled",
+                        )
+                        slot_released = True
+                    except Exception:
+                        pass
             except Exception as exc:
                 safe_err = sanitize_error_message(exc)
                 now_m = time.monotonic()
@@ -355,7 +444,67 @@ class BackgroundJobRunner:
         if rec["status"] == "running":
             snap["elapsed_seconds"] = round(max(0.0, time.monotonic() - rec["_started_mono"]), 2)
         snap["completed_pages"] = copy.deepcopy(rec["completed_pages"])
+        snap["page_states"] = copy.deepcopy(rec.get("page_states") or {})
+        snap["grammar_summary"] = copy.deepcopy(rec.get("grammar_summary") or {})
         return snap
+
+    def pause_job(self, tenant_id: str, job_id: str) -> bool:
+        """Pauses an active running job strictly scoped to `tenant_id`."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            ctrl = self._controllers.get(key)
+            rec = self._jobs.get(key)
+            if ctrl is None or rec is None or rec.get("status") != "running":
+                return False
+            changed = ctrl.pause()
+            if changed:
+                rec["is_paused"] = True
+                rec["updated_at"] = _iso_now()
+                rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏸️ Paused by user")
+            return changed
+
+    def resume_job(self, tenant_id: str, job_id: str) -> bool:
+        """Resumes a paused job strictly scoped to `tenant_id`."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            ctrl = self._controllers.get(key)
+            rec = self._jobs.get(key)
+            if ctrl is None or rec is None or rec.get("status") != "running":
+                return False
+            changed = ctrl.resume()
+            if changed:
+                rec["is_paused"] = False
+                rec["updated_at"] = _iso_now()
+                rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ▶️ Resumed by user")
+            return changed
+
+    def cancel_job(self, tenant_id: str, job_id: str) -> bool:
+        """Cancels an active job cleanly, preserving all pages already completed."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            ctrl = self._controllers.get(key)
+            rec = self._jobs.get(key)
+            if ctrl is None or rec is None or rec.get("status") != "running":
+                return False
+            changed = ctrl.cancel()
+            rec["is_paused"] = False
+            rec["is_cancelled"] = True
+            rec["updated_at"] = _iso_now()
+            rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏹️ Stop requested — preserving completed pages")
+            return changed
+
+    def set_skip_grammar(self, tenant_id: str, job_id: str, skip: bool) -> bool:
+        """Toggles skipping optional Stage 3 enhancement on an active job."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            ctrl = self._controllers.get(key)
+            rec = self._jobs.get(key)
+            if ctrl is None or rec is None or rec.get("status") != "running":
+                return False
+            ctrl.set_skip_grammar(bool(skip))
+            rec["skip_grammar"] = bool(skip)
+            rec["updated_at"] = _iso_now()
+            return True
 
     def get_job(self, tenant_id: str, job_id: str) -> Optional[Dict[str, Any]]:
         """Returns a tenant-isolated snapshot of a single background job, or None."""
