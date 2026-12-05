@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import builtins
 import io
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -297,3 +298,152 @@ def test_05_headless_imports_and_self_healer_layout_engines(
     deps = healer.check_all_dependencies(probe_services=False)
     assert "layout_engines" in deps
     assert "tier2_ready" in deps["layout_engines"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Automated Yanfu Isolated Self-Heal & Main-Venv Protection Guard
+# ---------------------------------------------------------------------------
+
+def test_06_yanfu_isolated_self_heal_and_main_venv_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOCALAI_YANFU_BIN", raising=False)
+    healer = SelfHealingManager(base_dir=tmp_path)
+
+    # 1. Must refuse to install into the active main sys.prefix venv
+    with pytest.raises(ValueError, match="Refusing to install"):
+        healer.install_yanfu_isolated(venv_dir=Path(sys.prefix), allow_install=True)
+
+    # 2. Opt-in guard: allow_install=False must do nothing
+    skipped = healer.install_yanfu_isolated(venv_dir=tmp_path / "venv_yanfu", allow_install=False)
+    assert skipped["ok"] is False
+    assert skipped["yanfu_bin"] is None
+
+    # 3. Mocked isolated install with Python 3.11 + shell=False verification
+    recorded_cmds: list[list[str]] = []
+    target_venv = tmp_path / "venv_yanfu"
+
+    def _fake_runner(cmd: list[str], **kwargs: Any) -> Any:
+        assert kwargs.get("shell", False) is False
+        recorded_cmds.append(list(cmd))
+        if "-c" in cmd:
+            return SimpleNamespace(returncode=0, stdout="3.11\n", stderr="")
+        if "install" in cmd and "yanfu" in cmd:
+            bin_dir = target_venv / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "yanfu").write_text("#!/bin/sh\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    res = healer.install_yanfu_isolated(
+        venv_dir=target_venv,
+        allow_install=True,
+        subprocess_runner=_fake_runner,
+        which_fn=lambda name: "/usr/bin/python3.11" if name == "python3.11" else None,
+    )
+    assert res["ok"] is True
+    assert res["yanfu_bin"] == str(target_venv / "bin" / "yanfu")
+    assert any("yanfu" in c for c in recorded_cmds)
+    assert os.environ.get("LOCALAI_YANFU_BIN") == str(target_venv / "bin" / "yanfu")
+
+
+# ---------------------------------------------------------------------------
+# 7. Automated 1-Click Yanfu + Bridge Self-Heal & Targeted Self-Heal Hook
+# ---------------------------------------------------------------------------
+
+def test_07_yanfu_auto_heal_tier2_end_to_end_and_targeted_heal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOCALAI_YANFU_BIN", raising=False)
+    healer = SelfHealingManager(base_dir=tmp_path)
+    target_venv = tmp_path / "venv_yanfu"
+
+    def _fake_runner(cmd: list[str], **kwargs: Any) -> Any:
+        if "-c" in cmd:
+            return SimpleNamespace(returncode=0, stdout="3.11\n", stderr="")
+        if "install" in cmd and "yanfu" in cmd:
+            (target_venv / "bin").mkdir(parents=True, exist_ok=True)
+            (target_venv / "bin" / "yanfu").write_text("#!/bin/sh\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    bridge_started = {"called": False}
+
+    def _fake_bridge_starter(**kwargs: Any) -> dict[str, Any]:
+        bridge_started["called"] = True
+        return {"started": True, "running": True, "url": "http://127.0.0.1:8099", "detail": "Started mock bridge."}
+
+    res = healer.auto_heal_yanfu_tier2(
+        allow_install=True,
+        start_bridge=True,
+        venv_dir=target_venv,
+        subprocess_runner=_fake_runner,
+        which_fn=lambda name: "/usr/bin/python3.11" if name == "python3.11" else None,
+        bridge_starter=_fake_bridge_starter,
+        bridge_health_fn=lambda url: False,
+    )
+    assert bridge_started["called"] is True
+    assert res["tier2_ready"] is True
+    assert res["bridge_healthy"] is True
+    assert res["yanfu_bin"] == str(target_venv / "bin" / "yanfu")
+    assert len(res["actions"]) >= 2
+
+    # Targeted self-heal must include yanfu_tier2 section cleanly
+    targeted = healer.run_targeted_self_heal(
+        check_directories=False,
+        check_sqlite=False,
+        check_configs=False,
+        check_dependencies=False,
+        probe_ollama=False,
+        check_models_and_abi=False,
+        check_rag_and_tm=False,
+        check_job_locks=False,
+        check_yanfu_tier2=True,
+        auto_start_bridge=False,
+    )
+    assert "yanfu_tier2" in targeted
+    assert any("Yanfu" in a["aspect"] for a in targeted["actions_taken"])
+
+
+# ---------------------------------------------------------------------------
+# 8. On-Demand Bridge Auto-Start During Yanfu Precision Layout Export
+# ---------------------------------------------------------------------------
+
+def test_08_export_precision_layout_pdf_auto_starts_bridge_for_yanfu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOCALAI_YANFU_BIN", raising=False)
+    monkeypatch.delenv("LOCALAI_DOCTRANSLATER_BIN", raising=False)
+    src_pdf = tmp_path / "src_yanfu.pdf"
+    _make_2col_image_and_formula_pdf(src_pdf)
+    out_pdf = tmp_path / "out_yanfu.pdf"
+
+    started_calls: list[bool] = []
+    ran_cmds: list[list[str]] = []
+
+    def _fake_bridge_starter() -> dict[str, Any]:
+        started_calls.append(True)
+        return {"started": True, "running": True, "url": "http://127.0.0.1:8099", "detail": "ok"}
+
+    def _fake_subprocess(cmd: list[str], **kwargs: Any) -> Any:
+        ran_cmds.append(list(cmd))
+        out_pdf.write_bytes(src_pdf.read_bytes())
+        return SimpleNamespace(returncode=0, stdout="done", stderr="")
+
+    res = export_precision_layout_pdf(
+        src_pdf,
+        out_pdf,
+        source_lang="eng",
+        target_lang="hin",
+        engine_preference="yanfu",
+        auto_start_bridge=True,
+        which_fn=lambda name: "/opt/venv_yanfu/bin/yanfu" if name == "yanfu" else None,
+        bridge_health_fn=lambda url: False,
+        bridge_starter=_fake_bridge_starter,
+        subprocess_runner=_fake_subprocess,
+    )
+    assert started_calls == [True]
+    assert res["engine_used"] == "yanfu"
+    assert ran_cmds and ran_cmds[0][0] == "/opt/venv_yanfu/bin/yanfu"
+    assert "--openai-base-url" in ran_cmds[0]

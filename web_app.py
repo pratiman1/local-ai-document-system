@@ -74,7 +74,10 @@ from config.settings import (
     get_execution_mode,
 )
 from exporters.layout_math import reconstruct_pdf_deterministic
-from exporters.layout_pdf_engine import export_precision_layout_pdf
+from exporters.layout_pdf_engine import (
+    detect_external_layout_engines,
+    export_precision_layout_pdf,
+)
 from exporters.pdf_reconstructor import run_pdf_export_job
 from exporters.seamless_copy_exporter import (
     align_pages_to_source_geometry,
@@ -157,7 +160,16 @@ from services.proofreading_suggester import (
     generate_ai_suggestions,
     generate_offline_suggestions,
 )
-from services.self_healer import ALLOWLISTED_PIP_PACKAGES, SelfHealingManager
+from services.indictrans_openai_bridge import (
+    get_bridge_runtime_status,
+    start_bridge_background,
+    stop_bridge_background,
+)
+from services.self_healer import (
+    ALLOWLISTED_PIP_PACKAGES,
+    SelfHealingManager,
+    get_yanfu_auto_heal_state,
+)
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
 from services.translation_models import (
     ALLOWLISTED_DOWNLOAD_MODEL_IDS,
@@ -2304,6 +2316,8 @@ def publish_multilang_documents(
     save_to_book_folder: bool = True,
     book_context: str = "",
     require_proofreading_complete: bool = True,
+    layout_engine_preference: str = "auto",
+    auto_start_bridge: bool = True,
     ctx: TenantJobContext,
     storage_manager: StorageManager,
     auth_db: Optional[AuthDatabase] = None,
@@ -2460,7 +2474,8 @@ def publish_multilang_documents(
                     source_lang=str(multi_bundle.get("source_lang") or "eng"),
                     target_lang=lg,
                     translated_pages=exp_pages,
-                    engine_preference="auto",
+                    engine_preference=layout_engine_preference,
+                    auto_start_bridge=auto_start_bridge,
                 )
                 prec_bytes = prec_res["pdf_bytes"]
                 per_lang_artifacts[lg]["precision_layout_pdf"] = {
@@ -5852,6 +5867,20 @@ def _render_admin_governance_tab(
         with ck_r2[3]:
             chk_locks = st.checkbox("🔓 Job Admission Locks", value=True, key="sh_chk_locks")
 
+        ck_r3 = st.columns(2)
+        with ck_r3[0]:
+            chk_yanfu = st.checkbox(
+                "📐 Tier 2 Yanfu Layout Engine & IndicTrans2 Bridge (8099)",
+                value=True,
+                key="sh_chk_yanfu",
+            )
+        with ck_r3[1]:
+            chk_auto_bridge = st.checkbox(
+                "🔌 Auto-start IndicTrans2 Bridge (127.0.0.1:8099) during check",
+                value=False,
+                key="sh_chk_auto_bridge",
+            )
+
         hb1, hb2 = st.columns([1.8, 1.4])
         with hb1:
             if st.button("🚀 Run Selected Self-Heal Checks Now", type="primary", key="gov_run_self_heal", use_container_width=True):
@@ -5866,6 +5895,8 @@ def _render_admin_governance_tab(
                         check_models_and_abi=chk_models,
                         check_rag_and_tm=chk_rag_tm,
                         check_job_locks=chk_locks,
+                        check_yanfu_tier2=chk_yanfu,
+                        auto_start_bridge=chk_auto_bridge,
                         reset_stuck_job_locks=False,
                         job_coordinator=job_coord_admin,
                         tenant_id=current_user.tenant_id,
@@ -6041,6 +6072,119 @@ def _render_admin_governance_tab(
                         st.warning(f"Failed: {inst_res['failed']}")
                     if inst_res.get("log"):
                         st.code(inst_res["log"], language="text")
+
+        # ---- Automated Tier 2 Layout Engine (Yanfu Isolated Venv + IndicTrans2 OpenAI Bridge) ----
+        st.divider()
+        st.markdown("##### 📐 Automated Tier 2 Layout Engine — Yanfu & IndicTrans2 Loopback Bridge")
+        st.caption(
+            "Automatically installs `yanfu` into an isolated `venv_yanfu/` (Python 3.10–3.12 — never touches your main `./venv`) "
+            "and manages the local loopback IndicTrans2 OpenAI bridge (`http://127.0.0.1:8099/v1`) for **Precision Layout PDF** export."
+        )
+        _ext_layout = dep_info.get("layout_engines") or detect_external_layout_engines(probe_bridge=False)
+        _bridge_rt = get_bridge_runtime_status(probe_health=False)
+        _bridge_up = bool(_ext_layout.get("bridge_healthy") or _bridge_rt.get("managed_running"))
+        _yanfu_bin = _ext_layout.get("yanfu_bin")
+        _tier2_ok = bool(_bridge_up and (_yanfu_bin or _ext_layout.get("doctranslater_bin")))
+
+        ym1, ym2, ym3 = st.columns(3)
+        ym1.metric(
+            "Yanfu Isolated Binary",
+            "✅ Installed" if _yanfu_bin else "⚪ Not Installed",
+            "venv_yanfu / PATH" if _yanfu_bin else "Tier 1 Native Active",
+        )
+        ym2.metric(
+            "IndicTrans2 Bridge (8099)",
+            "🟢 Running" if _bridge_up else "⚪ Stopped",
+            _bridge_rt.get("url", "http://127.0.0.1:8099"),
+        )
+        ym3.metric(
+            "Tier 2 Precision Layout",
+            "✅ Ready" if _tier2_ok else "Tier 1 Fallback",
+            "Auto-routes in Step 4" if _tier2_ok else "0 extra RAM default",
+        )
+
+        yb1, yb2, yb3, yb4 = st.columns(4)
+        with yb1:
+            if st.button(
+                "🚀 Auto-Heal Yanfu + Bridge",
+                type="primary",
+                key="gov_auto_heal_yanfu",
+                use_container_width=True,
+                help="Creates isolated venv_yanfu/, installs yanfu in background, and starts the 127.0.0.1:8099 IndicTrans2 bridge.",
+            ):
+                bg_res = healer.start_yanfu_auto_heal_background(
+                    allow_install=True,
+                    start_bridge=True,
+                    auth_db=auth_db,
+                    actor_user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                )
+                if bg_res.get("already_running"):
+                    st.session_state["gov_self_heal_notice"] = ("warning", "Yanfu + Bridge self-heal is already running in the background.")
+                else:
+                    st.session_state["gov_self_heal_notice"] = (
+                        "success",
+                        "Started automated Yanfu isolated install + IndicTrans2 bridge self-heal in the background. Click 'Probe Yanfu & Bridge' to check progress.",
+                    )
+                st.rerun()
+        with yb2:
+            if st.button("🔌 Start Bridge (8099)", key="gov_start_bridge_8099", use_container_width=True):
+                br_res = start_bridge_background()
+                st.session_state["gov_self_heal_notice"] = (
+                    "success" if br_res.get("running") else "warning",
+                    br_res.get("detail", "Bridge start attempted."),
+                )
+                st.rerun()
+        with yb3:
+            if st.button("⏹️ Stop Bridge", key="gov_stop_bridge_8099", use_container_width=True):
+                st_res = stop_bridge_background()
+                st.session_state["gov_self_heal_notice"] = ("success", st_res.get("detail", "Bridge stopped."))
+                st.rerun()
+        with yb4:
+            if st.button("🔍 Probe Yanfu & Bridge", key="gov_probe_yanfu_bridge", use_container_width=True):
+                fresh_y = healer.run_targeted_self_heal(
+                    db_path=settings_local.auth_db_path,
+                    check_directories=False,
+                    check_sqlite=False,
+                    check_configs=False,
+                    check_dependencies=False,
+                    probe_ollama=False,
+                    check_models_and_abi=False,
+                    check_rag_and_tm=False,
+                    check_job_locks=False,
+                    check_yanfu_tier2=True,
+                    auto_start_bridge=False,
+                    job_coordinator=job_coord_admin,
+                    tenant_id=current_user.tenant_id,
+                )
+                st.session_state["phase14_health_report"] = fresh_y
+                y_info = fresh_y.get("yanfu_tier2") or {}
+                st.session_state["gov_self_heal_notice"] = (
+                    "success" if y_info.get("tier2_ready") else "warning",
+                    f"Yanfu={'Found' if y_info.get('yanfu_bin') else 'Missing'} · "
+                    f"Bridge={'Healthy ✅' if y_info.get('bridge_healthy') else 'Stopped ⚪'} · "
+                    f"Tier 2 Ready={'Yes ✅' if y_info.get('tier2_ready') else 'No (Tier 1 active)'}.",
+                )
+                st.rerun()
+
+        _y_bg = get_yanfu_auto_heal_state()
+        if _y_bg.get("status") not in (None, "idle"):
+            if _y_bg.get("running"):
+                st.info("⏳ Automated Yanfu isolated install & bridge startup is running in the background...")
+            elif _y_bg.get("error"):
+                st.error(f"Yanfu auto-heal error: {_y_bg['error']}")
+            elif isinstance(_y_bg.get("result"), dict):
+                _y_res = _y_bg["result"]
+                if _y_res.get("tier2_ready"):
+                    st.success(
+                        f"✅ Yanfu Tier 2 ready: binary=`{_y_res.get('yanfu_bin')}` · bridge=`{_y_res.get('bridge_url')}/v1`"
+                    )
+                else:
+                    _inst_log = ((_y_res.get("install_result") or {}).get("log") or "").strip()
+                    st.warning(
+                        f"⚠️ Yanfu auto-heal finished (Tier 1 fallback still active). "
+                        f"{_inst_log or 'See Actions Taken Log above.'}"
+                    )
 
         st.divider()
         st.markdown("##### 📦 Translation Models Server Checklist (Disk-Only — Zero RAM Loaded at Boot)")
@@ -7083,6 +7227,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "zip": "📦 ZIP Bundle (All Selected Languages)",
                             }[f],
                         )
+                        chosen_layout_engine = "auto"
+                        if "precision_layout_pdf" in chosen_formats:
+                            chosen_layout_engine = st.selectbox(
+                                "Precision Layout PDF Engine",
+                                options=["auto", "native_formula_math", "yanfu", "doctranslater"],
+                                index=0,
+                                key="step4_precision_layout_engine",
+                                format_func=lambda e: {
+                                    "auto": "🤖 Auto (Tier 2 Yanfu/DocTranslater if ready, else Tier 1 Native)",
+                                    "native_formula_math": "⚡ Native Formula Math (Tier 1 — 0 extra RAM)",
+                                    "yanfu": "📐 Yanfu (Tier 2 — Scanned/Academic PDFs via Bridge)",
+                                    "doctranslater": "📐 DocTranslater (Tier 2 — Coordinate PDF via Bridge)",
+                                }[e],
+                                help="If Yanfu is installed via Self-Heal, Auto or Yanfu automatically starts the 127.0.0.1:8099 IndicTrans2 bridge.",
+                            )
                     with col_save:
                         save_local_book = st.checkbox(
                             "Save to my local Book Folder",
@@ -7113,6 +7272,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 target_langs=ready_langs,
                                 save_to_book_folder=save_local_book,
                                 book_context=final_book_ctx,
+                                layout_engine_preference=chosen_layout_engine,
+                                auto_start_bridge=True,
                                 ctx=ctx_pub,
                                 storage_manager=storage_manager,
                                 auth_db=auth_db,

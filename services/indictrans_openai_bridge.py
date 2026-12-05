@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 import uuid
@@ -294,3 +295,169 @@ def create_bridge_server(
                 self._send_json(500, {"error": {"message": str(exc), "type": "translation_bridge_error"}})
 
     return ThreadingHTTPServer((host, resolved_port), _BridgeHandler)
+
+
+# ---- Managed In-Process Loopback Bridge Lifecycle (for Self-Healing & On-Demand Auto-Start) ----
+
+_BRIDGE_LOCK = threading.Lock()
+_BRIDGE_STATE: Dict[str, Any] = {
+    "server": None,
+    "thread": None,
+    "port": None,
+    "started_at": None,
+    "last_error": "",
+}
+
+
+def get_bridge_runtime_status(
+    *,
+    port: Optional[int] = None,
+    probe_health: bool = False,
+    health_check_fn: Optional[Callable[[str], bool]] = None,
+) -> Dict[str, Any]:
+    """Returns current status of the managed loopback IndicTrans2 OpenAI bridge."""
+    resolved_port = int(
+        port
+        if port is not None
+        else (_BRIDGE_STATE.get("port") or os.environ.get("LOCALAI_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
+    )
+    url = f"http://{DEFAULT_BRIDGE_HOST}:{resolved_port}"
+    with _BRIDGE_LOCK:
+        thr = _BRIDGE_STATE.get("thread")
+        srv = _BRIDGE_STATE.get("server")
+        managed_running = bool(srv is not None and thr is not None and thr.is_alive())
+        last_err = str(_BRIDGE_STATE.get("last_error") or "")
+        started_at = _BRIDGE_STATE.get("started_at")
+
+    healthy = False
+    if probe_health:
+        hc = health_check_fn or (lambda u: is_bridge_healthy(u, timeout=1.0))
+        try:
+            healthy = bool(hc(url))
+        except Exception:
+            healthy = False
+
+    return {
+        "url": url,
+        "port": resolved_port,
+        "managed_running": managed_running,
+        "healthy": healthy or managed_running if not probe_health else healthy,
+        "started_at": started_at,
+        "last_error": last_err,
+    }
+
+
+def start_bridge_background(
+    *,
+    port: Optional[int] = None,
+    translator: Optional[Any] = None,
+    health_check_fn: Optional[Callable[[str], bool]] = None,
+    server_factory: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Starts the loopback-only IndicTrans2 OpenAI bridge (`127.0.0.1:<port>`) in a daemon thread
+    if not already running/healthy. Safe to call repeatedly (idempotent).
+    """
+    resolved_port = int(port if port is not None else os.environ.get("LOCALAI_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
+    url = f"http://{DEFAULT_BRIDGE_HOST}:{resolved_port}"
+    hc = health_check_fn or (lambda u: is_bridge_healthy(u, timeout=0.8))
+
+    with _BRIDGE_LOCK:
+        thr = _BRIDGE_STATE.get("thread")
+        srv = _BRIDGE_STATE.get("server")
+        if srv is not None and thr is not None and thr.is_alive() and _BRIDGE_STATE.get("port") == resolved_port:
+            return {
+                "started": False,
+                "running": True,
+                "already_running": True,
+                "url": url,
+                "port": resolved_port,
+                "detail": f"Managed IndicTrans2 bridge already running on {url}.",
+                "error": "",
+            }
+
+        try:
+            if hc(url):
+                return {
+                    "started": False,
+                    "running": True,
+                    "already_running": True,
+                    "url": url,
+                    "port": resolved_port,
+                    "detail": f"External IndicTrans2 bridge already healthy on {url}.",
+                    "error": "",
+                }
+        except Exception:
+            pass
+
+        factory = server_factory or create_bridge_server
+        try:
+            server = factory(host=DEFAULT_BRIDGE_HOST, port=resolved_port, translator=translator)
+        except Exception as exc:
+            _BRIDGE_STATE["last_error"] = str(exc)
+            return {
+                "started": False,
+                "running": False,
+                "already_running": False,
+                "url": url,
+                "port": resolved_port,
+                "detail": f"Could not bind loopback bridge on {url}: {exc}",
+                "error": str(exc),
+            }
+
+        def _serve() -> None:
+            try:
+                server.serve_forever(poll_interval=0.25)
+            except Exception as exc:  # pragma: no cover
+                with _BRIDGE_LOCK:
+                    _BRIDGE_STATE["last_error"] = str(exc)
+
+        t = threading.Thread(target=_serve, name=f"indictrans2-bridge-{resolved_port}", daemon=True)
+        t.start()
+        _BRIDGE_STATE["server"] = server
+        _BRIDGE_STATE["thread"] = t
+        _BRIDGE_STATE["port"] = resolved_port
+        _BRIDGE_STATE["started_at"] = time.time()
+        _BRIDGE_STATE["last_error"] = ""
+
+    return {
+        "started": True,
+        "running": True,
+        "already_running": False,
+        "url": url,
+        "port": resolved_port,
+        "detail": f"Started managed IndicTrans2 OpenAI bridge on {url}/v1.",
+        "error": "",
+    }
+
+
+def stop_bridge_background() -> Dict[str, Any]:
+    """Stops the managed in-process loopback bridge cleanly if running."""
+    with _BRIDGE_LOCK:
+        srv = _BRIDGE_STATE.get("server")
+        thr = _BRIDGE_STATE.get("thread")
+        port = _BRIDGE_STATE.get("port")
+        _BRIDGE_STATE["server"] = None
+        _BRIDGE_STATE["thread"] = None
+        _BRIDGE_STATE["port"] = None
+        _BRIDGE_STATE["started_at"] = None
+
+    if srv is None:
+        return {"stopped": False, "detail": "No managed IndicTrans2 bridge was running."}
+
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+    if thr is not None and thr.is_alive():
+        thr.join(timeout=2.0)
+
+    return {
+        "stopped": True,
+        "port": port,
+        "detail": f"Stopped managed IndicTrans2 bridge on port {port}.",
+    }

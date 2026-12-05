@@ -35,13 +35,29 @@ from services.indictrans_openai_bridge import (
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PORT,
     is_bridge_healthy,
+    start_bridge_background,
 )
 
 
-def _resolve_binary(name: str, env_var: str, which_fn: Callable[[str], Optional[str]]) -> Optional[str]:
+def _resolve_binary(
+    name: str,
+    env_var: str,
+    which_fn: Callable[[str], Optional[str]],
+    *,
+    base_dir: Optional[Path] = None,
+) -> Optional[str]:
     override = (os.environ.get(env_var) or "").strip()
     if override and Path(override).is_file():
         return override
+    # Auto-discover isolated project venvs (e.g., <project>/venv_yanfu/bin/yanfu)
+    # Only when using default shutil.which so unit tests injecting a mock which_fn stay isolated.
+    if which_fn is shutil.which:
+        proj_root = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parents[1]
+        for venv_name in (f"venv_{name}", f".venv_{name}"):
+            for sub in (Path("bin") / name, Path("Scripts") / f"{name}.exe"):
+                cand = proj_root / venv_name / sub
+                if cand.is_file():
+                    return str(cand)
     return which_fn(name)
 
 
@@ -144,8 +160,10 @@ def export_precision_layout_pdf(
     engine_preference: str = "auto",
     bridge_url: Optional[str] = None,
     ocr_mode: str = "auto",
+    auto_start_bridge: bool = False,
     subprocess_runner: Optional[Callable[..., Any]] = None,
     bridge_health_fn: Optional[Callable[[str], bool]] = None,
+    bridge_starter: Optional[Callable[..., Dict[str, Any]]] = None,
     which_fn: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """
@@ -180,6 +198,15 @@ def export_precision_layout_pdf(
                 chosen_ext, chosen_bin = "doctranslater", ext["doctranslater_bin"]
             elif ext["yanfu_bin"]:
                 chosen_ext, chosen_bin = "yanfu", ext["yanfu_bin"]
+
+        if chosen_ext and chosen_bin and not ext["bridge_healthy"] and auto_start_bridge:
+            starter = bridge_starter or start_bridge_background
+            try:
+                start_res = starter()
+                if start_res.get("running"):
+                    ext["bridge_healthy"] = True
+            except Exception:
+                pass
 
         if chosen_ext and chosen_bin and ext["bridge_healthy"]:
             runner = subprocess_runner or subprocess.run

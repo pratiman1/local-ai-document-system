@@ -25,6 +25,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -33,6 +34,22 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Type
 
 logger = logging.getLogger(__name__)
+
+_YANFU_BG_LOCK = threading.Lock()
+_YANFU_BG_STATE: Dict[str, Any] = {
+    "running": False,
+    "status": "idle",
+    "started_at": None,
+    "finished_at": None,
+    "result": None,
+    "error": "",
+}
+
+
+def get_yanfu_auto_heal_state() -> Dict[str, Any]:
+    """Returns a thread-safe snapshot of the background Yanfu + Bridge self-heal job."""
+    with _YANFU_BG_LOCK:
+        return dict(_YANFU_BG_STATE)
 
 _REQUIRED_SPEED_MODE_DEFAULTS: Dict[str, Any] = {
     "label": "Balanced (Recommended)",
@@ -704,6 +721,15 @@ class SelfHealingManager:
             )
             dep_report = self.check_all_dependencies(probe_services=probe_services)
 
+        # Optional opt-in startup auto-start for the IndicTrans2 OpenAI loopback bridge (127.0.0.1:8099)
+        bridge_boot_report = None
+        if os.environ.get("LOCALAI_AUTO_START_BRIDGE", "0").strip().lower() in ("1", "true", "yes"):
+            try:
+                from services.indictrans_openai_bridge import start_bridge_background
+                bridge_boot_report = start_bridge_background()
+            except Exception as exc:
+                bridge_boot_report = {"started": False, "running": False, "error": str(exc)}
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -713,8 +739,358 @@ class SelfHealingManager:
             "config_warnings": cfg_warnings,
             "dependencies": dep_report,
             "auto_install": install_report,
+            "bridge_boot": bridge_boot_report,
             "healthy": dep_report["all_core_ok"] and sql_report.get("integrity") in ("ok", "not_initialized"),
         }
+
+    # ---- Automated Tier 2 Layout Engine (Yanfu Isolated Venv + IndicTrans2 Bridge) ----
+
+    def find_compatible_python_for_yanfu(
+        self,
+        *,
+        which_fn: Optional[Callable[[str], Optional[str]]] = None,
+        subprocess_runner: Optional[Callable[..., Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Locates a Python 3.10–3.12 interpreter for installing `yanfu` in an isolated venv
+        (never touches the main Python 3.14 `./venv`).
+        """
+        finder = which_fn or shutil.which
+        runner = subprocess_runner or subprocess.run
+        candidates = ("python3.11", "python3.12", "python3.10", "python3")
+        seen: List[str] = []
+        fallback_ver = ""
+        for name in candidates:
+            py_path = finder(name)
+            if not py_path or py_path in seen:
+                continue
+            seen.append(py_path)
+            try:
+                proc = runner(
+                    [py_path, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                ver_str = (getattr(proc, "stdout", "") or "").strip()
+                parts = ver_str.split(".")
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    major, minor = int(parts[0]), int(parts[1])
+                    if major == 3 and 10 <= minor <= 12:
+                        return {
+                            "found": True,
+                            "python_bin": py_path,
+                            "version": ver_str,
+                            "reason": f"Found compatible Python {ver_str} at {py_path}.",
+                        }
+                    fallback_ver = fallback_ver or f"{py_path} ({ver_str})"
+            except Exception:
+                continue
+
+        return {
+            "found": False,
+            "python_bin": None,
+            "version": "",
+            "reason": (
+                "No Python 3.10–3.12 interpreter found for isolated `venv_yanfu` "
+                f"(detected only: {fallback_ver or 'none'}). Install `python3.11` or `python3.12` "
+                "(e.g. `apt install python3.11 python3.11-venv` or `brew install python@3.11`) "
+                "or use Docker `--profile tier2`."
+            ),
+        }
+
+    def install_yanfu_isolated(
+        self,
+        *,
+        venv_dir: Optional[Path] = None,
+        python_bin: Optional[str] = None,
+        allow_install: bool = False,
+        subprocess_runner: Optional[Callable[..., Any]] = None,
+        which_fn: Optional[Callable[[str], Optional[str]]] = None,
+        auth_db: Optional[Any] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Installs `yanfu` strictly into an isolated virtual environment (`<base_dir>/venv_yanfu`),
+        never modifying the main `./venv` and never using `shell=True`.
+        """
+        target_venv = Path(venv_dir) if venv_dir is not None else (self.base_dir / "venv_yanfu")
+        # Guard: never allow installing into the active main venv
+        try:
+            if target_venv.resolve() == Path(sys.prefix).resolve():
+                raise ValueError("Refusing to install `yanfu` into the active main virtual environment.")
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+        bin_sub = Path("Scripts") / "yanfu.exe" if os.name == "nt" else Path("bin") / "yanfu"
+        pip_sub = Path("Scripts") / "pip.exe" if os.name == "nt" else Path("bin") / "pip"
+        yanfu_bin = target_venv / bin_sub
+        pip_bin = target_venv / pip_sub
+
+        if yanfu_bin.is_file():
+            os.environ["LOCALAI_YANFU_BIN"] = str(yanfu_bin)
+            return {
+                "ok": True,
+                "already_installed": True,
+                "yanfu_bin": str(yanfu_bin),
+                "venv_dir": str(target_venv),
+                "log": f"Isolated Yanfu binary already present at {yanfu_bin}.",
+            }
+
+        if not allow_install:
+            return {
+                "ok": False,
+                "already_installed": False,
+                "yanfu_bin": None,
+                "venv_dir": str(target_venv),
+                "log": "Isolated Yanfu install disabled (pass allow_install=True or click Auto-Heal in Admin Governance).",
+            }
+
+        runner = subprocess_runner if subprocess_runner is not None else subprocess.run
+        py_bin = (python_bin or "").strip()
+        if not py_bin:
+            py_info = self.find_compatible_python_for_yanfu(which_fn=which_fn, subprocess_runner=runner)
+            if not py_info["found"]:
+                return {
+                    "ok": False,
+                    "already_installed": False,
+                    "yanfu_bin": None,
+                    "venv_dir": str(target_venv),
+                    "log": py_info["reason"],
+                }
+            py_bin = str(py_info["python_bin"])
+
+        logs: List[str] = []
+        steps = [
+            ("create_venv", [py_bin, "-m", "venv", str(target_venv)], 120),
+            ("upgrade_pip", [str(pip_bin), "install", "--no-input", "--upgrade", "pip"], 180),
+            ("install_yanfu", [str(pip_bin), "install", "--no-input", "yanfu"], 600),
+        ]
+        for label, cmd, timeout_s in steps:
+            try:
+                proc = runner(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+                rc = getattr(proc, "returncode", 1)
+                if rc != 0:
+                    err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:400]
+                    logs.append(f"[{label}] FAILED: {err}")
+                    return {
+                        "ok": False,
+                        "already_installed": False,
+                        "yanfu_bin": None,
+                        "venv_dir": str(target_venv),
+                        "log": "\n".join(logs),
+                    }
+                logs.append(f"[{label}] OK")
+            except Exception as exc:
+                logs.append(f"[{label}] EXCEPTION: {exc}")
+                return {
+                    "ok": False,
+                    "already_installed": False,
+                    "yanfu_bin": None,
+                    "venv_dir": str(target_venv),
+                    "log": "\n".join(logs),
+                }
+
+        resolved_bin = str(yanfu_bin)
+        os.environ["LOCALAI_YANFU_BIN"] = resolved_bin
+        if auth_db is not None and hasattr(auth_db, "log_audit_event"):
+            try:
+                auth_db.log_audit_event(
+                    action="install_yanfu_isolated",
+                    actor_user_id=actor_user_id,
+                    details=f"venv_dir={target_venv}; yanfu_bin={resolved_bin}",
+                )
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "already_installed": False,
+            "yanfu_bin": resolved_bin,
+            "venv_dir": str(target_venv),
+            "log": "\n".join(logs),
+        }
+
+    def auto_heal_yanfu_tier2(
+        self,
+        *,
+        allow_install: bool = False,
+        start_bridge: bool = True,
+        port: Optional[int] = None,
+        venv_dir: Optional[Path] = None,
+        python_bin: Optional[str] = None,
+        subprocess_runner: Optional[Callable[..., Any]] = None,
+        which_fn: Optional[Callable[[str], Optional[str]]] = None,
+        bridge_starter: Optional[Callable[..., Dict[str, Any]]] = None,
+        bridge_health_fn: Optional[Callable[[str], bool]] = None,
+        auth_db: Optional[Any] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Automated 1-click self-healing for Tier 2 Yanfu Layout Engine + IndicTrans2 Bridge:
+        1. Detects existing `yanfu` binary (env var, isolated `venv_yanfu`, or PATH).
+        2. Optionally installs `yanfu` into isolated `venv_yanfu/` (when `allow_install=True`).
+        3. Automatically starts the loopback IndicTrans2 OpenAI bridge (`127.0.0.1:8099`).
+        4. Returns structured readiness telemetry + action log.
+        """
+        from exporters.layout_pdf_engine import detect_external_layout_engines
+        from services.indictrans_openai_bridge import start_bridge_background
+
+        actions: List[Dict[str, str]] = []
+        ext = detect_external_layout_engines(
+            probe_bridge=True,
+            which_fn=which_fn,
+            bridge_health_fn=bridge_health_fn,
+        )
+
+        install_res: Optional[Dict[str, Any]] = None
+        yanfu_bin = ext.get("yanfu_bin")
+        if not yanfu_bin and allow_install:
+            install_res = self.install_yanfu_isolated(
+                venv_dir=venv_dir,
+                python_bin=python_bin,
+                allow_install=True,
+                subprocess_runner=subprocess_runner,
+                which_fn=which_fn,
+                auth_db=auth_db,
+                actor_user_id=actor_user_id,
+            )
+            if install_res.get("ok"):
+                yanfu_bin = install_res.get("yanfu_bin")
+                actions.append({
+                    "aspect": "Tier 2 Yanfu Isolated Venv",
+                    "status": "repaired",
+                    "action": "Installed `yanfu` into isolated `venv_yanfu/`",
+                    "detail": install_res.get("log", ""),
+                })
+            else:
+                actions.append({
+                    "aspect": "Tier 2 Yanfu Isolated Venv",
+                    "status": "warning",
+                    "action": "Attempted isolated `yanfu` installation",
+                    "detail": install_res.get("log", "Install failed."),
+                })
+        elif yanfu_bin:
+            actions.append({
+                "aspect": "Tier 2 Yanfu Binary",
+                "status": "ok",
+                "action": "Detected isolated Yanfu CLI binary",
+                "detail": str(yanfu_bin),
+            })
+        else:
+            actions.append({
+                "aspect": "Tier 2 Yanfu Binary",
+                "status": "info",
+                "action": "Checked for `yanfu` CLI binary",
+                "detail": "Not installed (Tier 1 native_formula_math active with 0 extra RAM).",
+            })
+
+        bridge_res: Optional[Dict[str, Any]] = None
+        bridge_healthy = bool(ext.get("bridge_healthy"))
+        if start_bridge and not bridge_healthy:
+            starter = bridge_starter or start_bridge_background
+            try:
+                bridge_res = starter(port=port) if port is not None else starter()
+                bridge_healthy = bool(bridge_res.get("running"))
+                actions.append({
+                    "aspect": "IndicTrans2 OpenAI Bridge (8099)",
+                    "status": "repaired" if bridge_healthy else "warning",
+                    "action": "Auto-started loopback IndicTrans2 OpenAI bridge",
+                    "detail": bridge_res.get("detail", ""),
+                })
+            except Exception as exc:
+                bridge_res = {"started": False, "running": False, "error": str(exc)}
+                actions.append({
+                    "aspect": "IndicTrans2 OpenAI Bridge (8099)",
+                    "status": "warning",
+                    "action": "Auto-started loopback IndicTrans2 OpenAI bridge",
+                    "detail": f"Error: {exc}",
+                })
+        elif bridge_healthy:
+            actions.append({
+                "aspect": "IndicTrans2 OpenAI Bridge (8099)",
+                "status": "ok",
+                "action": "Probed loopback IndicTrans2 bridge `/health`",
+                "detail": f"Healthy at {ext.get('bridge_url')}/v1.",
+            })
+
+        if auth_db is not None and hasattr(auth_db, "log_audit_event"):
+            try:
+                auth_db.log_audit_event(
+                    action="auto_heal_yanfu_tier2",
+                    actor_user_id=actor_user_id,
+                    details=f"yanfu_bin={yanfu_bin}; bridge_healthy={bridge_healthy}; allow_install={allow_install}",
+                )
+            except Exception:
+                pass
+
+        return {
+            "yanfu_bin": yanfu_bin,
+            "doctranslater_bin": ext.get("doctranslater_bin"),
+            "bridge_url": ext.get("bridge_url"),
+            "bridge_healthy": bridge_healthy,
+            "tier2_ready": bool(bridge_healthy and (yanfu_bin or ext.get("doctranslater_bin"))),
+            "install_result": install_res,
+            "bridge_result": bridge_res,
+            "actions": actions,
+        }
+
+    def start_yanfu_auto_heal_background(
+        self,
+        *,
+        allow_install: bool = True,
+        start_bridge: bool = True,
+        port: Optional[int] = None,
+        auth_db: Optional[Any] = None,
+        actor_user_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Launches `auto_heal_yanfu_tier2` in a tracked daemon thread so Streamlit never blocks."""
+        with _YANFU_BG_LOCK:
+            if _YANFU_BG_STATE.get("running"):
+                return {"started": False, "already_running": True, "state": dict(_YANFU_BG_STATE)}
+            _YANFU_BG_STATE.update({
+                "running": True,
+                "status": "running",
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+                "result": None,
+                "error": "",
+            })
+
+        def _worker() -> None:
+            try:
+                res = self.auto_heal_yanfu_tier2(
+                    allow_install=allow_install,
+                    start_bridge=start_bridge,
+                    port=port,
+                    auth_db=auth_db,
+                    actor_user_id=actor_user_id,
+                )
+                with _YANFU_BG_LOCK:
+                    _YANFU_BG_STATE.update({
+                        "running": False,
+                        "status": "completed" if res.get("tier2_ready") else "finished_with_warnings",
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "result": res,
+                        "error": "",
+                    })
+            except Exception as exc:
+                with _YANFU_BG_LOCK:
+                    _YANFU_BG_STATE.update({
+                        "running": False,
+                        "status": "failed",
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "result": None,
+                        "error": str(exc),
+                    })
+
+        t = threading.Thread(target=_worker, name="self-heal-yanfu-tier2", daemon=True)
+        t.start()
+        return {"started": True, "already_running": False, "state": get_yanfu_auto_heal_state()}
 
     def run_targeted_self_heal(
         self,
@@ -728,6 +1104,8 @@ class SelfHealingManager:
         check_models_and_abi: bool = True,
         check_rag_and_tm: bool = True,
         check_job_locks: bool = True,
+        check_yanfu_tier2: bool = False,
+        auto_start_bridge: bool = False,
         reset_stuck_job_locks: bool = False,
         job_coordinator: Optional[Any] = None,
         tenant_id: Optional[str] = None,
@@ -911,6 +1289,30 @@ class SelfHealingManager:
                     "detail": f"Error: {exc}",
                 })
 
+        # 9. Tier 2 Yanfu Layout Engine & IndicTrans2 OpenAI Bridge (127.0.0.1:8099)
+        yanfu_report: Dict[str, Any] = {}
+        if check_yanfu_tier2:
+            try:
+                yanfu_report = self.auto_heal_yanfu_tier2(
+                    allow_install=False,
+                    start_bridge=bool(auto_start_bridge),
+                )
+                dep_report["layout_engines"] = {
+                    "bridge_url": yanfu_report.get("bridge_url"),
+                    "bridge_healthy": yanfu_report.get("bridge_healthy", False),
+                    "doctranslater_bin": yanfu_report.get("doctranslater_bin"),
+                    "yanfu_bin": yanfu_report.get("yanfu_bin"),
+                    "tier2_ready": yanfu_report.get("tier2_ready", False),
+                }
+                actions_taken.extend(yanfu_report.get("actions") or [])
+            except Exception as exc:
+                actions_taken.append({
+                    "aspect": "Tier 2 Yanfu & Bridge",
+                    "status": "warning",
+                    "action": "Checked Tier 2 Yanfu CLI & IndicTrans2 bridge",
+                    "detail": f"Check warning: {exc}",
+                })
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         has_error = any(a["status"] == "error" for a in actions_taken)
         return {
@@ -923,6 +1325,7 @@ class SelfHealingManager:
             "ollama": ollama_report,
             "rag_tm": rag_tm_report,
             "job_locks": job_lock_report,
+            "yanfu_tier2": yanfu_report,
             "actions_taken": actions_taken,
             "healthy": (not has_error) and dep_report.get("all_core_ok", True),
         }
