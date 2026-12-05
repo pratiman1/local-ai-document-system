@@ -949,29 +949,70 @@ def reconstruct_pdf_deterministic(
             ordered_regions = recursive_xy_cut_order(pl.get("text_regions", []), rtl=rtl)
             reading_order_by_page[p_num] = [str(r.get("region_id", "")) for r in ordered_regions]
 
-            # Pass 1: Selective background-preserving redaction ONLY over obstacle-free text rects
+            # Pass 1: True text-only redaction for native digital text (deletes old source glyphs
+            # without touching underlying photos, banners, or table borders), and tight local
+            # background-RGB fill ONLY for rasterized OCR text regions.
             region_bg_colors: Dict[str, Tuple[float, float, float]] = {}
+            has_vector_redactions = False
             for reg in ordered_regions:
                 rid = str(reg.get("region_id", ""))
                 bbox = _as_rect(reg["bbox"])
                 bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
                 region_bg_colors[rid] = bg_rgb
-                for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
-                    page.draw_rect(
-                        pymupdf.Rect(*sub_rect),
-                        color=bg_rgb,
-                        fill=bg_rgb,
-                        width=0,
-                    )
+                is_raster_ocr = bool(reg.get("synthetic_scanned_fallback") or reg.get("is_ocr_region"))
+                if is_raster_ocr:
+                    for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
+                        page.draw_rect(
+                            pymupdf.Rect(*sub_rect),
+                            color=bg_rgb,
+                            fill=bg_rgb,
+                            width=0,
+                        )
+                else:
+                    # True text-only redaction never touches images or vector art, so redact full text bbox
+                    # cleanly even when text sits on top of a colored banner, table cell, or photo!
+                    try:
+                        page.add_redact_annot(pymupdf.Rect(*bbox), fill=False)
+                        has_vector_redactions = True
+                    except Exception:
+                        for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
+                            page.draw_rect(
+                                pymupdf.Rect(*sub_rect),
+                                color=bg_rgb,
+                                fill=bg_rgb,
+                                width=0,
+                            )
+            if has_vector_redactions:
+                try:
+                    img_none = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
+                    gfx_none = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
+                    page.apply_redactions(images=img_none, graphics=gfx_none)
+                except Exception:
+                    pass
 
             # Pass 2: Deterministic obstacle-aware fitting & rendering
             for reg in ordered_regions:
                 rid = str(reg.get("region_id", ""))
                 t_text = translated_texts_by_region.get(rid, reg.get("text", ""))
+                rb = _as_rect(reg["bbox"])
+                # A vector_graphic that completely encloses this text region is a background
+                # banner / shaded callout / table cell behind the text — not a blocking obstacle.
+                reg_obstacles = [
+                    obs
+                    for obs in obstacles
+                    if not (
+                        obs.get("kind") == "vector_graphic"
+                        and obs.get("bbox")
+                        and float(obs["bbox"][0]) <= rb[0] + 2.0
+                        and float(obs["bbox"][1]) <= rb[1] + 2.0
+                        and float(obs["bbox"][2]) >= rb[2] - 2.0
+                        and float(obs["bbox"][3]) >= rb[3] - 2.0
+                    )
+                ]
                 fit = fit_text_in_region_avoiding_obstacles(
                     t_text,
                     reg["bbox"],
-                    obstacles,
+                    reg_obstacles,
                     orig_font_size=float(reg.get("font_size", 11.0)),
                     target_lang=target_lang,
                     s_min=s_min,

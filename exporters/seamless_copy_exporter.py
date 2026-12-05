@@ -230,13 +230,43 @@ def build_seamless_converted_copy(
     target_lang: str,
     doc_stem: str = "document",
     original_file_bytes: Optional[bytes] = None,
+    translate_texts_fn: Optional[Any] = None,
+    translated_regions: Optional[Dict[str, str]] = None,
+    source_lang: str = "eng",
+    domain: str = "general",
+    tenant_id: str = "default",
+    tm_cache: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Produces a seamless converted copy matching the user's original input file format
     with preserved page alignment, images/graphics, and language conversion.
+    Delegates to `universal_exact_exporter` when 1-to-1 region translations, live
+    translator callback, or extended formats (`.xlsx`, `.epub`, `.png`/`.jpg`) are used.
     """
     ext = Path(original_filename or "document.pdf").suffix.lower() or ".pdf"
     rtl = is_rtl_language(target_lang)
+
+    if (
+        translate_texts_fn is not None
+        or translated_regions is not None
+        or (ext in (".xlsx", ".epub", ".png", ".jpg", ".jpeg") and original_file_bytes)
+    ):
+        from exporters.universal_exact_exporter import build_universal_exact_copy
+
+        return build_universal_exact_copy(
+            original_filename=original_filename,
+            original_file_bytes=original_file_bytes,
+            source_pdf_path=source_pdf_path,
+            translate_texts_fn=translate_texts_fn,
+            translated_pages=translated_pages,
+            translated_regions=translated_regions,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            doc_stem=doc_stem,
+            domain=domain,
+            tenant_id=tenant_id,
+            tm_cache=tm_cache,
+        )
 
     # 1. Seamless In-Place DOCX Copy
     if ext == ".docx" and original_file_bytes and importlib.util.find_spec("docx") is not None:

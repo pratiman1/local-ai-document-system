@@ -80,6 +80,7 @@ from exporters.seamless_copy_exporter import (
     align_pages_to_source_geometry,
     build_seamless_converted_copy,
 )
+from exporters.universal_exact_exporter import build_universal_exact_copy
 from exporters.themed_book_exporter import (
     build_animated_flipbook_html,
     build_themed_pdf,
@@ -2043,6 +2044,71 @@ def run_multilang_processing_stages(
                     except Exception:
                         pass
 
+                    # Auto-build Exact Same-Format Translated Copy (preserving 100% of pictures & layout)
+                    exact_copy_artifact: Optional[Dict[str, Any]] = None
+                    exact_saved_path = ""
+                    exact_saved_name = ""
+                    translated_regions_out: Optional[Dict[str, str]] = None
+                    try:
+                        active_tr_obj = translator
+                        if active_tr_obj is None:
+                            try:
+                                active_tr_obj = get_translator(source_lang, tgt_lang)
+                            except Exception:
+                                active_tr_obj = None
+
+                        batch_cb_exact: Optional[Callable[[List[str]], List[str]]] = None
+                        if active_tr_obj is not None:
+                            def _batch_cb_exact(texts_in: List[str], _tr=active_tr_obj, _src=source_lang, _tgt=tgt_lang) -> List[str]:
+                                if hasattr(_tr, "translate_batch"):
+                                    outs = _tr.translate_batch(texts_in, source=_src, target=_tgt, max_length=256)
+                                    return [str(getattr(o, "translated_text", o)) for o in outs]
+                                return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
+
+                            batch_cb_exact = _batch_cb_exact
+
+                        with indictrans2_inference_slot(
+                            job_id=lang_job_id,
+                            tenant_id=lang_ctx.tenant_id,
+                            registry=thread_registry,
+                            record_id=thread_record_id,
+                            stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — Exact Same-Format Copy",
+                        ):
+                            exact_res = build_universal_exact_copy(
+                                original_filename=original_filename or "document.pdf",
+                                original_file_bytes=file_bytes,
+                                source_pdf_path=str(input_pdf_path),
+                                translate_texts_fn=batch_cb_exact,
+                                translated_pages=aligned_pages,
+                                source_lang=source_lang,
+                                target_lang=tgt_lang,
+                                doc_stem=doc_stem,
+                                domain=domain_profile,
+                                tenant_id=lang_ctx.tenant_id,
+                                tm_cache=active_tm_cache,
+                            )
+                        book_root_exact = resolve_within(
+                            storage_manager.get_tenant_root(lang_ctx), "books", clean_book_ctx, tgt_lang
+                        )
+                        book_root_exact.mkdir(parents=True, exist_ok=True)
+                        exact_saved_name = exact_res["filename"]
+                        exact_out_path = resolve_within(book_root_exact, exact_saved_name)
+                        atomic_write_bytes(exact_out_path, exact_res["bytes"])
+                        exact_saved_path = str(exact_out_path)
+                        translated_regions_out = exact_res.get("translated_regions")
+                        exact_copy_artifact = {
+                            "filename": exact_saved_name,
+                            "path": exact_saved_path,
+                            "bytes": exact_res["bytes"],
+                            "mime": exact_res["mime"],
+                            "format_ext": exact_res["format_ext"],
+                            "preserved_images": int(exact_res.get("preserved_images", 0)),
+                            "collision_count": int(exact_res.get("collision_count", 0)),
+                            "preserved_original_format": bool(exact_res.get("preserved_original_format", True)),
+                        }
+                    except Exception:
+                        exact_copy_artifact = None
+
                     if auth_db is not None:
                         try:
                             auth_db.complete_job(
@@ -2052,8 +2118,8 @@ def run_multilang_processing_stages(
                                 page_count=len(aligned_pages),
                                 ocr_pages=ocr_pages_count,
                                 direct_pages=direct_pages_count,
-                                export_filename=draft_saved_name or original_filename,
-                                export_path=draft_saved_path or str(input_pdf_path),
+                                export_filename=exact_saved_name or draft_saved_name or original_filename,
+                                export_path=exact_saved_path or draft_saved_path or str(input_pdf_path),
                             )
                         except Exception:
                             pass
@@ -2065,6 +2131,8 @@ def run_multilang_processing_stages(
                         "document_id": document_id,
                         "input_pdf_path": str(input_pdf_path),
                         "editable_draft_path": draft_saved_path,
+                        "exact_copy_artifact": exact_copy_artifact,
+                        "translated_regions": translated_regions_out,
                         "original_filename": original_filename,
                         "doc_stem": doc_stem,
                         "book_context": clean_book_ctx,
@@ -2097,7 +2165,7 @@ def run_multilang_processing_stages(
             "document_id": document_id,
             "input_pdf_path": str(input_pdf_path),
             "original_filename": original_filename,
-            "original_upload_bytes": file_bytes if ext != ".pdf" else None,
+            "original_upload_bytes": file_bytes,
             "doc_stem": doc_stem,
             "book_context": clean_book_ctx,
             "source_lang": source_lang,
@@ -2428,6 +2496,8 @@ def publish_multilang_documents(
                     target_lang=lg,
                     doc_stem=doc_stem,
                     original_file_bytes=multi_bundle.get("original_upload_bytes"),
+                    translated_regions=lb.get("translated_regions"),
+                    source_lang=str(multi_bundle.get("source_lang") or "eng"),
                 )
                 s_name = seamless_res["filename"]
                 s_bytes = seamless_res["bytes"]
@@ -6745,7 +6815,35 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ]
 
             with st.container(border=True):
-                st.subheader("Step 3 — Proofreading Review & Sign-Off")
+                st.subheader("Step 3 — Instant Exact-Format Download & Proofreading Review")
+                # Immediate 1-click download of Exact Same-Format Converted Copy (all pictures & layout preserved)
+                exact_ready_langs = [
+                    lg for lg in avail_langs if multi_bundle["languages"][lg].get("exact_copy_artifact")
+                ]
+                if exact_ready_langs:
+                    st.success(
+                        "✅ **Exact Same-Format Converted Copy Ready** — All original pictures, layout, and tables "
+                        "preserved in your chosen target language (also saved to your Book Library)."
+                    )
+                    ecols = st.columns(max(1, len(exact_ready_langs)))
+                    for ecol, elg in zip(ecols, exact_ready_langs):
+                        eart = multi_bundle["languages"][elg]["exact_copy_artifact"]
+                        with ecol:
+                            st.download_button(
+                                label=f"⬇️ Download {code_to_label.get(elg, elg)} ({eart['filename']})",
+                                data=eart["bytes"],
+                                file_name=eart["filename"],
+                                mime=eart["mime"],
+                                type="primary",
+                                key=f"instant_exact_dl_{elg}_{eart['filename']}",
+                                use_container_width=True,
+                            )
+                            st.caption(
+                                f"Format: `{eart['format_ext'].upper()}` · "
+                                f"Pictures preserved: **{eart.get('preserved_images', 0)}** · "
+                                f"Graphic collisions: **{eart.get('collision_count', 0)}**"
+                            )
+                    st.divider()
                 st.write(
                     f"**Document:** `{multi_bundle['original_filename']}` · "
                     f"**Pages:** {multi_bundle['page_count']} · "
