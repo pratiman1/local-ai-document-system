@@ -316,10 +316,14 @@ class HybridPageRouter:
         *,
         ocr_quality: str = "balanced",
         ocr_fn: Optional[Callable[[pymupdf.Page, int], Dict[str, Any]]] = None,
+        enable_fft_cleanup: bool = False,
+        fft_enhancer: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Inspects and extracts all pages of a PDF, returning deterministic per-page
         layout graphs + speed telemetry (`digital_pages`, `ocr_pages`, `cache_hits`, `ms_per_page`).
+        When `enable_fft_cleanup=True`, runs 2D FFT spectral scan cleanup ONLY on `ocr_path`
+        pages (0 calls on `digital_fast_path`).
         """
         t0 = time.perf_counter()
         if isinstance(pdf_bytes_or_path, (bytes, bytearray)):
@@ -331,6 +335,7 @@ class HybridPageRouter:
         digital_count = 0
         ocr_count = 0
         cache_hits = 0
+        fft_pages_enhanced = 0
 
         try:
             total = len(doc)
@@ -358,6 +363,28 @@ class HybridPageRouter:
                     digital_count += 1
                 else:
                     ocr_count += 1
+                    fft_meta: Optional[Dict[str, Any]] = None
+                    if enable_fft_cleanup:
+                        try:
+                            from PIL import Image
+                            from ocr.fft_image_enhancer import enhance_scanned_page_fft
+
+                            pix = page.get_pixmap(dpi=150, alpha=False)
+                            pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                            enh_fn = fft_enhancer if fft_enhancer is not None else enhance_scanned_page_fft
+                            enh = enh_fn(pil_img)
+                            fft_meta = {
+                                "skew_deg": enh.get("skew_deg", 0.0),
+                                "sharpness_score": enh.get("sharpness_score", 0.0),
+                                "is_blurry": bool(enh.get("is_blurry", False)),
+                                "is_photo": bool(enh.get("is_photo", False)),
+                                "applied_steps": list(enh.get("applied_steps", [])),
+                                "elapsed_ms": enh.get("elapsed_ms", 0.0),
+                            }
+                            fft_pages_enhanced += 1
+                        except Exception:
+                            fft_meta = None
+
                     if ocr_fn is not None:
                         layout = ocr_fn(page, p_num)
                         layout.setdefault("page_number", p_num)
@@ -375,6 +402,8 @@ class HybridPageRouter:
                             "text_regions": [],
                             "graphics": _extract_graphic_obstacles(page),
                         }
+                    if fft_meta is not None:
+                        layout["fft_telemetry"] = fft_meta
 
                 self._save_cache(ckey, layout)
                 pages_out.append(layout)
@@ -389,6 +418,7 @@ class HybridPageRouter:
                 "digital_pages": digital_count,
                 "ocr_pages": ocr_count,
                 "cache_hits": cache_hits,
+                "fft_pages_enhanced": fft_pages_enhanced,
                 "elapsed_ms": round(elapsed_ms, 2),
                 "ms_per_page": round(elapsed_ms / max(1, len(pages_out)), 2),
             },
