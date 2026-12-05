@@ -339,3 +339,61 @@ def test_06_legacy_and_unrecognized_system_settings_schemas(tmp_path: Path) -> N
     canonical_row = conn.execute("SELECT id, max_upload_mb, ocr_dpi FROM system_settings WHERE id=1;").fetchone()
     conn.close()
     assert canonical_row == (1, 50, 150)
+
+
+# ---------------------------------------------------------------------------
+# 7. User-Controlled Targeted Self-Healing & Actions Taken Log
+# ---------------------------------------------------------------------------
+
+def test_07_targeted_self_heal_full_control_and_action_log(tmp_path: Path) -> None:
+    from services.job_coordinator import JobCoordinator
+
+    db_p = tmp_path / "auth.sqlite3"
+    AuthDatabase(db_p)
+    healer = SelfHealingManager(base_dir=tmp_path / "ws", storage_root=tmp_path / "storage", db_path=db_p)
+
+    # 1. Selective execution: ONLY directories + RAG/TM -> actions_taken has exactly those 2 aspects
+    rep_partial = healer.run_targeted_self_heal(
+        db_path=db_p,
+        check_directories=True,
+        check_sqlite=False,
+        check_configs=False,
+        check_dependencies=False,
+        probe_ollama=False,
+        check_models_and_abi=False,
+        check_rag_and_tm=True,
+        check_job_locks=False,
+        tenant_id="tenant_sh",
+    )
+    aspects = [a["aspect"] for a in rep_partial["actions_taken"]]
+    assert aspects == ["Storage & Temp Files", "Offline RAG & TM Cache"]
+    assert rep_partial["rag_tm"]["rag_ok"] is True
+    assert rep_partial["rag_tm"]["tm_ok"] is True
+
+    # 2. Stuck JobCoordinator lock reset
+    coord = JobCoordinator()
+    coord.try_acquire_job_slot(
+        tenant_id="tenant_sh",
+        user_id="user_sh",
+        job_id="stuck_job_1",
+        original_filename="stuck.pdf",
+    )
+    assert coord.get_server_admission_status("tenant_sh")["can_submit"] is False
+
+    rep_unlock = healer.run_targeted_self_heal(
+        db_path=db_p,
+        check_directories=False,
+        check_sqlite=True,
+        check_configs=False,
+        check_dependencies=False,
+        probe_ollama=False,
+        check_models_and_abi=False,
+        check_rag_and_tm=False,
+        check_job_locks=True,
+        reset_stuck_job_locks=True,
+        job_coordinator=coord,
+        tenant_id="tenant_sh",
+    )
+    assert rep_unlock["job_locks"]["cleared"] == 1
+    assert coord.get_server_admission_status("tenant_sh")["can_submit"] is True
+    assert any(a["aspect"] == "Job Admission Locks" and a["status"] == "repaired" for a in rep_unlock["actions_taken"])

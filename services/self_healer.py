@@ -715,3 +715,214 @@ class SelfHealingManager:
             "auto_install": install_report,
             "healthy": dep_report["all_core_ok"] and sql_report.get("integrity") in ("ok", "not_initialized"),
         }
+
+    def run_targeted_self_heal(
+        self,
+        *,
+        db_path: Optional[Path] = None,
+        check_directories: bool = True,
+        check_sqlite: bool = True,
+        check_configs: bool = True,
+        check_dependencies: bool = True,
+        probe_ollama: bool = True,
+        check_models_and_abi: bool = True,
+        check_rag_and_tm: bool = True,
+        check_job_locks: bool = True,
+        reset_stuck_job_locks: bool = False,
+        job_coordinator: Optional[Any] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        User-controlled, granular Self-Healing Engine covering every aspect of the application.
+        Executes ONLY the aspects toggled on by the user and returns a transparent `actions_taken`
+        audit trail (`[{aspect, status, action, detail}]`) alongside full diagnostic metrics.
+        """
+        t0 = time.perf_counter()
+        actions_taken: List[Dict[str, str]] = []
+        dir_report: Dict[str, Any] = {"status": "skipped", "created": [], "tmp_cleaned": 0}
+        sql_report: Dict[str, Any] = {"status": "skipped", "integrity": "skipped", "stale_jobs_healed": 0, "warnings": []}
+        cfg_warnings: List[str] = []
+        dep_report: Dict[str, Any] = {
+            "items": [],
+            "missing_required": [],
+            "missing_optional": [],
+            "fonts": {"noto_count": 0, "status": "skipped"},
+            "torchvision_abi": {"ok": True, "detail": "skipped"},
+            "translation_models": [],
+            "layout_engines": {},
+            "all_core_ok": True,
+        }
+        ollama_report: Dict[str, Any] = {"available": False, "enabled": False, "models": [], "status_label": "Skipped"}
+        rag_tm_report: Dict[str, Any] = {"rag_ok": True, "tm_ok": True, "fts5_enabled": False}
+        job_lock_report: Dict[str, Any] = {"active_jobs": 0, "cleared": 0}
+
+        # 1. Directories & Temp File Cleanup
+        if check_directories:
+            dir_report = self.heal_directories_and_tmp()
+            created_n = len(dir_report.get("created") or [])
+            cleaned_n = int(dir_report.get("tmp_cleaned", 0))
+            st_lbl = "repaired" if (created_n or cleaned_n) else "ok"
+            actions_taken.append({
+                "aspect": "Storage & Temp Files",
+                "status": st_lbl,
+                "action": "Verified workspace directories & swept orphaned .tmp files",
+                "detail": f"Created {created_n} dir(s), cleaned {cleaned_n} stale temp file(s).",
+            })
+
+        # 2. SQLite Database Integrity, WAL Mode & Stale Jobs
+        if check_sqlite:
+            sql_report = self.heal_sqlite_database(db_path=db_path)
+            healed_n = int(sql_report.get("stale_jobs_healed", 0))
+            integ = str(sql_report.get("integrity", "ok"))
+            st_lbl = "warning" if integ not in ("ok", "not_initialized") else ("repaired" if healed_n > 0 else "ok")
+            actions_taken.append({
+                "aspect": "SQLite Database & Jobs",
+                "status": st_lbl,
+                "action": "Ran PRAGMA integrity_check, enforced WAL mode & reconciled stale running jobs",
+                "detail": f"Integrity={integ.upper()}, stale jobs healed={healed_n}"
+                + (f", warnings={len(sql_report.get('warnings', []))}" if sql_report.get("warnings") else "."),
+            })
+
+        # 3. Config Contracts (SPEED_MODE_CONFIGS)
+        if check_configs:
+            cfg_warnings = repair_speed_mode_configs()
+            actions_taken.append({
+                "aspect": "Pipeline Speed Configs",
+                "status": "repaired" if cfg_warnings else "ok",
+                "action": "Validated & auto-repaired SPEED_MODE_CONFIGS schema",
+                "detail": "; ".join(cfg_warnings) if cfg_warnings else "All speed mode presets (fast/balanced/high_accuracy) valid.",
+            })
+
+        # 4. Dependencies, OCR, Fonts & Layout Engines
+        if check_dependencies:
+            dep_report = self.check_all_dependencies(probe_services=probe_ollama)
+            miss_req = dep_report.get("missing_required", [])
+            miss_opt = dep_report.get("missing_optional", [])
+            font_info = dep_report.get("fonts", {})
+            actions_taken.append({
+                "aspect": "Python Packages, OCR & Fonts",
+                "status": "error" if miss_req else ("warning" if miss_opt else "ok"),
+                "action": "Checked core & optional packages, Tesseract OCR, Unicode Noto fonts & layout engines",
+                "detail": f"Core={'OK' if not miss_req else f'Missing {miss_req}'}; Optional missing={len(miss_opt)}; Noto fonts={font_info.get('noto_count', 0)}.",
+            })
+
+        # 5. Live Local Ollama LLM Probe
+        if probe_ollama:
+            try:
+                from services.local_ai_formatter import check_local_llm_health, get_local_llm_timeout
+                ollama_report = check_local_llm_health(timeout=1.5)
+                pulled = ollama_report.get("models") or []
+                st_lbl = "ok" if ollama_report.get("available") else ("warning" if ollama_report.get("enabled") else "info")
+                actions_taken.append({
+                    "aspect": "Local Ollama LLM",
+                    "status": st_lbl,
+                    "action": "Probed loopback Ollama /v1/models endpoint",
+                    "detail": f"{ollama_report.get('status_label', '')} · Installed models: {', '.join(pulled) if pulled else 'none'} · Timeout={int(get_local_llm_timeout())}s.",
+                })
+            except Exception as exc:
+                actions_taken.append({
+                    "aspect": "Local Ollama LLM",
+                    "status": "warning",
+                    "action": "Probed loopback Ollama endpoint",
+                    "detail": f"Probe error: {exc}",
+                })
+
+        # 6. Translation Models on Disk & PyTorch / Torchvision ABI
+        if check_models_and_abi:
+            tv_abi = check_torchvision_abi()
+            dep_report["torchvision_abi"] = tv_abi
+            try:
+                from services.translation_models import get_model_disk_checklist
+                m_list = get_model_disk_checklist(
+                    models_root=self.base_dir / "models",
+                    probe_ollama=probe_ollama,
+                )
+                dep_report["translation_models"] = m_list
+                ready_models = [m["name"] for m in m_list if m.get("downloaded")]
+            except Exception:
+                ready_models = []
+            st_lbl = "ok" if tv_abi.get("ok", True) else "error"
+            actions_taken.append({
+                "aspect": "ML Models & Torchvision ABI",
+                "status": st_lbl,
+                "action": "Verified PyTorch/Torchvision ABI compatibility & model weights on disk",
+                "detail": f"Torchvision ABI={'OK' if tv_abi.get('ok', True) else tv_abi.get('detail', 'Mismatch')}; Ready on disk: {', '.join(ready_models) if ready_models else 'none'}.",
+            })
+
+        # 7. Offline Book RAG (SQLite FTS5) & Translation Memory Cache
+        if check_rag_and_tm:
+            try:
+                from services.offline_rag_engine import OfflineBookRAG
+                from translation.batch_optimizer import TranslationMemoryCache
+                probe_dir = self.storage_root / "health_probe"
+                probe_dir.mkdir(parents=True, exist_ok=True)
+                rag_probe = OfflineBookRAG(probe_dir / "rag_probe.db")
+                tm_probe = TranslationMemoryCache(db_path=probe_dir / "tm_probe.db")
+                rag_stats = rag_probe.get_stats(tenant_id or "__probe__")
+                rag_tm_report = {
+                    "rag_ok": True,
+                    "tm_ok": tm_probe is not None,
+                    "fts5_enabled": bool(rag_stats.get("fts5_enabled")),
+                }
+                actions_taken.append({
+                    "aspect": "Offline RAG & TM Cache",
+                    "status": "ok",
+                    "action": "Verified SQLite WAL + FTS5 RAG engine & Translation Memory Cache",
+                    "detail": f"FTS5={'Enabled' if rag_tm_report['fts5_enabled'] else 'Unicode Fallback'} · TM SQLite WAL=OK.",
+                })
+            except Exception as exc:
+                rag_tm_report = {"rag_ok": False, "tm_ok": False, "fts5_enabled": False, "error": str(exc)}
+                actions_taken.append({
+                    "aspect": "Offline RAG & TM Cache",
+                    "status": "warning",
+                    "action": "Verified Offline RAG & Translation Memory Cache",
+                    "detail": f"Check warning: {exc}",
+                })
+
+        # 8. Job Admission Locks & Active Slots
+        if check_job_locks and job_coordinator is not None:
+            try:
+                active_ids = list(job_coordinator._active_job_ids_locked()) if hasattr(job_coordinator, "_active_job_ids_locked") else []
+                cleared_cnt = 0
+                if reset_stuck_job_locks and active_ids:
+                    for jid in active_ids:
+                        rec = job_coordinator._jobs.get(jid) if hasattr(job_coordinator, "_jobs") else None
+                        if rec is not None:
+                            job_coordinator.release_job_slot(
+                                jid,
+                                rec.get("tenant_id", ""),
+                                status="failed",
+                                error_message="Cleared manually via Admin Self-Healing Engine.",
+                            )
+                            cleared_cnt += 1
+                job_lock_report = {"active_jobs": len(active_ids), "cleared": cleared_cnt}
+                actions_taken.append({
+                    "aspect": "Job Admission Locks",
+                    "status": "repaired" if cleared_cnt > 0 else ("warning" if active_ids else "ok"),
+                    "action": "Inspected server-wide JobCoordinator active slots"
+                    + (" & cleared stuck locks" if reset_stuck_job_locks else ""),
+                    "detail": f"Active slots={len(active_ids)}, cleared={cleared_cnt}.",
+                })
+            except Exception as exc:
+                actions_taken.append({
+                    "aspect": "Job Admission Locks",
+                    "status": "warning",
+                    "action": "Inspected JobCoordinator slots",
+                    "detail": f"Error: {exc}",
+                })
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        has_error = any(a["status"] == "error" for a in actions_taken)
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "elapsed_ms": elapsed_ms,
+            "directories": dir_report,
+            "sqlite": sql_report,
+            "config_warnings": cfg_warnings,
+            "dependencies": dep_report,
+            "ollama": ollama_report,
+            "rag_tm": rag_tm_report,
+            "job_locks": job_lock_report,
+            "actions_taken": actions_taken,
+            "healthy": (not has_error) and dep_report.get("all_core_ok", True),
+        }

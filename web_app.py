@@ -5796,15 +5796,33 @@ def _render_admin_governance_tab(
 
     st.divider()
 
-    # ---- 4. Phase 14 System Health & Self-Healing Engine ----
+    # ---- 4. Phase 14 System Health & Self-Healing Engine (Full User Control & Action Log) ----
     with st.container(border=True):
-        st.markdown("##### 🩺 System Health & Self-Healing Engine")
+        st.markdown("##### 🩺 System Health & Self-Healing Engine — Full Control Center")
+        st.caption(
+            "Select any combination of application subsystems to inspect or heal, or trigger targeted 1-click "
+            "repairs below. Every action taken is logged transparently in the report table."
+        )
         settings_local = load_server_settings()
         healer = SelfHealingManager(
             base_dir=PROJECT_ROOT,
             storage_root=settings_local.storage_root,
             db_path=settings_local.auth_db_path,
         )
+        job_coord_admin = _get_cached_job_coordinator()
+        model_mgr_heal = _get_model_memory_manager()
+
+        # Persisted one-shot notice from previous self-heal action
+        _heal_notice = st.session_state.pop("gov_self_heal_notice", None)
+        if isinstance(_heal_notice, tuple) and len(_heal_notice) == 2:
+            _hlvl, _hmsg = _heal_notice
+            if _hlvl == "warning":
+                st.warning(_hmsg)
+            elif _hlvl == "error":
+                st.error(_hmsg)
+            else:
+                st.success(_hmsg)
+
         health_report = st.session_state.get("phase14_health_report")
         if health_report is None:
             health_report = _run_startup_self_heal(
@@ -5812,14 +5830,157 @@ def _render_admin_governance_tab(
                 str(settings_local.auth_db_path),
             )
 
+        # ---- Granular Aspect Selection Checkboxes (Full Control) ----
+        st.markdown("**1. Choose Which Application Aspects to Check & Heal:**")
+        ck_r1 = st.columns(4)
+        with ck_r1[0]:
+            chk_dirs = st.checkbox("📁 Storage & Temp Files", value=True, key="sh_chk_dirs")
+        with ck_r1[1]:
+            chk_sql = st.checkbox("🗄️ SQLite DB & Stale Jobs", value=True, key="sh_chk_sql")
+        with ck_r1[2]:
+            chk_cfg = st.checkbox("⚙️ Pipeline Speed Configs", value=True, key="sh_chk_cfg")
+        with ck_r1[3]:
+            chk_deps = st.checkbox("📦 Packages, OCR & Fonts", value=True, key="sh_chk_deps")
+
+        ck_r2 = st.columns(4)
+        with ck_r2[0]:
+            chk_ollama = st.checkbox("🤖 Local Ollama LLM Probe", value=True, key="sh_chk_ollama")
+        with ck_r2[1]:
+            chk_models = st.checkbox("🧠 ML Models & Torchvision ABI", value=True, key="sh_chk_models")
+        with ck_r2[2]:
+            chk_rag_tm = st.checkbox("📚 Offline RAG & TM Cache", value=True, key="sh_chk_rag_tm")
+        with ck_r2[3]:
+            chk_locks = st.checkbox("🔓 Job Admission Locks", value=True, key="sh_chk_locks")
+
+        hb1, hb2 = st.columns([1.8, 1.4])
+        with hb1:
+            if st.button("🚀 Run Selected Self-Heal Checks Now", type="primary", key="gov_run_self_heal", use_container_width=True):
+                with st.spinner("Running selected self-healing checks across the application..."):
+                    fresh = healer.run_targeted_self_heal(
+                        db_path=settings_local.auth_db_path,
+                        check_directories=chk_dirs,
+                        check_sqlite=chk_sql,
+                        check_configs=chk_cfg,
+                        check_dependencies=chk_deps,
+                        probe_ollama=chk_ollama,
+                        check_models_and_abi=chk_models,
+                        check_rag_and_tm=chk_rag_tm,
+                        check_job_locks=chk_locks,
+                        reset_stuck_job_locks=False,
+                        job_coordinator=job_coord_admin,
+                        tenant_id=current_user.tenant_id,
+                    )
+                st.session_state["phase14_health_report"] = fresh
+                n_acts = len(fresh.get("actions_taken") or [])
+                st.session_state["gov_self_heal_notice"] = (
+                    "success" if fresh.get("healthy") else "warning",
+                    f"Completed {n_acts} self-healing check(s) in {fresh.get('elapsed_ms', 0)} ms "
+                    f"(Overall: {'Healthy ✅' if fresh.get('healthy') else 'Needs Attention ⚠️'}).",
+                )
+                st.rerun()
+        with hb2:
+            if st.button("🔓 Force-Clear Stuck Job Locks", key="gov_clear_job_locks", use_container_width=True):
+                fresh_lk = healer.run_targeted_self_heal(
+                    db_path=settings_local.auth_db_path,
+                    check_directories=False,
+                    check_sqlite=True,
+                    check_configs=False,
+                    check_dependencies=False,
+                    probe_ollama=False,
+                    check_models_and_abi=False,
+                    check_rag_and_tm=False,
+                    check_job_locks=True,
+                    reset_stuck_job_locks=True,
+                    job_coordinator=job_coord_admin,
+                    tenant_id=current_user.tenant_id,
+                )
+                st.session_state["phase14_health_report"] = fresh_lk
+                st.session_state["gov_self_heal_notice"] = (
+                    "success",
+                    f"Cleared {fresh_lk.get('job_locks', {}).get('cleared', 0)} active coordinator lock(s) and "
+                    f"healed {fresh_lk.get('sqlite', {}).get('stale_jobs_healed', 0)} stale SQLite job(s).",
+                )
+                st.rerun()
+
+        # Quick 1-click individual targeted repairs
+        st.markdown("**2. Quick 1-Click Targeted Actions:**")
+        qa1, qa2, qa3, qa4 = st.columns(4)
+        with qa1:
+            if st.button("🧹 Clean Temp & Dirs", key="gov_quick_dirs", use_container_width=True):
+                r_d = healer.run_targeted_self_heal(
+                    check_directories=True, check_sqlite=False, check_configs=False,
+                    check_dependencies=False, probe_ollama=False, check_models_and_abi=False,
+                    check_rag_and_tm=False, check_job_locks=False,
+                )
+                st.session_state["phase14_health_report"] = r_d
+                st.session_state["gov_self_heal_notice"] = ("success", r_d["actions_taken"][0]["detail"])
+                st.rerun()
+        with qa2:
+            if st.button("🗄️ Heal SQLite DB", key="gov_quick_sql", use_container_width=True):
+                r_s = healer.run_targeted_self_heal(
+                    db_path=settings_local.auth_db_path,
+                    check_directories=False, check_sqlite=True, check_configs=False,
+                    check_dependencies=False, probe_ollama=False, check_models_and_abi=False,
+                    check_rag_and_tm=False, check_job_locks=False,
+                )
+                st.session_state["phase14_health_report"] = r_s
+                st.session_state["gov_self_heal_notice"] = ("success", r_s["actions_taken"][0]["detail"])
+                st.rerun()
+        with qa3:
+            if st.button("🤖 Probe Local Ollama", key="gov_quick_ollama", use_container_width=True):
+                r_o = healer.run_targeted_self_heal(
+                    check_directories=False, check_sqlite=False, check_configs=False,
+                    check_dependencies=False, probe_ollama=True, check_models_and_abi=False,
+                    check_rag_and_tm=False, check_job_locks=False,
+                )
+                st.session_state["phase14_health_report"] = r_o
+                st.session_state["gov_self_heal_notice"] = ("success", r_o["actions_taken"][0]["detail"])
+                st.rerun()
+        with qa4:
+            if st.button("🧠 Unload Active ML Model", key="gov_quick_unload_ml", use_container_width=True):
+                prev_m = model_mgr_heal.active_model_id
+                model_mgr_heal.unload_active_model()
+                st.session_state["gov_self_heal_notice"] = (
+                    "success",
+                    f"Unloaded active model `{prev_m}` and ran garbage collection." if prev_m else "No heavy translation model was loaded in RAM (0 MB).",
+                )
+                st.rerun()
+
+        # ---- Top Summary Metrics ----
         hc1, hc2, hc3, hc4 = st.columns(4)
         sql_info = health_report.get("sqlite", {})
         dep_info = health_report.get("dependencies", {})
         font_info = dep_info.get("fonts", {})
-        hc1.metric("SQLite Integrity", str(sql_info.get("integrity", "ok")).upper())
-        hc2.metric("Stale Jobs Healed", int(sql_info.get("stale_jobs_healed", 0)))
-        hc3.metric("Core Packages", "OK" if dep_info.get("all_core_ok", True) else "Missing")
-        hc4.metric("Unicode Fonts", f"{font_info.get('noto_count', 0)} Noto", font_info.get("status", "ok"))
+        ollama_info = health_report.get("ollama") or {}
+        hc1.metric("SQLite Integrity", str(sql_info.get("integrity", "ok")).upper(), f"{int(sql_info.get('stale_jobs_healed', 0))} stale healed")
+        hc2.metric("Core Packages", "OK" if dep_info.get("all_core_ok", True) else "Missing", f"{font_info.get('noto_count', 0)} Noto fonts")
+        hc3.metric("Local Ollama", "🟢 Online" if ollama_info.get("available") else "⚪ Offline/Skipped", f"{len(ollama_info.get('models') or [])} model(s)")
+        hc4.metric("Last Check", f"{health_report.get('elapsed_ms', 0)} ms", "Healthy" if health_report.get("healthy", True) else "Check Log")
+
+        # ---- Transparent "What Actions Were Taken" Log Table ----
+        actions_log = health_report.get("actions_taken") or []
+        if actions_log:
+            status_badges = {
+                "ok": "✅ OK",
+                "repaired": "🔧 Repaired",
+                "warning": "⚠️ Warning",
+                "error": "❌ Error",
+                "info": "ℹ️ Info",
+            }
+            st.markdown(f"**3. Actions Taken Log** *(Run at `{str(health_report.get('timestamp', ''))[:19]} UTC`)*")
+            st.dataframe(
+                [
+                    {
+                        "Status": status_badges.get(a.get("status", "ok"), a.get("status", "")),
+                        "Subsystem / Aspect": a.get("aspect", ""),
+                        "Action Taken": a.get("action", ""),
+                        "Result / Details": a.get("detail", ""),
+                    }
+                    for a in actions_log
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
 
         if font_info.get("warning"):
             st.info(font_info["warning"])
@@ -5835,43 +5996,51 @@ def _render_admin_governance_tab(
             for item in dep_info.get("items", [])
         ]
         if dep_rows:
-            st.dataframe(dep_rows, use_container_width=True, hide_index=True)
+            with st.expander(f"📋 Detailed Dependency & Tool Registry ({len(dep_rows)} items)", expanded=False):
+                st.dataframe(dep_rows, use_container_width=True, hide_index=True)
 
-        hb1, hb2 = st.columns(2)
-        with hb1:
-            if st.button("🔄 Run Self-Heal Check Now", key="gov_run_self_heal"):
-                fresh = healer.run_startup_heal(probe_services=False, allow_auto_install=False)
-                st.session_state["phase14_health_report"] = fresh
-                st.success(f"Self-heal check complete in {fresh.get('elapsed_ms', 0)} ms.")
-                st.rerun()
-        with hb2:
-            missing_pip = [
-                p
-                for p in (dep_info.get("missing_required", []) + dep_info.get("missing_optional", []))
-                if p in ALLOWLISTED_PIP_PACKAGES
-            ]
-            if st.button(
-                f"📦 Auto-Install Missing Allowlisted Python Packages ({len(missing_pip)})",
-                key="gov_auto_install_deps",
-                disabled=len(missing_pip) == 0,
-            ):
-                with st.spinner("Installing allowlisted Python packages..."):
-                    inst_res = healer.auto_install_missing(
-                        packages=missing_pip,
-                        allow_install=True,
-                        auth_db=auth_db,
-                        actor_user_id=current_user.user_id,
-                    )
-                st.session_state["phase14_health_report"] = healer.run_startup_heal(
-                    probe_services=False,
-                    allow_auto_install=False,
+        # ---- Selective Allowlisted Python Package Installer ----
+        missing_pip = [
+            p
+            for p in (dep_info.get("missing_required", []) + dep_info.get("missing_optional", []))
+            if p in ALLOWLISTED_PIP_PACKAGES
+        ]
+        if missing_pip:
+            sp1, sp2 = st.columns([2.2, 1.4])
+            with sp1:
+                chosen_install_pkgs = st.multiselect(
+                    "Select Missing Allowlisted Packages to Install",
+                    options=missing_pip,
+                    default=missing_pip,
+                    key="gov_selected_pip_pkgs",
                 )
-                if inst_res.get("installed"):
-                    st.success(f"Installed: {', '.join(inst_res['installed'])}")
-                if inst_res.get("failed"):
-                    st.warning(f"Failed: {inst_res['failed']}")
-                if inst_res.get("log"):
-                    st.code(inst_res["log"], language="text")
+            with sp2:
+                st.write("")
+                if st.button(
+                    f"📦 Install Selected ({len(chosen_install_pkgs)})",
+                    key="gov_auto_install_deps",
+                    disabled=len(chosen_install_pkgs) == 0,
+                    use_container_width=True,
+                ):
+                    with st.spinner(f"Installing {', '.join(chosen_install_pkgs)}..."):
+                        inst_res = healer.auto_install_missing(
+                            packages=chosen_install_pkgs,
+                            allow_install=True,
+                            auth_db=auth_db,
+                            actor_user_id=current_user.user_id,
+                        )
+                    st.session_state["phase14_health_report"] = healer.run_targeted_self_heal(
+                        db_path=settings_local.auth_db_path,
+                        probe_ollama=True,
+                        job_coordinator=job_coord_admin,
+                        tenant_id=current_user.tenant_id,
+                    )
+                    if inst_res.get("installed"):
+                        st.success(f"Installed: {', '.join(inst_res['installed'])}")
+                    if inst_res.get("failed"):
+                        st.warning(f"Failed: {inst_res['failed']}")
+                    if inst_res.get("log"):
+                        st.code(inst_res["log"], language="text")
 
         st.divider()
         st.markdown("##### 📦 Translation Models Server Checklist (Disk-Only — Zero RAM Loaded at Boot)")
