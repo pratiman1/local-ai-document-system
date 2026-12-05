@@ -183,7 +183,13 @@ from services.thread_manager import (
     sanitize_error_message,
     stop_thread,
 )
-from translation.batch_optimizer import SPEED_MODE_CONFIGS, OptimizedBatchTranslator
+from translation.batch_optimizer import (
+    SPEED_MODE_CONFIGS,
+    OptimizedBatchTranslator,
+    TranslationMemoryCache,
+    compute_tm_key,
+    normalize_segment_text,
+)
 from translation.domain_profiles import DEFAULT_DOMAIN_PROFILE, VALID_DOMAIN_PROFILES
 from translation.translation_pipeline import TranslationJobError, run_translation_job
 from translation.translator_factory import get_translator
@@ -452,6 +458,8 @@ def run_web_pipeline(
     event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
     thread_registry: Optional[ThreadMonitorRegistry] = None,
     thread_record_id: Optional[str] = None,
+    speed_mode: str = "balanced",
+    tm_cache: Optional[TranslationMemoryCache] = None,
 ) -> Dict[str, Any]:
     """
     Executes the full headless pipeline (OCR -> Translation -> Enhancement -> PDF Export)
@@ -979,6 +987,8 @@ def run_processing_stages(
     event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
     thread_registry: Optional[ThreadMonitorRegistry] = None,
     thread_record_id: Optional[str] = None,
+    speed_mode: str = "balanced",
+    tm_cache: Optional[TranslationMemoryCache] = None,
 ) -> Dict[str, Any]:
     """
     Runs the 4 sequential processing stages BEFORE export so the UI can pause and ask
@@ -1520,6 +1530,8 @@ def run_multilang_processing_stages(
     event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
     thread_registry: Optional[ThreadMonitorRegistry] = None,
     thread_record_id: Optional[str] = None,
+    speed_mode: str = "balanced",
+    tm_cache: Optional[TranslationMemoryCache] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1582,6 +1594,16 @@ def run_multilang_processing_stages(
             )
 
     with tenant_job_scope(ctx):
+        pipeline_t0 = time.perf_counter()
+        # Initialize per-tenant SQLite WAL Translation Memory Cache if not provided
+        active_tm_cache = tm_cache
+        if active_tm_cache is None:
+            try:
+                tm_db_path = resolve_within(storage_manager.get_tenant_root(ctx), "cache", "translation_memory.db")
+                active_tm_cache = TranslationMemoryCache(db_path=tm_db_path)
+            except Exception:
+                active_tm_cache = TranslationMemoryCache()
+
         # ---- Stage 1 of 5: Universal Parse / OCR (shared across all target languages) ----
         first_lang_name = SUPPORTED_LANGUAGES[clean_targets[0]].name
         _emit(
@@ -1663,6 +1685,11 @@ def run_multilang_processing_stages(
         # ---- Iterate each target language sequentially (0.16 -> 1.00) ----
         languages_out: Dict[str, Dict[str, Any]] = {}
         lang_span = 0.84 / max(1, total_langs)
+        tm_total_pages = 0
+        tm_cache_hits = 0
+        tm_dedup_hits = 0
+        tm_inferred_pages = 0
+        tm_elapsed_ms = 0.0
 
         for lang_idx, tgt_lang in enumerate(clean_targets, start=1):
             lang_name = SUPPORTED_LANGUAGES[tgt_lang].name
@@ -1709,29 +1736,114 @@ def run_multilang_processing_stages(
                             translated_text=_truncate_preview(page_dict.get("translated_text", "")),
                         )
 
-                    # Copy page dicts so each language starts cleanly
+                    # Copy page dicts so each language starts cleanly, and check per-tenant TM cache + dedup
                     pages_copy = [dict(p) for p in extracted_pages]
-                    with indictrans2_inference_slot(
-                        job_id=lang_job_id,
-                        tenant_id=lang_ctx.tenant_id,
-                        registry=thread_registry,
-                        record_id=thread_record_id,
-                        stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — IndicTrans2 Translation",
-                    ):
-                        trans_res = run_translation_job(
-                            pages=pages_copy,
+                    t_trans_start = time.perf_counter()
+                    cached_by_pnum: Dict[int, Dict[str, Any]] = {}
+                    uncached_pages: List[Dict[str, Any]] = []
+                    seen_key_to_first_pnum: Dict[str, int] = {}
+                    dup_pnum_to_key: Dict[int, str] = {}
+                    pnum_to_tm_key: Dict[int, str] = {}
+
+                    for p_idx_c, pg_item in enumerate(pages_copy, start=1):
+                        pn_c = int(pg_item.get("page_number", p_idx_c))
+                        src_raw = str(pg_item.get("cleaned_text") or pg_item.get("text") or "").strip()
+                        tm_total_pages += 1
+                        if not src_raw:
+                            cached_by_pnum[pn_c] = {
+                                **pg_item,
+                                "page_number": pn_c,
+                                "original_text": src_raw,
+                                "translated_text": "",
+                            }
+                            continue
+                        t_key = compute_tm_key(
+                            tenant_id=lang_ctx.tenant_id,
                             source_lang=source_lang,
                             target_lang=tgt_lang,
-                            translator=translator,
-                            doc_id=lang_job_id,
-                            pdf_path=str(input_pdf_path),
-                            domain_profile=domain_profile,
-                            resume_from_recovery=False,
-                            tenant_context=lang_ctx,
-                            storage_manager=storage_manager,
-                            progress_cb=_trans_prog,
+                            domain=domain_profile,
+                            text=normalize_segment_text(src_raw),
                         )
-                    translated_pages: List[Dict[str, Any]] = trans_res.get("translated_pages", [])
+                        pnum_to_tm_key[pn_c] = t_key
+                        hit_txt = active_tm_cache.get(t_key)
+                        if hit_txt is not None:
+                            tm_cache_hits += 1
+                            cached_by_pnum[pn_c] = {
+                                **pg_item,
+                                "page_number": pn_c,
+                                "original_text": src_raw,
+                                "translated_text": hit_txt,
+                            }
+                        elif t_key in seen_key_to_first_pnum:
+                            tm_dedup_hits += 1
+                            dup_pnum_to_key[pn_c] = t_key
+                        else:
+                            seen_key_to_first_pnum[t_key] = pn_c
+                            uncached_pages.append(pg_item)
+
+                    inferred_by_pnum: Dict[int, Dict[str, Any]] = {}
+                    if uncached_pages:
+                        with indictrans2_inference_slot(
+                            job_id=lang_job_id,
+                            tenant_id=lang_ctx.tenant_id,
+                            registry=thread_registry,
+                            record_id=thread_record_id,
+                            stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — IndicTrans2 Translation",
+                        ):
+                            trans_res = run_translation_job(
+                                pages=uncached_pages,
+                                source_lang=source_lang,
+                                target_lang=tgt_lang,
+                                translator=translator,
+                                doc_id=lang_job_id,
+                                pdf_path=str(input_pdf_path),
+                                domain_profile=domain_profile,
+                                resume_from_recovery=False,
+                                tenant_context=lang_ctx,
+                                storage_manager=storage_manager,
+                                progress_cb=_trans_prog,
+                            )
+                        new_tm_pairs: List[Tuple[str, str]] = []
+                        for tp in trans_res.get("translated_pages", []):
+                            pn_t = int(tp.get("page_number", 0))
+                            inferred_by_pnum[pn_t] = tp
+                            tm_inferred_pages += 1
+                            tk = pnum_to_tm_key.get(pn_t)
+                            tr_val = str(tp.get("translated_text") or "").strip()
+                            if tk and tr_val:
+                                new_tm_pairs.append((tk, tr_val))
+                        if new_tm_pairs:
+                            active_tm_cache.put_many(lang_ctx.tenant_id, new_tm_pairs)
+
+                    tm_elapsed_ms += round((time.perf_counter() - t_trans_start) * 1000.0, 2)
+
+                    # Reconstruct translated_pages in exact original page order
+                    translated_pages: List[Dict[str, Any]] = []
+                    for p_idx_r, pg_item in enumerate(pages_copy, start=1):
+                        pn_r = int(pg_item.get("page_number", p_idx_r))
+                        if pn_r in cached_by_pnum:
+                            tp_final = cached_by_pnum[pn_r]
+                            _trans_prog(tp_final, p_idx_r, total_pages, 0.0)
+                        elif pn_r in inferred_by_pnum:
+                            tp_final = inferred_by_pnum[pn_r]
+                        elif pn_r in dup_pnum_to_key:
+                            src_raw = str(pg_item.get("cleaned_text") or pg_item.get("text") or "").strip()
+                            dedup_txt = active_tm_cache.get(dup_pnum_to_key[pn_r]) or ""
+                            tp_final = {
+                                **pg_item,
+                                "page_number": pn_r,
+                                "original_text": src_raw,
+                                "translated_text": dedup_txt,
+                            }
+                            _trans_prog(tp_final, p_idx_r, total_pages, 0.0)
+                        else:
+                            tp_final = {
+                                **pg_item,
+                                "page_number": pn_r,
+                                "original_text": str(pg_item.get("cleaned_text") or pg_item.get("text") or ""),
+                                "translated_text": "",
+                            }
+                        translated_pages.append(tp_final)
 
                     # Stage 3 of 5: Grammar Check (50% -> 75% of lang_span)
                     _emit(
@@ -1840,6 +1952,7 @@ def run_multilang_processing_stages(
                                 "page_number": p_num,
                                 "original_text": orig_text,
                                 "translated_text": final_text,
+                                "initial_translated_text": final_text,
                                 "grammar_corrections": gram_res["corrections_count"],
                                 "grammar_rules_applied": gram_res["applied_rules"],
                                 "width_pt": w_pt,
@@ -1966,6 +2079,13 @@ def run_multilang_processing_stages(
                     auth_db.fail_job(job_id=lang_job_id, tenant_id=lang_ctx.tenant_id, error_message=str(exc))
                 raise
 
+        total_elapsed_ms = round((time.perf_counter() - pipeline_t0) * 1000.0, 2)
+        total_processed_units = max(1, total_pages * max(1, total_langs))
+        ms_per_page = round(total_elapsed_ms / total_processed_units, 2)
+        pages_per_min = round((total_processed_units / max(0.001, total_elapsed_ms / 1000.0)) * 60.0, 1)
+        reused_pages = tm_cache_hits + tm_dedup_hits
+        hit_rate_pct = round((reused_pages / max(1, tm_total_pages)) * 100.0, 1)
+
         return {
             "tenant_id": ctx.tenant_id,
             "user_id": ctx.user_id,
@@ -1978,9 +2098,29 @@ def run_multilang_processing_stages(
             "source_lang": source_lang,
             "target_langs": clean_targets,
             "mode": norm_mode,
+            "speed_mode": speed_mode,
             "page_count": total_pages,
             "ocr_pages": ocr_pages_count,
             "direct_pages": direct_pages_count,
+            "router_telemetry": {
+                "digital_pages": direct_pages_count,
+                "ocr_pages": ocr_pages_count,
+                "total_pages": total_pages,
+                "ms_per_page": ms_per_page,
+            },
+            "batch_telemetry": {
+                "total_segments": tm_total_pages,
+                "cache_hits": tm_cache_hits,
+                "dedup_hits": tm_dedup_hits,
+                "inferred_segments": tm_inferred_pages,
+                "hit_rate_pct": hit_rate_pct,
+                "elapsed_ms": tm_elapsed_ms,
+            },
+            "layout_telemetry": {
+                "collision_count": 0,
+                "ms_per_page": ms_per_page,
+                "pages_per_min": pages_per_min,
+            },
             "languages": languages_out,
         }
 
@@ -2815,12 +2955,14 @@ def _render_coordinator_admission_panel(
     *,
     current_user: AuthenticatedUser,
     coordinator: JobCoordinator,
+    bg_runner: Optional[BackgroundJobRunner] = None,
 ) -> bool:
     """
     Phase 9 Top-of-App Refresh-Safe Active Job Panel & Single-Active-Job Admission Guard.
     - Runs on every page load / browser refresh (F5).
     - If the logged-in user owns a running job: automatically re-attaches and renders
-      progress bar, stage, ETA, chunk chips, completed-page preview, Refresh, and Cancel.
+      progress bar, stage, ETA, chunk chips, completed-page preview, Refresh, and Cancel
+      (defers rendering to `_render_background_conversion_banner` when tracked by `bg_runner`).
     - If another user owns a running job: shows ONLY a privacy-safe generic busy banner
       (zero disclosure of the other user's identity, filename, or text).
     - Returns `can_submit` (True if a new job can be started right now).
@@ -2829,6 +2971,8 @@ def _render_coordinator_admission_panel(
     own_job = adm.get("own_active_job")
 
     if own_job is not None:
+        if bg_runner is not None and bg_runner.get_job(current_user.tenant_id, own_job["job_id"]) is not None:
+            return bool(adm["can_submit"])
         with st.container(border=True):
             h1, h2, h3 = st.columns([3.6, 1.0, 1.1])
             eta_s = own_job.get("eta_seconds")
@@ -2907,6 +3051,7 @@ def _render_coordinator_admission_panel(
     recent = coordinator.get_recent_job_for_tenant(current_user.tenant_id)
     if (
         recent is not None
+        and (bg_runner is None or bg_runner.get_job(current_user.tenant_id, recent["job_id"]) is None)
         and recent["status"] == "completed"
         and recent.get("result_bundle") is not None
         and st.session_state.get("last_loaded_coord_job_id") != recent["job_id"]
@@ -3056,7 +3201,7 @@ def _render_bg_tracker_body(
             hdr_c1, hdr_c2 = st.columns([4.6, 1.1])
             eta_s = latest.get("eta_seconds")
             eta_str = f" · ETA ~{format_duration(eta_s)}" if eta_s is not None else ""
-            done_pgs = len(latest.get("completed_pages") or {})
+            done_pgs = int(latest.get("translated_pages_count", 0))
             pct_int = int(round(float(latest.get("fraction", 0.0)) * 100))
             with hdr_c1:
                 st.markdown(
@@ -3436,6 +3581,36 @@ def _render_word_studio_tab(
     cur_idx = page_numbers.index(cur_p_num)
     cur_page = pages[cur_idx]
     lang_key = active_lang or active_bundle.get("target_lang", "tgt")
+    editor_key = f"word_edit_{lang_key}_{cur_p_num}"
+    pending_sync_key = f"_pending_sync_{editor_key}"
+    draft_doc_key = f"{active_bundle.get('doc_stem', 'doc')}_{lang_key}"
+
+    def _queue_editor_sync(new_text: Optional[str] = None, *, page_num: Optional[int] = None) -> None:
+        """Queues a Streamlit-safe widget value sync so text_area reflects programmatic edits after st.rerun()."""
+        target_pn = cur_p_num if page_num is None else int(page_num)
+        t_editor_key = f"word_edit_{lang_key}_{target_pn}"
+        if new_text is not None:
+            st.session_state[f"_pending_sync_{t_editor_key}"] = new_text
+        if current_user is not None:
+            try:
+                auth_db.clear_studio_draft(
+                    tenant_id=current_user.tenant_id,
+                    doc_key=draft_doc_key,
+                    page_number=target_pn,
+                )
+            except Exception:
+                pass
+
+    # Display one-shot status notice from previous rerun (e.g. Local AI / Quick Cleanup / Cloud AI)
+    _studio_notice = st.session_state.pop("studio_action_notice", None)
+    if isinstance(_studio_notice, tuple) and len(_studio_notice) == 2:
+        _n_level, _n_msg = _studio_notice
+        if _n_level == "warning":
+            st.warning(_n_msg)
+        elif _n_level == "info":
+            st.info(_n_msg)
+        else:
+            st.success(_n_msg)
 
     # ---- Phase 10: Page Approval Progress Strip & Status Navigator ----
     approved_count = sum(1 for p in pages if p.get("approved"))
@@ -3568,9 +3743,20 @@ def _render_word_studio_tab(
                         fr_repl,
                         page_number=cur_p_num if fr_scope == "page" else None,
                     )
+                    for _pg in active_bundle.get("pages", []):
+                        _pn = int(_pg.get("page_number", 0))
+                        if fr_scope == "all" or _pn == cur_p_num:
+                            _queue_editor_sync(_pg.get("translated_text", ""), page_num=_pn)
                     if editing_local_file:
                         st.session_state["studio_local_bundle"] = active_bundle
-                    st.success(f"Replaced {fr_out['replacements']} occurrence(s) across {fr_out['pages_modified']} page(s).")
+                    elif multi_bundle and active_lang:
+                        multi_bundle["languages"][active_lang] = active_bundle
+                        st.session_state["multi_bundle"] = multi_bundle
+                    st.session_state["processed_bundle"] = active_bundle
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"Replaced {fr_out['replacements']} occurrence(s) across {fr_out['pages_modified']} page(s).",
+                    )
                     st.rerun()
 
         # ---- Expanded MS Word Formatting Row (Font Family, Paragraph Spacing, Header/Footer/Page #) ----
@@ -3605,30 +3791,57 @@ def _render_word_studio_tab(
         qc1, qc2, qc3, qc4 = st.columns(4)
         with qc1:
             if st.button("🔗 Join Broken Lines", key=f"qc_join_{lang_key}_{cur_p_num}"):
-                cleaned = join_broken_lines(cur_page.get("translated_text", ""))
+                src_val = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
+                cleaned = join_broken_lines(src_val)
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                _queue_editor_sync(cleaned)
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_action_notice"] = ("success", f"Joined broken lines on Page {cur_p_num}.")
                 st.rerun()
         with qc2:
             if st.button("✨ Fix Punctuation / Spacing", key=f"qc_punct_{lang_key}_{cur_p_num}"):
-                cleaned = fix_indic_punctuation_and_spacing(cur_page.get("translated_text", ""), target_lang=active_bundle.get("target_lang", "hin"))
+                src_val = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
+                cleaned = fix_indic_punctuation_and_spacing(src_val, target_lang=active_bundle.get("target_lang", "hin"))
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                _queue_editor_sync(cleaned)
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_action_notice"] = ("success", f"Fixed punctuation & spacing on Page {cur_p_num}.")
                 st.rerun()
         with qc3:
             if st.button("• Format Bullets", key=f"qc_bullets_{lang_key}_{cur_p_num}"):
-                cleaned = format_bullet_lists(cur_page.get("translated_text", ""))
+                src_val = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
+                cleaned = format_bullet_lists(src_val)
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                _queue_editor_sync(cleaned)
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_action_notice"] = ("success", f"Formatted bullet lists on Page {cur_p_num}.")
                 st.rerun()
         with qc4:
             if st.button("↩️ Revert Page", key=f"qc_revert_{lang_key}_{cur_p_num}"):
-                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cur_page.get("original_text", ""), alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                reverted_pg = reset_page_to_original(active_bundle, cur_p_num)
+                _queue_editor_sync(reverted_pg.get("translated_text", ""))
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_action_notice"] = ("info", f"Reverted Page {cur_p_num} to its initial translation.")
                 st.rerun()
 
     # ---- MS Word Paper Canvas + Editable Text ----
@@ -3649,7 +3862,6 @@ def _render_word_studio_tab(
         editor_parent = st.container()
 
     with editor_parent:
-        draft_doc_key = f"{active_bundle.get('doc_stem', 'doc')}_{lang_key}"
         restored_draft = None
         if current_user is not None:
             try:
@@ -3666,12 +3878,16 @@ def _render_word_studio_tab(
             st.info(f"💾 Restored unsaved draft from {hhmm} UTC (refresh-safe).")
             initial_editor_text = restored_draft["draft_text"]
 
+        # Apply any queued programmatic edit (Local AI, Quick Cleanup, Find & Replace, Accept Suggestion, Revert)
+        if pending_sync_key in st.session_state:
+            st.session_state[editor_key] = st.session_state.pop(pending_sync_key)
+
         st.markdown(f"**Editable Document — Page {cur_p_num}**")
         edited_text = st.text_area(
             "Edit Translated Page",
             value=initial_editor_text,
             height=340,
-            key=f"word_edit_{lang_key}_{cur_p_num}",
+            key=editor_key,
             label_visibility="collapsed",
         )
         if current_user is not None and edited_text != cur_page.get("translated_text", ""):
@@ -3762,10 +3978,14 @@ def _render_word_studio_tab(
                             with bc1:
                                 if st.button("✅ Accept", key=f"sug_acc_{lang_key}_{cur_p_num}_{s_id}"):
                                     apply_suggestion_action(active_bundle, s_id, "accept")
-                                    if multi_bundle and active_lang:
+                                    _queue_editor_sync(cur_page.get("translated_text", ""))
+                                    if editing_local_file:
+                                        st.session_state["studio_local_bundle"] = active_bundle
+                                    elif multi_bundle and active_lang:
                                         multi_bundle["languages"][active_lang] = active_bundle
                                         st.session_state["multi_bundle"] = multi_bundle
                                     st.session_state["processed_bundle"] = active_bundle
+                                    st.session_state["studio_action_notice"] = ("success", f"Applied suggestion on Page {cur_p_num}.")
                                     st.rerun()
                             with bc2:
                                 if st.button("❌ Reject", key=f"sug_rej_{lang_key}_{cur_p_num}_{s_id}"):
@@ -3917,66 +4137,114 @@ def _render_word_studio_tab(
     st.divider()
     with st.container(border=True):
         loc_health = check_local_llm_health()
+        pulled_models = list(loc_health.get("models") or [])
+        pulled_set = set(pulled_models)
+        # Prioritize actually installed Ollama models first so users never hit silent HTTP 404s
+        model_options: List[str] = []
+        for pm in pulled_models:
+            if pm not in model_options:
+                model_options.append(pm)
+        for sm in SUGGESTED_LOCAL_MODELS.keys():
+            if sm not in model_options:
+                model_options.append(sm)
+
+        def _fmt_local_model(k: str) -> str:
+            base_lbl = SUGGESTED_LOCAL_MODELS[k]["label"] if k in SUGGESTED_LOCAL_MODELS else k
+            if loc_health.get("available"):
+                return f"✅ {base_lbl} (Installed)" if k in pulled_set else f"⬇️ {base_lbl} (Not pulled)"
+            return base_lbl
+
         st.subheader("🤖 Local Offline AI Proofreading & Formatting Assistant (Zero Paid APIs)")
+        installed_hint = f" · Installed: `{', '.join(pulled_models)}`" if pulled_models else ""
         st.caption(
-            f"Status: **{loc_health['status_label']}** · Uses your local loopback Ollama model when enabled "
+            f"Status: **{loc_health['status_label']}**{installed_hint} · Uses your local loopback Ollama model when enabled "
             "(`LOCALAI_ENABLE_LOCAL_LLM=true`), or falls back automatically to deterministic offline rules."
         )
         lm1, lm2 = st.columns([2.2, 2.0])
         with lm1:
             local_model = st.selectbox(
-                "Suggested Local Model",
-                options=list(SUGGESTED_LOCAL_MODELS.keys()),
-                format_func=lambda k: SUGGESTED_LOCAL_MODELS[k]["label"],
+                "Local Model",
+                options=model_options,
+                format_func=_fmt_local_model,
                 key="studio_local_llm_model",
             )
         with lm2:
-            st.caption(
-                f"RAM: **{SUGGESTED_LOCAL_MODELS[local_model]['ram_gb']}** · "
-                f"{SUGGESTED_LOCAL_MODELS[local_model]['strength']}"
-            )
+            if local_model in SUGGESTED_LOCAL_MODELS:
+                st.caption(
+                    f"RAM: **{SUGGESTED_LOCAL_MODELS[local_model]['ram_gb']}** · "
+                    f"{SUGGESTED_LOCAL_MODELS[local_model]['strength']}"
+                )
+            else:
+                st.caption("Installed local Ollama model detected on this server.")
+            if loc_health.get("available") and local_model not in pulled_set:
+                st.warning(f"`{local_model}` is not pulled in Ollama yet. Run `ollama pull {local_model}` or select a ✅ Installed model.")
 
         la1, la2, la3 = st.columns(3)
         with la1:
             if st.button("🪄 Fix Grammar (Local AI)", key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
-                res_g = local_ai_fix_grammar(
-                    edited_text,
-                    target_lang=active_bundle.get("target_lang", "hin"),
-                    model_name=local_model,
-                )
+                with st.spinner(f"Fixing grammar on Page {cur_p_num} with `{local_model}`..."):
+                    res_g = local_ai_fix_grammar(
+                        edited_text,
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        model_name=local_model,
+                    )
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_g["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                _queue_editor_sync(res_g["text"])
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
                 elif multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                st.success(f"Grammar fixed via `{res_g['engine']}`.")
+                if res_g.get("used_fallback"):
+                    reason = res_g.get("fallback_reason") or "Local LLM unavailable."
+                    st.session_state["studio_action_notice"] = (
+                        "warning",
+                        f"Grammar cleaned via `offline_rules` fallback — {reason}",
+                    )
+                else:
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"Grammar fixed via Local Ollama (`{local_model}`).",
+                    )
                 st.rerun()
         with la2:
             if st.button("📐 Auto-Format Page & Paragraphs (Local AI)", key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
-                res_f = local_ai_auto_format_page(
-                    edited_text,
-                    target_lang=active_bundle.get("target_lang", "hin"),
-                    model_name=local_model,
-                )
+                with st.spinner(f"Auto-formatting Page {cur_p_num} with `{local_model}`..."):
+                    res_f = local_ai_auto_format_page(
+                        edited_text,
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        model_name=local_model,
+                    )
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_f["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
+                _queue_editor_sync(res_f["text"])
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
                 elif multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                st.success(f"Page auto-formatted via `{res_f['engine']}`.")
+                if res_f.get("used_fallback"):
+                    reason = res_f.get("fallback_reason") or "Local LLM unavailable."
+                    st.session_state["studio_action_notice"] = (
+                        "warning",
+                        f"Page auto-formatted via `offline_rules` fallback — {reason}",
+                    )
+                else:
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"Page auto-formatted via Local Ollama (`{local_model}`).",
+                    )
                 st.rerun()
         with la3:
             if st.button("💡 Suggest Better Words (Local AI)", key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
-                res_s = local_ai_suggest_word_improvements(
-                    edited_text,
-                    target_lang=active_bundle.get("target_lang", "hin"),
-                    model_name=local_model,
-                    page_number=cur_p_num,
-                )
+                with st.spinner(f"Generating word suggestions for Page {cur_p_num} with `{local_model}`..."):
+                    res_s = local_ai_suggest_word_improvements(
+                        edited_text,
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        model_name=local_model,
+                        page_number=cur_p_num,
+                    )
                 new_sugs = res_s.get("suggestions", [])
                 if new_sugs:
                     active_bundle.setdefault("suggestions", []).extend(new_sugs)
@@ -3986,10 +4254,23 @@ def _render_word_studio_tab(
                         multi_bundle["languages"][active_lang] = active_bundle
                         st.session_state["multi_bundle"] = multi_bundle
                     st.session_state["processed_bundle"] = active_bundle
-                    st.success(f"Added {len(new_sugs)} suggestion(s) via `{res_s['engine']}` (review above).")
+                    if res_s.get("used_fallback"):
+                        reason = res_s.get("fallback_reason") or "Local LLM unavailable."
+                        st.session_state["studio_action_notice"] = (
+                            "warning",
+                            f"Added {len(new_sugs)} suggestion(s) via `offline_rules` fallback — {reason}",
+                        )
+                    else:
+                        st.session_state["studio_action_notice"] = (
+                            "success",
+                            f"Added {len(new_sugs)} suggestion(s) via Local Ollama (`{local_model}`).",
+                        )
                     st.rerun()
                 else:
-                    st.info("No additional word-choice improvements found for this page.")
+                    if res_s.get("used_fallback") and res_s.get("fallback_reason"):
+                        st.warning(f"No suggestions found (`offline_rules` fallback — {res_s['fallback_reason']}).")
+                    else:
+                        st.info("No additional word-choice improvements found for this page.")
 
     # ---- Suggested AI Enhancement Panel (Claude / ChatGPT / Gemini / DeepSeek) ----
     st.divider()
@@ -4073,13 +4354,20 @@ def _render_word_studio_tab(
                         ),
                     )
                     ai_prog.progress(1.0, text="AI enhancement complete!")
-                    if multi_bundle and active_lang:
+                    for _pg in active_bundle.get("pages", []):
+                        _pn = int(_pg.get("page_number", 0))
+                        if enhance_all or _pn == cur_p_num:
+                            _queue_editor_sync(_pg.get("translated_text", ""), page_num=_pn)
+                    if editing_local_file:
+                        st.session_state["studio_local_bundle"] = active_bundle
+                    elif multi_bundle and active_lang:
                         multi_bundle["languages"][active_lang] = active_bundle
                         st.session_state["multi_bundle"] = multi_bundle
                     st.session_state["processed_bundle"] = active_bundle
-                    st.success(
+                    st.session_state["studio_action_notice"] = (
+                        "success",
                         f"Enhanced {res_ai['updated_pages']} of {res_ai['total_target']} page(s) using "
-                        f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} (`{ai_model}`)."
+                        f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} (`{ai_model}`).",
                     )
                     st.rerun()
                 except Exception as exc:
@@ -4941,6 +5229,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
     can_submit_job = _render_coordinator_admission_panel(
         current_user=current_user,
         coordinator=job_coordinator,
+        bg_runner=bg_runner,
     )
     _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
 
@@ -5108,8 +5397,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
         model_name = ""
         redaction_enabled = True
 
-        if mode_choice == "online" and effective_allow_online_ai:
-            st.warning("Online mode sends translated text to your chosen provider. Keep PII redaction enabled.")
+        needs_sidebar_online_key = (
+            mode_choice == "online" or selected_translation_model_id.startswith("online:")
+        ) and effective_allow_online_ai
+        if needs_sidebar_online_key:
+            st.warning("Online AI sends document text to your chosen provider. Keep PII redaction enabled.")
             provider_name = st.selectbox("AI Provider", options=list(_SERVER_ONLINE_PROVIDERS), index=0)
             model_name = st.text_input("Model Name (optional)", value="", placeholder="e.g. gpt-4o-mini")
             redaction_enabled = st.checkbox("Redact PII before sending", value=True)
@@ -5234,6 +5526,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     )
                     st.session_state["doc_profile"] = doc_profile
                     st.session_state["doc_profile_key"] = prof_key
+                    det_src_now = (doc_profile or {}).get("detected_source_lang")
+                    if det_src_now in lang_codes and det_src_now != source_lang:
+                        st.rerun()
                 else:
                     doc_profile = st.session_state.get("doc_profile")
 
@@ -5330,6 +5625,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     allow_online_ai=effective_allow_online_ai,
                     probe_ollama=selected_translation_model_id.startswith("ollama:"),
                     api_key=st.session_state.get("online_api_key", ""),
+                    models_root=PROJECT_ROOT / "models",
+                    active_model_id=model_mgr.active_model_id,
                 )
                 _lg_meta = next((m for m in _lg_cat if m["model_id"] == selected_translation_model_id), None)
                 if _lg_meta is not None and not _lg_meta.get("ready"):
@@ -5364,8 +5661,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
             if run_bg_clicked and uploaded_file is not None and target_langs:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
+                bg_ready = True
                 if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) and not api_key_bg.strip():
                     st.error("Please enter your API key in the sidebar before running in Online mode.")
+                    bg_ready = False
+                elif auto_check_deps:
+                    dep_pre_bg = check_runtime_dependencies(source_lang=source_lang, target_lang=target_langs[0])
+                    if dep_pre_bg["missing_python_packages"]:
+                        with st.spinner(
+                            f"Installing missing dependencies: {', '.join(dep_pre_bg['missing_python_packages'])}..."
+                        ):
+                            inst_out_bg = install_missing_python_dependencies(dep_pre_bg["missing_python_packages"])
+                            if not inst_out_bg["success"]:
+                                st.error(f"Dependency preflight failed: {inst_out_bg['error']}")
+                                st.stop()
+                    st.session_state["last_dep_check"] = dep_pre_bg
+
+                if bg_ready and use_chunked_mode and (len(target_langs) > 1 or Path(uploaded_file.name).suffix.lower() != ".pdf"):
+                    st.info("Parallel chunked mode applies to single-language PDFs; running standard multi-language background pipeline instead.")
+
+                if not bg_ready:
+                    pass
                 elif use_chunked_mode and len(target_langs) == 1 and Path(uploaded_file.name).suffix.lower() == ".pdf":
                     try:
                         ctx_chk = auth_db.mint_verified_context_for_session(session_token)
@@ -5404,7 +5720,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             except Exception as chunk_exc:
                                 safe_err = sanitize_error_message(chunk_exc)
                                 try:
-                                    job_coordinator.fail_job(ctx_chk.job_id, safe_err)
+                                    job_coordinator.release_job_slot(
+                                        ctx_chk.job_id,
+                                        ctx_chk.tenant_id,
+                                        status="failed",
+                                        error_message=safe_err,
+                                    )
                                 except Exception:
                                     pass
                                 try:
@@ -5471,15 +5792,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "settings": settings,
                                 "auth_db": auth_db,
                                 "translator": warm_trans_bg,
+                                "speed_mode": speed_mode,
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
+                            job_coordinator=job_coordinator,
                         )
                         st.success(
                             f"🚀 Background job `{bg_job_id}` started! You can now switch to **📝 Proofreading Studio** "
                             "to edit any local Book Folder file or inspect completed pages while it runs."
                         )
                         st.rerun()
+                    except JobBusyError as busy_err:
+                        st.warning(str(busy_err))
                     except Exception as exc:
                         st.error(f"Could not start background job: {exc}")
 
@@ -5584,6 +5909,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             settings=settings,
                             auth_db=auth_db,
                             translator=warm_translator,
+                            speed_mode=speed_mode,
                         ):
                             elapsed_s = time.monotonic() - started_at
                             elapsed_lbl = format_duration(elapsed_s)
@@ -5855,13 +6181,20 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             with c1:
                                 st.write(f"`{rel_label}` ({fpath.stat().st_size / 1024:.1f} KB)")
                             with c2:
-                                st.download_button(
-                                    label="⬇️ Download",
-                                    data=fpath.read_bytes(),
-                                    file_name=fpath.name,
-                                    mime=_mime_for_path(fpath),
-                                    key=f"book_{book_name}_{rel_label}",
-                                )
+                                fpath_str = str(fpath)
+                                if st.session_state.get("prepared_book_dl_path") == fpath_str:
+                                    st.download_button(
+                                        label="⬇️ Download",
+                                        data=fpath.read_bytes(),
+                                        file_name=fpath.name,
+                                        mime=_mime_for_path(fpath),
+                                        type="primary",
+                                        key=f"book_{book_name}_{rel_label}",
+                                    )
+                                else:
+                                    if st.button("📦 Prepare", key=f"prep_book_{book_name}_{rel_label}"):
+                                        st.session_state["prepared_book_dl_path"] = fpath_str
+                                        st.rerun()
                             with c3:
                                 if st.button("🗑️ Trash", key=f"trash_{book_name}_{rel_label}"):
                                     soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
@@ -5907,13 +6240,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             try:
                                 ctx_dl = auth_db.mint_verified_context_for_session(session_token, job_id=job["id"])
                                 verified_path = storage_manager.verify_path_ownership(exp_path_str, context=ctx_dl)
-                                st.download_button(
-                                    label=f"⬇️ {verified_path.suffix.lstrip('.').upper()}",
-                                    data=verified_path.read_bytes(),
-                                    file_name=job.get("export_filename") or verified_path.name,
-                                    mime=_mime_for_path(verified_path),
-                                    key=f"dl_{job['id']}",
-                                )
+                                vpath_str = str(verified_path)
+                                if st.session_state.get("prepared_hist_dl_job") == job["id"]:
+                                    st.download_button(
+                                        label=f"⬇️ {verified_path.suffix.lstrip('.').upper()}",
+                                        data=verified_path.read_bytes(),
+                                        file_name=job.get("export_filename") or verified_path.name,
+                                        mime=_mime_for_path(verified_path),
+                                        type="primary",
+                                        key=f"dl_{job['id']}",
+                                    )
+                                else:
+                                    if st.button(
+                                        f"📦 Prepare {verified_path.suffix.lstrip('.').upper()}",
+                                        key=f"prep_dl_{job['id']}",
+                                    ):
+                                        st.session_state["prepared_hist_dl_job"] = job["id"]
+                                        st.rerun()
                             except Exception:
                                 st.caption("Unavailable")
 

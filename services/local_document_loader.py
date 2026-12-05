@@ -247,6 +247,7 @@ def load_local_file_into_editor_bundle(
         default_align = "right" if resolved_tgt == "urd" else "left"
         for p in pages_list:
             pn = int(p["page_number"])
+            p.setdefault("initial_translated_text", p.get("translated_text", ""))
             p.setdefault("alignment", default_align)
             p.setdefault("font_family", "Noto Serif")
             p.setdefault("font_size", 11.5)

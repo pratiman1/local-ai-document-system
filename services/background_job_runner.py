@@ -76,6 +76,7 @@ class BackgroundJobRunner:
         runner_kwargs: Optional[Dict[str, Any]] = None,
         thread_registry: Optional[ThreadMonitorRegistry] = None,
         auth_db: Optional[Any] = None,
+        job_coordinator: Optional[Any] = None,
     ) -> str:
         """Launches `runner_fn` in a background daemon thread and returns `job_id` immediately."""
         clean_tenant = str(tenant_id or "").strip()
@@ -85,6 +86,18 @@ class BackgroundJobRunner:
         key = (clean_tenant, clean_job_id)
         targets = [str(t) for t in (target_langs or ("hin",))]
         reg = thread_registry if thread_registry is not None else get_default_thread_registry()
+
+        # Enforce server-wide single-active-job admission lock before spawning heavy ML work
+        if job_coordinator is not None:
+            job_coordinator.try_acquire_job_slot(
+                tenant_id=clean_tenant,
+                user_id=user_id,
+                job_id=clean_job_id,
+                original_filename=original_filename,
+                source_lang=source_lang,
+                target_lang=targets[0] if targets else "hin",
+                book_context=book_context,
+            )
 
         rec_id = reg.register_thread(
             job_id=clean_job_id,
@@ -112,6 +125,7 @@ class BackgroundJobRunner:
             "stage_total": 5 if len(targets) >= 1 else 4,
             "completed_count": 0,
             "total_count": 0,
+            "translated_pages_count": 0,
             "current_lang": targets[0] if targets else "",
             "language_status": {t: ("running" if idx == 0 else "pending") for idx, t in enumerate(targets)},
             "recent_events": [f"[{now_iso[11:19]}] Started conversion for {', '.join(targets)}"],
@@ -122,6 +136,7 @@ class BackgroundJobRunner:
             "elapsed_seconds": 0.0,
             "eta_seconds": None,
             "completed_pages": {},
+            "completed_pages_by_lang": {},
             "result_bundle": None,
             "error_message": None,
             "thread_record_id": rec_id,
@@ -152,8 +167,14 @@ class BackgroundJobRunner:
                     st_rec["message"] = msg
                     st_rec["stage_num"] = st_num
                     st_rec["stage_total"] = st_tot
-                    st_rec["completed_count"] = int(getattr(ev, "completed", st_rec.get("completed_count", 0)) or 0)
-                    st_rec["total_count"] = int(getattr(ev, "total", st_rec.get("total_count", 0)) or 0)
+                    comp_val = getattr(ev, "completed_pages", None)
+                    if comp_val is None:
+                        comp_val = getattr(ev, "completed", st_rec.get("completed_count", 0))
+                    tot_val = getattr(ev, "total_pages", None)
+                    if tot_val is None:
+                        tot_val = getattr(ev, "total", st_rec.get("total_count", 0))
+                    st_rec["completed_count"] = int(comp_val or 0)
+                    st_rec["total_count"] = int(tot_val or 0)
 
                     # Track per-language progress from "Language X of Y: ..." stage messages
                     m_lang = re.search(r"Language\s+(\d+)\s+of\s+(\d+)", msg)
@@ -184,28 +205,38 @@ class BackgroundJobRunner:
                     p_num = getattr(ev, "page_number", None)
                     if p_num is not None:
                         p_int = int(p_num)
-                        existing = st_rec["completed_pages"].setdefault(
-                            p_int,
-                            {
-                                "page_number": p_int,
-                                "original_text": "",
-                                "translated_text": "",
-                                "stage": st_num,
-                                "width_pt": 595.0,
-                                "height_pt": 842.0,
-                                "alignment": "right" if (targets and targets[0] == "urd") else "left",
-                                "font_size": 11.5,
-                                "line_spacing": 1.5,
-                                "margin_preset": "normal",
-                            },
-                        )
+                        cur_lg = st_rec.get("current_lang") or (targets[0] if targets else "tgt")
+                        lang_bucket = st_rec.setdefault("completed_pages_by_lang", {}).setdefault(cur_lg, {})
+                        page_defaults = {
+                            "page_number": p_int,
+                            "original_text": "",
+                            "translated_text": "",
+                            "stage": st_num,
+                            "width_pt": 595.0,
+                            "height_pt": 842.0,
+                            "alignment": "right" if cur_lg in ("urd", "ara") else "left",
+                            "font_size": 11.5,
+                            "line_spacing": 1.5,
+                            "margin_preset": "normal",
+                        }
+                        existing = st_rec["completed_pages"].setdefault(p_int, dict(page_defaults))
+                        existing_lg = lang_bucket.setdefault(p_int, dict(page_defaults))
                         orig_t = getattr(ev, "original_text", None)
                         trans_t = getattr(ev, "translated_text", None)
                         if orig_t is not None:
                             existing["original_text"] = orig_t
+                            existing_lg["original_text"] = orig_t
                         if trans_t is not None:
                             existing["translated_text"] = trans_t
+                            existing_lg["translated_text"] = trans_t
                         existing["stage"] = st_num
+                        existing_lg["stage"] = st_num
+                        st_rec["translated_pages_count"] = sum(
+                            1
+                            for _lg_pages in st_rec["completed_pages_by_lang"].values()
+                            for _pg in _lg_pages.values()
+                            if str(_pg.get("translated_text") or "").strip()
+                        )
                     reg.update_thread(rec_id, status="running", stage=msg)
 
         call_kwargs = dict(runner_kwargs or {})
@@ -219,6 +250,7 @@ class BackgroundJobRunner:
                 thread_id=cur_t.ident,
                 thread_name=cur_t.name,
             )
+            slot_released = False
             try:
                 bundle = runner_fn(
                     event_cb=_on_event,
@@ -249,11 +281,32 @@ class BackgroundJobRunner:
                                 first_lb = bundle["languages"].get(targets[0]) or next(iter(bundle["languages"].values()), None)
                                 if isinstance(first_lb, dict):
                                     final_pages = first_lb.get("pages", [])
+                                for _lg_code, _lb in bundle["languages"].items():
+                                    if isinstance(_lb, dict):
+                                        st_rec.setdefault("completed_pages_by_lang", {})[_lg_code] = {
+                                            int(fp.get("page_number", idx + 1)): dict(fp)
+                                            for idx, fp in enumerate(_lb.get("pages", []))
+                                        }
                         for fp in final_pages:
                             pn = int(fp.get("page_number", 0))
                             if pn > 0:
                                 st_rec["completed_pages"][pn] = dict(fp)
+                        st_rec["translated_pages_count"] = max(
+                            st_rec.get("translated_pages_count", 0),
+                            len(final_pages),
+                        )
                 reg.complete_thread(rec_id, stage="Background conversion complete", auth_db=auth_db)
+                if job_coordinator is not None:
+                    try:
+                        job_coordinator.release_job_slot(
+                            clean_job_id,
+                            clean_tenant,
+                            status="completed",
+                            result_bundle=bundle,
+                        )
+                        slot_released = True
+                    except Exception:
+                        pass
             except Exception as exc:
                 safe_err = sanitize_error_message(exc)
                 now_m = time.monotonic()
@@ -268,6 +321,28 @@ class BackgroundJobRunner:
                         st_rec["updated_at"] = st_rec["finished_at"]
                         st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
                 reg.fail_thread(rec_id, exc, auth_db=auth_db)
+                if job_coordinator is not None:
+                    try:
+                        job_coordinator.release_job_slot(
+                            clean_job_id,
+                            clean_tenant,
+                            status="failed",
+                            error_message=safe_err,
+                        )
+                        slot_released = True
+                    except Exception:
+                        pass
+            finally:
+                if job_coordinator is not None and not slot_released:
+                    try:
+                        job_coordinator.release_job_slot(
+                            clean_job_id,
+                            clean_tenant,
+                            status="failed",
+                            error_message="Job terminated unexpectedly.",
+                        )
+                    except Exception:
+                        pass
 
         thread = threading.Thread(target=_worker, name=f"bg-conv-{clean_job_id[:8]}", daemon=True)
         with self._lock:

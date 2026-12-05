@@ -25,11 +25,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from config.languages import SUPPORTED_LANGUAGES
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.offline_enhancer import OfflineEnhancer
 from services.proofreading_suggester import generate_offline_suggestions
+
+
+def _resolve_language_name(target_lang: str) -> str:
+    """Maps ISO/FLORES 3-letter codes (e.g. 'hin') to readable language names ('Hindi') for LLM prompts."""
+    code = (target_lang or "").strip().lower()
+    if code in SUPPORTED_LANGUAGES:
+        return SUPPORTED_LANGUAGES[code].name
+    return (target_lang or "Hindi").strip()
 
 DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:11434/v1"
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -235,7 +244,7 @@ def get_local_llm_timeout() -> float:
         return 45.0
 
 
-def _call_local_chat_completion(
+def _call_local_chat_completion_with_reason(
     *,
     system_prompt: str,
     user_prompt: str,
@@ -243,10 +252,10 @@ def _call_local_chat_completion(
     base_url: Optional[str] = None,
     timeout: Optional[float] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
-) -> Optional[str]:
+) -> Tuple[Optional[str], str]:
     """
     Calls the admin-configured loopback OpenAI-compatible `/chat/completions` endpoint
-    (or injected `transport_fn` in tests). Returns None if disabled or unreachable.
+    (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
     """
     payload = {
         "model": model_name,
@@ -258,11 +267,17 @@ def _call_local_chat_completion(
     }
 
     if transport_fn is not None:
-        return transport_fn(payload)
+        try:
+            res = transport_fn(payload)
+            if isinstance(res, str) and res.strip():
+                return res.strip(), ""
+            return None, "empty_response"
+        except Exception as exc:
+            return None, f"transport_error: {type(exc).__name__}"
 
     url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
     if not url:
-        return None
+        return None, "Local LLM is disabled (set LOCALAI_ENABLE_LOCAL_LLM=true)."
 
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -281,10 +296,41 @@ def _call_local_chat_completion(
                 msg = choices[0].get("message") or {}
                 content = msg.get("content")
                 if isinstance(content, str) and content.strip():
-                    return content.strip()
-    except Exception:
-        return None
-    return None
+                    return content.strip(), ""
+            return None, "Local LLM returned an empty response."
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, f"Model '{model_name}' not found in Ollama (HTTP 404). Run `ollama pull {model_name}` or pick an installed model."
+        return None, f"Local LLM HTTP error {exc.code}."
+    except TimeoutError:
+        return None, f"Local LLM timed out after {eff_timeout:.0f}s (try a smaller model like qwen2.5:0.5b or raise LOCALAI_LOCAL_LLM_TIMEOUT)."
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), TimeoutError) or "timed out" in str(exc).lower():
+            return None, f"Local LLM timed out after {eff_timeout:.0f}s (try a smaller model like qwen2.5:0.5b or raise LOCALAI_LOCAL_LLM_TIMEOUT)."
+        return None, f"Could not reach Local LLM at {url} ({exc.reason})."
+    except Exception as exc:
+        return None, f"Local LLM error ({type(exc).__name__})."
+
+
+def _call_local_chat_completion(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    model_name: str,
+    base_url: Optional[str] = None,
+    timeout: Optional[float] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Optional[str]:
+    """Backwards-compatible wrapper returning only the text content or None."""
+    content, _reason = _call_local_chat_completion_with_reason(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        model_name=model_name,
+        base_url=base_url,
+        timeout=timeout,
+        transport_fn=transport_fn,
+    )
+    return content
 
 
 # ------------------------------------------------------------------
@@ -305,13 +351,23 @@ def local_ai_fix_grammar(
     """
     original = (text or "").strip()
     if not original:
-        return {"text": "", "engine": "offline_rules", "model": model_name, "used_fallback": True, "safety_ok": True, "safety_flags": []}
+        return {
+            "text": "",
+            "engine": "offline_rules",
+            "model": model_name,
+            "used_fallback": True,
+            "fallback_reason": "Input text is empty.",
+            "safety_ok": True,
+            "safety_flags": [],
+        }
 
+    lang_name = _resolve_language_name(target_lang)
     sys_prompt = (
-        f"You are a careful {target_lang} book proofreader. Fix grammar, spelling, and punctuation only. "
+        f"You are a careful {lang_name} book proofreader. Fix grammar, spelling, and punctuation only. "
+        f"Keep the output strictly in {lang_name}. "
         "STRICTLY preserve all numbers, dates, names, and factual meaning. Return ONLY the corrected text."
     )
-    candidate = _call_local_chat_completion(
+    candidate, fail_reason = _call_local_chat_completion_with_reason(
         system_prompt=sys_prompt,
         user_prompt=original,
         model_name=model_name,
@@ -333,18 +389,21 @@ def local_ai_fix_grammar(
                 "engine": "local_llm",
                 "model": model_name,
                 "used_fallback": False,
+                "fallback_reason": "",
                 "safety_ok": True,
                 "safety_flags": safety.get("flags", []),
             }
         # Safety check rejected the LLM output -> fall back to deterministic rules
         fallback_txt = fix_indic_punctuation_and_spacing(original, target_lang=target_lang)
+        flags = safety.get("flags", [])
         return {
             "text": fallback_txt,
             "engine": "offline_rules",
             "model": model_name,
             "used_fallback": True,
+            "fallback_reason": f"Safety guard rejected LLM output ({'; '.join(flags) or 'integrity check failed'}).",
             "safety_ok": False,
-            "safety_flags": safety.get("flags", []),
+            "safety_flags": flags,
         }
 
     fallback_txt = fix_indic_punctuation_and_spacing(original, target_lang=target_lang)
@@ -353,6 +412,7 @@ def local_ai_fix_grammar(
         "engine": "offline_rules",
         "model": model_name,
         "used_fallback": True,
+        "fallback_reason": fail_reason,
         "safety_ok": True,
         "safety_flags": [],
     }
@@ -372,14 +432,24 @@ def local_ai_auto_format_page(
     """
     original = (text or "").strip()
     if not original:
-        return {"text": "", "engine": "offline_rules", "model": model_name, "used_fallback": True, "safety_ok": True, "safety_flags": []}
+        return {
+            "text": "",
+            "engine": "offline_rules",
+            "model": model_name,
+            "used_fallback": True,
+            "fallback_reason": "Input text is empty.",
+            "safety_ok": True,
+            "safety_flags": [],
+        }
 
+    lang_name = _resolve_language_name(target_lang)
     sys_prompt = (
-        f"You are a book typesetter formatting a {target_lang} page. Join broken mid-sentence line wraps, "
+        f"You are a book typesetter formatting a {lang_name} page. Join broken mid-sentence line wraps, "
         "format paragraphs, headings, and bullet lists cleanly, and remove OCR spacing artifacts. "
+        f"Keep the output strictly in {lang_name}. "
         "Do NOT alter facts, numbers, or wording. Return ONLY the formatted page text."
     )
-    candidate = _call_local_chat_completion(
+    candidate, fail_reason = _call_local_chat_completion_with_reason(
         system_prompt=sys_prompt,
         user_prompt=original,
         model_name=model_name,
@@ -387,6 +457,8 @@ def local_ai_auto_format_page(
         transport_fn=transport_fn,
     )
 
+    safety_ok = True
+    safety_flags: List[str] = []
     if candidate:
         safety = EnhanceSafetyChecker.check_safety(
             source_text=original,
@@ -401,9 +473,13 @@ def local_ai_auto_format_page(
                 "engine": "local_llm",
                 "model": model_name,
                 "used_fallback": False,
+                "fallback_reason": "",
                 "safety_ok": True,
                 "safety_flags": safety.get("flags", []),
             }
+        safety_ok = False
+        safety_flags = safety.get("flags", [])
+        fail_reason = f"Safety guard rejected LLM output ({'; '.join(safety_flags) or 'integrity check failed'})."
 
     # Deterministic offline formatting fallback
     formatted = join_broken_lines(original)
@@ -414,8 +490,9 @@ def local_ai_auto_format_page(
         "engine": "offline_rules",
         "model": model_name,
         "used_fallback": True,
-        "safety_ok": True,
-        "safety_flags": [],
+        "fallback_reason": fail_reason,
+        "safety_ok": safety_ok,
+        "safety_flags": safety_flags,
     }
 
 
@@ -434,14 +511,21 @@ def local_ai_suggest_word_improvements(
     """
     original = (text or "").strip()
     if not original:
-        return {"suggestions": [], "engine": "offline_rules", "model": model_name, "used_fallback": True}
+        return {
+            "suggestions": [],
+            "engine": "offline_rules",
+            "model": model_name,
+            "used_fallback": True,
+            "fallback_reason": "Input text is empty.",
+        }
 
+    lang_name = _resolve_language_name(target_lang)
     sys_prompt = (
-        f"You are a {target_lang} book editor. Return ONLY a JSON array of up to 5 concrete word-choice "
+        f"You are a {lang_name} book editor. Return ONLY a JSON array of up to 5 concrete word-choice "
         'improvements. Each object must have keys: "original_phrase", "suggested_phrase", "reason". '
         "Every original_phrase must be an exact substring of the input text."
     )
-    raw_resp = _call_local_chat_completion(
+    raw_resp, fail_reason = _call_local_chat_completion_with_reason(
         system_prompt=sys_prompt,
         user_prompt=original,
         model_name=model_name,
@@ -480,7 +564,9 @@ def local_ai_suggest_word_improvements(
                 "engine": "local_llm",
                 "model": model_name,
                 "used_fallback": False,
+                "fallback_reason": "",
             }
+        fail_reason = "Local LLM returned no valid JSON word suggestions matching the page text."
 
     offline_sugs = generate_offline_suggestions(
         page_number=page_number,
@@ -493,4 +579,5 @@ def local_ai_suggest_word_improvements(
         "engine": "offline_rules",
         "model": model_name,
         "used_fallback": True,
+        "fallback_reason": fail_reason,
     }

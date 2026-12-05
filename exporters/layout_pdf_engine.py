@@ -25,7 +25,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 import pymupdf
 
-from exporters.layout_math import reconstruct_pdf_deterministic, recursive_xy_cut_order
+from exporters.layout_math import (
+    ensure_scanned_page_text_region,
+    reconstruct_pdf_deterministic,
+    recursive_xy_cut_order,
+)
 from ocr.hybrid_page_router import HybridPageRouter
 from services.indictrans_openai_bridge import (
     DEFAULT_BRIDGE_HOST,
@@ -71,11 +75,14 @@ def _map_page_translations_to_regions(
     page_layouts: List[Dict[str, Any]],
     translated_pages: Optional[Dict[str, Any]],
     explicit_region_map: Optional[Dict[str, str]] = None,
+    *,
+    target_lang: str = "eng",
 ) -> Dict[str, str]:
     """
     Maps translated text onto ordered non-formula `text_regions` deterministically.
     Uses `explicit_region_map` when provided; otherwise distributes each page's translated
-    paragraphs across that page's XY-cut ordered regions.
+    paragraphs across that page's XY-cut ordered regions. For scanned/image-only pages with
+    0 native text regions, synthesizes a full-page text region so translations are never dropped.
     """
     if explicit_region_map:
         return dict(explicit_region_map)
@@ -84,15 +91,18 @@ def _map_page_translations_to_regions(
     pages_dict = translated_pages or {}
     for pl in page_layouts:
         p_num = int(pl["page_number"])
-        ordered = recursive_xy_cut_order(pl.get("text_regions", []))
-        if not ordered:
-            continue
-
         page_entry = pages_dict.get(str(p_num)) or pages_dict.get(p_num) or {}
         if isinstance(page_entry, dict):
             page_txt = str(page_entry.get("translated_text") or "").strip()
         else:
             page_txt = str(page_entry or "").strip()
+
+        ordered = recursive_xy_cut_order(pl.get("text_regions", []))
+        if not ordered:
+            synth_rid = ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
+            if synth_rid:
+                region_map[synth_rid] = page_txt
+            continue
 
         if not page_txt:
             for r in ordered:
@@ -243,6 +253,7 @@ def export_precision_layout_pdf(
         routed["pages"],
         translated_pages,
         explicit_region_map=translated_regions,
+        target_lang=target_lang,
     )
     reconstructed = reconstruct_pdf_deterministic(
         src_path,

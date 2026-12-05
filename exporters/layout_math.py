@@ -19,6 +19,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import html as html_lib
 import statistics
 import time
 from pathlib import Path
@@ -757,8 +758,16 @@ def _draw_line_safe(
     color_rgb: Sequence[float],
     bold: bool = False,
     target_lang: str = "eng",
+    line_bbox: Optional[Sequence[float]] = None,
+    alignment: str = "left",
 ) -> None:
-    """Draws a single line deterministically onto `page`, embedding a script TTF for non-Latin Unicode."""
+    """
+    Draws a single line deterministically onto `page`.
+    - Pure ASCII uses fast `page.insert_text(...)`.
+    - Non-ASCII / Indic / RTL scripts use PyMuPDF's HarfBuzz-shaped `page.insert_htmlbox(...)`
+      with MuPDF's bundled Noto Indic/Arabic OpenType fonts (full GSUB/GPOS ligature & BiDi support),
+      falling back to embedded TTF `insert_text` if `insert_htmlbox` is unavailable.
+    """
     color = tuple(float(c) for c in (color_rgb or (0.0, 0.0, 0.0))[:3])
     fontname = "hebo" if bold else "helv"
     try:
@@ -774,7 +783,47 @@ def _draw_line_safe(
     except Exception:
         pass
 
-    # Embed matched script TTF/OTF font if installed on system/repo
+    # Primary path for Indic / Arabic / Urdu / Unicode: HarfBuzz-shaped insert_htmlbox
+    if hasattr(page, "insert_htmlbox"):
+        try:
+            rtl = is_rtl_language(target_lang)
+            dir_attr = "rtl" if rtl else "ltr"
+            align_css = "right" if rtl else (alignment if alignment in ("left", "center", "right") else "left")
+            r_int = max(0, min(255, int(round(color[0] * 255))))
+            g_int = max(0, min(255, int(round(color[1] * 255))))
+            b_int = max(0, min(255, int(round(color[2] * 255))))
+            weight_css = "bold" if bold else "normal"
+
+            pr = page.rect
+            if line_bbox and len(line_bbox) >= 4:
+                bx0, by0, bx1, by1 = [float(v) for v in line_bbox[:4]]
+                # Allow slight vertical headroom for Indic matras/ascenders/descenders
+                rx0 = max(pr.x0, bx0)
+                ry0 = max(pr.y0, by0 - font_size * 0.12)
+                rx1 = min(pr.x1, max(bx1 + font_size * 0.6, bx0 + font_size * 2.0))
+                ry1 = min(pr.y1, max(by1 + font_size * 0.35, ry0 + font_size * 1.55))
+            else:
+                rx0 = max(pr.x0, x)
+                ry0 = max(pr.y0, baseline_y - font_size * 0.95)
+                rx1 = pr.x1 - 4.0
+                ry1 = min(pr.y1, baseline_y + font_size * 0.65)
+
+            if rx1 > rx0 + 2.0 and ry1 > ry0 + 2.0:
+                rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
+                safe_html = f'<div dir="{dir_attr}">{html_lib.escape(text)}</div>'
+                css = (
+                    f"div {{ font-family: sans-serif; font-size: {font_size:.2f}pt; "
+                    f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
+                    f"text-align: {align_css}; line-height: 1.25; margin: 0; padding: 0; }}"
+                )
+                rc = page.insert_htmlbox(rect, safe_html, css=css)
+                # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
+                if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
+                    return
+        except Exception:
+            pass
+
+    # Secondary fallback: Embed matched script TTF/OTF font if installed on system/repo
     font_path = resolve_script_font_path(target_lang)
     if font_path:
         try:
@@ -791,7 +840,7 @@ def _draw_line_safe(
         except Exception:
             pass
 
-    # Fallback when no external TTF is installed
+    # Last-resort fallback when no external TTF is installed
     try:
         rect = pymupdf.Rect(x, max(0.0, baseline_y - font_size), page.rect.x1, baseline_y + font_size * 0.6)
         page.insert_textbox(
@@ -803,6 +852,59 @@ def _draw_line_safe(
         )
     except Exception:
         pass
+
+
+def ensure_scanned_page_text_region(
+    page_layout: Dict[str, Any],
+    translated_text: str,
+    *,
+    target_lang: str = "eng",
+    margin_pt: float = 36.0,
+) -> Optional[str]:
+    """
+    Handles scanned/image-only PDF pages where PyMuPDF extracted 0 native `text_regions`.
+    When `page_layout["text_regions"]` is empty and `translated_text` is non-empty:
+      - Removes full-page background scan images (>= 70% of page area) from `graphics`
+        so obstacle avoidance does not block 100% of the page.
+      - Synthesizes a clean full-page text region (`p{n}_scan_body`) and returns its `region_id`.
+    Returns None if the page already has native text regions or `translated_text` is empty.
+    """
+    if page_layout.get("text_regions") or not (translated_text or "").strip():
+        return None
+
+    p_num = int(page_layout.get("page_number", 1))
+    w = float(page_layout.get("width", 595.0))
+    h = float(page_layout.get("height", 842.0))
+    page_area = max(1.0, w * h)
+
+    # Filter out full-page background scan images so translated text can be cleanly laid out
+    kept_graphics: List[Dict[str, Any]] = []
+    for g in page_layout.get("graphics", []):
+        gb = g.get("bbox")
+        if gb and len(gb) >= 4:
+            gw = max(0.0, float(gb[2]) - float(gb[0]))
+            gh = max(0.0, float(gb[3]) - float(gb[1]))
+            if (gw * gh) / page_area >= 0.70:
+                continue
+        kept_graphics.append(g)
+    page_layout["graphics"] = kept_graphics
+
+    m = min(float(margin_pt), w * 0.12, h * 0.12)
+    rid = f"p{p_num}_scan_body"
+    rtl = is_rtl_language(target_lang)
+    page_layout["text_regions"] = [
+        {
+            "region_id": rid,
+            "bbox": [round(m, 2), round(m, 2), round(w - m, 2), round(h - m, 2)],
+            "text": translated_text.strip(),
+            "font_size": 11.5,
+            "bold": False,
+            "alignment": "right" if rtl else "left",
+            "color_rgb": [0.08, 0.08, 0.08],
+            "synthetic_scanned_fallback": True,
+        }
+    ]
+    return rid
 
 
 def reconstruct_pdf_deterministic(
@@ -897,6 +999,8 @@ def reconstruct_pdf_deterministic(
                         color_rgb,
                         bold=bold,
                         target_lang=target_lang,
+                        line_bbox=ln.get("bbox"),
+                        alignment=str(ln.get("alignment", "left")),
                     )
 
         pdf_bytes = doc.tobytes(garbage=3, deflate=True, clean=True)

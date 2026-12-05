@@ -33,7 +33,11 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import pymupdf
 
-from exporters.layout_math import is_rtl_language, reconstruct_pdf_deterministic
+from exporters.layout_math import (
+    ensure_scanned_page_text_region,
+    is_rtl_language,
+    reconstruct_pdf_deterministic,
+)
 from ocr.hybrid_page_router import HybridPageRouter
 
 
@@ -324,6 +328,9 @@ def build_seamless_converted_copy(
         regs = pl.get("text_regions", [])
         page_txt = text_by_page.get(p_num, "")
         if not regs:
+            synth_rid = ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
+            if synth_rid:
+                translated_by_region[synth_rid] = page_txt
             continue
         if len(regs) == 1:
             translated_by_region[regs[0]["region_id"]] = page_txt or regs[0]["text"]
