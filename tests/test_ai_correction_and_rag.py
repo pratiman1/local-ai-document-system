@@ -179,3 +179,91 @@ def test_local_ai_answer_with_rag_llm_and_offline_fallback(monkeypatch):
     assert res_fb["used_fallback"] is True
     assert res_fb["citations"] == [4]
     assert "[Page 4]" in res_fb["answer"]
+
+
+def test_rag_list_delete_rebuild_and_trace_roundtrip(tmp_path: Path):
+    from services.local_document_loader import (
+        list_tenant_editable_files,
+        load_local_file_into_editor_bundle,
+        save_editor_bundle_to_book_folder,
+    )
+    from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within
+    from web_app import mint_job_context
+
+    storage = StorageManager(base_dir=tmp_path / "storage")
+    ctx = mint_job_context("tenant_rag", "user_rag", "job_rag_1")
+
+    # Save a sample book into the tenant's Book Library
+    book_file = resolve_within(storage.get_tenant_root(ctx), "books", "hotel_manual", "hin", "hotel_manual_hin.txt")
+    book_file.parent.mkdir(parents=True, exist_ok=True)
+    sample_txt = (
+        "=== Page 1 ===\nFront Office सभी अतिथियों का स्वागत करता है।\n\n"
+        "=== Page 2 ===\nFront Office 24 घंटे खुला रहता है।\n"
+    )
+    atomic_write_bytes(book_file, sample_txt.encode("utf-8"))
+
+    # 1. Discover & ingest from Book Library
+    editable = list_tenant_editable_files(ctx, storage)
+    assert len(editable) == 1
+    loaded = load_local_file_into_editor_bundle(editable[0]["path"], ctx=ctx, storage_manager=storage)
+
+    rag = OfflineBookRAG(tmp_path / "rag_rebuild.db")
+    idx_out = rag.index_book_pages(
+        tenant_id="tenant_rag",
+        book_context=loaded["book_context"],
+        pages=loaded["pages"],
+        target_lang="hin",
+    )
+    assert idx_out["indexed_pages"] == 2
+
+    # 2. Verify list_indexed_books & retrieval trace metadata
+    listed = rag.list_indexed_books("tenant_rag")
+    assert len(listed) == 1
+    assert listed[0]["book_context"] == "hotel_manual"
+    assert listed[0]["page_count"] == 2
+
+    ret = rag.retrieve_context(
+        tenant_id="tenant_rag",
+        query_text="Front Office अतिथियों",
+        book_context="hotel_manual",
+        top_k=3,
+    )
+    assert "trace" in ret
+    assert ret["trace"]["retrieval_ms"] >= 0.0
+    assert ret["trace"]["match_method"] in ("fts5_bm25", "hybrid_fts5_unicode", "unicode_overlap")
+    assert len(ret["trace"]["query_tokens"]) >= 1
+
+    # 3. Add glossary rule & Rebuild Book from RAG
+    rag.add_glossary_entries(
+        tenant_id="tenant_rag",
+        book_context="hotel_manual",
+        target_lang="hin",
+        entries=[("Front Office", "फ्रंट ऑफिस")],
+    )
+    rebuilt = rag.rebuild_book_pages_from_rag(
+        tenant_id="tenant_rag",
+        book_context="hotel_manual",
+        target_lang="hin",
+        apply_glossary=True,
+    )
+    assert rebuilt["page_count"] == 2
+    assert rebuilt["glossary_replacements"] == 2
+    assert [p["page_number"] for p in rebuilt["pages"]] == [1, 2]
+    assert "फ्रंट ऑफिस" in rebuilt["pages"][0]["translated_text"]
+    assert "Front Office" not in rebuilt["pages"][0]["translated_text"]
+
+    # 4. Save rebuilt book back to Book Folder as TXT
+    saved = save_editor_bundle_to_book_folder(
+        rebuilt,
+        book_context=rebuilt["book_context"],
+        export_format="txt",
+        ctx=ctx,
+        storage_manager=storage,
+    )
+    assert Path(saved["saved_path"]).is_file()
+    assert "फ्रंट ऑफिस" in saved["bytes"].decode("utf-8")
+
+    # 5. Tenant-isolated delete
+    assert rag.delete_indexed_book("other_tenant", "hotel_manual") == 0
+    assert rag.delete_indexed_book("tenant_rag", "hotel_manual", target_lang="hin") >= 2
+    assert rag.list_indexed_books("tenant_rag") == []

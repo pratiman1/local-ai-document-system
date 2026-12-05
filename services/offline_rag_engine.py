@@ -22,6 +22,8 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -337,6 +339,206 @@ class OfflineBookRAG:
             "fts5_enabled": self._fts5_available,
         }
 
+    def list_indexed_books(self, tenant_id: str) -> List[Dict[str, Any]]:
+        """Lists every indexed `(book_context, target_lang)` belonging to `tenant_id`."""
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT book_context,
+                       target_lang,
+                       COUNT(DISTINCT page_number) AS page_count,
+                       COUNT(*) AS chunk_count,
+                       SUM(CASE WHEN approved = 1 THEN 1 ELSE 0 END) AS approved_chunks,
+                       MAX(updated_at) AS updated_at
+                FROM rag_chunks
+                WHERE tenant_id = ?
+                GROUP BY book_context, target_lang
+                ORDER BY updated_at DESC
+                """,
+                (clean_tenant,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_indexed_book(
+        self,
+        tenant_id: str,
+        book_context: str,
+        *,
+        target_lang: Optional[str] = None,
+    ) -> int:
+        """Deletes all RAG chunks for `(tenant_id, book_context[, target_lang])`. Returns deleted count."""
+        clean_tenant = str(tenant_id or "").strip()
+        clean_book = str(book_context or "").strip()
+        if not clean_tenant or not clean_book:
+            return 0
+        with self._connect() as conn:
+            if target_lang:
+                clean_lang = str(target_lang).strip().lower()
+                ids = [
+                    r["chunk_id"]
+                    for r in conn.execute(
+                        "SELECT chunk_id FROM rag_chunks WHERE tenant_id = ? AND book_context = ? AND target_lang = ?",
+                        (clean_tenant, clean_book, clean_lang),
+                    ).fetchall()
+                ]
+                conn.execute(
+                    "DELETE FROM rag_chunks WHERE tenant_id = ? AND book_context = ? AND target_lang = ?",
+                    (clean_tenant, clean_book, clean_lang),
+                )
+            else:
+                ids = [
+                    r["chunk_id"]
+                    for r in conn.execute(
+                        "SELECT chunk_id FROM rag_chunks WHERE tenant_id = ? AND book_context = ?",
+                        (clean_tenant, clean_book),
+                    ).fetchall()
+                ]
+                conn.execute(
+                    "DELETE FROM rag_chunks WHERE tenant_id = ? AND book_context = ?",
+                    (clean_tenant, clean_book),
+                )
+            if self._fts5_available and ids:
+                conn.executemany(
+                    "DELETE FROM rag_chunks_fts WHERE chunk_id = ?",
+                    [(cid,) for cid in ids],
+                )
+        return len(ids)
+
+    def rebuild_book_pages_from_rag(
+        self,
+        *,
+        tenant_id: str,
+        book_context: str,
+        target_lang: Optional[str] = None,
+        apply_glossary: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Reconstructs a complete Page Editing Studio-compatible book bundle from indexed RAG chunks
+        in exact `(page_number, chunk_index)` order, optionally enforcing all saved tenant/book
+        RAG glossary rules (`source_term -> target_term`).
+        """
+        clean_tenant = str(tenant_id or "").strip()
+        clean_book = str(book_context or "").strip()
+        if not clean_tenant or not clean_book:
+            raise ValueError("tenant_id and book_context are required to rebuild a book from RAG.")
+
+        with self._connect() as conn:
+            if target_lang:
+                rows = conn.execute(
+                    """
+                    SELECT page_number, chunk_index, source_text, translated_text, target_lang, approved
+                    FROM rag_chunks
+                    WHERE tenant_id = ? AND book_context = ? AND target_lang = ?
+                    ORDER BY page_number ASC, chunk_index ASC
+                    """,
+                    (clean_tenant, clean_book, str(target_lang).strip().lower()),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT page_number, chunk_index, source_text, translated_text, target_lang, approved
+                    FROM rag_chunks
+                    WHERE tenant_id = ? AND book_context = ?
+                    ORDER BY page_number ASC, chunk_index ASC
+                    """,
+                    (clean_tenant, clean_book),
+                ).fetchall()
+
+        if not rows:
+            raise ValueError(f"No indexed RAG pages found for book '{clean_book}'.")
+
+        resolved_lang = str(target_lang or rows[0]["target_lang"] or "hin").strip().lower()
+        glossary_rules = (
+            self.list_glossary(clean_tenant, book_context=clean_book, target_lang=resolved_lang, limit=200)
+            if apply_glossary
+            else []
+        )
+
+        by_page: Dict[int, Dict[str, Any]] = {}
+        for r in rows:
+            pn = int(r["page_number"])
+            entry = by_page.setdefault(pn, {"orig_parts": [], "trans_parts": [], "approved": False})
+            s_txt = str(r["source_text"] or "").strip()
+            t_txt = str(r["translated_text"] or "").strip()
+            if s_txt:
+                entry["orig_parts"].append(s_txt)
+            if t_txt:
+                entry["trans_parts"].append(t_txt)
+            if r["approved"]:
+                entry["approved"] = True
+
+        pages_list: List[Dict[str, Any]] = []
+        export_pages_dict: Dict[str, Dict[str, Any]] = {}
+        glossary_replacements = 0
+        default_align = "right" if resolved_lang in ("urd", "ara") else "left"
+
+        for pn in sorted(by_page.keys()):
+            ent = by_page[pn]
+            orig_joined = "\n\n".join(ent["orig_parts"]).strip()
+            trans_joined = "\n\n".join(ent["trans_parts"]).strip() or orig_joined
+            if apply_glossary and glossary_rules and trans_joined:
+                for g in glossary_rules:
+                    src_t = str(g.get("source_term") or "").strip()
+                    tgt_t = str(g.get("target_term") or "").strip()
+                    if src_t and tgt_t and src_t != tgt_t:
+                        pat = re.compile(re.escape(src_t), re.IGNORECASE)
+                        trans_joined, cnt = pat.subn(lambda _m, rep=tgt_t: rep, trans_joined)
+                        glossary_replacements += cnt
+            pages_list.append({
+                "page_number": pn,
+                "original_text": orig_joined or trans_joined,
+                "translated_text": trans_joined,
+                "initial_translated_text": trans_joined,
+                "approved": bool(ent["approved"]),
+                "width_pt": 595.0,
+                "height_pt": 842.0,
+                "alignment": default_align,
+                "font_family": "Noto Serif",
+                "font_size": 11.5,
+                "line_spacing": 1.5,
+                "paragraph_spacing": 6,
+                "margin_preset": "normal",
+                "show_header": False,
+                "header_text": "",
+                "show_footer": False,
+                "footer_text": "",
+                "show_page_numbers": True,
+                "aligned": True,
+            })
+            export_pages_dict[str(pn)] = {
+                "page_number": pn,
+                "original_text": orig_joined or trans_joined,
+                "translated_text": trans_joined,
+                "alignment": default_align,
+                "font_size": 11.5,
+                "line_spacing": 1.5,
+            }
+
+        rebuilt_ctx = f"{clean_book}_rag_rebuilt"
+        return {
+            "job_id": f"rag_rebuild_{uuid.uuid4().hex[:10]}",
+            "tenant_id": clean_tenant,
+            "user_id": "",
+            "input_pdf_path": None,
+            "original_filename": f"{rebuilt_ctx}_{resolved_lang}.txt",
+            "doc_stem": rebuilt_ctx,
+            "book_context": rebuilt_ctx,
+            "source_book_context": clean_book,
+            "source_lang": "eng",
+            "target_lang": resolved_lang,
+            "mode": "offline",
+            "page_count": len(pages_list),
+            "pages": pages_list,
+            "export_pages_dict": export_pages_dict,
+            "suggestions": [],
+            "glossary_replacements": glossary_replacements,
+            "glossary_rules_checked": len(glossary_rules),
+            "proofreading_complete": False,
+        }
+
     def retrieve_context(
         self,
         *,
@@ -352,13 +554,24 @@ class OfflineBookRAG:
         scoped to `tenant_id`. Uses FTS5 BM25 first, then Unicode token-overlap scoring
         so Indic/Urdu/mixed-script queries always work reliably.
         """
+        t0 = time.perf_counter()
         clean_tenant = str(tenant_id or "").strip()
         if not clean_tenant or not (query_text or "").strip():
-            return {"chunks": [], "glossary": []}
+            return {
+                "chunks": [],
+                "glossary": [],
+                "trace": {
+                    "retrieval_ms": 0.0,
+                    "query_tokens": [],
+                    "match_method": "none",
+                    "fts5_enabled": self._fts5_available,
+                },
+            }
 
         q_tokens = set(_tokenize_unicode(query_text))
         q_lower = query_text.lower()
         k = max(1, min(8, int(top_k)))
+        match_method = "none"
 
         # 1. Retrieve matching glossary entries (substring or token overlap)
         all_gloss = self.list_glossary(
@@ -403,6 +616,8 @@ class OfflineBookRAG:
                     try:
                         rows = conn.execute(sql, params).fetchall()
                         candidates = [dict(r) for r in rows]
+                        if candidates:
+                            match_method = "fts5_bm25"
                     except sqlite3.OperationalError:
                         candidates = []
 
@@ -434,10 +649,19 @@ class OfflineBookRAG:
                 scored.sort(key=lambda x: x[0], reverse=True)
                 for _sc, d in scored[: k - len(candidates)]:
                     candidates.append(d)
+                if scored:
+                    match_method = "hybrid_fts5_unicode" if match_method == "fts5_bm25" else "unicode_overlap"
 
+        retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "chunks": candidates[:k],
             "glossary": matched_gloss,
+            "trace": {
+                "retrieval_ms": retrieval_ms,
+                "query_tokens": sorted(q_tokens)[:12],
+                "match_method": match_method,
+                "fts5_enabled": self._fts5_available,
+            },
         }
 
 

@@ -4645,6 +4645,14 @@ def _render_ai_correction_tab(
                     "chunks": len(retrieved.get("chunks") or []),
                     "glossary": len(retrieved.get("glossary") or []),
                 }
+                st.session_state["ai_corr_last_rag_trace"] = {
+                    "action": "AI Correction Grounding",
+                    "query_preview": input_text_to_correct[:160],
+                    "trace": retrieved.get("trace") or {},
+                    "chunks": retrieved.get("chunks") or [],
+                    "glossary": retrieved.get("glossary") or [],
+                    "prompt_block": rag_block,
+                }
             with st.spinner(f"Running Local AI (`{chosen_model}`) — this may take a few seconds on CPU..."):
                 corr_res = local_ai_correct_text(
                     input_text_to_correct,
@@ -4773,37 +4781,287 @@ def _render_ai_correction_tab(
                     st.session_state.pop("ai_corr_pending_result", None)
                     st.rerun()
 
-    # ---- 5. Offline Book RAG Knowledge & Grounded Q&A ----
+    # ---- 5. Offline Book RAG — Library Ingestion, Rebuild Book, How RAG Works & Q&A ----
     st.divider()
     with st.container(border=True):
-        st.subheader("📚 Offline Book RAG — Terminology Memory & Book Q&A")
+        st.subheader("📚 Offline Book RAG — Library Ingestion, Book Rebuild & Live Trace")
         st.caption(
-            "Zero-GPU SQLite FTS5 knowledge base isolated to your workspace. Index your book once so "
-            "AI Correction stays consistent across chapters and you can search/ask questions with page citations."
+            "Zero-GPU SQLite FTS5 knowledge base isolated to your workspace. Ingest books from your Book Library, "
+            "rebuild consistent glossary-enforced books from RAG, and inspect exactly how RAG grounds Ollama."
         )
-        rc1, rc2 = st.columns([1.4, 2.2])
-        with rc1:
-            if active_bundle and active_bundle.get("pages"):
-                if st.button("📥 Index Current Book into RAG", key="ai_corr_index_rag_btn", use_container_width=True):
-                    idx_out = rag_engine.index_book_pages(
-                        tenant_id=current_user.tenant_id,
-                        book_context=book_ctx_active,
-                        pages=active_bundle["pages"],
-                        target_lang=tgt_lang_active,
-                    )
-                    st.success(
-                        f"Indexed {idx_out['indexed_pages']} page(s) ({idx_out['indexed_chunks']} chunks) "
-                        f"for `{idx_out['book_context']}`."
-                    )
-                    st.rerun()
-            else:
-                st.caption("Load a conversion or Book Folder file above to index its pages.")
 
+        # ---- 5A. Visual "How Offline RAG Works" Pipeline Strip + Live Retrieval Trace ----
+        st.markdown(
+            "<div style='display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 12px 0;'>"
+            "<span style='padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;'>1. Ingest Library Book → SQLite FTS5</span>"
+            "<span style='color:#9CA3AF;'>→</span>"
+            "<span style='padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#FEF3C7;color:#92400E;border:1px solid #FDE68A;'>2. Match & Rank (BM25 + Indic Tokens)</span>"
+            "<span style='color:#9CA3AF;'>→</span>"
+            "<span style='padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#F3E8FF;color:#6B21A8;border:1px solid #E9D5FF;'>3. Inject Compact &lt;250-Token Context + Glossary</span>"
+            "<span style='color:#9CA3AF;'>→</span>"
+            "<span style='padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#DCFCE7;color:#166534;border:1px solid #86EFAC;'>4. Local Ollama Polish / Book Rebuild</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        all_rag_stats = rag_engine.get_stats(current_user.tenant_id)
+        indexed_books = rag_engine.list_indexed_books(current_user.tenant_id)
+        rs1, rs2, rs3, rs4 = st.columns(4)
+        rs1.metric("Indexed Books", str(len(indexed_books)))
+        rs2.metric("Indexed Pages", str(all_rag_stats["pages"]))
+        rs3.metric("Searchable Chunks", str(all_rag_stats["chunks"]), "FTS5 ON" if all_rag_stats["fts5_enabled"] else "Unicode")
+        rs4.metric("Glossary Rules", str(all_rag_stats["glossary_terms"]))
+
+        last_trace = st.session_state.get("ai_corr_last_rag_trace")
+        with st.expander(
+            "🔬 How RAG Worked on Your Last Query (Live Retrieval Trace)"
+            + (f" — {last_trace['action']}" if last_trace else " — run AI Correction or Ask RAG to inspect"),
+            expanded=bool(last_trace),
+        ):
+            if not last_trace:
+                st.info(
+                    "Ingest a book below, then run **Run Local AI Correction** (with `Use Book RAG Context` ON) "
+                    "or **Ask Offline RAG** to see the exact tokens matched, retrieval speed (ms), retrieved `[Page N]` "
+                    "chunks, and the `<reference_context>` block injected into Ollama."
+                )
+            else:
+                tr_meta = last_trace.get("trace") or {}
+                tm1, tm2, tm3, tm4 = st.columns(4)
+                tm1.metric("Retrieval Speed", f"{tr_meta.get('retrieval_ms', 0.0)} ms")
+                tm2.metric("Match Method", str(tr_meta.get("match_method", "none")))
+                tm3.metric("Retrieved Chunks", str(len(last_trace.get("chunks") or [])))
+                tm4.metric("Matched Glossary", str(len(last_trace.get("glossary") or [])))
+                q_toks = tr_meta.get("query_tokens") or []
+                if q_toks:
+                    st.caption("Extracted Query Tokens: " + ", ".join(f"`{t}`" for t in q_toks))
+                if last_trace.get("glossary"):
+                    st.markdown("**Matched Glossary Rules:**")
+                    for gm in last_trace["glossary"]:
+                        st.markdown(f"- `{gm['source_term']}` → **`{gm['target_term']}`**")
+                if last_trace.get("chunks"):
+                    st.markdown("**Top Retrieved Book Chunks:**")
+                    for ch in last_trace["chunks"]:
+                        st.markdown(
+                            f"- **`{ch.get('book_context', '')}` · Page {ch.get('page_number', '?')}**: "
+                            f"{str(ch.get('translated_text') or ch.get('source_text') or '')[:200]}"
+                        )
+                if last_trace.get("prompt_block"):
+                    st.caption(f"Exact `<reference_context>` injected into Ollama ({len(last_trace['prompt_block'])} chars):")
+                    st.code(last_trace["prompt_block"], language="text")
+
+        # ---- 5B. Ingest Books Saved in Your Book Library ----
+        st.markdown("##### 📥 Ingest Books from Your Book Library into RAG")
+        lib_files = list_tenant_editable_files(ctx_rag, storage_manager)
+        ing1, ing2, ing3 = st.columns([2.4, 1.3, 1.3])
+        if not lib_files:
+            with ing1:
+                st.info("No editable books (.pdf, .txt, .md, .json) saved in your Book Library yet. Convert & save a book first.")
+        else:
+            with ing1:
+                picked_lib_file = st.selectbox(
+                    "Select Book from Your Book Library",
+                    options=lib_files,
+                    format_func=lambda f: f"{f['display_label']} ({f['size_kb']} KB)",
+                    key="rag_ingest_library_select",
+                )
+            with ing2:
+                st.write("")
+                if st.button("📥 Ingest Selected Book", type="primary", key="rag_ingest_one_btn", use_container_width=True):
+                    try:
+                        loaded_b = load_local_file_into_editor_bundle(
+                            picked_lib_file["path"],
+                            ctx=ctx_rag,
+                            storage_manager=storage_manager,
+                        )
+                        idx_out = rag_engine.index_book_pages(
+                            tenant_id=current_user.tenant_id,
+                            book_context=loaded_b["book_context"],
+                            pages=loaded_b["pages"],
+                            target_lang=loaded_b.get("target_lang", "hin"),
+                        )
+                        st.success(
+                            f"Ingested `{loaded_b['original_filename']}` into RAG: "
+                            f"{idx_out['indexed_pages']} page(s), {idx_out['indexed_chunks']} chunk(s)."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not ingest book: {exc}")
+            with ing3:
+                st.write("")
+                if st.button(f"📚 Ingest ALL ({len(lib_files)})", key="rag_ingest_all_btn", use_container_width=True):
+                    prog_ing = st.progress(0.0, text="Ingesting Book Library into Offline RAG...")
+                    ok_cnt, total_chunks_ing = 0, 0
+                    for idx_f, lf in enumerate(lib_files, start=1):
+                        try:
+                            lb_i = load_local_file_into_editor_bundle(
+                                lf["path"],
+                                ctx=ctx_rag,
+                                storage_manager=storage_manager,
+                            )
+                            io_res = rag_engine.index_book_pages(
+                                tenant_id=current_user.tenant_id,
+                                book_context=lb_i["book_context"],
+                                pages=lb_i["pages"],
+                                target_lang=lb_i.get("target_lang", "hin"),
+                            )
+                            ok_cnt += 1
+                            total_chunks_ing += int(io_res["indexed_chunks"])
+                        except Exception:
+                            pass
+                        prog_ing.progress(idx_f / max(1, len(lib_files)), text=f"Ingested {idx_f}/{len(lib_files)} book(s)...")
+                    st.success(f"Ingested {ok_cnt} of {len(lib_files)} library book(s) ({total_chunks_ing} searchable chunks)!")
+                    st.rerun()
+
+        if active_bundle and active_bundle.get("pages"):
+            if st.button("📥 Also Index Currently Loaded Conversion into RAG", key="ai_corr_index_rag_btn"):
+                idx_out = rag_engine.index_book_pages(
+                    tenant_id=current_user.tenant_id,
+                    book_context=book_ctx_active,
+                    pages=active_bundle["pages"],
+                    target_lang=tgt_lang_active,
+                )
+                st.success(
+                    f"Indexed {idx_out['indexed_pages']} page(s) ({idx_out['indexed_chunks']} chunks) "
+                    f"for `{idx_out['book_context']}`."
+                )
+                st.rerun()
+
+        if indexed_books:
+            with st.expander(f"📋 Indexed Books Currently in RAG ({len(indexed_books)})", expanded=False):
+                for ib in indexed_books:
+                    ib1, ib2 = st.columns([3.8, 1.0])
+                    with ib1:
+                        st.markdown(
+                            f"**`{ib['book_context']}`** (`{lang_label(ib['target_lang'])}`) · "
+                            f"{ib['page_count']} page(s) · {ib['chunk_count']} chunk(s)"
+                        )
+                    with ib2:
+                        if st.button("🗑️ Remove", key=f"rag_del_{ib['book_context']}_{ib['target_lang']}"):
+                            rag_engine.delete_indexed_book(
+                                current_user.tenant_id,
+                                ib["book_context"],
+                                target_lang=ib["target_lang"],
+                            )
+                            st.rerun()
+
+        # ---- 5C. Rebuild Book from RAG ----
+        st.divider()
+        st.markdown("##### 🔨 Rebuild Book from RAG (Consistent Terminology + Optional Local Ollama Polish)")
+        if not indexed_books:
+            st.info("Ingest at least one book from your Book Library above to rebuild a book from RAG.")
+        else:
+            rb1, rb2, rb3 = st.columns([2.0, 1.4, 1.4])
+            with rb1:
+                chosen_rb_book = st.selectbox(
+                    "Indexed RAG Book to Rebuild",
+                    options=indexed_books,
+                    format_func=lambda b: f"{b['book_context']} ({lang_label(b['target_lang'])} · {b['page_count']} pg)",
+                    key="rag_rebuild_book_select",
+                )
+            with rb2:
+                rb_format = st.selectbox(
+                    "Output Format",
+                    options=["pdf", "txt", "md"],
+                    format_func=lambda f: {"pdf": "📄 PDF", "txt": "📃 TXT", "md": "🧾 Markdown"}[f],
+                    key="rag_rebuild_fmt_select",
+                )
+            with rb3:
+                rb_apply_glossary = st.checkbox("Enforce RAG Glossary", value=True, key="rag_rebuild_gloss_chk")
+                rb_ollama_polish = st.checkbox(
+                    "Also Polish with Local Ollama",
+                    value=False,
+                    help="Runs RAG-grounded Local Ollama polish on every rebuilt page (slower on CPU).",
+                    key="rag_rebuild_ollama_chk",
+                )
+
+            if st.button("🔨 Rebuild Book from RAG Now", type="primary", key="rag_rebuild_run_btn"):
+                try:
+                    rebuilt_bundle = rag_engine.rebuild_book_pages_from_rag(
+                        tenant_id=current_user.tenant_id,
+                        book_context=chosen_rb_book["book_context"],
+                        target_lang=chosen_rb_book["target_lang"],
+                        apply_glossary=rb_apply_glossary,
+                    )
+                    rebuilt_bundle["user_id"] = current_user.user_id
+                    ollama_polished_cnt = 0
+                    if rb_ollama_polish:
+                        rb_pages = rebuilt_bundle["pages"]
+                        rb_prog = st.progress(0.0, text=f"Polishing {len(rb_pages)} rebuilt page(s) with `{chosen_model}`...")
+                        for idx_p, pg_r in enumerate(rb_pages, start=1):
+                            pn_r = int(pg_r["page_number"])
+                            ret_r = rag_engine.retrieve_context(
+                                tenant_id=current_user.tenant_id,
+                                query_text=pg_r["translated_text"],
+                                book_context=chosen_rb_book["book_context"],
+                                target_lang=chosen_rb_book["target_lang"],
+                                exclude_page=pn_r,
+                                top_k=3,
+                            )
+                            rag_blk_r = format_rag_prompt_block(ret_r)
+                            c_r = local_ai_correct_text(
+                                pg_r["translated_text"],
+                                target_lang=chosen_rb_book["target_lang"],
+                                model_name=chosen_model,
+                                correction_mode="consistency",
+                                rag_context=rag_blk_r,
+                            )
+                            if not c_r["used_fallback"]:
+                                ollama_polished_cnt += 1
+                            if c_r["changed"]:
+                                apply_page_editor_changes(rebuilt_bundle, pn_r, translated_text=c_r["text"])
+                            rb_prog.progress(idx_p / max(1, len(rb_pages)), text=f"Polished Page {pn_r}/{len(rb_pages)}...")
+
+                    saved_rb = save_editor_bundle_to_book_folder(
+                        rebuilt_bundle,
+                        book_context=rebuilt_bundle["book_context"],
+                        export_format=rb_format,
+                        ctx=ctx_rag,
+                        storage_manager=storage_manager,
+                    )
+                    st.session_state["rag_last_rebuilt"] = {
+                        "bundle": rebuilt_bundle,
+                        "saved": saved_rb,
+                        "ollama_polished": ollama_polished_cnt,
+                    }
+                    st.success(
+                        f"✅ Rebuilt `{saved_rb['filename']}` ({rebuilt_bundle['page_count']} page(s) · "
+                        f"{rebuilt_bundle['glossary_replacements']} glossary fix(es)"
+                        + (f" · {ollama_polished_cnt} page(s) polished via Local Ollama" if rb_ollama_polish else "")
+                        + f") and saved to `books/{saved_rb['book_context']}/`!"
+                    )
+                except Exception as exc:
+                    st.error(f"Could not rebuild book from RAG: {exc}")
+
+            last_rb = st.session_state.get("rag_last_rebuilt")
+            if last_rb:
+                rb_sv = last_rb["saved"]
+                dl_c1, dl_c2 = st.columns([1.5, 1.5])
+                with dl_c1:
+                    st.download_button(
+                        label=f"⬇️ Download {rb_sv['filename']}",
+                        data=rb_sv["bytes"],
+                        file_name=rb_sv["filename"],
+                        mime=rb_sv["mime"],
+                        type="primary",
+                        key=f"dl_rag_rebuilt_{rb_sv['filename']}",
+                        use_container_width=True,
+                    )
+                with dl_c2:
+                    if st.button("📝 Open Rebuilt Book in Page Editing Studio", key="open_rag_rebuilt_studio", use_container_width=True):
+                        st.session_state["studio_local_bundle"] = last_rb["bundle"]
+                        st.session_state["processed_bundle"] = last_rb["bundle"]
+                        st.session_state.pop("word_active_page", None)
+                        st.success("Loaded rebuilt book into **📝 Page Editing Studio**!")
+
+        # ---- 5D. Preferred Terminology Glossary & Grounded Book Q&A ----
+        st.divider()
+        rc1, rc2 = st.columns([1.5, 2.1])
+        with rc1:
             with st.form("rag_glossary_add_form", clear_on_submit=True):
-                st.markdown("**Add Preferred Terminology Rule**")
+                st.markdown("**➕ Add Preferred Terminology Rule**")
                 g_src = st.text_input("Source Term", placeholder="e.g. Front Office")
                 g_tgt = st.text_input("Preferred Translation", placeholder="e.g. फ्रंट ऑफिस")
-                if st.form_submit_button("➕ Save Term to RAG"):
+                if st.form_submit_button("💾 Save Term to RAG"):
                     if g_src.strip() and g_tgt.strip():
                         rag_engine.add_glossary_entries(
                             tenant_id=current_user.tenant_id,
@@ -4813,10 +5071,15 @@ def _render_ai_correction_tab(
                         )
                         st.success(f"Saved `{g_src.strip()} → {g_tgt.strip()}` to RAG glossary.")
                         st.rerun()
+            saved_gloss = rag_engine.list_glossary(current_user.tenant_id, limit=15)
+            if saved_gloss:
+                st.caption("Active RAG Glossary Rules:")
+                for sg in saved_gloss[:8]:
+                    st.caption(f"• `{sg['source_term']}` → **{sg['target_term']}** *({sg['book_context']})*")
 
         with rc2:
             rag_q = st.text_input(
-                "🔎 Ask or Search Your Indexed Book (with Page Citations)",
+                "🔎 Ask or Search Your Indexed Books (with Page Citations)",
                 placeholder="e.g. Where is guest service discussed? / Summarize hotel rules",
                 key="ai_corr_rag_question",
             )
@@ -4824,11 +5087,20 @@ def _render_ai_correction_tab(
                 ret_qa = rag_engine.retrieve_context(
                     tenant_id=current_user.tenant_id,
                     query_text=rag_q,
-                    book_context=book_ctx_active if corr_source != "sandbox" else None,
-                    target_lang=tgt_lang_active,
+                    book_context=None,
+                    target_lang=None,
                     top_k=4,
                 )
-                with st.spinner(f"Answering from indexed book via `{chosen_model}`..."):
+                qa_block = format_rag_prompt_block(ret_qa)
+                st.session_state["ai_corr_last_rag_trace"] = {
+                    "action": "Book Q&A Search",
+                    "query_preview": rag_q[:160],
+                    "trace": ret_qa.get("trace") or {},
+                    "chunks": ret_qa.get("chunks") or [],
+                    "glossary": ret_qa.get("glossary") or [],
+                    "prompt_block": qa_block,
+                }
+                with st.spinner(f"Answering from indexed books via `{chosen_model}`..."):
                     qa_res = local_ai_answer_with_rag(
                         rag_q,
                         retrieved_chunks=ret_qa["chunks"],
@@ -4837,6 +5109,7 @@ def _render_ai_correction_tab(
                         model_name=chosen_model,
                     )
                 st.session_state["ai_corr_rag_qa_res"] = qa_res
+                st.rerun()
 
             qa_out = st.session_state.get("ai_corr_rag_qa_res")
             if qa_out:
@@ -5852,6 +6125,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
             f"Deterministic · `num_beams={_sm_cfg.get('num_beams', 2)}` · "
             f"`token_budget={_sm_cfg.get('token_budget', 1536)}` · "
             f"{'Digital Fast Path ON' if _sm_cfg.get('digital_fast_path', True) else 'Full OCR'}"
+        )
+        enable_fft_cleanup = st.toggle(
+            "🌊 Spectral Scan Cleanup (FFT Deskew & Deshadow)",
+            value=True,
+            key="enable_fft_cleanup",
+            help=(
+                "Runs fast 2D Fourier deskew, book-spine shadow flattening, and halftone denoising "
+                "ONLY on scanned pages / camera photos (0 ms overhead on native digital PDFs)."
+            ),
         )
 
         st.divider()
