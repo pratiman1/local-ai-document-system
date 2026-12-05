@@ -132,12 +132,16 @@ from services.job_recovery import (
 from services.keychain_manager import request_credentials_scope
 from services.language_grammar_checker import check_and_fix_language_grammar
 from services.local_ai_formatter import (
+    CORRECTION_MODES,
     SUGGESTED_LOCAL_MODELS,
     check_local_llm_health,
     fix_indic_punctuation_and_spacing,
     format_bullet_lists,
+    get_local_llm_timeout,
     join_broken_lines,
+    local_ai_answer_with_rag,
     local_ai_auto_format_page,
+    local_ai_correct_text,
     local_ai_fix_grammar,
     local_ai_suggest_word_improvements,
 )
@@ -146,6 +150,7 @@ from services.local_document_loader import (
     load_local_file_into_editor_bundle,
     save_editor_bundle_to_book_folder,
 )
+from services.offline_rag_engine import OfflineBookRAG, format_rag_prompt_block
 from services.proofreading_suggester import (
     apply_suggestion_action,
     generate_ai_suggestions,
@@ -4375,6 +4380,473 @@ def _render_word_studio_tab(
                     st.error(f"AI enhancement failed: {exc}")
 
 
+def _render_ai_correction_tab(
+    *,
+    processed_bundle: Optional[Dict[str, Any]],
+    multi_bundle: Optional[Dict[str, Any]] = None,
+    code_to_label: Optional[Dict[str, str]] = None,
+    session_token: str,
+    auth_db: AuthDatabase,
+    storage_manager: StorageManager,
+    current_user: AuthenticatedUser,
+) -> None:
+    """
+    Dedicated, always-visible Local AI Correction & Offline Book RAG tab:
+    - Real-time Ollama health bar, installed model prioritization, and 1-click Test Local AI Now.
+    - Works on Active/Completed Conversion jobs, Local Book Folder files, or a Direct Text Sandbox.
+    - Side-by-side Before vs. After + inline word-level diff, latency, engine badge, and safety guard.
+    - Batch page-range correction + Tenant-isolated SQLite FTS5 Offline Book RAG & Q&A.
+    """
+    lang_label = lambda code: (code_to_label or {}).get(code, code)
+    st.subheader("🤖 Local AI Correction & Offline Book RAG")
+    st.caption(
+        "Polish translations with your local Ollama model, inspect Before vs. After diffs with "
+        "exact engine/latency proof, and keep terminology consistent across chapters using Offline Book RAG."
+    )
+
+    # Tenant-isolated SQLite FTS5 Offline RAG store
+    ctx_rag = auth_db.mint_verified_context_for_session(session_token)
+    with tenant_job_scope(ctx_rag):
+        rag_db_path = resolve_within(storage_manager.get_tenant_root(ctx_rag), "rag", "knowledge_index.db")
+    rag_engine = OfflineBookRAG(rag_db_path)
+
+    # ---- 1. Live Local Ollama Health & 1-Click Proof Bar ----
+    loc_health = check_local_llm_health()
+    pulled_models = list(loc_health.get("models") or [])
+    pulled_set = set(pulled_models)
+    model_options: List[str] = []
+    for pm in pulled_models:
+        if pm not in model_options:
+            model_options.append(pm)
+    for sm in SUGGESTED_LOCAL_MODELS.keys():
+        if sm not in model_options:
+            model_options.append(sm)
+
+    def _fmt_corr_model(k: str) -> str:
+        base_lbl = SUGGESTED_LOCAL_MODELS[k]["label"] if k in SUGGESTED_LOCAL_MODELS else k
+        if loc_health.get("available"):
+            return f"✅ {base_lbl} (Installed)" if k in pulled_set else f"⬇️ {base_lbl} (Not pulled)"
+        return base_lbl
+
+    with st.container(border=True):
+        hc1, hc2, hc3 = st.columns([2.2, 2.0, 1.3])
+        with hc1:
+            st.markdown(f"**Status:** {loc_health['status_label']}")
+            installed_txt = f"`{', '.join(pulled_models)}`" if pulled_models else "None detected"
+            st.caption(
+                f"Endpoint: `{loc_health.get('endpoint') or 'Disabled'}` · "
+                f"Timeout: `{int(get_local_llm_timeout())}s` · Installed: {installed_txt}"
+            )
+        with hc2:
+            chosen_model = st.selectbox(
+                "Local Ollama Model",
+                options=model_options,
+                format_func=_fmt_corr_model,
+                key="ai_corr_model_select",
+            )
+        with hc3:
+            st.write("")
+            if st.button("⚡ Test Local AI Now", key="ai_corr_quick_test_btn", use_container_width=True):
+                sample_hi = "हमारे होटल में आपका स्वागत है . और सेवा बहुत अच्छा है"
+                with st.spinner(f"Testing `{chosen_model}` on local Ollama..."):
+                    t_res = local_ai_correct_text(
+                        sample_hi,
+                        target_lang="hin",
+                        model_name=chosen_model,
+                        correction_mode="grammar",
+                    )
+                st.session_state["ai_corr_quick_test_res"] = (sample_hi, t_res)
+
+        if loc_health.get("available") and chosen_model not in pulled_set:
+            st.warning(
+                f"`{chosen_model}` is not pulled in Ollama yet. Select a `✅ Installed` model above or run `ollama pull {chosen_model}`."
+            )
+
+        qt_pack = st.session_state.get("ai_corr_quick_test_res")
+        if qt_pack:
+            qt_before, qt_res = qt_pack
+            if qt_res.get("used_fallback"):
+                st.warning(
+                    f"⚠️ Quick Test used `offline_rules` fallback in `{qt_res['elapsed_seconds']}s` — "
+                    f"{qt_res.get('fallback_reason') or 'Ollama unavailable.'}"
+                )
+            else:
+                st.success(
+                    f"🟢 Quick Test verified **Local Ollama (`{qt_res['model']}`)** in **`{qt_res['elapsed_seconds']}s`**!"
+                )
+            st.markdown(qt_res["diff_html"], unsafe_allow_html=True)
+
+    # ---- 2. Source Selector (Active Job / Book Folder / Direct Text Sandbox) ----
+    with st.container(border=True):
+        sc1, sc2 = st.columns([1.8, 2.2])
+        with sc1:
+            corr_source = st.radio(
+                "What would you like to correct?",
+                options=["conversion", "local_file", "sandbox"],
+                index=0 if (multi_bundle or processed_bundle) else 2,
+                format_func=lambda m: {
+                    "conversion": "📄 Active / Completed Conversion",
+                    "local_file": "📂 Local Book Folder File",
+                    "sandbox": "✍️ Direct Text Sandbox",
+                }[m],
+                horizontal=True,
+                key="ai_corr_source_mode",
+            )
+
+        active_bundle: Optional[Dict[str, Any]] = None
+        active_lang: Optional[str] = None
+        if corr_source == "conversion":
+            if multi_bundle and multi_bundle.get("languages"):
+                avail_langs = list(multi_bundle.get("target_langs") or multi_bundle["languages"].keys())
+                with sc2:
+                    active_lang = st.selectbox(
+                        "Target Language",
+                        options=avail_langs,
+                        format_func=lang_label,
+                        key="ai_corr_lang_select",
+                    )
+                active_bundle = multi_bundle["languages"][active_lang]
+            elif processed_bundle and processed_bundle.get("pages"):
+                active_bundle = processed_bundle
+                active_lang = processed_bundle.get("target_lang", "hin")
+                with sc2:
+                    st.caption(f"Loaded: `{active_bundle.get('original_filename', 'document')}` ({len(active_bundle['pages'])} page(s))")
+            else:
+                with sc2:
+                    st.info("No active conversion job loaded yet. Translate a document or switch to **Direct Text Sandbox**.")
+        elif corr_source == "local_file":
+            with sc2:
+                editable_files = list_tenant_editable_files(ctx_rag, storage_manager)
+                if not editable_files:
+                    st.info("No editable files in your Book Folder yet.")
+                else:
+                    lf1, lf2 = st.columns([2.6, 1.2])
+                    with lf1:
+                        picked_f = st.selectbox(
+                            "Book Folder File",
+                            options=editable_files,
+                            format_func=lambda f: f"{f['display_label']} ({f['size_kb']} KB)",
+                            key="ai_corr_local_select",
+                        )
+                    with lf2:
+                        st.write("")
+                        if st.button("📂 Load File", key="ai_corr_load_local_btn"):
+                            st.session_state["studio_local_bundle"] = load_local_file_into_editor_bundle(
+                                picked_f["path"],
+                                ctx=ctx_rag,
+                                storage_manager=storage_manager,
+                            )
+                            st.rerun()
+            if st.session_state.get("studio_local_bundle"):
+                active_bundle = st.session_state["studio_local_bundle"]
+                active_lang = active_bundle.get("target_lang", "hin")
+        else:
+            with sc2:
+                sandbox_lang = st.selectbox(
+                    "Language of Text",
+                    options=list((code_to_label or {"hin": "Hindi", "eng": "English"}).keys()),
+                    index=list((code_to_label or {"hin": "Hindi"}).keys()).index("hin")
+                    if "hin" in (code_to_label or {"hin": "Hindi"})
+                    else 0,
+                    format_func=lang_label,
+                    key="ai_corr_sandbox_lang",
+                )
+
+    # ---- 3. Correction Controls & RAG Toggle ----
+    book_ctx_active = (active_bundle or {}).get("book_context") or "sandbox"
+    tgt_lang_active = (
+        st.session_state.get("ai_corr_sandbox_lang", "hin")
+        if corr_source == "sandbox"
+        else (active_lang or (active_bundle or {}).get("target_lang", "hin"))
+    )
+
+    with st.container(border=True):
+        cc1, cc2, cc3 = st.columns([1.8, 1.8, 1.2])
+        with cc1:
+            corr_mode = st.selectbox(
+                "Correction Mode",
+                options=list(CORRECTION_MODES.keys()),
+                format_func=lambda k: CORRECTION_MODES[k]["label"],
+                key="ai_corr_mode_select",
+            )
+        with cc2:
+            custom_instr = st.text_input(
+                "Optional Custom Instruction",
+                placeholder="e.g. Use formal Hindi; keep technical terms in English",
+                key="ai_corr_custom_instr",
+            )
+        with cc3:
+            rag_stats = rag_engine.get_stats(current_user.tenant_id, book_context=book_ctx_active if corr_source != "sandbox" else None)
+            use_rag = st.toggle(
+                "📚 Use Book RAG Context",
+                value=(rag_stats["chunks"] > 0 or rag_stats["glossary_terms"] > 0),
+                help="Retrieves matching glossary terms & approved book excerpts (<250 tokens) to keep names and terminology consistent.",
+                key="ai_corr_use_rag",
+            )
+            st.caption(f"RAG: {rag_stats['pages']} pg · {rag_stats['glossary_terms']} terms")
+
+        # Determine text to correct
+        cur_p_num: Optional[int] = None
+        input_text_to_correct = ""
+        page_numbers: List[int] = []
+        if corr_source == "sandbox":
+            input_text_to_correct = st.text_area(
+                "Paste any text to polish with Local AI",
+                value=st.session_state.get(
+                    "ai_corr_sandbox_text",
+                    "हमारे होटल में आपका स्वागत है . और सेवा बहुत अच्छा है",
+                ),
+                height=160,
+                key="ai_corr_sandbox_text",
+            )
+        elif active_bundle and active_bundle.get("pages"):
+            pages = active_bundle["pages"]
+            page_numbers = [int(p["page_number"]) for p in pages]
+            cur_p_num = st.selectbox(
+                "Select Page to Correct",
+                options=page_numbers,
+                format_func=lambda pn: f"Page {pn} of {len(page_numbers)}",
+                key=f"ai_corr_page_select_{tgt_lang_active}",
+            )
+            cur_pg_obj = next((p for p in pages if int(p["page_number"]) == int(cur_p_num)), pages[0])
+            input_text_to_correct = cur_pg_obj.get("translated_text", "")
+            st.text_area(
+                f"Current Text — Page {cur_p_num}",
+                value=input_text_to_correct,
+                height=160,
+                disabled=True,
+                key=f"ai_corr_preview_in_{tgt_lang_active}_{cur_p_num}",
+            )
+
+        btn_r1, btn_r2 = st.columns([1.6, 2.0])
+        with btn_r1:
+            run_single = st.button(
+                "🚀 Run Local AI Correction",
+                type="primary",
+                disabled=(not (input_text_to_correct or "").strip()),
+                key="ai_corr_run_single_btn",
+                use_container_width=True,
+            )
+
+        if run_single and (input_text_to_correct or "").strip():
+            rag_block = ""
+            rag_hits_meta = {"chunks": 0, "glossary": 0}
+            if use_rag:
+                retrieved = rag_engine.retrieve_context(
+                    tenant_id=current_user.tenant_id,
+                    query_text=input_text_to_correct,
+                    book_context=book_ctx_active if corr_source != "sandbox" else None,
+                    target_lang=tgt_lang_active,
+                    exclude_page=cur_p_num,
+                    top_k=3,
+                )
+                rag_block = format_rag_prompt_block(retrieved)
+                rag_hits_meta = {
+                    "chunks": len(retrieved.get("chunks") or []),
+                    "glossary": len(retrieved.get("glossary") or []),
+                }
+            with st.spinner(f"Running Local AI (`{chosen_model}`) — this may take a few seconds on CPU..."):
+                corr_res = local_ai_correct_text(
+                    input_text_to_correct,
+                    target_lang=tgt_lang_active,
+                    model_name=chosen_model,
+                    correction_mode=corr_mode,
+                    custom_instruction=custom_instr,
+                    rag_context=rag_block,
+                )
+            st.session_state["ai_corr_pending_result"] = {
+                "source_mode": corr_source,
+                "page_number": cur_p_num,
+                "target_lang": tgt_lang_active,
+                "before": input_text_to_correct,
+                "result": corr_res,
+                "rag_hits": rag_hits_meta,
+            }
+
+        # Batch page-range correction for multi-page documents
+        if corr_source != "sandbox" and active_bundle and len(page_numbers) > 1:
+            with btn_r2:
+                with st.expander(f"📚 Batch Correct Page Range (1–{len(page_numbers)})", expanded=False):
+                    bp1, bp2, bp3 = st.columns([1.0, 1.0, 1.4])
+                    with bp1:
+                        b_start = st.number_input("From Page", min_value=1, max_value=len(page_numbers), value=1, key="ai_corr_b_start")
+                    with bp2:
+                        b_end = st.number_input("To Page", min_value=1, max_value=len(page_numbers), value=min(3, len(page_numbers)), key="ai_corr_b_end")
+                    with bp3:
+                        st.write("")
+                        run_batch = st.button("▶ Run Batch Correction", key="ai_corr_run_batch_btn")
+                    if run_batch:
+                        lo_p, hi_p = int(min(b_start, b_end)), int(max(b_start, b_end))
+                        target_pns = [pn for pn in page_numbers if lo_p <= pn <= hi_p]
+                        b_prog = st.progress(0.0, text=f"Polishing {len(target_pns)} page(s) with `{chosen_model}`...")
+                        llm_used_cnt = 0
+                        changed_cnt = 0
+                        for idx_b, pn_b in enumerate(target_pns, start=1):
+                            pg_b = next(p for p in active_bundle["pages"] if int(p["page_number"]) == pn_b)
+                            txt_b = pg_b.get("translated_text", "")
+                            rag_blk_b = ""
+                            if use_rag and txt_b.strip():
+                                ret_b = rag_engine.retrieve_context(
+                                    tenant_id=current_user.tenant_id,
+                                    query_text=txt_b,
+                                    book_context=book_ctx_active,
+                                    target_lang=tgt_lang_active,
+                                    exclude_page=pn_b,
+                                    top_k=3,
+                                )
+                                rag_blk_b = format_rag_prompt_block(ret_b)
+                            r_b = local_ai_correct_text(
+                                txt_b,
+                                target_lang=tgt_lang_active,
+                                model_name=chosen_model,
+                                correction_mode=corr_mode,
+                                custom_instruction=custom_instr,
+                                rag_context=rag_blk_b,
+                            )
+                            if not r_b["used_fallback"]:
+                                llm_used_cnt += 1
+                            if r_b["changed"]:
+                                changed_cnt += 1
+                                apply_page_editor_changes(active_bundle, pn_b, translated_text=r_b["text"])
+                                st.session_state[f"_pending_sync_word_edit_{tgt_lang_active}_{pn_b}"] = r_b["text"]
+                            b_prog.progress(idx_b / max(1, len(target_pns)), text=f"Polished Page {pn_b} ({idx_b}/{len(target_pns)})...")
+                        if corr_source == "local_file":
+                            st.session_state["studio_local_bundle"] = active_bundle
+                        elif multi_bundle and active_lang:
+                            multi_bundle["languages"][active_lang] = active_bundle
+                            st.session_state["multi_bundle"] = multi_bundle
+                        st.session_state["processed_bundle"] = active_bundle
+                        st.success(
+                            f"Batch complete: polished {len(target_pns)} page(s) · "
+                            f"{llm_used_cnt} via Local Ollama · {changed_cnt} page(s) updated."
+                        )
+
+    # ---- 4. Before vs. After Visual Diff & Apply Gate ----
+    pending = st.session_state.get("ai_corr_pending_result")
+    if pending:
+        p_res = pending["result"]
+        r_hits = pending.get("rag_hits") or {"chunks": 0, "glossary": 0}
+        with st.container(border=True):
+            st.markdown("##### 🔍 Before vs. After Comparison")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Engine Used",
+                "🟢 Local Ollama" if not p_res["used_fallback"] else "⚪ Offline Rules",
+                p_res["model"] if not p_res["used_fallback"] else "Fallback",
+            )
+            m2.metric("Latency", f"{p_res['elapsed_seconds']}s", "Changed" if p_res["changed"] else "No diff")
+            m3.metric("RAG Context", f"{r_hits['chunks']} excerpts", f"{r_hits['glossary']} glossary terms")
+            m4.metric("Safety Guard", "✅ Passed" if p_res["safety_ok"] else "⚠️ Guarded", "Numbers & dates")
+
+            if p_res["used_fallback"]:
+                st.warning(f"Fell back to deterministic `offline_rules`: {p_res.get('fallback_reason') or 'Local LLM unavailable.'}")
+
+            st.markdown("**Highlighted Word-Level Diff** *(red = removed, green = added)*")
+            st.markdown(p_res["diff_html"], unsafe_allow_html=True)
+
+            dc1, dc2 = st.columns(2)
+            with dc1:
+                st.caption("Before")
+                st.text_area("diff_before", value=pending["before"], height=160, disabled=True, label_visibility="collapsed", key="ai_corr_diff_before")
+            with dc2:
+                st.caption("After (AI Corrected)")
+                st.text_area("diff_after", value=p_res["text"], height=160, disabled=True, label_visibility="collapsed", key="ai_corr_diff_after")
+
+            ac1, ac2 = st.columns([1.4, 1.2])
+            if pending["source_mode"] != "sandbox" and active_bundle is not None and pending.get("page_number") is not None:
+                with ac1:
+                    if st.button("✅ Apply Correction to Page", type="primary", key="ai_corr_apply_btn", use_container_width=True):
+                        pn_apply = int(pending["page_number"])
+                        apply_page_editor_changes(active_bundle, pn_apply, translated_text=p_res["text"])
+                        st.session_state[f"_pending_sync_word_edit_{pending['target_lang']}_{pn_apply}"] = p_res["text"]
+                        if pending["source_mode"] == "local_file":
+                            st.session_state["studio_local_bundle"] = active_bundle
+                        elif multi_bundle and active_lang:
+                            multi_bundle["languages"][active_lang] = active_bundle
+                            st.session_state["multi_bundle"] = multi_bundle
+                        st.session_state["processed_bundle"] = active_bundle
+                        st.session_state.pop("ai_corr_pending_result", None)
+                        st.success(f"Applied AI correction to Page {pn_apply}! Synced with Page Editing Studio.")
+                        st.rerun()
+            with ac2:
+                if st.button("❌ Discard", key="ai_corr_discard_btn", use_container_width=True):
+                    st.session_state.pop("ai_corr_pending_result", None)
+                    st.rerun()
+
+    # ---- 5. Offline Book RAG Knowledge & Grounded Q&A ----
+    st.divider()
+    with st.container(border=True):
+        st.subheader("📚 Offline Book RAG — Terminology Memory & Book Q&A")
+        st.caption(
+            "Zero-GPU SQLite FTS5 knowledge base isolated to your workspace. Index your book once so "
+            "AI Correction stays consistent across chapters and you can search/ask questions with page citations."
+        )
+        rc1, rc2 = st.columns([1.4, 2.2])
+        with rc1:
+            if active_bundle and active_bundle.get("pages"):
+                if st.button("📥 Index Current Book into RAG", key="ai_corr_index_rag_btn", use_container_width=True):
+                    idx_out = rag_engine.index_book_pages(
+                        tenant_id=current_user.tenant_id,
+                        book_context=book_ctx_active,
+                        pages=active_bundle["pages"],
+                        target_lang=tgt_lang_active,
+                    )
+                    st.success(
+                        f"Indexed {idx_out['indexed_pages']} page(s) ({idx_out['indexed_chunks']} chunks) "
+                        f"for `{idx_out['book_context']}`."
+                    )
+                    st.rerun()
+            else:
+                st.caption("Load a conversion or Book Folder file above to index its pages.")
+
+            with st.form("rag_glossary_add_form", clear_on_submit=True):
+                st.markdown("**Add Preferred Terminology Rule**")
+                g_src = st.text_input("Source Term", placeholder="e.g. Front Office")
+                g_tgt = st.text_input("Preferred Translation", placeholder="e.g. फ्रंट ऑफिस")
+                if st.form_submit_button("➕ Save Term to RAG"):
+                    if g_src.strip() and g_tgt.strip():
+                        rag_engine.add_glossary_entries(
+                            tenant_id=current_user.tenant_id,
+                            book_context=book_ctx_active if corr_source != "sandbox" else "global",
+                            entries=[(g_src.strip(), g_tgt.strip())],
+                            target_lang=tgt_lang_active,
+                        )
+                        st.success(f"Saved `{g_src.strip()} → {g_tgt.strip()}` to RAG glossary.")
+                        st.rerun()
+
+        with rc2:
+            rag_q = st.text_input(
+                "🔎 Ask or Search Your Indexed Book (with Page Citations)",
+                placeholder="e.g. Where is guest service discussed? / Summarize hotel rules",
+                key="ai_corr_rag_question",
+            )
+            if st.button("🔍 Ask Offline RAG", key="ai_corr_rag_ask_btn", disabled=(not (rag_q or "").strip())):
+                ret_qa = rag_engine.retrieve_context(
+                    tenant_id=current_user.tenant_id,
+                    query_text=rag_q,
+                    book_context=book_ctx_active if corr_source != "sandbox" else None,
+                    target_lang=tgt_lang_active,
+                    top_k=4,
+                )
+                with st.spinner(f"Answering from indexed book via `{chosen_model}`..."):
+                    qa_res = local_ai_answer_with_rag(
+                        rag_q,
+                        retrieved_chunks=ret_qa["chunks"],
+                        glossary_entries=ret_qa["glossary"],
+                        target_lang=tgt_lang_active,
+                        model_name=chosen_model,
+                    )
+                st.session_state["ai_corr_rag_qa_res"] = qa_res
+
+            qa_out = st.session_state.get("ai_corr_rag_qa_res")
+            if qa_out:
+                cites = ", ".join(f"Page {p}" for p in qa_out.get("citations") or []) or "No page citations"
+                st.markdown(qa_out["answer"])
+                st.caption(
+                    f"Engine: `{qa_out['engine']}` · Latency: `{qa_out['elapsed_seconds']}s` · Citations: **{cites}**"
+                )
+
+
 def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> None:
     """
     Phase 11 Hardened Landing Page:
@@ -5441,10 +5913,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
     if is_admin:
-        tab_translate, tab_word, tab_books, tab_history, tab_threads, tab_gov = st.tabs(
+        tab_translate, tab_word, tab_ai_corr, tab_books, tab_history, tab_threads, tab_gov = st.tabs(
             [
                 "📖 Translate & Convert",
                 "📝 Page Editing Studio",
+                "🤖 AI Correction",
                 "📚 Book Library",
                 "🕘 My History",
                 "🧵 Threads & System Monitor",
@@ -5466,13 +5939,28 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 auth_db=auth_db,
             )
     else:
-        tab_translate, tab_word, tab_books, tab_history = st.tabs(
+        tab_translate, tab_word, tab_ai_corr, tab_books, tab_history = st.tabs(
             [
                 "📖 Translate & Convert",
                 "📝 Page Editing Studio",
+                "🤖 AI Correction",
                 "📚 Book Library",
                 "🕘 My History",
             ]
+        )
+
+    with tab_ai_corr:
+        _render_with_error_boundary(
+            "ai_correction",
+            lambda: _render_ai_correction_tab(
+                processed_bundle=st.session_state.get("processed_bundle"),
+                multi_bundle=st.session_state.get("multi_bundle"),
+                code_to_label=code_to_label,
+                session_token=session_token,
+                auth_db=auth_db,
+                storage_manager=storage_manager,
+                current_user=current_user,
+            ),
         )
 
     with tab_word:

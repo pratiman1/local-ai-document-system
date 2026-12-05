@@ -18,9 +18,12 @@ Security Guarantees:
 
 from __future__ import annotations
 
+import difflib
+import html as html_lib
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -580,4 +583,273 @@ def local_ai_suggest_word_improvements(
         "model": model_name,
         "used_fallback": True,
         "fallback_reason": fail_reason,
+    }
+
+
+# ------------------------------------------------------------------
+# Dedicated AI Correction Tab & RAG-Grounded Q&A Helpers
+# ------------------------------------------------------------------
+
+CORRECTION_MODES: Dict[str, Dict[str, str]] = {
+    "grammar": {
+        "label": "✍️ Grammar & Punctuation Polish",
+        "instruction": (
+            "Fix grammar, spelling, gender/verb agreement, and punctuation only. "
+            "Preserve the author's meaning, numbers, dates, and names."
+        ),
+    },
+    "fluency": {
+        "label": "📖 Fluency & Natural Book Tone",
+        "instruction": (
+            "Improve readability, phrasing, and natural literary flow while staying strictly "
+            "faithful to all facts, numbers, dates, and proper nouns."
+        ),
+    },
+    "formatting": {
+        "label": "📐 Formatting & Paragraph Cleanup",
+        "instruction": (
+            "Join broken mid-sentence line wraps, clean OCR spacing artifacts, and organize "
+            "headings, paragraphs, and bullet lists cleanly without altering facts or numbers."
+        ),
+    },
+    "consistency": {
+        "label": "📚 Terminology & Consistency Polish (RAG-Grounded)",
+        "instruction": (
+            "Enforce consistent terminology, character/entity names, and book tone using the "
+            "provided Reference Context and Preferred Terminology. Preserve all numbers and facts."
+        ),
+    },
+}
+
+
+def build_word_diff_html(before: str, after: str) -> str:
+    """Builds an XSS-safe inline HTML word-level diff highlighting additions and removals."""
+    a_tokens = (before or "").split()
+    b_tokens = (after or "").split()
+    sm = difflib.SequenceMatcher(None, a_tokens, b_tokens)
+    parts: List[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            parts.append(html_lib.escape(" ".join(a_tokens[i1:i2])))
+        elif tag == "delete":
+            seg = html_lib.escape(" ".join(a_tokens[i1:i2]))
+            parts.append(
+                f"<del style='background:#FEE2E2;color:#991B1B;padding:1px 3px;border-radius:3px;'>{seg}</del>"
+            )
+        elif tag == "insert":
+            seg = html_lib.escape(" ".join(b_tokens[j1:j2]))
+            parts.append(
+                f"<ins style='background:#DCFCE7;color:#166534;padding:1px 3px;border-radius:3px;text-decoration:none;'>{seg}</ins>"
+            )
+        elif tag == "replace":
+            seg_old = html_lib.escape(" ".join(a_tokens[i1:i2]))
+            seg_new = html_lib.escape(" ".join(b_tokens[j1:j2]))
+            parts.append(
+                f"<del style='background:#FEE2E2;color:#991B1B;padding:1px 3px;border-radius:3px;'>{seg_old}</del> "
+                f"<ins style='background:#DCFCE7;color:#166534;padding:1px 3px;border-radius:3px;text-decoration:none;'>{seg_new}</ins>"
+            )
+    return (
+        "<div style='line-height:1.8;font-size:14px;padding:12px;border:1px solid #E5E7EB;"
+        "border-radius:8px;background:#FFFFFF;color:#111827;'>"
+        + " ".join(p for p in parts if p)
+        + "</div>"
+    )
+
+
+def local_ai_correct_text(
+    text: str,
+    *,
+    target_lang: str = "hin",
+    model_name: str = "qwen2.5:1.5b-instruct",
+    correction_mode: str = "grammar",
+    custom_instruction: str = "",
+    rag_context: str = "",
+    base_url: Optional[str] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Unified RAG-grounded Local AI correction engine for the dedicated AI Correction tab.
+    Returns corrected text, engine used, latency, safety verification, and inline HTML diff.
+    """
+    t0 = time.perf_counter()
+    original = (text or "").strip()
+    if not original:
+        return {
+            "text": "",
+            "engine": "offline_rules",
+            "model": model_name,
+            "elapsed_seconds": 0.0,
+            "used_fallback": True,
+            "fallback_reason": "Input text is empty.",
+            "safety_ok": True,
+            "safety_flags": [],
+            "changed": False,
+            "diff_html": build_word_diff_html("", ""),
+            "rag_used": False,
+        }
+
+    mode_key = correction_mode if correction_mode in CORRECTION_MODES else "grammar"
+    lang_name = _resolve_language_name(target_lang)
+    mode_instr = CORRECTION_MODES[mode_key]["instruction"]
+    extra = (custom_instruction or "").strip()
+    rag_block = (rag_context or "").strip()
+
+    sys_parts = [
+        f"You are an expert {lang_name} book editor and proofreader.",
+        mode_instr,
+        f"Keep the output strictly in {lang_name}.",
+        "STRICTLY preserve all numbers, dates, and factual meaning.",
+        "Return ONLY the corrected text with no explanations or markdown fences.",
+    ]
+    if extra:
+        sys_parts.append(f"Additional user instruction: {extra}")
+    sys_prompt = " ".join(sys_parts)
+
+    user_prompt = (
+        f"<reference_context>\n{rag_block}\n</reference_context>\n\n"
+        f"<text_to_correct>\n{original}\n</text_to_correct>"
+        if rag_block
+        else original
+    )
+
+    candidate, fail_reason = _call_local_chat_completion_with_reason(
+        system_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        model_name=model_name,
+        base_url=base_url,
+        transport_fn=transport_fn,
+    )
+
+    safety_ok = True
+    safety_flags: List[str] = []
+    if candidate:
+        # Strip accidental XML wrapper tags if a small model echoed them
+        cleaned_cand = re.sub(r"</?text_to_correct>", "", candidate).strip()
+        safety = EnhanceSafetyChecker.check_safety(
+            source_text=original,
+            current_text=original,
+            enhanced_text=cleaned_cand,
+            target_lang=target_lang,
+        )
+        num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
+        if safety.get("is_valid") and not num_corrupted:
+            elapsed = round(time.perf_counter() - t0, 2)
+            return {
+                "text": cleaned_cand,
+                "engine": "local_llm",
+                "model": model_name,
+                "elapsed_seconds": elapsed,
+                "used_fallback": False,
+                "fallback_reason": "",
+                "safety_ok": True,
+                "safety_flags": safety.get("flags", []),
+                "changed": cleaned_cand != original,
+                "diff_html": build_word_diff_html(original, cleaned_cand),
+                "rag_used": bool(rag_block),
+            }
+        safety_ok = False
+        safety_flags = safety.get("flags", [])
+        fail_reason = f"Safety guard rejected LLM output ({'; '.join(safety_flags) or 'integrity check failed'})."
+
+    # Deterministic offline fallback
+    if mode_key == "formatting":
+        fb_txt = fix_indic_punctuation_and_spacing(format_bullet_lists(join_broken_lines(original)), target_lang=target_lang)
+    else:
+        fb_txt = fix_indic_punctuation_and_spacing(original, target_lang=target_lang)
+    elapsed = round(time.perf_counter() - t0, 2)
+    return {
+        "text": fb_txt,
+        "engine": "offline_rules",
+        "model": model_name,
+        "elapsed_seconds": elapsed,
+        "used_fallback": True,
+        "fallback_reason": fail_reason,
+        "safety_ok": safety_ok,
+        "safety_flags": safety_flags,
+        "changed": fb_txt != original,
+        "diff_html": build_word_diff_html(original, fb_txt),
+        "rag_used": bool(rag_block),
+    }
+
+
+def local_ai_answer_with_rag(
+    question: str,
+    *,
+    retrieved_chunks: Sequence[Dict[str, Any]],
+    glossary_entries: Sequence[Dict[str, Any]] = (),
+    target_lang: str = "eng",
+    model_name: str = "qwen2.5:1.5b-instruct",
+    base_url: Optional[str] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Answers a user question grounded strictly in retrieved offline RAG chunks (with [Page N] citations).
+    Falls back cleanly to extractive page excerpts if Ollama is unavailable.
+    """
+    t0 = time.perf_counter()
+    q = (question or "").strip()
+    if not q:
+        return {
+            "answer": "Please enter a question to search your indexed book.",
+            "engine": "offline_rag",
+            "elapsed_seconds": 0.0,
+            "used_fallback": True,
+            "fallback_reason": "Empty question.",
+            "citations": [],
+        }
+
+    if not retrieved_chunks and not glossary_entries:
+        return {
+            "answer": "No matching passages found in the indexed book yet. Click 'Index Current Book' first.",
+            "engine": "offline_rag",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "used_fallback": True,
+            "fallback_reason": "No matching RAG chunks.",
+            "citations": [],
+        }
+
+    citations = sorted({int(c.get("page_number", 0)) for c in retrieved_chunks if int(c.get("page_number", 0)) > 0})
+    context_lines: List[str] = []
+    for ch in list(retrieved_chunks)[:4]:
+        pn = ch.get("page_number", "?")
+        body = str(ch.get("translated_text") or ch.get("source_text") or "").strip()
+        context_lines.append(f"[Page {pn}] {body[:320]}")
+    for g in list(glossary_entries)[:5]:
+        context_lines.append(f"[Glossary] {g.get('source_term', '')} => {g.get('target_term', '')}")
+    context_str = "\n".join(context_lines)
+
+    sys_prompt = (
+        "You are a concise offline book assistant. Answer the user's question using ONLY the provided "
+        "book excerpts and glossary. Always cite page numbers like [Page 3]. If the answer is not in the "
+        "excerpts, say so clearly."
+    )
+    user_prompt = f"Book Excerpts:\n{context_str}\n\nQuestion: {q}"
+
+    ans, fail_reason = _call_local_chat_completion_with_reason(
+        system_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        model_name=model_name,
+        base_url=base_url,
+        transport_fn=transport_fn,
+    )
+    elapsed = round(time.perf_counter() - t0, 2)
+    if ans:
+        return {
+            "answer": ans,
+            "engine": "local_llm_rag",
+            "elapsed_seconds": elapsed,
+            "used_fallback": False,
+            "fallback_reason": "",
+            "citations": citations,
+        }
+
+    # Extractive offline RAG fallback (still gives instant grounded answers without LLM!)
+    extractive = "Matching passages from your book:\n\n" + "\n\n".join(context_lines[:3])
+    return {
+        "answer": extractive,
+        "engine": "offline_rag_extractive",
+        "elapsed_seconds": elapsed,
+        "used_fallback": True,
+        "fallback_reason": fail_reason,
+        "citations": citations,
     }
