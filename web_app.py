@@ -1584,6 +1584,7 @@ def run_multilang_processing_stages(
     max_workers: Optional[int] = None,
     preferred_output_format: str = "same_as_input",
     literary_polish_mode: str = "smart_flagged",
+    translate_images: bool = False,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -2277,6 +2278,7 @@ def run_multilang_processing_stages(
                                     domain=domain_profile,
                                     tenant_id=lang_ctx.tenant_id,
                                     tm_cache=active_tm_cache,
+                                    translate_images=bool(translate_images),
                                 )
                         book_root_exact = resolve_within(
                             storage_manager.get_tenant_root(lang_ctx), "books", clean_book_ctx, tgt_lang
@@ -2296,6 +2298,8 @@ def run_multilang_processing_stages(
                             "preserved_images": int(exact_res.get("preserved_images", 0)),
                             "collision_count": int(exact_res.get("collision_count", 0)),
                             "preserved_original_format": bool(exact_res.get("preserved_original_format", True)),
+                            "translated_images_count": int(exact_res.get("translated_images_count", 0)),
+                            "translated_image_labels_count": int(exact_res.get("translated_image_labels_count", 0)),
                         }
                     except Exception:
                         exact_copy_artifact = None
@@ -7047,6 +7051,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
             help="Eliminates literal machine-translation feel using pre-translation OCR cleanup, Pass 0 Book Bible terminology lock, and Local Ollama literary rewriting.",
         )
 
+        translate_images = st.toggle(
+            "🖼️ Translate Text Inside Diagrams & Pictures",
+            value=False,
+            key="translate_images",
+            help=(
+                "Runs sparse-text OCR on embedded diagrams, flowcharts, and labeled figures "
+                "inside PDF/DOCX/PPTX/XLSX/EPUB/PNG files and re-renders translated labels in-place "
+                "while preserving arrows, colors, and pure photos. Slightly slower on CPU VPS."
+            ),
+        )
+
         st.divider()
         mode_options = ["offline", "online"] if effective_allow_online_ai else ["offline"]
         mode_choice = st.radio(
@@ -7495,6 +7510,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "max_workers": int(selected_max_workers),
                                 "preferred_output_format": preferred_output_format,
                                 "literary_polish_mode": literary_polish_mode,
+                                "translate_images": bool(translate_images),
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
@@ -7615,6 +7631,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             max_workers=int(selected_max_workers),
                             preferred_output_format=preferred_output_format,
                             literary_polish_mode=literary_polish_mode,
+                            translate_images=bool(translate_images),
                         ):
                             elapsed_s = time.monotonic() - started_at
                             elapsed_lbl = format_duration(elapsed_s)
@@ -7703,10 +7720,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 key=f"instant_exact_dl_{elg}_{eart['filename']}",
                                 use_container_width=True,
                             )
+                            diag_txt = ""
+                            if int(eart.get("translated_images_count", 0)) > 0:
+                                diag_txt = (
+                                    f" · Diagrams translated: **{int(eart.get('translated_images_count', 0))}** "
+                                    f"({int(eart.get('translated_image_labels_count', 0))} labels)"
+                                )
                             st.caption(
                                 f"Format: `{eart['format_ext'].upper()}` · "
                                 f"Pictures preserved: **{eart.get('preserved_images', 0)}** · "
                                 f"Graphic collisions: **{eart.get('collision_count', 0)}**"
+                                f"{diag_txt}"
                             )
                     st.divider()
                 st.write(

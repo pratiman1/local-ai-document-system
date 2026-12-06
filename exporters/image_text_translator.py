@@ -1,0 +1,692 @@
+"""
+exporters/image_text_translator.py
+----------------------------------
+In-Image Diagram & Picture Text Translation Engine.
+
+Detects, extracts, translates, and seamlessly re-renders text labels embedded inside
+diagrams, flowcharts, charts, maps, and labeled pictures while leaving arrows, lines,
+icons, shapes, and pure photographs 100% untouched.
+
+Pipeline:
+1. Sparse-text OCR (`tesseract --psm 11 tsv` via `subprocess.run(..., shell=False)`)
+   on 2x-upscaled diagrams (capped at 2400px for VPS RAM safety). Zero extra pip deps.
+2. Pure-photo guard: discards low-confidence noise (`conf < 55`) and non-alphabetic
+   tokens; images without valid labels are returned byte-for-byte untouched.
+3. Line-aware phrase grouping: merges adjacent words on the same horizontal baseline
+   into complete diagram labels while keeping separate boxes distinct.
+4. Batch translation with optional per-tenant SQLite WAL `TranslationMemoryCache`.
+5. Surgical 2px perimeter median RGB background fill + automatic luminance ink pick.
+6. HarfBuzz-shaped Indic/RTL/Latin rendering via PyMuPDF `page.insert_htmlbox` on an
+   exact-pixel 72-dpi canvas, preserving original image dimensions and format.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import io
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import pymupdf
+from PIL import Image
+
+from exporters.layout_math import is_rtl_language, resolve_script_font_path
+from services.language_grammar_checker import check_and_fix_language_grammar
+from translation.batch_optimizer import (
+    TranslationMemoryCache,
+    compute_tm_key,
+    normalize_segment_text,
+)
+
+# Minimum image dimensions to consider for embedded diagram OCR (skips tiny bullets/icons)
+MIN_DIAGRAM_WIDTH_PX = 60
+MIN_DIAGRAM_HEIGHT_PX = 30
+MAX_OCR_DIMENSION_PX = 2400
+
+_TESS_LANG_MAP: Dict[str, str] = {
+    "eng": "eng",
+    "en": "eng",
+    "hin": "hin",
+    "hi": "hin",
+    "mar": "mar",
+    "mr": "mar",
+    "tam": "tam",
+    "ta": "tam",
+    "tel": "tel",
+    "te": "tel",
+    "ben": "ben",
+    "bn": "ben",
+    "guj": "guj",
+    "gu": "guj",
+    "kan": "kan",
+    "kn": "kan",
+    "mal": "mal",
+    "ml": "mal",
+    "pan": "pan",
+    "pa": "pan",
+    "ori": "ori",
+    "or": "ori",
+    "asm": "asm",
+    "as": "asm",
+    "nep": "nep",
+    "ne": "nep",
+    "san": "san",
+    "sa": "san",
+    "urd": "urd",
+    "ur": "urd",
+    "ara": "ara",
+    "ar": "ara",
+}
+
+_NON_TRANSLATABLE_LABEL_RE = re.compile(
+    r"^(?:[\d\s.,:%+\-–—/()\[\]{}#@*=<>!?।॥،؟$€£₹°]+|https?://\S+|www\.\S+|\S+@\S+\.\S+)$"
+)
+
+
+def _resolve_tesseract_lang(source_lang: str) -> str:
+    key = (source_lang or "eng").strip().lower().split("_")[0].split("-")[0]
+    if key in ("auto", ""):
+        return "eng"
+    return _TESS_LANG_MAP.get(key, "eng")
+
+
+def _is_valid_diagram_label(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if _NON_TRANSLATABLE_LABEL_RE.match(clean):
+        return False
+    alpha_count = sum(1 for ch in clean if ch.isalpha())
+    # Require at least 2 alphabetic characters so stray diagram ticks/arrows ("I", "O", "v")
+    # are never misclassified as translatable text labels.
+    return alpha_count >= 2
+
+
+def _parse_tesseract_tsv(
+    tsv_text: str,
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    min_conf: float = 55.0,
+) -> List[Dict[str, Any]]:
+    """Parses Tesseract TSV stdout into original-pixel word bounding boxes."""
+    if not tsv_text:
+        return []
+    lines = tsv_text.splitlines()
+    if len(lines) < 2:
+        return []
+
+    header = lines[0].split("\t")
+    col = {name.strip(): idx for idx, name in enumerate(header)}
+    required = ("level", "left", "top", "width", "height", "conf", "text")
+    if not all(k in col for k in required):
+        return []
+
+    words: List[Dict[str, Any]] = []
+    for row_str in lines[1:]:
+        parts = row_str.split("\t")
+        if len(parts) <= col["text"]:
+            continue
+        try:
+            level = int(parts[col["level"]])
+            if level != 5:
+                continue
+            conf = float(parts[col["conf"]])
+            if conf < min_conf:
+                continue
+            txt = parts[col["text"]].strip()
+            if not txt:
+                continue
+            left = float(parts[col["left"]]) / scale_x
+            top = float(parts[col["top"]]) / scale_y
+            width = float(parts[col["width"]]) / scale_x
+            height = float(parts[col["height"]]) / scale_y
+            if width <= 1.0 or height <= 1.0:
+                continue
+            words.append(
+                {
+                    "text": txt,
+                    "x0": left,
+                    "y0": top,
+                    "x1": left + width,
+                    "y1": top + height,
+                    "conf": conf,
+                    "block_num": int(parts[col["block_num"]]) if "block_num" in col else 0,
+                    "par_num": int(parts[col["par_num"]]) if "par_num" in col else 0,
+                    "line_num": int(parts[col["line_num"]]) if "line_num" in col else 0,
+                }
+            )
+        except (ValueError, IndexError):
+            continue
+    return words
+
+
+def extract_diagram_word_boxes(
+    pil_img: Image.Image,
+    *,
+    source_lang: str = "eng",
+    min_conf: float = 55.0,
+    timeout_sec: int = 25,
+) -> List[Dict[str, Any]]:
+    """
+    Runs Tesseract CLI (`--psm 11` sparse text, TSV output) on a 2x-upscaled diagram image.
+    Returns word boxes in original image pixel coordinates, or [] if Tesseract is unavailable.
+    """
+    tesseract_bin = shutil.which("tesseract")
+    if not tesseract_bin:
+        return []
+
+    w, h = pil_img.size
+    if w < MIN_DIAGRAM_WIDTH_PX or h < MIN_DIAGRAM_HEIGHT_PX:
+        return []
+
+    # Upscale 2x for small diagrams so tiny labels are read cleanly, capped for VPS RAM safety.
+    scale = 2.0 if max(w, h) < 1200 else 1.0
+    if max(w * scale, h * scale) > MAX_OCR_DIMENSION_PX:
+        scale = MAX_OCR_DIMENSION_PX / float(max(w, h))
+    scale = max(1.0, scale)
+
+    rgb_img = pil_img.convert("RGB")
+    if scale > 1.01:
+        up_w = max(1, int(round(w * scale)))
+        up_h = max(1, int(round(h * scale)))
+        ocr_img = rgb_img.resize((up_w, up_h), Image.Resampling.LANCZOS)
+        scale_x = up_w / float(w)
+        scale_y = up_h / float(h)
+    else:
+        ocr_img = rgb_img
+        scale_x = 1.0
+        scale_y = 1.0
+
+    tess_lang = _resolve_tesseract_lang(source_lang)
+
+    with tempfile.TemporaryDirectory(prefix="localai_diag_ocr_") as tmp_dir:
+        tmp_png = os.path.join(tmp_dir, "diagram.png")
+        ocr_img.save(tmp_png, format="PNG")
+
+        def _invoke(lang_code: str) -> Tuple[int, str]:
+            proc = subprocess.run(
+                [tesseract_bin, tmp_png, "stdout", "-l", lang_code, "--psm", "11", "tsv"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+                shell=False,
+            )
+            return proc.returncode, proc.stdout or ""
+
+        try:
+            rc, out = _invoke(tess_lang)
+            if rc != 0 and tess_lang != "eng":
+                rc, out = _invoke("eng")
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+        if rc != 0 or not out:
+            return []
+
+        return _parse_tesseract_tsv(out, scale_x=scale_x, scale_y=scale_y, min_conf=min_conf)
+
+
+def group_ocr_words_into_labels(
+    words: Sequence[Dict[str, Any]],
+    *,
+    min_conf: float = 55.0,
+) -> List[Dict[str, Any]]:
+    """
+    Merges adjacent OCR words on the same horizontal baseline into clean diagram label phrases,
+    while keeping words inside distinct boxes/callouts separate.
+    """
+    filtered: List[Dict[str, Any]] = []
+    for raw in words:
+        txt = str(raw.get("text") or "").strip()
+        if not txt:
+            continue
+        conf = float(raw.get("conf", 100.0))
+        if conf < min_conf:
+            continue
+        x0 = float(raw.get("x0", 0.0))
+        y0 = float(raw.get("y0", 0.0))
+        x1 = float(raw.get("x1", 0.0))
+        y1 = float(raw.get("y1", 0.0))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        filtered.append(
+            {
+                "text": txt,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+                "h": y1 - y0,
+                "yc": 0.5 * (y0 + y1),
+                "conf": conf,
+            }
+        )
+
+    if not filtered:
+        return []
+
+    # Sort top-to-bottom, then left-to-right; cluster into horizontal line groups
+    filtered.sort(key=lambda w: (w["yc"], w["x0"]))
+    clusters: List[List[Dict[str, Any]]] = []
+
+    for word in filtered:
+        best_cluster: Optional[List[Dict[str, Any]]] = None
+        best_gap = float("inf")
+        for cl in clusters:
+            # Check vertical alignment against the cluster's current vertical band
+            cl_y0 = min(item["y0"] for item in cl)
+            cl_y1 = max(item["y1"] for item in cl)
+            cl_h = max(1.0, cl_y1 - cl_y0)
+            min_h = max(1.0, min(word["h"], cl_h))
+            v_overlap = min(word["y1"], cl_y1) - max(word["y0"], cl_y0)
+            cl_yc = 0.5 * (cl_y0 + cl_y1)
+            same_line = (v_overlap >= 0.42 * min_h) or (abs(word["yc"] - cl_yc) <= 0.50 * min_h)
+            if not same_line:
+                continue
+
+            # Check horizontal proximity to the nearest word in the cluster
+            avg_h = 0.5 * (word["h"] + cl_h)
+            max_h_gap = max(1.8 * avg_h, 22.0)
+            cl_x0 = min(item["x0"] for item in cl)
+            cl_x1 = max(item["x1"] for item in cl)
+            if word["x0"] >= cl_x1:
+                h_gap = word["x0"] - cl_x1
+            elif cl_x0 >= word["x1"]:
+                h_gap = cl_x0 - word["x1"]
+            else:
+                h_gap = 0.0
+
+            if h_gap <= max_h_gap and h_gap < best_gap:
+                best_gap = h_gap
+                best_cluster = cl
+
+        if best_cluster is not None:
+            best_cluster.append(word)
+        else:
+            clusters.append([word])
+
+    labels: List[Dict[str, Any]] = []
+    for cl in clusters:
+        cl.sort(key=lambda item: item["x0"])
+        phrase = " ".join(item["text"] for item in cl).strip()
+        if not _is_valid_diagram_label(phrase):
+            continue
+        x0 = min(item["x0"] for item in cl)
+        y0 = min(item["y0"] for item in cl)
+        x1 = max(item["x1"] for item in cl)
+        y1 = max(item["y1"] for item in cl)
+        avg_conf = sum(item["conf"] for item in cl) / float(len(cl))
+        labels.append(
+            {
+                "text": phrase,
+                "bbox": (round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)),
+                "word_count": len(cl),
+                "avg_conf": round(avg_conf, 1),
+            }
+        )
+
+    labels.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
+    return labels
+
+
+def sample_perimeter_bg_rgb(
+    pil_img: Image.Image,
+    bbox: Sequence[float],
+    *,
+    ring_px: int = 3,
+) -> Tuple[int, int, int]:
+    """
+    Samples a thin perimeter ring immediately outside `bbox` and returns the median (R, G, B)
+    so colored diagram boxes and tinted callouts are matched seamlessly without skewing
+    from adjacent arrows or dark borders.
+    """
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    w, h = rgb.size
+    x0 = max(0, int(round(bbox[0])))
+    y0 = max(0, int(round(bbox[1])))
+    x1 = min(w - 1, int(round(bbox[2])))
+    y1 = min(h - 1, int(round(bbox[3])))
+
+    rs: List[int] = []
+    gs: List[int] = []
+    bs: List[int] = []
+    px = rgb.load()
+    if px is None:
+        return (255, 255, 255)
+
+    step_x = max(1, (x1 - x0) // 24)
+    step_y = max(1, (y1 - y0) // 12)
+
+    for offset in range(1, ring_px + 1):
+        ty = max(0, y0 - offset)
+        by = min(h - 1, y1 + offset)
+        for x in range(max(0, x0 - offset), min(w, x1 + offset + 1), step_x):
+            for y in (ty, by):
+                r, g, b = px[x, y]
+                rs.append(r)
+                gs.append(g)
+                bs.append(b)
+        lx = max(0, x0 - offset)
+        rx = min(w - 1, x1 + offset)
+        for y in range(max(0, y0), min(h, y1 + 1), step_y):
+            for x in (lx, rx):
+                r, g, b = px[x, y]
+                rs.append(r)
+                gs.append(g)
+                bs.append(b)
+
+    if not rs:
+        return (255, 255, 255)
+
+    return (
+        int(round(statistics.median(rs))),
+        int(round(statistics.median(gs))),
+        int(round(statistics.median(bs))),
+    )
+
+
+def pick_contrast_ink_hex(bg_rgb: Tuple[int, int, int]) -> str:
+    """Chooses crisp dark or white ink based on perceptual luminance of the label background."""
+    r, g, b = bg_rgb
+    luminance = 0.299 * r + 0.587 * g + 0.114 * b
+    return "#111827" if luminance >= 135.0 else "#FFFFFF"
+
+
+def _translate_diagram_labels(
+    labels: Sequence[str],
+    translate_texts_fn: Callable[[List[str]], List[str]],
+    *,
+    source_lang: str = "eng",
+    target_lang: str = "hin",
+    domain: str = "general",
+    tenant_id: str = "default",
+    tm_cache: Optional[TranslationMemoryCache] = None,
+) -> List[str]:
+    """Deduplicated, TM-cached batch translation for diagram label phrases."""
+    if not labels:
+        return []
+
+    results: List[Optional[str]] = [None] * len(labels)
+    key_to_indices: Dict[str, List[int]] = {}
+    unique_to_translate: List[Tuple[str, str]] = []
+
+    for idx, raw in enumerate(labels):
+        s = str(raw or "").strip()
+        if not _is_valid_diagram_label(s):
+            results[idx] = s
+            continue
+        norm = normalize_segment_text(s)
+        t_key = compute_tm_key(
+            tenant_id=tenant_id,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            domain=domain,
+            text=norm,
+        )
+        if tm_cache is not None:
+            cached = tm_cache.get(t_key)
+            if cached is not None:
+                results[idx] = cached
+                continue
+        if t_key in key_to_indices:
+            key_to_indices[t_key].append(idx)
+        else:
+            key_to_indices[t_key] = [idx]
+            unique_to_translate.append((t_key, norm))
+
+    newly_translated_pairs: List[Tuple[str, str]] = []
+    if unique_to_translate:
+        src_batch = [item[1] for item in unique_to_translate]
+        out_batch = translate_texts_fn(src_batch)
+        if len(out_batch) != len(src_batch):
+            raise RuntimeError(
+                f"Diagram label translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
+            )
+        for (tk, _src_norm), raw_tr in zip(unique_to_translate, out_batch):
+            cleaned = check_and_fix_language_grammar(
+                str(raw_tr or ""), target_lang=target_lang
+            )["corrected_text"]
+            final_tr = (cleaned or str(raw_tr or "")).strip()
+            newly_translated_pairs.append((tk, final_tr))
+            for orig_idx in key_to_indices[tk]:
+                results[orig_idx] = final_tr
+
+    if tm_cache is not None and newly_translated_pairs:
+        tm_cache.put_many(tenant_id, newly_translated_pairs)
+
+    return [r if r is not None else str(orig) for r, orig in zip(results, labels)]
+
+
+def translate_image_bytes(
+    image_bytes: bytes,
+    *,
+    translate_texts_fn: Callable[[List[str]], List[str]],
+    source_lang: str = "eng",
+    target_lang: str = "hin",
+    domain: str = "general",
+    tenant_id: str = "default",
+    tm_cache: Optional[TranslationMemoryCache] = None,
+    min_conf: float = 55.0,
+    output_format: Optional[str] = None,
+    ocr_boxes_fn: Optional[Callable[[Image.Image, str], List[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Translates text labels inside an embedded diagram or picture image in-place.
+
+    Returns:
+      {
+        "bytes": bytes,             # Translated image bytes (or original untouched bytes)
+        "changed": bool,            # True if at least one label was translated & re-rendered
+        "label_count": int,         # Detected valid labels
+        "translated_count": int,    # Labels actually replaced
+        "labels": List[Dict],       # [{"source": ..., "translated": ..., "bbox": ...}]
+      }
+    """
+    if not image_bytes:
+        return {
+            "bytes": image_bytes,
+            "changed": False,
+            "label_count": 0,
+            "translated_count": 0,
+            "labels": [],
+        }
+
+    try:
+        pil_img = Image.open(io.BytesIO(image_bytes))
+        orig_format = (output_format or pil_img.format or "PNG").upper()
+        if orig_format not in ("PNG", "JPEG", "JPG", "WEBP"):
+            orig_format = "PNG"
+        pil_rgb = pil_img.convert("RGB")
+    except Exception:
+        return {
+            "bytes": image_bytes,
+            "changed": False,
+            "label_count": 0,
+            "translated_count": 0,
+            "labels": [],
+        }
+
+    w, h = pil_rgb.size
+    if w < MIN_DIAGRAM_WIDTH_PX or h < MIN_DIAGRAM_HEIGHT_PX:
+        return {
+            "bytes": image_bytes,
+            "changed": False,
+            "label_count": 0,
+            "translated_count": 0,
+            "labels": [],
+        }
+
+    raw_words = (
+        ocr_boxes_fn(pil_rgb, source_lang)
+        if ocr_boxes_fn is not None
+        else extract_diagram_word_boxes(pil_rgb, source_lang=source_lang, min_conf=min_conf)
+    )
+    grouped_labels = group_ocr_words_into_labels(raw_words, min_conf=min_conf)
+    if not grouped_labels:
+        return {
+            "bytes": image_bytes,
+            "changed": False,
+            "label_count": 0,
+            "translated_count": 0,
+            "labels": [],
+        }
+
+    source_texts = [item["text"] for item in grouped_labels]
+    translated_texts = _translate_diagram_labels(
+        source_texts,
+        translate_texts_fn=translate_texts_fn,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain=domain,
+        tenant_id=tenant_id,
+        tm_cache=tm_cache,
+    )
+
+    # Check if any label actually changed
+    label_records: List[Dict[str, Any]] = []
+    any_changed = False
+    for item, tr_text in zip(grouped_labels, translated_texts):
+        clean_tr = (tr_text or "").strip()
+        if clean_tr and clean_tr != item["text"]:
+            any_changed = True
+        label_records.append(
+            {
+                "source": item["text"],
+                "translated": clean_tr or item["text"],
+                "bbox": item["bbox"],
+            }
+        )
+
+    if not any_changed:
+        return {
+            "bytes": image_bytes,
+            "changed": False,
+            "label_count": len(label_records),
+            "translated_count": 0,
+            "labels": label_records,
+        }
+
+    # Build exact-pixel 72-dpi PyMuPDF canvas so HarfBuzz shapes Indic/Urdu/Latin natively
+    base_buf = io.BytesIO()
+    pil_rgb.save(base_buf, format="PNG")
+    base_png = base_buf.getvalue()
+
+    font_path = resolve_script_font_path(target_lang)
+    archive = None
+    font_css_rule = ""
+    font_family = "sans-serif"
+    if font_path and Path(font_path).is_file():
+        fp = Path(font_path)
+        archive = pymupdf.Archive(str(fp.parent))
+        font_css_rule = f"@font-face {{ font-family: 'LocalScript'; src: url('{fp.name}'); }}"
+        font_family = "'LocalScript', sans-serif"
+
+    rtl = is_rtl_language(target_lang)
+    dir_attr = ' dir="rtl"' if rtl else ""
+
+    canvas_doc = pymupdf.open()
+    try:
+        page = canvas_doc.new_page(width=float(w), height=float(h))
+        page.insert_image(pymupdf.Rect(0.0, 0.0, float(w), float(h)), stream=base_png)
+
+        translated_count = 0
+        for rec in label_records:
+            tr_txt = rec["translated"]
+            if not tr_txt or tr_txt == rec["source"]:
+                continue
+
+            x0, y0, x1, y1 = rec["bbox"]
+            pad_x = 3.0
+            pad_y = 2.0
+            rx0 = max(0.0, x0 - pad_x)
+            ry0 = max(0.0, y0 - pad_y)
+            rx1 = min(float(w), x1 + pad_x)
+            ry1 = min(float(h), y1 + pad_y)
+            box_w = max(8.0, rx1 - rx0)
+            box_h = max(8.0, ry1 - ry0)
+
+            bg_rgb = sample_perimeter_bg_rgb(pil_rgb, (x0, y0, x1, y1))
+            ink_hex = pick_contrast_ink_hex(bg_rgb)
+            fill_norm = (bg_rgb[0] / 255.0, bg_rgb[1] / 255.0, bg_rgb[2] / 255.0)
+
+            rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
+            page.draw_rect(rect, color=None, fill=fill_norm)
+
+            # Allow a tiny bit of horizontal breathing room when rendering longer Indic strings
+            # while staying strictly inside the canvas and box height.
+            start_font = max(7.0, min(box_h * 0.78, 36.0))
+            escaped = html_lib.escape(tr_txt)
+
+            placed = False
+            fs = start_font
+            while fs >= 6.0:
+                css = (
+                    f"{font_css_rule} "
+                    f"* {{ font-family: {font_family}; font-size: {fs:.2f}px; "
+                    f"line-height: 1.15; color: {ink_hex}; margin: 0; padding: 0; }}"
+                )
+                markup = (
+                    f"<div{dir_attr} style='width:100%; height:100%; text-align:center; "
+                    f"overflow-wrap:break-word;'>{escaped}</div>"
+                )
+                try:
+                    rc_val, _ = page.insert_htmlbox(rect, markup, css=css, archive=archive)
+                except Exception:
+                    rc_val = -1.0
+                if rc_val >= 0.0:
+                    placed = True
+                    break
+                fs *= 0.82
+
+            if not placed:
+                # Final fallback at compact font size with slightly expanded vertical clearance
+                fallback_rect = pymupdf.Rect(
+                    max(0.0, rx0 - 2.0),
+                    max(0.0, ry0 - 2.0),
+                    min(float(w), rx1 + 2.0),
+                    min(float(h), ry1 + 4.0),
+                )
+                css = (
+                    f"{font_css_rule} "
+                    f"* {{ font-family: {font_family}; font-size: 6.5px; "
+                    f"line-height: 1.1; color: {ink_hex}; margin: 0; padding: 0; }}"
+                )
+                markup = f"<div{dir_attr} style='text-align:center;'>{escaped}</div>"
+                try:
+                    page.insert_htmlbox(fallback_rect, markup, css=css, archive=archive)
+                except Exception:
+                    pass
+            translated_count += 1
+
+        pix = page.get_pixmap(dpi=72, alpha=False)
+        out_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        if out_img.size != (w, h):
+            out_img = out_img.resize((w, h), Image.Resampling.LANCZOS)
+    finally:
+        canvas_doc.close()
+
+    out_buf = io.BytesIO()
+    if orig_format in ("JPEG", "JPG"):
+        out_img.save(out_buf, format="JPEG", quality=92)
+    elif orig_format == "WEBP":
+        out_img.save(out_buf, format="WEBP", quality=92)
+    else:
+        out_img.save(out_buf, format="PNG")
+
+    return {
+        "bytes": out_buf.getvalue(),
+        "changed": translated_count > 0,
+        "label_count": len(label_records),
+        "translated_count": translated_count,
+        "labels": label_records,
+    }

@@ -37,6 +37,7 @@ from xml.etree import ElementTree as ET
 
 import pymupdf
 
+from exporters.image_text_translator import translate_image_bytes
 from exporters.layout_math import (
     ensure_scanned_page_text_region,
     is_rtl_language,
@@ -56,6 +57,110 @@ _NON_TRANSLATABLE_RE = re.compile(
 )
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg"})
+_RASTER_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _translate_embedded_pdf_images(
+    pdf_bytes: bytes,
+    *,
+    translate_texts_fn: Callable[[List[str]], List[str]],
+    source_lang: str,
+    target_lang: str,
+    domain: str,
+    tenant_id: str,
+    tm_cache: Optional[TranslationMemoryCache],
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+) -> Tuple[bytes, int, int]:
+    """
+    Translates text labels inside embedded raster diagrams/pictures in a PDF in-place.
+    Deduplicates by image `xref` and overlays translated diagrams onto exact original bboxes.
+    Returns `(updated_pdf_bytes, translated_images_count, translated_labels_count)`.
+    """
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    xref_cache: Dict[int, Dict[str, Any]] = {}
+    translated_images = 0
+    translated_labels = 0
+    any_modified = False
+
+    try:
+        for page in doc:
+            infos = page.get_image_info(xrefs=True)
+            for info in infos:
+                xref = int(info.get("xref") or 0)
+                bbox = info.get("bbox")
+                if xref <= 0 or not bbox or len(bbox) != 4:
+                    continue
+                if xref not in xref_cache:
+                    try:
+                        extracted = doc.extract_image(xref)
+                    except Exception:
+                        extracted = None
+                    img_bytes = extracted.get("image") if isinstance(extracted, dict) else None
+                    img_ext = str(extracted.get("ext") or "png").upper() if isinstance(extracted, dict) else "PNG"
+                    if not img_bytes:
+                        xref_cache[xref] = {"changed": False, "bytes": b"", "translated_count": 0}
+                    else:
+                        xref_cache[xref] = translate_image_bytes(
+                            img_bytes,
+                            translate_texts_fn=translate_texts_fn,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            domain=domain,
+                            tenant_id=tenant_id,
+                            tm_cache=tm_cache,
+                            output_format="JPEG" if img_ext in ("JPG", "JPEG") else "PNG",
+                            ocr_boxes_fn=ocr_boxes_fn,
+                        )
+                res = xref_cache[xref]
+                if res.get("changed") and res.get("bytes"):
+                    rect = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                    if rect.width >= 10.0 and rect.height >= 10.0:
+                        page.insert_image(rect, stream=res["bytes"], overlay=True)
+                        translated_images += 1
+                        translated_labels += int(res.get("translated_count") or 0)
+                        any_modified = True
+
+        if not any_modified:
+            return pdf_bytes, 0, 0
+        return doc.tobytes(deflate=True), translated_images, translated_labels
+    finally:
+        doc.close()
+
+
+def _maybe_translate_zip_media_bytes(
+    filename: str,
+    data: bytes,
+    *,
+    translate_images: bool,
+    translate_texts_fn: Optional[Callable[[List[str]], List[str]]],
+    source_lang: str,
+    target_lang: str,
+    domain: str,
+    tenant_id: str,
+    tm_cache: Optional[TranslationMemoryCache],
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+) -> Tuple[bytes, int, int]:
+    """Translates raster media inside OOXML/EPUB ZIPs when `translate_images=True`."""
+    if not translate_images or translate_texts_fn is None:
+        return data, 0, 0
+    suffix = Path(filename).suffix.lower()
+    if suffix not in _RASTER_MEDIA_EXTS:
+        return data, 0, 0
+    fmt = "JPEG" if suffix in (".jpg", ".jpeg") else ("WEBP" if suffix == ".webp" else "PNG")
+    res = translate_image_bytes(
+        data,
+        translate_texts_fn=translate_texts_fn,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain=domain,
+        tenant_id=tenant_id,
+        tm_cache=tm_cache,
+        output_format=fmt,
+        ocr_boxes_fn=ocr_boxes_fn,
+    )
+    if res.get("changed") and res.get("bytes"):
+        return res["bytes"], 1, int(res.get("translated_count") or 0)
+    return data, 0, 0
 
 
 def _is_translatable_text(text: str) -> bool:
@@ -236,6 +341,8 @@ def export_exact_pdf_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Produces an exact layout- and picture-preserving translated PDF:
@@ -363,9 +470,25 @@ def export_exact_pdf_copy(
         region_map,
         target_lang=target_lang,
     )
+    final_pdf_bytes = rec["pdf_bytes"]
+    translated_images_count = 0
+    translated_image_labels_count = 0
+    if translate_images and translate_texts_fn is not None:
+        final_pdf_bytes, translated_images_count, translated_image_labels_count = (
+            _translate_embedded_pdf_images(
+                final_pdf_bytes,
+                translate_texts_fn=translate_texts_fn,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                domain=domain,
+                tenant_id=tenant_id,
+                tm_cache=tm_cache,
+                ocr_boxes_fn=ocr_boxes_fn,
+            )
+        )
     return {
         "filename": f"{doc_stem}_{target_lang}_exact.pdf",
-        "bytes": rec["pdf_bytes"],
+        "bytes": final_pdf_bytes,
         "mime": "application/pdf",
         "format_ext": ".pdf",
         "page_count": rec["page_count"],
@@ -375,6 +498,8 @@ def export_exact_pdf_copy(
         "collision_count": rec["collision_count"],
         "preserved_original_format": True,
         "translated_regions": region_map,
+        "translated_images_count": translated_images_count,
+        "translated_image_labels_count": translated_image_labels_count,
     }
 
 
@@ -394,9 +519,38 @@ def export_exact_image_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Translates an uploaded PNG/JPEG image in-place and returns the exact same image format."""
     norm_ext = ".jpg" if ext.lower() in (".jpg", ".jpeg") else ".png"
+    if translate_images and translate_texts_fn is not None:
+        diag_res = translate_image_bytes(
+            image_bytes,
+            translate_texts_fn=translate_texts_fn,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            domain=domain,
+            tenant_id=tenant_id,
+            tm_cache=tm_cache,
+            output_format="JPEG" if norm_ext == ".jpg" else "PNG",
+            ocr_boxes_fn=ocr_boxes_fn,
+        )
+        if diag_res.get("changed") and diag_res.get("bytes"):
+            return {
+                "filename": f"{doc_stem}_{target_lang}_exact{norm_ext}",
+                "bytes": diag_res["bytes"],
+                "mime": "image/jpeg" if norm_ext == ".jpg" else "image/png",
+                "format_ext": norm_ext,
+                "page_count": 1,
+                "input_page_count": 1,
+                "preserved_images": 1,
+                "collision_count": 0,
+                "preserved_original_format": True,
+                "translated_images_count": 1,
+                "translated_image_labels_count": int(diag_res.get("translated_count") or 0),
+            }
+
     with pymupdf.open(stream=image_bytes, filetype=norm_ext.lstrip(".")) as img_doc:
         pdf_bytes = img_doc.convert_to_pdf()
 
@@ -410,6 +564,7 @@ def export_exact_image_copy(
         domain=domain,
         tenant_id=tenant_id,
         tm_cache=tm_cache,
+        translate_images=False,
     )
 
     with pymupdf.open(stream=pdf_res["bytes"], filetype="pdf") as out_pdf:
@@ -426,6 +581,8 @@ def export_exact_image_copy(
         "preserved_images": 1,
         "collision_count": pdf_res["collision_count"],
         "preserved_original_format": True,
+        "translated_images_count": 0,
+        "translated_image_labels_count": 0,
     }
 
 
@@ -503,16 +660,34 @@ def export_exact_docx_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Clones `.docx` ZIP byte-for-byte (preserving all pictures, tables, styles) and translates XML in-place."""
     out_buf = io.BytesIO()
     image_count = 0
+    translated_images_count = 0
+    translated_image_labels_count = 0
     with zipfile.ZipFile(io.BytesIO(original_bytes), "r") as zin:
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
                 if item.filename.startswith("word/media/"):
                     image_count += 1
+                    data, t_img, t_lbl = _maybe_translate_zip_media_bytes(
+                        item.filename,
+                        data,
+                        translate_images=translate_images,
+                        translate_texts_fn=translate_texts_fn,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        domain=domain,
+                        tenant_id=tenant_id,
+                        tm_cache=tm_cache,
+                        ocr_boxes_fn=ocr_boxes_fn,
+                    )
+                    translated_images_count += t_img
+                    translated_image_labels_count += t_lbl
                 if item.filename == "word/document.xml" or re.fullmatch(
                     r"word/(?:header|footer)\d*\.xml", item.filename
                 ):
@@ -539,6 +714,8 @@ def export_exact_docx_copy(
         "preserved_images": image_count,
         "collision_count": 0,
         "preserved_original_format": True,
+        "translated_images_count": translated_images_count,
+        "translated_image_labels_count": translated_image_labels_count,
     }
 
 
@@ -552,17 +729,35 @@ def export_exact_pptx_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Clones `.pptx` ZIP byte-for-byte (preserving all pictures, slide masters, themes) and translates slides in-place."""
     out_buf = io.BytesIO()
     image_count = 0
     slide_count = 0
+    translated_images_count = 0
+    translated_image_labels_count = 0
     with zipfile.ZipFile(io.BytesIO(original_bytes), "r") as zin:
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
                 if item.filename.startswith("ppt/media/"):
                     image_count += 1
+                    data, t_img, t_lbl = _maybe_translate_zip_media_bytes(
+                        item.filename,
+                        data,
+                        translate_images=translate_images,
+                        translate_texts_fn=translate_texts_fn,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        domain=domain,
+                        tenant_id=tenant_id,
+                        tm_cache=tm_cache,
+                        ocr_boxes_fn=ocr_boxes_fn,
+                    )
+                    translated_images_count += t_img
+                    translated_image_labels_count += t_lbl
                 if re.fullmatch(r"ppt/slides/slide\d+\.xml", item.filename):
                     slide_count += 1
                     data = _translate_ooxml_paragraphs_in_xml(
@@ -599,6 +794,8 @@ def export_exact_pptx_copy(
         "preserved_images": image_count,
         "collision_count": 0,
         "preserved_original_format": True,
+        "translated_images_count": translated_images_count,
+        "translated_image_labels_count": translated_image_labels_count,
     }
 
 
@@ -612,6 +809,8 @@ def export_exact_xlsx_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Clones `.xlsx` ZIP byte-for-byte (preserving all embedded pictures, charts, styles, and
@@ -620,12 +819,28 @@ def export_exact_xlsx_copy(
     out_buf = io.BytesIO()
     image_count = 0
     sheet_count = 0
+    translated_images_count = 0
+    translated_image_labels_count = 0
     with zipfile.ZipFile(io.BytesIO(original_bytes), "r") as zin:
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
                 if item.filename.startswith("xl/media/"):
                     image_count += 1
+                    data, t_img, t_lbl = _maybe_translate_zip_media_bytes(
+                        item.filename,
+                        data,
+                        translate_images=translate_images,
+                        translate_texts_fn=translate_texts_fn,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        domain=domain,
+                        tenant_id=tenant_id,
+                        tm_cache=tm_cache,
+                        ocr_boxes_fn=ocr_boxes_fn,
+                    )
+                    translated_images_count += t_img
+                    translated_image_labels_count += t_lbl
                 if item.filename == "xl/sharedStrings.xml":
                     data = _translate_ooxml_paragraphs_in_xml(
                         data,
@@ -662,6 +877,8 @@ def export_exact_xlsx_copy(
         "preserved_images": image_count,
         "collision_count": 0,
         "preserved_original_format": True,
+        "translated_images_count": translated_images_count,
+        "translated_image_labels_count": translated_image_labels_count,
     }
 
 
@@ -767,11 +984,15 @@ def export_exact_epub_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Clones `.epub` ZIP byte-for-byte (preserving cover art, images, CSS, TOC) and translates chapters in-place."""
     out_buf = io.BytesIO()
     image_count = 0
     chapter_count = 0
+    translated_images_count = 0
+    translated_image_labels_count = 0
     with zipfile.ZipFile(io.BytesIO(original_bytes), "r") as zin:
         with zipfile.ZipFile(out_buf, "w") as zout:
             infos = zin.infolist()
@@ -782,6 +1003,20 @@ def export_exact_epub_copy(
                 low = item.filename.lower()
                 if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")):
                     image_count += 1
+                    data, t_img, t_lbl = _maybe_translate_zip_media_bytes(
+                        item.filename,
+                        data,
+                        translate_images=translate_images,
+                        translate_texts_fn=translate_texts_fn,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        domain=domain,
+                        tenant_id=tenant_id,
+                        tm_cache=tm_cache,
+                        ocr_boxes_fn=ocr_boxes_fn,
+                    )
+                    translated_images_count += t_img
+                    translated_image_labels_count += t_lbl
                 if low.endswith((".xhtml", ".html", ".htm")):
                     chapter_count += 1
                     tr_html = _translate_html_in_place(
@@ -806,6 +1041,8 @@ def export_exact_epub_copy(
         "preserved_images": image_count,
         "collision_count": 0,
         "preserved_original_format": True,
+        "translated_images_count": translated_images_count,
+        "translated_image_labels_count": translated_image_labels_count,
     }
 
 
@@ -827,6 +1064,8 @@ def build_universal_exact_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    translate_images: bool = False,
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """
     Universal entry point: produces an exact same-format translated document preserving
@@ -844,6 +1083,8 @@ def build_universal_exact_copy(
             domain=domain,
             tenant_id=tenant_id,
             tm_cache=tm_cache,
+            translate_images=translate_images,
+            ocr_boxes_fn=ocr_boxes_fn,
         )
 
     if ext == ".pptx" and original_file_bytes and translate_texts_fn is not None:
@@ -856,6 +1097,8 @@ def build_universal_exact_copy(
             domain=domain,
             tenant_id=tenant_id,
             tm_cache=tm_cache,
+            translate_images=translate_images,
+            ocr_boxes_fn=ocr_boxes_fn,
         )
 
     if ext == ".xlsx" and original_file_bytes and translate_texts_fn is not None:
@@ -868,6 +1111,8 @@ def build_universal_exact_copy(
             domain=domain,
             tenant_id=tenant_id,
             tm_cache=tm_cache,
+            translate_images=translate_images,
+            ocr_boxes_fn=ocr_boxes_fn,
         )
 
     if ext in (".html", ".htm") and original_file_bytes and translate_texts_fn is not None:
@@ -892,6 +1137,8 @@ def build_universal_exact_copy(
             domain=domain,
             tenant_id=tenant_id,
             tm_cache=tm_cache,
+            translate_images=translate_images,
+            ocr_boxes_fn=ocr_boxes_fn,
         )
 
     if ext in _IMAGE_EXTS and original_file_bytes:
@@ -906,6 +1153,8 @@ def build_universal_exact_copy(
             domain=domain,
             tenant_id=tenant_id,
             tm_cache=tm_cache,
+            translate_images=translate_images,
+            ocr_boxes_fn=ocr_boxes_fn,
         )
 
     if ext in (".txt", ".md"):
@@ -945,4 +1194,6 @@ def build_universal_exact_copy(
         domain=domain,
         tenant_id=tenant_id,
         tm_cache=tm_cache,
+        translate_images=translate_images,
+        ocr_boxes_fn=ocr_boxes_fn,
     )
