@@ -27,8 +27,10 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import pymupdf
 
 from config.languages import DEFAULT_SOURCE_LANGUAGE, DEFAULT_TARGET_LANGUAGE, SUPPORTED_LANGUAGES
+from exporters.format_writers import SUPPORTED_OUTPUT_FORMATS, render_structured_document
 from exporters.pdf_reconstructor import run_pdf_export_job
-from extractors.universal_parser import synthesize_reference_pdf_from_pages
+from extractors.universal_parser import parse_document_to_pages, synthesize_reference_pdf_from_pages
+from services.document_model import extract_pdf_pages_structured
 from services.proofreading_suggester import generate_offline_suggestions
 from services.storage_manager import (
     PathTraversalError,
@@ -318,12 +320,12 @@ def save_editor_bundle_to_book_folder(
 ) -> Dict[str, Any]:
     """
     Saves the edited & formatted `bundle` cleanly into
-    `tenants/<tenant_id>/books/<sanitized_book_context>/` in `pdf`, `txt`, or `md` format.
+    `tenants/<tenant_id>/books/<sanitized_book_context>/` in `pdf`, `docx`, `xlsx`, `html`, `txt`, or `md` format.
     Rejects path traversal (`../`) fail-closed.
     """
     norm_fmt = (export_format or "pdf").strip().lower()
-    if norm_fmt not in ("pdf", "txt", "md"):
-        raise ValueError("export_format must be 'pdf', 'txt', or 'md'.")
+    if norm_fmt not in SUPPORTED_OUTPUT_FORMATS:
+        raise ValueError(f"export_format must be one of: {', '.join(SUPPORTED_OUTPUT_FORMATS)}.")
 
     clean_book_ctx = sanitize_stem(book_context or bundle.get("book_context") or bundle.get("doc_stem") or "my_book")
     doc_stem = sanitize_stem(bundle.get("doc_stem") or "document")
@@ -337,7 +339,25 @@ def save_editor_bundle_to_book_folder(
         book_dir = resolve_within(tenant_root, "books", clean_book_ctx)
         book_dir.mkdir(parents=True, exist_ok=True)
 
-        if norm_fmt == "txt":
+        if norm_fmt in ("docx", "xlsx", "html"):
+            src_pdf_str = bundle.get("input_pdf_path")
+            verified_src_pdf: Optional[str] = None
+            if src_pdf_str and Path(src_pdf_str).is_file():
+                verified_src_pdf = str(storage_manager.verify_path_ownership(src_pdf_str, context=ctx, require_job=False))
+            rendered = render_structured_document(
+                pages,
+                output_format=norm_fmt,
+                target_lang=target_lang,
+                doc_stem=f"{doc_stem}_edited",
+                book_title=clean_book_ctx.replace("_", " "),
+                source_pdf_path=verified_src_pdf,
+            )
+            filename = rendered["filename"]
+            data = rendered["bytes"]
+            mime = rendered["mime"]
+            out_path = resolve_within(book_dir, filename)
+            atomic_write_bytes(out_path, data)
+        elif norm_fmt == "txt":
             parts = []
             for p in pages:
                 parts.append(f"=== Page {p['page_number']} ===\n{(p.get('translated_text') or '').strip()}\n")
@@ -398,3 +418,83 @@ def save_editor_bundle_to_book_folder(
             "bytes": data,
             "mime": mime,
         }
+
+
+def convert_saved_book_file(
+    file_path: Union[str, Path],
+    output_format: str,
+    *,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+) -> Dict[str, Any]:
+    """
+    Converts any tenant-verified saved Book Library file (`.pdf`, `.docx`, `.pptx`, `.xlsx`,
+    `.html`, `.txt`, `.md`, `.json`) on demand into `pdf`, `docx`, `xlsx`, `html`, `txt`, or `md`.
+    Zero external office-library dependencies; keeps idle memory at 0 MB until clicked.
+    """
+    fmt = (output_format or "pdf").strip().lower()
+    if fmt not in SUPPORTED_OUTPUT_FORMATS:
+        raise ValueError(f"Unsupported output format '{fmt}'. Choose from {', '.join(SUPPORTED_OUTPUT_FORMATS)}.")
+
+    raw_str = str(file_path or "")
+    if ".." in Path(raw_str).parts:
+        raise PathTraversalError("Path traversal ('..') is forbidden.")
+
+    with tenant_job_scope(ctx):
+        verified = storage_manager.verify_path_ownership(raw_str, context=ctx, require_job=False)
+        if not verified.is_file():
+            raise FileNotFoundError(f"File not found: {verified.name}")
+
+        ext = verified.suffix.lower()
+        doc_stem = sanitize_stem(verified.stem)
+        source_pdf_path: Optional[str] = None
+        target_lang = DEFAULT_TARGET_LANGUAGE
+        pages: List[Dict[str, Any]] = []
+
+        if ext == ".pdf":
+            source_pdf_path = str(verified)
+            raw_pdf_pages = extract_pdf_pages_structured(verified)
+            for rp in raw_pdf_pages:
+                pages.append({
+                    "page_number": rp["page_number"],
+                    "original_text": rp["text"],
+                    "translated_text": rp["text"],
+                    "indent_em": rp.get("indent_em", 0.0),
+                    "justify": rp.get("justify", False),
+                    "width_pt": rp.get("width_pt", 595.0),
+                    "height_pt": rp.get("height_pt", 842.0),
+                })
+        elif ext in EDITABLE_LOCAL_EXTENSIONS:
+            bundle = load_local_file_into_editor_bundle(verified, ctx=ctx, storage_manager=storage_manager)
+            pages = bundle["pages"]
+            target_lang = bundle.get("target_lang", DEFAULT_TARGET_LANGUAGE)
+            source_pdf_path = bundle.get("input_pdf_path")
+        else:
+            parsed = parse_document_to_pages(verified.read_bytes(), verified.name, prefer_docling=False)
+            for idx, p in enumerate(parsed.get("pages") or [], start=1):
+                txt = str(p.get("cleaned_text") or p.get("text") or "")
+                pages.append({
+                    "page_number": int(p.get("page_number", idx)),
+                    "original_text": txt,
+                    "translated_text": txt,
+                })
+
+        # Infer target language from parent folder name if it is a supported language code (e.g. books/<book>/hin/<file>)
+        if verified.parent.name.lower() in SUPPORTED_LANGUAGES:
+            target_lang = verified.parent.name.lower()
+        elif pages:
+            sample = "\n\n".join(str(p.get("translated_text") or "") for p in pages[:3]).strip()
+            if sample:
+                det = detect_language_from_text(sample)
+                det_code = getattr(det, "language_code", None)
+                if det_code in SUPPORTED_LANGUAGES:
+                    target_lang = det_code
+
+        return render_structured_document(
+            pages,
+            output_format=fmt,
+            target_lang=target_lang,
+            doc_stem=doc_stem,
+            book_title=doc_stem.replace("_", " "),
+            source_pdf_path=source_pdf_path,
+        )

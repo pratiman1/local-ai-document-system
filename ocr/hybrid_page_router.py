@@ -28,6 +28,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pymupdf
 
+from ocr.paragraph_structure import extract_paragraphs
+
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
     "cmmi",
     "cmsy",
@@ -209,6 +211,16 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     text_regions: List[Dict[str, Any]] = []
     formula_obstacles: List[Dict[str, Any]] = []
 
+    _all_sizes = [
+        float(sp.get("size", 11.0))
+        for _b in raw_dict.get("blocks", [])
+        if _b.get("type", 0) == 0
+        for _ln in _b.get("lines", [])
+        for sp in _ln.get("spans", [])
+        if sp.get("text", "").strip()
+    ]
+    page_median_font = sorted(_all_sizes)[len(_all_sizes) // 2] if _all_sizes else 11.0
+
     for b_idx, blk in enumerate(raw_dict.get("blocks", [])):
         if blk.get("type", 0) != 0:
             continue
@@ -255,11 +267,24 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         primary_color = colors[0] if colors else (0.0, 0.0, 0.0)
         align = _infer_alignment((bbox[0], bbox[1], bbox[2], bbox[3]), page_w)
 
+        # Paragraph-aware structure: unwrap visual line wraps, keep first-line indents & spacing
+        try:
+            paragraphs = extract_paragraphs(lines, page_median_font=page_median_font)
+        except Exception:
+            paragraphs = []
+        region_text = block_text
+        if paragraphs:
+            region_text = "\n".join(p["text"] for p in paragraphs).strip() or block_text
+            just_cnt = sum(1 for p in paragraphs if p["alignment"] == "justify")
+            if just_cnt and just_cnt >= max(1, len([p for p in paragraphs if p["line_count"] >= 2])) * 0.6:
+                align = "justify"
+
         text_regions.append({
             "region_id": f"p{page_number}_t{b_idx}",
             "page_number": page_number,
             "bbox": bbox,
-            "text": block_text,
+            "text": region_text,
+            "paragraphs": paragraphs,
             "font_size": avg_fs,
             "bold": is_bold,
             "color_rgb": list(primary_color),

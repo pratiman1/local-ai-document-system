@@ -436,6 +436,7 @@ def _layout_text_at_font_size(
     alignment: str = "left",
     rtl: bool = False,
     font_name: str = "helv",
+    first_line_indents_em: Optional[Sequence[float]] = None,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """
     Lays out `text` inside `region_bbox` at `font_size`, wrapping around all `obstacles`
@@ -456,6 +457,11 @@ def _layout_text_at_font_size(
     for p_idx, para in enumerate(paragraphs):
         words = para.split()
         w_idx = 0
+        is_first_line_of_para = True
+        indent_pt = 0.0
+        if first_line_indents_em:
+            em_val = first_line_indents_em[p_idx] if p_idx < len(first_line_indents_em) else first_line_indents_em[-1]
+            indent_pt = max(0.0, float(em_val)) * font_size
         while w_idx < len(words):
             if y + line_h > ry1 + 0.5:
                 return False, placed
@@ -484,6 +490,11 @@ def _layout_text_at_font_size(
                 )
             )
             sx0, sx1 = intervals[0]
+            if is_first_line_of_para and indent_pt > 0.0 and (sx1 - sx0) > indent_pt + 24.0:
+                if rtl:
+                    sx1 = sx1 - indent_pt
+                else:
+                    sx0 = sx0 + indent_pt
             avail_w = sx1 - sx0
 
             line_words: List[str] = []
@@ -527,6 +538,7 @@ def _layout_text_at_font_size(
                     "line_height": round(line_h, 2),
                     "alignment": "right" if rtl else alignment,
                 })
+            is_first_line_of_para = False
             y = round(y + line_h, 2)
 
         # Small paragraph gap when multiple paragraphs exist in one region
@@ -549,6 +561,7 @@ def fit_text_in_region_avoiding_obstacles(
     alignment: str = "left",
     font_name: str = "helv",
     binary_search_iters: int = 8,
+    first_line_indents_em: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """
     Finds the largest deterministic font size `s* in [s_min, orig_font_size]` via 8-iteration
@@ -574,6 +587,7 @@ def fit_text_in_region_avoiding_obstacles(
         alignment=alignment,
         rtl=rtl,
         font_name=font_name,
+        first_line_indents_em=first_line_indents_em,
     )
     if fits_hi:
         overlap_area, collisions = compute_total_graphic_overlap_area(lines_hi, obstacles)
@@ -603,6 +617,7 @@ def fit_text_in_region_avoiding_obstacles(
             alignment=alignment,
             rtl=rtl,
             font_name=font_name,
+            first_line_indents_em=first_line_indents_em,
         )
         if fits_mid:
             best_fits = True
@@ -854,6 +869,102 @@ def _draw_line_safe(
         pass
 
 
+def map_source_indents_em(
+    source_paragraphs: Optional[Sequence[Dict[str, Any]]],
+    translated_paragraph_count: int,
+) -> List[float]:
+    """
+    Maps source paragraph first-line indents (in em) onto translated paragraphs.
+    Same paragraph count -> 1:1 mapping; otherwise the dominant (median) source indent is
+    applied when at least half of the source paragraphs were indented.
+    """
+    n = max(0, int(translated_paragraph_count))
+    if not source_paragraphs or n == 0:
+        return []
+    src = [float(p.get("first_line_indent_em", 0.0) or 0.0) for p in source_paragraphs]
+    if len(src) == n:
+        return src
+    indented = [v for v in src if v > 0.0]
+    if indented and len(indented) * 2 >= len(src):
+        indented.sort()
+        dominant = indented[len(indented) // 2]
+        return [dominant] * n
+    return [0.0] * n
+
+
+def _render_region_as_html_paragraphs(
+    page: pymupdf.Page,
+    bbox: Sequence[float],
+    translated_text: str,
+    *,
+    source_paragraphs: Optional[Sequence[Dict[str, Any]]],
+    font_size: float,
+    bold: bool,
+    color_rgb: Sequence[float],
+    target_lang: str,
+    alignment: str,
+    s_min: float = 6.0,
+) -> bool:
+    """
+    Draws a whole region as real HTML paragraphs via HarfBuzz-shaped `insert_htmlbox`, preserving
+    first-line indent (`text-indent`), paragraph spacing, justified alignment and RTL direction.
+    Returns True only if everything fit (MuPDF scales down to `s_min` if needed); otherwise the
+    caller falls back to the per-line layout so nothing is lost.
+    """
+    if not hasattr(page, "insert_htmlbox"):
+        return False
+    paras = [p.strip() for p in (translated_text or "").splitlines() if p.strip()]
+    if not paras:
+        return True
+    rtl = is_rtl_language(target_lang)
+    indents = map_source_indents_em(source_paragraphs, len(paras))
+    spacing_pt: List[float] = []
+    for i in range(len(paras)):
+        if source_paragraphs and len(source_paragraphs) == len(paras):
+            spacing_pt.append(max(0.0, float(source_paragraphs[i].get("space_before_pt", 0.0) or 0.0)))
+        else:
+            spacing_pt.append(0.0)
+    fs = max(float(s_min), min(24.0, float(font_size)))
+    r_i = max(0, min(255, int(round(float(color_rgb[0]) * 255))))
+    g_i = max(0, min(255, int(round(float(color_rgb[1]) * 255))))
+    b_i = max(0, min(255, int(round(float(color_rgb[2]) * 255))))
+    if alignment == "justify":
+        align_css = "justify"
+    elif alignment in ("center", "right", "left"):
+        align_css = alignment
+    else:
+        align_css = "right" if rtl else "left"
+    if rtl and align_css == "left":
+        align_css = "right"
+    line_h = get_script_line_height(target_lang)
+    parts: List[str] = []
+    for i, ptxt in enumerate(paras):
+        ind = indents[i] if i < len(indents) else 0.0
+        style = f"text-indent:{ind * fs:.2f}pt;margin:{(spacing_pt[i] if i else 0.0):.2f}pt 0 0 0;"
+        parts.append(f'<p style="{style}">{html_lib.escape(ptxt)}</p>')
+    css = (
+        f"div{{font-family:sans-serif;font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
+        f"color:rgb({r_i},{g_i},{b_i});text-align:{align_css};line-height:{line_h:.2f};}}"
+        "p{padding:0;}"
+    )
+    x0, y0, x1, y1 = [float(v) for v in bbox[:4]]
+    pr = page.rect
+    rect = pymupdf.Rect(max(pr.x0, x0), max(pr.y0, y0 - 1.0), min(pr.x1, x1 + 2.0), min(pr.y1, y1 + fs * 0.3))
+    if rect.width < 8.0 or rect.height < 8.0:
+        return False
+    min_scale = max(0.35, min(1.0, float(s_min) / max(fs, 1.0)))
+    try:
+        rc = page.insert_htmlbox(
+            rect,
+            f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>",
+            css=css,
+            scale_low=min_scale,
+        )
+    except Exception:
+        return False
+    return isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0
+
+
 def ensure_scanned_page_text_region(
     page_layout: Dict[str, Any],
     translated_text: str,
@@ -935,6 +1046,7 @@ def reconstruct_pdf_deterministic(
     reading_order_by_page: Dict[int, List[str]] = {}
     total_overlap_area = 0.0
     total_collisions = 0
+    paragraph_mode_regions = 0
 
     try:
         for idx in range(input_page_count):
@@ -1009,6 +1121,27 @@ def reconstruct_pdf_deterministic(
                         and float(obs["bbox"][3]) >= rb[3] - 2.0
                     )
                 ]
+                src_paras = reg.get("paragraphs") or None
+                if src_paras and not any(
+                    compute_rect_intersection_area(reg["bbox"], obs["bbox"]) > 0.0
+                    for obs in reg_obstacles
+                    if obs.get("bbox")
+                ):
+                    if _render_region_as_html_paragraphs(
+                        page,
+                        reg["bbox"],
+                        t_text,
+                        source_paragraphs=src_paras,
+                        font_size=float(reg.get("font_size", 11.0)),
+                        bold=bool(reg.get("bold", False)),
+                        color_rgb=reg.get("color_rgb", [0.0, 0.0, 0.0]),
+                        target_lang=target_lang,
+                        alignment=str(reg.get("alignment", "left")),
+                        s_min=s_min,
+                    ):
+                        paragraph_mode_regions += 1
+                        continue
+                t_paras = [pp for pp in (t_text or "").splitlines() if pp.strip()]
                 fit = fit_text_in_region_avoiding_obstacles(
                     t_text,
                     reg["bbox"],
@@ -1018,6 +1151,7 @@ def reconstruct_pdf_deterministic(
                     s_min=s_min,
                     delta=delta,
                     alignment=str(reg.get("alignment", "left")),
+                    first_line_indents_em=map_source_indents_em(src_paras, len(t_paras)) or None,
                 )
                 total_overlap_area += float(fit["overlap_area"])
                 total_collisions += int(fit["collisions"])
@@ -1080,6 +1214,7 @@ def reconstruct_pdf_deterministic(
             "input_pages": input_page_count,
             "output_pages": output_page_count,
             "placed_line_count": len(all_placed_lines),
+            "paragraph_mode_regions": paragraph_mode_regions,
             "total_graphic_overlap_area": round(total_overlap_area, 4),
             "collision_count": total_collisions,
             "preserved_images": preserved_images,

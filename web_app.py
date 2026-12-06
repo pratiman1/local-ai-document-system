@@ -79,6 +79,7 @@ from exporters.layout_pdf_engine import (
     export_precision_layout_pdf,
 )
 from exporters.pdf_reconstructor import run_pdf_export_job
+from exporters.format_writers import SUPPORTED_OUTPUT_FORMATS, render_structured_document
 from exporters.seamless_copy_exporter import (
     align_pages_to_source_geometry,
     build_seamless_converted_copy,
@@ -161,6 +162,7 @@ from services.local_ai_formatter import (
     local_ai_suggest_word_improvements,
 )
 from services.local_document_loader import (
+    convert_saved_book_file,
     list_tenant_editable_files,
     load_local_file_into_editor_bundle,
     save_editor_bundle_to_book_folder,
@@ -494,6 +496,7 @@ def run_web_pipeline(
     tm_cache: Optional[TranslationMemoryCache] = None,
     controller: Optional[JobExecutionController] = None,
     max_workers: Optional[int] = None,
+    preferred_output_format: str = "same_as_input",
 ) -> Dict[str, Any]:
     """
     Executes the full headless pipeline (OCR -> Translation -> Enhancement -> PDF Export)
@@ -1025,6 +1028,7 @@ def run_processing_stages(
     tm_cache: Optional[TranslationMemoryCache] = None,
     controller: Optional[JobExecutionController] = None,
     max_workers: Optional[int] = None,
+    preferred_output_format: str = "same_as_input",
 ) -> Dict[str, Any]:
     """
     Runs the 4 sequential processing stages BEFORE export so the UI can pause and ask
@@ -1570,6 +1574,7 @@ def run_multilang_processing_stages(
     tm_cache: Optional[TranslationMemoryCache] = None,
     controller: Optional[JobExecutionController] = None,
     max_workers: Optional[int] = None,
+    preferred_output_format: str = "same_as_input",
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -2204,26 +2209,37 @@ def run_multilang_processing_stages(
 
                             batch_cb_exact = _batch_cb_exact
 
-                        with indictrans2_inference_slot(
-                            job_id=lang_job_id,
-                            tenant_id=lang_ctx.tenant_id,
-                            registry=thread_registry,
-                            record_id=thread_record_id,
-                            stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — Exact Same-Format Copy",
-                        ):
-                            exact_res = build_universal_exact_copy(
-                                original_filename=original_filename or "document.pdf",
-                                original_file_bytes=file_bytes,
-                                source_pdf_path=str(input_pdf_path),
-                                translate_texts_fn=batch_cb_exact,
-                                translated_pages=aligned_pages,
-                                source_lang=source_lang,
+                        pref_fmt = (preferred_output_format or "same_as_input").strip().lower()
+                        if pref_fmt in SUPPORTED_OUTPUT_FORMATS:
+                            exact_res = render_structured_document(
+                                aligned_pages,
+                                output_format=pref_fmt,
                                 target_lang=tgt_lang,
                                 doc_stem=doc_stem,
-                                domain=domain_profile,
-                                tenant_id=lang_ctx.tenant_id,
-                                tm_cache=active_tm_cache,
+                                book_title=clean_book_ctx.replace("_", " "),
+                                source_pdf_path=str(input_pdf_path),
                             )
+                        else:
+                            with indictrans2_inference_slot(
+                                job_id=lang_job_id,
+                                tenant_id=lang_ctx.tenant_id,
+                                registry=thread_registry,
+                                record_id=thread_record_id,
+                                stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — Exact Same-Format Copy",
+                            ):
+                                exact_res = build_universal_exact_copy(
+                                    original_filename=original_filename or "document.pdf",
+                                    original_file_bytes=file_bytes,
+                                    source_pdf_path=str(input_pdf_path),
+                                    translate_texts_fn=batch_cb_exact,
+                                    translated_pages=aligned_pages,
+                                    source_lang=source_lang,
+                                    target_lang=tgt_lang,
+                                    doc_stem=doc_stem,
+                                    domain=domain_profile,
+                                    tenant_id=lang_ctx.tenant_id,
+                                    tm_cache=active_tm_cache,
+                                )
                         book_root_exact = resolve_within(
                             storage_manager.get_tenant_root(lang_ctx), "books", clean_book_ctx, tgt_lang
                         )
@@ -2462,6 +2478,8 @@ def publish_multilang_documents(
         "themed_pdf",
         "animated_html",
         "docx",
+        "xlsx",
+        "html",
         "txt",
         "md",
         "zip",
@@ -2470,7 +2488,7 @@ def publish_multilang_documents(
     if not chosen_fmts:
         raise ValueError(
             "Please select at least one export format "
-            "(pdf, precision_layout_pdf, seamless_copy, themed_pdf, animated_html, docx, txt, md, zip)."
+            "(pdf, precision_layout_pdf, seamless_copy, themed_pdf, animated_html, docx, xlsx, html, txt, md, zip)."
         )
 
     langs_map = multi_bundle.get("languages", {})
@@ -2492,7 +2510,6 @@ def publish_multilang_documents(
     saved_paths: List[str] = []
     warnings: List[str] = []
 
-    has_python_docx = importlib.util.find_spec("docx") is not None
     need_pdf = ("pdf" in chosen_fmts) or ("zip" in chosen_fmts and len(chosen_fmts) == 1)
     need_precision_layout_pdf = "precision_layout_pdf" in chosen_fmts
     need_seamless_copy = "seamless_copy" in chosen_fmts
@@ -2501,6 +2518,8 @@ def publish_multilang_documents(
     need_txt = "txt" in chosen_fmts
     need_md = "md" in chosen_fmts
     need_docx = "docx" in chosen_fmts
+    need_xlsx = "xlsx" in chosen_fmts
+    need_html = "html" in chosen_fmts
     need_zip = "zip" in chosen_fmts
 
     # Extract input book visual theme once (used for themed_pdf & animated_html)
@@ -2533,9 +2552,6 @@ def publish_multilang_documents(
                 "pdf_transition_duration": 0.55,
                 "animation_style": "book-curl",
             }
-
-    if need_docx and not has_python_docx:
-        warnings.append("Optional package `python-docx` is not installed (`pip install python-docx`); DOCX export skipped.")
 
     with tenant_job_scope(ctx):
         book_root = resolve_within(storage_manager.get_tenant_root(ctx), "books", clean_book_ctx)
@@ -2777,28 +2793,90 @@ def publish_multilang_documents(
                     atomic_write_bytes(bp, md_bytes)
                     saved_paths.append(str(bp))
 
-            if need_docx and has_python_docx:
-                import docx as py_docx  # type: ignore
-                docx_name = f"{doc_stem}_{lg}.docx"
+            if need_docx:
+                rendered_docx = render_structured_document(
+                    lb.get("pages") or [
+                        {"page_number": n, "original_text": exp_pages[str(n)].get("original_text", ""), "translated_text": exp_pages[str(n)].get("translated_text", "")}
+                        for n in ordered_nums
+                    ],
+                    output_format="docx",
+                    target_lang=lg,
+                    doc_stem=doc_stem,
+                    book_title=clean_book_ctx.replace("_", " "),
+                    source_pdf_path=str(lb.get("input_pdf_path") or "") or None,
+                )
+                docx_name = rendered_docx["filename"]
+                docx_bytes = rendered_docx["bytes"]
                 docx_path = storage_manager.allocate_export_path(docx_name, context=lg_ctx)
-                d_doc = py_docx.Document()
-                d_doc.add_heading(f"{clean_book_ctx} ({lg})", level=1)
-                for n in ordered_nums:
-                    d_doc.add_heading(f"Page {n}", level=2)
-                    d_doc.add_paragraph(exp_pages[str(n)].get("translated_text", ""))
-                d_doc.save(str(docx_path))
-                docx_bytes = docx_path.read_bytes()
+                atomic_write_bytes(docx_path, docx_bytes)
                 per_lang_artifacts[lg]["docx"] = {
                     "filename": docx_name,
                     "path": str(docx_path),
                     "bytes": docx_bytes,
-                    "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "mime": rendered_docx["mime"],
                 }
                 if not primary_name:
                     primary_name, primary_path = docx_name, str(docx_path)
                 if save_to_book_folder:
                     bp = resolve_within(lg_dir, docx_name)
                     atomic_write_bytes(bp, docx_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_xlsx:
+                rendered_xlsx = render_structured_document(
+                    lb.get("pages") or [
+                        {"page_number": n, "original_text": exp_pages[str(n)].get("original_text", ""), "translated_text": exp_pages[str(n)].get("translated_text", "")}
+                        for n in ordered_nums
+                    ],
+                    output_format="xlsx",
+                    target_lang=lg,
+                    doc_stem=doc_stem,
+                    book_title=clean_book_ctx.replace("_", " "),
+                )
+                xlsx_name = rendered_xlsx["filename"]
+                xlsx_bytes = rendered_xlsx["bytes"]
+                xlsx_path = storage_manager.allocate_export_path(xlsx_name, context=lg_ctx)
+                atomic_write_bytes(xlsx_path, xlsx_bytes)
+                per_lang_artifacts[lg]["xlsx"] = {
+                    "filename": xlsx_name,
+                    "path": str(xlsx_path),
+                    "bytes": xlsx_bytes,
+                    "mime": rendered_xlsx["mime"],
+                }
+                if not primary_name:
+                    primary_name, primary_path = xlsx_name, str(xlsx_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, xlsx_name)
+                    atomic_write_bytes(bp, xlsx_bytes)
+                    saved_paths.append(str(bp))
+
+            if need_html:
+                rendered_html = render_structured_document(
+                    lb.get("pages") or [
+                        {"page_number": n, "original_text": exp_pages[str(n)].get("original_text", ""), "translated_text": exp_pages[str(n)].get("translated_text", "")}
+                        for n in ordered_nums
+                    ],
+                    output_format="html",
+                    target_lang=lg,
+                    doc_stem=doc_stem,
+                    book_title=clean_book_ctx.replace("_", " "),
+                    source_pdf_path=str(lb.get("input_pdf_path") or "") or None,
+                )
+                html_name = rendered_html["filename"]
+                html_bytes = rendered_html["bytes"]
+                html_path = storage_manager.allocate_export_path(html_name, context=lg_ctx)
+                atomic_write_bytes(html_path, html_bytes)
+                per_lang_artifacts[lg]["html"] = {
+                    "filename": html_name,
+                    "path": str(html_path),
+                    "bytes": html_bytes,
+                    "mime": rendered_html["mime"],
+                }
+                if not primary_name:
+                    primary_name, primary_path = html_name, str(html_path)
+                if save_to_book_folder:
+                    bp = resolve_within(lg_dir, html_name)
+                    atomic_write_bytes(bp, html_bytes)
                     saved_paths.append(str(bp))
 
             if auth_db is not None and primary_name:
@@ -2936,6 +3014,7 @@ def apply_page_editor_changes(
     margin_preset: str = "normal",
     font_family: str = "Noto Serif",
     paragraph_spacing: int = 6,
+    first_line_indent_em: Optional[float] = None,
     show_header: bool = False,
     header_text: str = "",
     show_footer: bool = False,
@@ -2966,6 +3045,8 @@ def apply_page_editor_changes(
             p["font_size"] = clean_fs
             p["line_spacing"] = clean_ls
             p["paragraph_spacing"] = clean_ps
+            if first_line_indent_em is not None:
+                p["first_line_indent_em"] = max(0.0, min(4.0, float(first_line_indent_em)))
             p["margin_preset"] = clean_margin
             p["show_header"] = bool(show_header)
             p["header_text"] = str(header_text or "")[:120]
@@ -4114,8 +4195,8 @@ def _render_word_studio_tab(
                     )
                     st.rerun()
 
-        # ---- Expanded MS Word Formatting Row (Font Family, Paragraph Spacing, Header/Footer/Page #) ----
-        f1, f2, f3, f4, f5 = st.columns([1.4, 1.2, 1.1, 1.1, 1.0])
+        # ---- Expanded MS Word Formatting Row (Font Family, Para Spacing, First-Line Indent, Header/Footer/Page #) ----
+        f1, f2, f_ind, f3, f4, f5 = st.columns([1.3, 1.1, 1.1, 1.0, 1.0, 0.8])
         with f1:
             font_cur = cur_page.get("font_family", "Noto Serif")
             font_family = st.selectbox(
@@ -4132,6 +4213,15 @@ def _render_word_studio_tab(
                 value=int(cur_page.get("paragraph_spacing", 6)),
                 step=2,
                 key=f"word_ps_{lang_key}_{cur_p_num}",
+            )
+        with f_ind:
+            first_line_indent_em = st.slider(
+                "First-Line Indent (em)",
+                min_value=0.0,
+                max_value=3.0,
+                value=float(cur_page.get("first_line_indent_em", cur_page.get("indent_em", 0.0)) or 0.0),
+                step=0.25,
+                key=f"word_indent_{lang_key}_{cur_p_num}",
             )
         with f3:
             show_header = st.checkbox("Header", value=bool(cur_page.get("show_header", False)), key=f"word_hdr_{lang_key}_{cur_p_num}")
@@ -4269,6 +4359,7 @@ def _render_word_studio_tab(
                     margin_preset=margin_preset,
                     font_family=font_family,
                     paragraph_spacing=paragraph_spacing,
+                    first_line_indent_em=first_line_indent_em,
                     show_header=show_header,
                     header_text=header_text,
                     show_footer=show_footer,
@@ -4398,7 +4489,7 @@ def _render_word_studio_tab(
 
     # Live MS Word Paper Sheet Preview (XSS-safe HTML escaping)
     safe_paragraphs = [
-        f"<p style='margin: 0 0 {paragraph_spacing}pt 0;'>{html_lib.escape(para).replace(chr(10), '<br>')}</p>"
+        f"<p style='margin: 0 0 {paragraph_spacing}pt 0; text-indent: {first_line_indent_em:.2f}em;'>{html_lib.escape(para).replace(chr(10), '<br>')}</p>"
         for para in (edited_text or "").split("\n\n")
     ]
     safe_preview_html = "".join(safe_paragraphs)
@@ -4451,8 +4542,15 @@ def _render_word_studio_tab(
         with sv2:
             save_fmt = st.selectbox(
                 "Format",
-                options=["pdf", "txt", "md"],
-                format_func=lambda f: {"pdf": "📄 PDF", "txt": "📃 TXT", "md": "🧾 Markdown"}[f],
+                options=["pdf", "docx", "xlsx", "html", "txt", "md"],
+                format_func=lambda f: {
+                    "pdf": "📄 PDF",
+                    "docx": "📝 Word (.docx)",
+                    "xlsx": "📊 Excel (.xlsx)",
+                    "html": "🌐 HTML",
+                    "txt": "📃 TXT",
+                    "md": "🧾 Markdown",
+                }[f],
                 key=f"studio_save_fmt_{lang_key}",
             )
         with sv3:
@@ -6342,15 +6440,30 @@ def _render_admin_governance_tab(
         # ---- Automated Tier 2 Layout Engine (Yanfu Isolated Venv + IndicTrans2 OpenAI Bridge) ----
         st.divider()
         st.markdown("##### 📐 Automated Tier 2 Layout Engine — Yanfu & IndicTrans2 Loopback Bridge")
-        st.caption(
-            "Automatically installs `yanfu` into an isolated `venv_yanfu/` (Python 3.10–3.12 — never touches your main `./venv`) "
-            "and manages the local loopback IndicTrans2 OpenAI bridge (`http://127.0.0.1:8099/v1`) for **Precision Layout PDF** export."
-        )
+        with st.expander("ℹ️ When to Start / Stop This Bridge & Why (Read Before Starting)", expanded=False):
+            st.markdown(
+                "- **When to START:** Only when you want to export a **Precision Layout PDF** using **Tier 2 (Yanfu / DocTranslater)** in Step 4.\n"
+                "- **Normal conversions do NOT need it:** Regular PDF, DOCX, Excel, HTML, Seamless Copy, and Local Ollama AI Correction all work without this bridge.\n"
+                "- **When to STOP:** Click **⏹️ Stop Bridge** when you are done exporting — on a CPU VPS, keeping it running holds extra RAM.\n"
+                "- **Why `127.0.0.1:8099` does not open in your browser:** For security, the bridge binds strictly to the **server's private loopback** (not public internet). Use **🩺 Test Bridge (Server-Side)** below to verify it."
+            )
+
         _ext_layout = dep_info.get("layout_engines") or detect_external_layout_engines(probe_bridge=False)
         _bridge_rt = get_bridge_runtime_status(probe_health=False)
         _bridge_up = bool(_ext_layout.get("bridge_healthy") or _bridge_rt.get("managed_running"))
         _yanfu_bin = _ext_layout.get("yanfu_bin")
         _tier2_ok = bool(_bridge_up and (_yanfu_bin or _ext_layout.get("doctranslater_bin")))
+
+        # Persisted server-side bridge status banner
+        if _bridge_up:
+            st.success(
+                f"🟢 **IndicTrans2 Bridge is RUNNING** (internal server-only loopback `127.0.0.1:{_bridge_rt.get('port', 8099)}` · "
+                f"PID `{os.getpid()}`)"
+            )
+        else:
+            st.info(
+                "⚪ **IndicTrans2 Bridge is STOPPED** (0 MB extra RAM used · Tier 1 Native Layout Engine is active by default)."
+            )
 
         ym1, ym2, ym3 = st.columns(3)
         ym1.metric(
@@ -6359,9 +6472,9 @@ def _render_admin_governance_tab(
             "venv_yanfu / PATH" if _yanfu_bin else "Tier 1 Native Active",
         )
         ym2.metric(
-            "IndicTrans2 Bridge (8099)",
+            "IndicTrans2 Bridge",
             "🟢 Running" if _bridge_up else "⚪ Stopped",
-            _bridge_rt.get("url", "http://127.0.0.1:8099"),
+            f"Internal loopback :{ _bridge_rt.get('port', 8099) } (server-only)",
         )
         ym3.metric(
             "Tier 2 Precision Layout",
@@ -6376,7 +6489,7 @@ def _render_admin_governance_tab(
                 type="primary",
                 key="gov_auto_heal_yanfu",
                 use_container_width=True,
-                help="Creates isolated venv_yanfu/, installs yanfu in background, and starts the 127.0.0.1:8099 IndicTrans2 bridge.",
+                help="Creates isolated venv_yanfu/, installs yanfu in background, and starts the internal 127.0.0.1:8099 bridge.",
             ):
                 bg_res = healer.start_yanfu_auto_heal_background(
                     allow_install=True,
@@ -6390,48 +6503,68 @@ def _render_admin_governance_tab(
                 else:
                     st.session_state["gov_self_heal_notice"] = (
                         "success",
-                        "Started automated Yanfu isolated install + IndicTrans2 bridge self-heal in the background. Click 'Probe Yanfu & Bridge' to check progress.",
+                        "Started automated Yanfu isolated install + IndicTrans2 bridge self-heal in the background. Click 'Test Bridge (Server-Side)' to check progress.",
                     )
                 st.rerun()
         with yb2:
-            if st.button("🔌 Start Bridge (8099)", key="gov_start_bridge_8099", use_container_width=True):
-                br_res = start_bridge_background()
+            if st.button(
+                "🔌 Start Bridge (8099)",
+                key="gov_start_bridge_8099",
+                disabled=_bridge_up,
+                use_container_width=True,
+            ):
+                with st.spinner("Starting internal IndicTrans2 bridge on 127.0.0.1:8099..."):
+                    br_res = start_bridge_background()
+                st.session_state["gov_bridge_last_test"] = br_res
                 st.session_state["gov_self_heal_notice"] = (
                     "success" if br_res.get("running") else "warning",
                     br_res.get("detail", "Bridge start attempted."),
                 )
                 st.rerun()
         with yb3:
-            if st.button("⏹️ Stop Bridge", key="gov_stop_bridge_8099", use_container_width=True):
-                st_res = stop_bridge_background()
+            if st.button(
+                "⏹️ Stop Bridge",
+                key="gov_stop_bridge_8099",
+                disabled=(not _bridge_up),
+                use_container_width=True,
+            ):
+                with st.spinner("Stopping internal IndicTrans2 bridge..."):
+                    st_res = stop_bridge_background()
+                st.session_state["gov_bridge_last_test"] = st_res
                 st.session_state["gov_self_heal_notice"] = ("success", st_res.get("detail", "Bridge stopped."))
                 st.rerun()
         with yb4:
-            if st.button("🔍 Probe Yanfu & Bridge", key="gov_probe_yanfu_bridge", use_container_width=True):
-                fresh_y = healer.run_targeted_self_heal(
-                    db_path=settings_local.auth_db_path,
-                    check_directories=False,
-                    check_sqlite=False,
-                    check_configs=False,
-                    check_dependencies=False,
-                    probe_ollama=False,
-                    check_models_and_abi=False,
-                    check_rag_and_tm=False,
-                    check_job_locks=False,
-                    check_yanfu_tier2=True,
-                    auto_start_bridge=False,
-                    job_coordinator=job_coord_admin,
-                    tenant_id=current_user.tenant_id,
-                )
+            if st.button("🩺 Test Bridge (Server-Side)", key="gov_probe_yanfu_bridge", use_container_width=True):
+                with st.spinner("Probing internal server loopback /health & Yanfu binary..."):
+                    fresh_y = healer.run_targeted_self_heal(
+                        db_path=settings_local.auth_db_path,
+                        check_directories=False,
+                        check_sqlite=False,
+                        check_configs=False,
+                        check_dependencies=False,
+                        probe_ollama=False,
+                        check_models_and_abi=False,
+                        check_rag_and_tm=False,
+                        check_job_locks=False,
+                        check_yanfu_tier2=True,
+                        auto_start_bridge=False,
+                        job_coordinator=job_coord_admin,
+                        tenant_id=current_user.tenant_id,
+                    )
                 st.session_state["phase14_health_report"] = fresh_y
                 y_info = fresh_y.get("yanfu_tier2") or {}
+                st.session_state["gov_bridge_last_test"] = y_info
                 st.session_state["gov_self_heal_notice"] = (
-                    "success" if y_info.get("tier2_ready") else "warning",
-                    f"Yanfu={'Found' if y_info.get('yanfu_bin') else 'Missing'} · "
-                    f"Bridge={'Healthy ✅' if y_info.get('bridge_healthy') else 'Stopped ⚪'} · "
+                    "success" if y_info.get("bridge_healthy") else "warning",
+                    f"Server-Side Bridge Probe: Bridge={'Healthy ✅' if y_info.get('bridge_healthy') else 'Stopped ⚪'} · "
+                    f"Yanfu={'Found ✅' if y_info.get('yanfu_bin') else 'Missing ⚪'} · "
                     f"Tier 2 Ready={'Yes ✅' if y_info.get('tier2_ready') else 'No (Tier 1 active)'}.",
                 )
                 st.rerun()
+
+        _last_br_test = st.session_state.get("gov_bridge_last_test")
+        if isinstance(_last_br_test, dict) and _last_br_test:
+            st.caption(f"Last Server-Side Bridge Check: `{_last_br_test}`")
 
         _y_bg = get_yanfu_auto_heal_state()
         if _y_bg.get("status") not in (None, "idle"):
@@ -6825,6 +6958,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 "Runs fast 2D Fourier deskew, book-spine shadow flattening, and halftone denoising "
                 "ONLY on scanned pages / camera photos (0 ms overhead on native digital PDFs)."
             ),
+        )
+
+        preferred_output_format = st.selectbox(
+            "📤 Preferred Output Format",
+            options=["same_as_input", "pdf", "docx", "xlsx", "html", "txt", "md"],
+            index=0,
+            key="preferred_output_format",
+            format_func=lambda f: {
+                "same_as_input": "📎 Same as Input (Exact Layout & Pictures)",
+                "pdf": "📄 PDF (.pdf — Indented & HarfBuzz Shaped)",
+                "docx": "📝 Word Document (.docx — Editable + Pictures)",
+                "xlsx": "📊 Excel Workbook (.xlsx — Paragraph Table)",
+                "html": "🌐 Web Page (.html — Responsive + Pictures)",
+                "txt": "📃 Plain Text (.txt, UTF-8)",
+                "md": "🧾 Markdown (.md)",
+            }[f],
+            help="Choose 'Same as Input' for exact layout/picture cloning, or pick any target format (DOCX, PDF, Excel, HTML, TXT, MD).",
         )
 
         st.divider()
@@ -7273,6 +7423,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "translator": warm_trans_bg,
                                 "speed_mode": speed_mode,
                                 "max_workers": int(selected_max_workers),
+                                "preferred_output_format": preferred_output_format,
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
@@ -7391,6 +7542,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             translator=warm_translator,
                             speed_mode=speed_mode,
                             max_workers=int(selected_max_workers),
+                            preferred_output_format=preferred_output_format,
                         ):
                             elapsed_s = time.monotonic() - started_at
                             elapsed_lbl = format_duration(elapsed_s)
@@ -7538,18 +7690,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "themed_pdf",
                                 "animated_html",
                                 "docx",
+                                "xlsx",
+                                "html",
                                 "txt",
                                 "md",
                                 "zip",
                             ],
-                            default=["seamless_copy", "themed_pdf", "animated_html", "zip"] if len(ready_langs) > 1 else ["seamless_copy", "themed_pdf", "animated_html"],
+                            default=["seamless_copy", "docx", "xlsx", "zip"] if len(ready_langs) > 1 else ["seamless_copy", "docx", "xlsx"],
                             format_func=lambda f: {
                                 "precision_layout_pdf": "📐 Precision Layout PDF (Formulas + Images + Columns)",
                                 "seamless_copy": "📎 Seamless Copy (Exact Input Format + Page Alignment)",
                                 "pdf": "📄 PDF (Layout-Preserved)",
                                 "themed_pdf": "✨ Beautiful Themed PDF (Book Theme + Page Transitions)",
                                 "animated_html": "🎞️ Animated Interactive Book (.html Flipbook)",
-                                "docx": "📝 Word Document (.docx)",
+                                "docx": "📝 Word Document (.docx — Indents & Pictures)",
+                                "xlsx": "📊 Excel Workbook (.xlsx — Paragraph Table)",
+                                "html": "🌐 Web Page (.html — Responsive + Pictures)",
                                 "txt": "📃 Plain Text (.txt, UTF-8)",
                                 "md": "🧾 Markdown (.md)",
                                 "zip": "📦 ZIP Bundle (All Selected Languages)",
@@ -7698,28 +7854,62 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 for book_name, files in grouped_books.items():
                     with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
                         for fpath in files:
-                            c1, c2, c3 = st.columns([2.6, 1.0, 1.0])
+                            c1, c_fmt, c2, c3 = st.columns([2.2, 1.15, 1.05, 0.85])
                             rel_label = (
                                 f"{fpath.parent.name}/{fpath.name}"
                                 if fpath.parent.name != book_name
                                 else fpath.name
                             )
+                            fpath_str = str(fpath)
                             with c1:
                                 st.write(f"`{rel_label}` ({fpath.stat().st_size / 1024:.1f} KB)")
+                            with c_fmt:
+                                dl_fmt = st.selectbox(
+                                    "Format",
+                                    options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
+                                    format_func=lambda fmt: {
+                                        "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
+                                        "pdf": "📄 PDF",
+                                        "docx": "📝 DOCX",
+                                        "xlsx": "📊 EXCEL (.xlsx)",
+                                        "html": "🌐 HTML",
+                                        "txt": "📃 TXT",
+                                        "md": "🧾 MD",
+                                    }[fmt],
+                                    label_visibility="collapsed",
+                                    key=f"book_fmt_{book_name}_{rel_label}",
+                                )
                             with c2:
-                                fpath_str = str(fpath)
-                                if st.session_state.get("prepared_book_dl_path") == fpath_str:
-                                    st.download_button(
-                                        label="⬇️ Download",
-                                        data=fpath.read_bytes(),
-                                        file_name=fpath.name,
-                                        mime=_mime_for_path(fpath),
-                                        type="primary",
-                                        key=f"book_{book_name}_{rel_label}",
-                                    )
+                                prep_token = f"{fpath_str}|{dl_fmt}"
+                                if st.session_state.get("prepared_book_dl_token") == prep_token:
+                                    try:
+                                        if dl_fmt == "original":
+                                            dl_bytes = fpath.read_bytes()
+                                            dl_name = fpath.name
+                                            dl_mime = _mime_for_path(fpath)
+                                        else:
+                                            conv = convert_saved_book_file(
+                                                fpath,
+                                                dl_fmt,
+                                                ctx=ctx_books,
+                                                storage_manager=storage_manager,
+                                            )
+                                            dl_bytes = conv["bytes"]
+                                            dl_name = conv["filename"]
+                                            dl_mime = conv["mime"]
+                                        st.download_button(
+                                            label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
+                                            data=dl_bytes,
+                                            file_name=dl_name,
+                                            mime=dl_mime,
+                                            type="primary",
+                                            key=f"book_{book_name}_{rel_label}_{dl_fmt}",
+                                        )
+                                    except Exception as conv_exc:
+                                        st.error(f"Convert failed: {conv_exc}")
                                 else:
                                     if st.button("📦 Prepare", key=f"prep_book_{book_name}_{rel_label}"):
-                                        st.session_state["prepared_book_dl_path"] = fpath_str
+                                        st.session_state["prepared_book_dl_token"] = prep_token
                                         st.rerun()
                             with c3:
                                 if st.button("🗑️ Trash", key=f"trash_{book_name}_{rel_label}"):

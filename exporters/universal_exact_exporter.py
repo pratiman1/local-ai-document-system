@@ -296,8 +296,11 @@ def export_exact_pdf_copy(
     # Build 1-to-1 region translation map
     region_map: Dict[str, str] = dict(translated_regions or {})
     if translate_texts_fn is not None:
-        rids_to_translate: List[str] = []
-        texts_to_translate: List[str] = []
+        # One paragraph = one translation unit (regions hold one paragraph per "\n"), so the
+        # model never receives sentences cut at visual line wraps.
+        unit_rids: List[str] = []
+        unit_texts: List[str] = []
+        region_unit_slots: Dict[str, List[int]] = {}
         for pl in page_layouts:
             for reg in pl.get("text_regions", []):
                 rid = str(reg["region_id"])
@@ -306,11 +309,16 @@ def export_exact_pdf_copy(
                 if reg.get("synthetic_scanned_fallback"):
                     region_map[rid] = str(reg.get("text", ""))
                     continue
-                rids_to_translate.append(rid)
-                texts_to_translate.append(str(reg.get("text", "")))
-        if texts_to_translate:
-            translated_list = _translate_unique_texts(
-                texts_to_translate,
+                paras = [p for p in str(reg.get("text", "")).split("\n")]
+                slots: List[int] = []
+                for ptxt in paras:
+                    slots.append(len(unit_texts))
+                    unit_rids.append(rid)
+                    unit_texts.append(ptxt)
+                region_unit_slots[rid] = slots
+        if unit_texts:
+            translated_units = _translate_unique_texts(
+                unit_texts,
                 translate_texts_fn,
                 source_lang=source_lang,
                 target_lang=target_lang,
@@ -318,8 +326,10 @@ def export_exact_pdf_copy(
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
             )
-            for rid, tr_txt in zip(rids_to_translate, translated_list):
-                region_map[rid] = tr_txt
+            for rid, slots in region_unit_slots.items():
+                region_map[rid] = "\n".join(
+                    translated_units[i].strip() for i in slots if translated_units[i].strip()
+                )
     else:
         # Fallback mapping from pre-translated page text when no live translator callback is supplied
         for pl in page_layouts:
