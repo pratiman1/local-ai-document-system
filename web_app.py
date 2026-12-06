@@ -168,6 +168,12 @@ from services.local_document_loader import (
     save_editor_bundle_to_book_folder,
 )
 from services.offline_rag_engine import OfflineBookRAG, format_rag_prompt_block
+from services.publishing_pipeline import (
+    clean_ocr_and_deduplicate_pages,
+    extract_book_bible_entities,
+    format_book_bible_prompt_block,
+    run_literary_copy_editor_pass,
+)
 from services.proofreading_suggester import (
     apply_suggestion_action,
     generate_ai_suggestions,
@@ -497,6 +503,7 @@ def run_web_pipeline(
     controller: Optional[JobExecutionController] = None,
     max_workers: Optional[int] = None,
     preferred_output_format: str = "same_as_input",
+    literary_polish_mode: str = "smart_flagged",
 ) -> Dict[str, Any]:
     """
     Executes the full headless pipeline (OCR -> Translation -> Enhancement -> PDF Export)
@@ -1029,6 +1036,7 @@ def run_processing_stages(
     controller: Optional[JobExecutionController] = None,
     max_workers: Optional[int] = None,
     preferred_output_format: str = "same_as_input",
+    literary_polish_mode: str = "smart_flagged",
 ) -> Dict[str, Any]:
     """
     Runs the 4 sequential processing stages BEFORE export so the UI can pause and ask
@@ -1575,6 +1583,7 @@ def run_multilang_processing_stages(
     controller: Optional[JobExecutionController] = None,
     max_workers: Optional[int] = None,
     preferred_output_format: str = "same_as_input",
+    literary_polish_mode: str = "smart_flagged",
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1723,6 +1732,12 @@ def run_multilang_processing_stages(
                     page_number=int(pg_d.get("page_number", idx)),
                     original_text=_truncate_preview(pg_d.get("text", "")),
                 )
+
+        # Stage A & B (Human-Grade Publishing): Pre-translation OCR repair, duplicate heading filter & Pass 0 Book Bible
+        ocr_clean_res = clean_ocr_and_deduplicate_pages(extracted_pages)
+        extracted_pages = ocr_clean_res["pages"]
+        book_bible_entities = extract_book_bible_entities(extracted_pages, min_freq=2, max_terms=40)
+        book_bible_block = format_book_bible_prompt_block(book_bible_entities)
 
         total_pages = len(extracted_pages)
         document_id: Optional[str] = None
@@ -2136,6 +2151,29 @@ def run_multilang_processing_stages(
                     except Exception:
                         pass
 
+                    # Stage C & D (Human-Grade Publishing): Readability Quality Gate + optional Literary Copy-Editor Pass
+                    pub_qual = run_literary_copy_editor_pass(
+                        aligned_pages,
+                        target_lang=tgt_lang,
+                        mode=literary_polish_mode,
+                        domain_profile=domain_profile,
+                        book_bible_block=book_bible_block,
+                    )
+                    aligned_pages = pub_qual["pages"]
+                    for _ap in aligned_pages:
+                        _apn = str(int(_ap["page_number"]))
+                        if _apn in export_pages_dict:
+                            export_pages_dict[_apn]["translated_text"] = _ap["translated_text"]
+                    publishing_quality_summary = {
+                        "average_readability_score": pub_qual["average_readability_score"],
+                        "polished_pages": pub_qual["polished_pages"],
+                        "flagged_pages": pub_qual["flagged_pages"],
+                        "ocr_repairs": ocr_clean_res["ocr_repairs"],
+                        "duplicate_lines_removed": ocr_clean_res["duplicate_lines_removed"],
+                        "headers_removed": ocr_clean_res["headers_removed"],
+                        "book_bible_terms": len(book_bible_entities),
+                    }
+
                     # Stage 5 of 5: Editing Suggestions & Better Word Choices (88% -> 100% of lang_span)
                     all_suggestions: List[Dict[str, Any]] = []
                     for idx, p in enumerate(aligned_pages, start=1):
@@ -2298,6 +2336,8 @@ def run_multilang_processing_stages(
                         "export_pages_dict": export_pages_dict,
                         "pages": aligned_pages,
                         "suggestions": all_suggestions,
+                        "publishing_quality": publishing_quality_summary,
+                        "book_bible_entities": book_bible_entities,
                         "proofreading_complete": False,
                     }
             except Exception as exc:
@@ -4050,22 +4090,38 @@ def _render_word_studio_tab(
 
     # ---- Phase 10: Page Approval Progress Strip & Status Navigator ----
     approved_count = sum(1 for p in pages if p.get("approved"))
-    st.progress(
-        approved_count / max(1, len(pages)),
-        text=f"📋 Page Review Progress: {approved_count} of {len(pages)} page(s) approved",
-    )
+    flagged_pns = [int(p["page_number"]) for p in pages if p.get("readability_score") is not None and int(p.get("readability_score", 100)) < 80]
+    prog_c1, prog_c2 = st.columns([3.0, 1.4])
+    with prog_c1:
+        st.progress(
+            approved_count / max(1, len(pages)),
+            text=f"📋 Page Review Progress: {approved_count} of {len(pages)} page(s) approved"
+            + (f" · ⚠️ {len(flagged_pns)} page(s) flagged (<80)" if flagged_pns else ""),
+        )
+    with prog_c2:
+        only_flagged = st.checkbox(
+            f"⚠️ Only Flagged ({len(flagged_pns)})",
+            value=False,
+            disabled=(len(flagged_pns) == 0),
+            key=f"word_only_flagged_{lang_key}",
+        )
+    nav_page_numbers = flagged_pns if (only_flagged and flagged_pns) else page_numbers
 
     def _page_status_label(pn: int) -> str:
         pg = next((x for x in pages if int(x["page_number"]) == pn), None)
         if not pg:
             return f"Page {pn}"
+        sc = pg.get("readability_score")
+        sc_tag = f" · {int(sc)}/100" if sc is not None else ""
         if pg.get("approved"):
-            return f"✅ Page {pn} (Approved)"
-        if pg.get("ai_enhanced"):
-            return f"✨ Page {pn} (AI Polished)"
+            return f"✅ Page {pn} (Approved{sc_tag})"
+        if pg.get("ai_enhanced") or pg.get("literary_polished"):
+            return f"✨ Page {pn} (AI Polished{sc_tag})"
         if pg.get("edited"):
-            return f"✏️ Page {pn} (Edited)"
-        return f"⏳ Page {pn} (Pending)"
+            return f"✏️ Page {pn} (Edited{sc_tag})"
+        if sc is not None and int(sc) < 80:
+            return f"⚠️ Page {pn} (Needs Review{sc_tag})"
+        return f"⏳ Page {pn} (Pending{sc_tag})"
 
     # ---- MS Word Style Ribbon Toolbar ----
     with st.container(border=True):
@@ -4082,10 +4138,11 @@ def _render_word_studio_tab(
                     st.session_state["word_active_page"] = page_numbers[cur_idx + 1]
                     st.rerun()
         with r2:
+            sel_idx = nav_page_numbers.index(cur_p_num) if cur_p_num in nav_page_numbers else 0
             chosen_p = st.selectbox(
                 "Active Page",
-                options=page_numbers,
-                index=cur_idx,
+                options=nav_page_numbers,
+                index=sel_idx,
                 format_func=_page_status_label,
                 key=f"word_page_select_{lang_key}",
             )
@@ -6977,6 +7034,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
             help="Choose 'Same as Input' for exact layout/picture cloning, or pick any target format (DOCX, PDF, Excel, HTML, TXT, MD).",
         )
 
+        literary_polish_mode = st.selectbox(
+            "🏆 Human-Grade Publishing Quality",
+            options=["smart_flagged", "all_pages", "off"],
+            index=0,
+            key="literary_polish_mode",
+            format_func=lambda m: {
+                "smart_flagged": "🏆 Smart Literary Polish (Auto-Rewrite Flagged Pages <80 — VPS Recommended)",
+                "all_pages": "✨ Full Book Literary Rewrite (Ollama Copy-Editor Every Page)",
+                "off": "⚡ Fast Draft (OCR Cleanup + Book Bible + Quality Score Only)",
+            }[m],
+            help="Eliminates literal machine-translation feel using pre-translation OCR cleanup, Pass 0 Book Bible terminology lock, and Local Ollama literary rewriting.",
+        )
+
         st.divider()
         mode_options = ["offline", "online"] if effective_allow_online_ai else ["offline"]
         mode_choice = st.radio(
@@ -7424,6 +7494,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "speed_mode": speed_mode,
                                 "max_workers": int(selected_max_workers),
                                 "preferred_output_format": preferred_output_format,
+                                "literary_polish_mode": literary_polish_mode,
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
@@ -7543,6 +7614,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             speed_mode=speed_mode,
                             max_workers=int(selected_max_workers),
                             preferred_output_format=preferred_output_format,
+                            literary_polish_mode=literary_polish_mode,
                         ):
                             elapsed_s = time.monotonic() - started_at
                             elapsed_lbl = format_duration(elapsed_s)
@@ -7653,6 +7725,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 t_c2.metric("🧠 TM / Dedup Hit Rate", f"{p13_summary['hit_rate_pct']:.1f}%", f"{p13_summary['cache_hits']} cached")
                 t_c3.metric("🚀 Throughput", f"{p13_summary['pages_per_min']} pg/min", f"{p13_summary['ms_per_page']} ms/pg")
                 t_c4.metric("📐 Graphic Overlap", f"{p13_summary['collision_count']} collisions", "100% deterministic")
+
+                first_pq = (multi_bundle["languages"].get(avail_langs[0]) or {}).get("publishing_quality") if avail_langs else None
+                if first_pq:
+                    q_c1, q_c2, q_c3, q_c4 = st.columns(4)
+                    q_c1.metric("🏆 Readability Score", f"{first_pq.get('average_readability_score', 100)} / 100", f"{first_pq.get('polished_pages', 0)} AI-polished")
+                    q_c2.metric("⚠️ Pages Flagged (<80)", str(first_pq.get("flagged_pages", 0)), "Review in Studio")
+                    q_c3.metric("🧹 OCR & Dup Repairs", str(int(first_pq.get("ocr_repairs", 0)) + int(first_pq.get("duplicate_lines_removed", 0)) + int(first_pq.get("headers_removed", 0))), "Pre-translation")
+                    q_c4.metric("📖 Book Bible Terms", str(first_pq.get("book_bible_terms", 0)), "Locked entities")
 
                 pcols = st.columns(max(1, len(avail_langs)))
                 for col, lg in zip(pcols, avail_langs):

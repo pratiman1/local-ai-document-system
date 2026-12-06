@@ -591,6 +591,15 @@ def local_ai_suggest_word_improvements(
 # ------------------------------------------------------------------
 
 CORRECTION_MODES: Dict[str, Dict[str, str]] = {
+    "literary_human": {
+        "label": "🏆 Human Literary Book Rewrite (Natural SOV Prose)",
+        "instruction": (
+            "Rewrite mechanical machine-translated prose into natural, publication-grade human literary "
+            "prose. Restructure literal English SVO word order into idiomatic target-language SOV flow, "
+            "fix gender/number/postposition agreement, eliminate literal calques, and strictly preserve "
+            "all dates, numbers, names, and historical facts."
+        ),
+    },
     "grammar": {
         "label": "✍️ Grammar & Punctuation Polish",
         "instruction": (
