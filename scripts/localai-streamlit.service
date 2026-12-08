@@ -1,0 +1,23 @@
+[Unit]
+Description=Local AI Document System (Streamlit Web App)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/local-ai-document-system
+Environment="APP_EXECUTION_MODE=server"
+Environment="LOCALAI_MAX_CONCURRENT_JOBS=1"
+Environment="OMP_NUM_THREADS=1"
+Environment="LOCALAI_TORCH_THREADS=1"
+Environment="LOCALAI_INDICTRANS_NUM_BEAMS=1"
+Environment="LOCALAI_INDICTRANS_BATCH_SIZE=1"
+Environment="LOCALAI_LOCAL_LLM_TIMEOUT=60"
+ExecStart=/root/local-ai-document-system/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true
+Restart=always
+RestartSec=3
+StandardOutput=append:/root/local-ai-document-system/logs/streamlit.log
+StandardError=append:/root/local-ai-document-system/logs/streamlit.log
+
+[Install]
+WantedBy=multi-user.target

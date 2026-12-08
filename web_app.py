@@ -210,6 +210,11 @@ from services.output_viewer import (
     extract_structured_preview,
     render_pdf_page_preview_png,
 )
+from services.reconnect_manager import (
+    build_reconnect_watchdog_html,
+    build_session_cookie_sync_html,
+    extract_resumable_session_token,
+)
 from services.system_monitor import (
     check_runtime_dependencies,
     estimate_task_duration_seconds,
@@ -7125,11 +7130,37 @@ def _render_app_core(settings: WebServerSettings) -> None:
         layout="wide",
     )
 
-    session_token = st.session_state.get("auth_session_token", "")
+    # Inject singleton browser-side auto-reconnect watchdog (polls /_stcore/health)
+    try:
+        import streamlit.components.v1 as _st_rc_components
+        _st_rc_components.html(build_reconnect_watchdog_html(), height=0)
+        if st.session_state.pop("_clear_session_cookie_once", False):
+            _st_rc_components.html(build_session_cookie_sync_html(action="clear"), height=0)
+    except Exception:
+        _st_rc_components = None
+
+    _req_cookies: Dict[str, Any] = {}
+    try:
+        _ctx_obj = getattr(st, "context", None)
+        _raw_ck = getattr(_ctx_obj, "cookies", None) if _ctx_obj is not None else None
+        if _raw_ck is not None:
+            _req_cookies = dict(_raw_ck)
+    except Exception:
+        _req_cookies = {}
+
+    session_token, _restored_from_cookie = extract_resumable_session_token(
+        st.session_state, _req_cookies
+    )
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
     if current_user is None:
         if session_token:
             st.session_state.pop("auth_session_token", None)
+            st.session_state.pop("_synced_cookie_token", None)
+            if _restored_from_cookie and _st_rc_components is not None:
+                try:
+                    _st_rc_components.html(build_session_cookie_sync_html(action="clear"), height=0)
+                except Exception:
+                    pass
         gate_settings = WebServerSettings(
             execution_mode=settings.execution_mode,
             storage_root=settings.storage_root,
@@ -7143,6 +7174,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
         )
         _render_auth_gate(auth_db, gate_settings)
         return
+
+    if _restored_from_cookie:
+        st.session_state["auth_session_token"] = session_token
+        try:
+            st.toast("✅ Reconnected to server — your session was restored automatically.")
+        except Exception:
+            pass
+    if _st_rc_components is not None and st.session_state.get("_synced_cookie_token") != session_token:
+        try:
+            _st_rc_components.html(
+                build_session_cookie_sync_html(action="set", token=session_token),
+                height=0,
+            )
+            st.session_state["_synced_cookie_token"] = session_token
+        except Exception:
+            pass
 
     is_admin = (current_user.role or "").strip().lower() == "admin"
 
@@ -7164,8 +7211,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
         st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         if st.button("Sign Out"):
             auth_db.revoke_session(session_token)
+            st.session_state["_clear_session_cookie_once"] = True
             for key in (
                 "auth_session_token",
+                "_synced_cookie_token",
                 "online_api_key",
                 "processed_bundle",
                 "multi_bundle",
