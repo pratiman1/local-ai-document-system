@@ -148,7 +148,6 @@ class _ContextRecordingTranslator:
             translated_text=f"अनुवादित पाठ: {text}",
             source_language=source,
             target_language=target,
-            engine_name=self.get_name(),
             was_pivoted=False,
         )
 

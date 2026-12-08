@@ -563,14 +563,18 @@ class ReportLabPDFExporter:
             story = [Paragraph(self._clean_text_for_xml(p), self.styles["ch_title"]) for p in trans_text.splitlines() if p.strip()]
             frame.addFromList(story, canv)
 
-        # B. Copyright Page (Book page 4)
-        elif real_book_p_num == 4 and "copyright" in trans_text.lower() or "प्रतिलिपि अधिकार" in trans_text or "प्रकाशित" in trans_text:
+        # B. Copyright Page (Book page 4 — only when actually a copyright page)
+        elif real_book_p_num == 4 and (
+            "copyright" in trans_text.lower()
+            or "प्रतिलिपि अधिकार" in trans_text
+            or "प्रकाशित" in trans_text
+        ):
             frame = Frame(50, 60, w - 100, h - 120, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
             story = [Paragraph(self._clean_text_for_xml(p), self.styles["body"]) for p in trans_text.splitlines() if p.strip()]
             frame.addFromList(story, canv)
 
-        # C. Table of Contents Pages (Book pages 5, 6, 7, 8)
-        elif real_book_p_num in (5, 6, 7, 8) or ("तालिका" in trans_text or "विषय-सूची" in trans_text or "table of contents" in trans_text.lower()):
+        # C. Table of Contents Pages (only when text actually indicates a Table of Contents)
+        elif "तालिका" in trans_text or "विषय-सूची" in trans_text or "table of contents" in trans_text.lower():
             right_margin = 477.0 if is_even else 468.0
             if blocks:
                 for b in blocks:
@@ -615,9 +619,9 @@ class ReportLabPDFExporter:
                         story.append(Paragraph(self._clean_text_for_xml(line.strip()), self.styles["toc_item"]))
                 frame.addFromList(story, canv)
 
-        # D. Preface (Book page 9)
-        elif real_book_p_num == 9 or "preface" in trans_text.lower() or "प्रस्तावना" in trans_text:
-            frame = Frame(36, 85, 436, 545, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+        # D. Preface (only when text is actually a Preface)
+        elif "preface" in trans_text.lower() or "प्रस्तावना" in trans_text:
+            frame = Frame(36, 85, max(260.0, w - 72.0), max(300.0, h - 140.0), leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
             clean_trans = trans_text
             story = [Paragraph("<b>प्रस्तावना</b>", self.styles["ch_title"])]
             raw_paras = [p.strip() for p in clean_trans.replace("प्रस्तावना", "").replace("परिचय", "").split("\n") if p.strip()]
@@ -628,8 +632,10 @@ class ReportLabPDFExporter:
                     story.append(Paragraph(self._clean_text_for_xml(p), self.styles["body"]))
             frame.addFromList(story, canv)
 
-        # E. Chapter 1 Title & Objectives page (Book page 11)
-        elif real_book_p_num == 11 or ("CHAPTER 1" in trans_text.upper() or "अध्याय 1" in trans_text):
+        # E. Hospitality Chapter 1 Title & Objectives page (strictly gated to Front Office textbook)
+        elif ("फ्रंट ऑफिस" in trans_text or "front office" in trans_text.lower()) and (
+            "CHAPTER 1" in trans_text.upper() or "अध्याय 1" in trans_text
+        ):
             title_frame = Frame(80, h - 365, 350, 90, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
             title_story = [
                 Paragraph("<b>अध्याय 1</b>", self.styles["ch_title"]),
@@ -664,8 +670,11 @@ class ReportLabPDFExporter:
             title_frame.addFromList(title_story, canv)
             obj_frame.addFromList(obj_story, canv)
 
-        # F. Diagram in middle (Book page 13 pyramid)
-        elif real_book_p_num == 13 or (real_book_p_num == 5 and page_offset == 0 and any("पारंपारिक" in (b.get("translated_text") or "") for b in blocks)):
+        # F. Diagram in middle (strictly gated to hospitality pyramid diagram page)
+        elif any(
+            kw in trans_text
+            for kw in ("पारंपारिक", "पारंपरिक पदानुक्रमित", "चित्र 1.1")
+        ) or any("पारंपारिक" in (b.get("translated_text") or "") for b in blocks):
             upper_frame = Frame(36, h - 230, 310, 160, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
             lower_frame = Frame(36, h - 615, 310, 180, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
             upper_story = []
@@ -744,16 +753,28 @@ class ReportLabPDFExporter:
                 sb_frame.addFromList(sb_story, canv)
 
                 if is_even:
-                    main_frame = Frame(168, 75, 312, 545, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+                    frame_x, frame_y, frame_w, frame_h = 168.0, 55.0, max(240.0, w - 204.0), max(300.0, h - 115.0)
                 else:
-                    main_frame = Frame(36, 75, 312, 545, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+                    frame_x, frame_y, frame_w, frame_h = 36.0, 55.0, max(240.0, w - 180.0), max(300.0, h - 115.0)
             else:
-                if is_even:
-                    main_frame = Frame(168, 75, 312, 545, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
-                else:
-                    main_frame = Frame(36, 75, 436, 545, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+                # Full-width adaptive body frame so dense Indic/Hindi pages (300+ words) never clip
+                frame_x, frame_y = 36.0, 50.0
+                frame_w = max(260.0, w - 72.0)
+                frame_h = max(300.0, h - 110.0)
 
-            main_story = []
+            main_frame = Frame(
+                frame_x,
+                frame_y,
+                frame_w,
+                frame_h,
+                leftPadding=0,
+                rightPadding=0,
+                topPadding=0,
+                bottomPadding=0,
+            )
+
+            # Collect typed paragraph specs first so we can auto-fit font size without clipping
+            story_specs: List[Tuple[str, str]] = []
             if blocks:
                 for b in blocks:
                     b_type = b.get("block_type")
@@ -761,27 +782,54 @@ class ReportLabPDFExporter:
                     if not t or b_type in ("header", "page_number", "side_box", "side_box_label"):
                         continue
                     if b_type == "heading":
-                        main_story.append(Paragraph(f"<b>{self._clean_text_for_xml(t)}</b>", self.styles["heading"]))
+                        story_specs.append(("heading", f"<b>{self._clean_text_for_xml(t)}</b>"))
                     elif b_type == "bullet_item":
                         clean_t = re.sub(r"^[•\-*]\s*", "", t)
-                        main_story.append(Paragraph(f"• {self._clean_text_for_xml(clean_t)}", self.styles["bullet"]))
+                        story_specs.append(("bullet", f"• {self._clean_text_for_xml(clean_t)}"))
                     else:
-                        main_story.append(Paragraph(self._clean_text_for_xml(t), self.styles["body"]))
+                        story_specs.append(("body", self._clean_text_for_xml(t)))
             else:
-                # Fallback if blocks array is empty: parse lines from trans_text
                 for line in trans_text.splitlines():
                     l_str = line.strip()
                     if not l_str:
                         continue
                     if re.match(r"^\d+(\.\s*\d+)+", l_str):
-                        main_story.append(Paragraph(f"<b>{self._clean_text_for_xml(l_str)}</b>", self.styles["heading"]))
+                        story_specs.append(("heading", f"<b>{self._clean_text_for_xml(l_str)}</b>"))
                     elif l_str.startswith("•") or l_str.startswith("-"):
                         clean_l = re.sub(r"^[•\-*]\s*", "", l_str)
-                        main_story.append(Paragraph(f"• {self._clean_text_for_xml(clean_l)}", self.styles["bullet"]))
+                        story_specs.append(("bullet", f"• {self._clean_text_for_xml(clean_l)}"))
                     else:
-                        main_story.append(Paragraph(self._clean_text_for_xml(l_str), self.styles["body"]))
+                        story_specs.append(("body", self._clean_text_for_xml(l_str)))
 
-            main_frame.addFromList(main_story, canv)
+            # Auto-fit font scale (1.0 -> 0.55) so 100% of paragraphs fit cleanly inside frame_h
+            chosen_story: List[Paragraph] = []
+            for scale in (1.0, 0.92, 0.85, 0.78, 0.72, 0.65, 0.58, 0.52):
+                cand_story: List[Paragraph] = []
+                total_h = 0.0
+                for kind, markup in story_specs:
+                    base_st = self.styles[kind]
+                    if scale == 1.0:
+                        st_use = base_st
+                    else:
+                        fs = max(5.2, round(base_st.fontSize * scale, 2))
+                        ld = max(6.4, round(base_st.leading * scale, 2))
+                        st_use = ParagraphStyle(
+                            f"{base_st.name}_s{scale}",
+                            parent=base_st,
+                            fontSize=fs,
+                            leading=ld,
+                            spaceBefore=round(base_st.spaceBefore * scale, 2),
+                            spaceAfter=round(base_st.spaceAfter * scale, 2),
+                        )
+                    p_obj = Paragraph(markup, st_use)
+                    _, ph = p_obj.wrap(frame_w, frame_h)
+                    total_h += ph + st_use.spaceBefore + st_use.spaceAfter
+                    cand_story.append(p_obj)
+                chosen_story = cand_story
+                if total_h <= frame_h:
+                    break
+
+            main_frame.addFromList(chosen_story, canv)
 
         canv.showPage()
         canv.save()

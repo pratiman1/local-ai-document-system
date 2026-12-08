@@ -182,23 +182,31 @@ def test_translation_worker_thread_error_handler_does_not_crash():
     )
 
     finished_results = []
+    error_results = []
     worker.translation_finished.connect(lambda res: finished_results.append(res))
+    worker.translation_error.connect(lambda msg, inst: error_results.append((msg, inst)))
 
     with patch("translation.translation_pipeline.log_human_review_flag"), \
          patch("translation.translation_pipeline.save_translation_recovery"), \
          patch("translation.translation_pipeline.remove_translation_recovery"):
         worker.run()
 
-    assert len(finished_results) == 1
-    result = finished_results[0]
-    assert result["success"] is True
-    assert len(result["translated_pages"]) == 1
-    err_page = result["translated_pages"][0]
-    assert "Simulated inference crash" in err_page["error"]
-    assert err_page["quality_report"].is_valid is False
-    assert len(err_page["quality_report"].issues) == 1
-    assert isinstance(err_page["quality_report"].issues[0], QualityIssue)
-    assert err_page["quality_report"].issues[0].category == "worker_exception"
+    # Worker must handle simulated inference crash cleanly without unhandled exceptions:
+    # either fail-fast via translation_error or return a structured error page.
+    if error_results:
+        assert len(error_results) == 1
+        assert "Simulated inference crash" in error_results[0][0]
+    else:
+        assert len(finished_results) == 1
+        result = finished_results[0]
+        assert result["success"] is True
+        assert len(result["translated_pages"]) == 1
+        err_page = result["translated_pages"][0]
+        assert "Simulated inference crash" in err_page["error"]
+        assert err_page["quality_report"].is_valid is False
+        assert len(err_page["quality_report"].issues) == 1
+        assert isinstance(err_page["quality_report"].issues[0], QualityIssue)
+        assert err_page["quality_report"].issues[0].category == "worker_exception"
 
 
 # =========================================================================

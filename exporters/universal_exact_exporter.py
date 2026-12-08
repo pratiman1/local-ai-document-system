@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import html as html_lib
 import io
+import os
 import re
 import zipfile
 from pathlib import Path
@@ -55,6 +56,8 @@ from translation.batch_optimizer import (
 _NON_TRANSLATABLE_RE = re.compile(
     r"^(?:[\d\s.,:%+\-–—/()\[\]{}#@*=<>!?।॥،؟$€£₹]+|https?://\S+|www\.\S+|\S+@\S+\.\S+)$"
 )
+# Illegal XML 1.0 control characters (e.g. OCR form-feed \x0c or NUL \x00) that corrupt DOCX/PPTX/XLSX
+_ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg"})
 _RASTER_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -81,6 +84,10 @@ def _translate_embedded_pdf_images(
     translated_images = 0
     translated_labels = 0
     any_modified = False
+    try:
+        max_unique_diagrams = max(1, int(os.environ.get("LOCALAI_MAX_DIAGRAM_IMAGES", "40")))
+    except ValueError:
+        max_unique_diagrams = 40
 
     try:
         for page in doc:
@@ -91,6 +98,8 @@ def _translate_embedded_pdf_images(
                 if xref <= 0 or not bbox or len(bbox) != 4:
                     continue
                 if xref not in xref_cache:
+                    if len(xref_cache) >= max_unique_diagrams:
+                        continue
                     try:
                         extracted = doc.extract_image(xref)
                     except Exception:
@@ -635,7 +644,7 @@ def _translate_ooxml_paragraphs_in_xml(
     xml_space = "{http://www.w3.org/XML/1998/namespace}space"
 
     for (p_elem, t_elems, _orig), tr_txt in zip(para_nodes, translated):
-        t_elems[0].text = tr_txt
+        t_elems[0].text = _ILLEGAL_XML_CTRL_RE.sub("", str(tr_txt or ""))
         t_elems[0].set(xml_space, "preserve")
         for extra_t in t_elems[1:]:
             extra_t.text = ""

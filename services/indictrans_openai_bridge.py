@@ -287,8 +287,22 @@ def create_bridge_server(
                 return
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(max(0, content_len))
+            except ValueError:
+                self._send_json(400, {"error": {"message": "Invalid Content-Length header", "type": "invalid_request_error"}})
+                return
+            if content_len < 0 or content_len > 4 * 1024 * 1024:
+                self._send_json(413, {"error": {"message": "Request body exceeds 4 MB limit", "type": "payload_too_large"}})
+                return
+            try:
+                raw_body = self.rfile.read(content_len)
                 payload = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    self._send_json(400, {"error": {"message": "JSON body must be an object", "type": "invalid_request_error"}})
+                    return
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": {"message": "Malformed JSON payload", "type": "invalid_request_error"}})
+                return
+            try:
                 result = handle_chat_completion_payload(payload, translator=translator)
                 self._send_json(200, result)
             except Exception as exc:

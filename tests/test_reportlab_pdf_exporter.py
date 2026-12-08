@@ -85,3 +85,32 @@ def test_reportlab_exporter_single_page_success():
     src_doc.close()
     assert pct >= 85.0
     assert len(writer.pages) == 1
+
+
+def test_reportlab_exporter_page11_dense_333_hindi_words_no_overflow(tmp_path):
+    """Regression: Book page 11 of a non-hospitality book with 333+ Hindi words must NOT clip < 85%."""
+    src_pdf = tmp_path / "generic_book.pdf"
+    doc = fitz.open()
+    for _ in range(12):
+        doc.new_page(width=504, height=666)
+    doc.save(src_pdf)
+    doc.close()
+
+    exporter = ReportLabPDFExporter(source_pdf_path=str(src_pdf))
+    src_doc = fitz.open(src_pdf)
+    writer = pypdf.PdfWriter()
+    sentence = "इतिहास और समाज की स्थिति को समझना अत्यंत महत्वपूर्ण है क्योंकि इससे हमें परंपराओं और संस्कृति का वास्तविक ज्ञान प्राप्त होता है।"
+    dense_text = "\n".join([sentence] * 18)  # ~342 Hindi words
+    p_data = {"translated_text": dense_text, "blocks": []}
+
+    drawn, pct = exporter.export_single_page(
+        src_doc=src_doc,
+        p_idx=10,
+        p_num=11,
+        real_book_p_num=11,
+        p_data=p_data,
+        writer=writer,
+    )
+    src_doc.close()
+    assert pct >= 95.0, f"Page 11 overflowed: {drawn} words ({pct:.1f}%)"
+    assert len(writer.pages) == 1

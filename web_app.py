@@ -200,6 +200,16 @@ from services.translation_models import (
     list_available_translation_models,
     smoke_test_translator,
 )
+from services.hitl_refiner import (
+    HitlRevisionHistory,
+    apply_hitl_prompt_correction,
+    rebuild_validated_output,
+)
+from services.output_viewer import (
+    extract_editable_pages_from_bytes,
+    extract_structured_preview,
+    render_pdf_page_preview_png,
+)
 from services.system_monitor import (
     check_runtime_dependencies,
     estimate_task_duration_seconds,
@@ -3336,7 +3346,7 @@ def _render_coordinator_admission_panel(
                         st.warning("Cancellation requested — stopping safely...")
                         st.rerun()
                     except Exception as exc:
-                        st.error(str(exc))
+                        st.error(sanitize_error_message(exc))
 
             pct = int(own_job.get("progress_pct", 0))
             st.progress(
@@ -3897,7 +3907,7 @@ def _render_word_studio_tab(
                     editable_files = list_tenant_editable_files(ctx_list, storage_manager)
                 except Exception as exc:
                     editable_files = []
-                    st.error(f"Could not list local files: {exc}")
+                    st.error(f"Could not list local files: {sanitize_error_message(exc)}")
 
                 if not editable_files:
                     st.info("No editable files (.pdf, .txt, .md, .json) found in your Book Folder yet. Export or save a book first.")
@@ -3925,7 +3935,7 @@ def _render_word_studio_tab(
                                 st.success(f"Loaded `{loaded['original_filename']}` ({loaded['page_count']} page(s)).")
                                 st.rerun()
                             except Exception as exc:
-                                st.error(f"Failed to load file: {exc}")
+                                st.error(f"Failed to load file: {sanitize_error_message(exc)}")
             elif bg_runner is not None and current_user is not None:
                 all_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=False)
                 active_bg = [j for j in all_bg if j.get("status") == "running"]
@@ -4546,7 +4556,7 @@ def _render_word_studio_tab(
                     else:
                         st.info("AI found no additional word-choice improvements for this page.")
                 except Exception as exc:
-                    st.error(f"Could not generate AI suggestions: {exc}")
+                    st.error(f"Could not generate AI suggestions: {sanitize_error_message(exc)}")
 
     # Live MS Word Paper Sheet Preview (XSS-safe HTML escaping)
     safe_paragraphs = [
@@ -4645,7 +4655,7 @@ def _render_word_studio_tab(
                     )
                     st.success(f"Saved `{saved_res['filename']}` into `books/{saved_res['book_context']}/`!")
                 except Exception as exc:
-                    st.error(f"Could not save to Book Folder: {exc}")
+                    st.error(f"Could not save to Book Folder: {sanitize_error_message(exc)}")
 
     # ---- Local Offline AI Proofreading & Formatting Assistant (Ollama + Offline Fallback) ----
     st.divider()
@@ -4886,7 +4896,7 @@ def _render_word_studio_tab(
                     st.rerun()
                 except Exception as exc:
                     ai_prog.empty()
-                    st.error(f"AI enhancement failed: {exc}")
+                    st.error(f"AI enhancement failed: {sanitize_error_message(exc)}")
 
 
 def _render_ai_correction_tab(
@@ -5394,7 +5404,7 @@ def _render_ai_correction_tab(
                         )
                         st.rerun()
                     except Exception as exc:
-                        st.error(f"Could not ingest book: {exc}")
+                        st.error(f"Could not ingest book: {sanitize_error_message(exc)}")
             with ing3:
                 st.write("")
                 if st.button(f"📚 Ingest ALL ({len(lib_files)})", key="rag_ingest_all_btn", use_container_width=True):
@@ -5539,7 +5549,7 @@ def _render_ai_correction_tab(
                         + f") and saved to `books/{saved_rb['book_context']}/`!"
                     )
                 except Exception as exc:
-                    st.error(f"Could not rebuild book from RAG: {exc}")
+                    st.error(f"Could not rebuild book from RAG: {sanitize_error_message(exc)}")
 
             last_rb = st.session_state.get("rag_last_rebuilt")
             if last_rb:
@@ -5650,7 +5660,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
             st.session_state["last_export_result"] = None
             st.rerun()
         except AuthError as err:
-            st.error(f"Google Sign-In failed: {err}")
+            st.error(f"Google Sign-In failed: {sanitize_error_message(err)}")
 
     # ---- Phase 15: One-Time Initial Administrator Setup (only when 0 users exist) ----
     if not auth_db.has_any_users():
@@ -5683,7 +5693,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.session_state["last_export_result"] = None
                         st.rerun()
                     except AuthError as err:
-                        st.error(str(err))
+                        st.error(sanitize_error_message(err))
         return
 
     st.title("🔐 Local AI Document Translator — Sign In")
@@ -5717,7 +5727,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                     st.session_state["auth_gate_view"] = "verify"
                     st.rerun()
                 except AuthError as err:
-                    st.error(str(err))
+                    st.error(sanitize_error_message(err))
 
             if is_google_oauth_configured():
                 st.divider()
@@ -5726,7 +5736,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         auth_url = build_authorization_url(auth_db)
                         st.link_button("➡️ Open Google Sign-In", auth_url, type="primary")
                     except AuthError as err:
-                        st.error(str(err))
+                        st.error(sanitize_error_message(err))
 
         nav_c1, nav_c2 = st.columns(2)
         with nav_c1:
@@ -5758,7 +5768,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                     st.session_state["auth_gate_view"] = "signin"
                     st.rerun()
                 except AuthError as err:
-                    st.error(str(err))
+                    st.error(sanitize_error_message(err))
 
             rc1, rc2 = st.columns(2)
             with rc1:
@@ -5771,7 +5781,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         )
                         st.success("A new 6-digit verification code has been emailed.")
                     except (AuthError, EmailConfigError) as err:
-                        st.error(str(err))
+                        st.error(sanitize_error_message(err))
             with rc2:
                 if st.button("◀ Back to Sign In", key="verify_back_signin"):
                     st.session_state["auth_gate_view"] = "signin"
@@ -5812,7 +5822,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.session_state["auth_gate_view"] = "verify"
                         st.rerun()
                     except (AuthError, EmailConfigError) as err:
-                        st.error(str(err))
+                        st.error(sanitize_error_message(err))
 
             if st.button("◀ Back to Sign In", key="reg_back_signin"):
                 st.session_state["auth_gate_view"] = "signin"
@@ -5872,7 +5882,7 @@ def _render_threads_and_cloud_advisor_tab(
     try:
         require_admin(current_user)
     except AuthError as err:
-        st.error(str(err))
+        st.error(sanitize_error_message(err))
         return
 
     # ---- Panel 1: Live Thread & Strict Error Monitor (with per-thread Stop) ----
@@ -5954,7 +5964,7 @@ def _render_threads_and_cloud_advisor_tab(
                                     st.warning(f"Stop requested for thread `{row['record_id']}`.")
                                     st.rerun()
                                 except Exception as exc:
-                                    st.error(str(exc))
+                                    st.error(sanitize_error_message(exc))
                         else:
                             st.caption(status_icons.get(row["status"], row["status"]))
                     if row["status"] == "failed" and row.get("error_message"):
@@ -6059,7 +6069,7 @@ def _render_admin_governance_tab(
     try:
         require_admin(current_user)
     except AuthError as err:
-        st.error(str(err))
+        st.error(sanitize_error_message(err))
         return
 
     st.subheader("🛡️ Admin Governance & System Controls")
@@ -6105,7 +6115,7 @@ def _render_admin_governance_tab(
                 st.success("Governance settings updated and persisted to SQLite.")
                 st.rerun()
             except AuthError as err:
-                st.error(str(err))
+                st.error(sanitize_error_message(err))
 
     st.divider()
 
@@ -6156,7 +6166,7 @@ def _render_admin_governance_tab(
                         )
                     st.rerun()
                 except AuthError as err:
-                    st.error(str(err))
+                    st.error(sanitize_error_message(err))
 
         if st.session_state.get("admin_last_created_pw_notice"):
             st.success(st.session_state.pop("admin_last_created_pw_notice"))
@@ -6164,7 +6174,7 @@ def _render_admin_governance_tab(
         try:
             users = auth_db.list_all_users(current_user)
         except AuthError as err:
-            st.error(str(err))
+            st.error(sanitize_error_message(err))
             users = []
         for u in users:
             with st.container(border=True):
@@ -6187,7 +6197,7 @@ def _render_admin_governance_tab(
                             st.success(f"Updated `{u['username']}` to `{new_role}`.")
                             st.rerun()
                         except AuthError as err:
-                            st.error(str(err))
+                            st.error(sanitize_error_message(err))
                 with uc3:
                     toggle_lbl = "Deactivate" if u["is_active"] else "Activate"
                     if st.button(toggle_lbl, key=f"gov_act_{u['id']}"):
@@ -6196,7 +6206,7 @@ def _render_admin_governance_tab(
                             st.success(f"Updated `{u['username']}` active status.")
                             st.rerun()
                         except AuthError as err:
-                            st.error(str(err))
+                            st.error(sanitize_error_message(err))
                 with uc4:
                     if u.get("is_locked") or int(u.get("failed_login_attempts") or 0) > 0:
                         if st.button("🔓 Unlock", key=f"gov_unl_{u['id']}"):
@@ -6205,7 +6215,7 @@ def _render_admin_governance_tab(
                                 st.success(f"Unlocked `{u['username']}`.")
                                 st.rerun()
                             except AuthError as err:
-                                st.error(str(err))
+                                st.error(sanitize_error_message(err))
                     elif not u.get("email_verified") and is_smtp_configured():
                         if st.button("📧 Resend OTP", key=f"gov_otp_{u['id']}"):
                             try:
@@ -6216,7 +6226,7 @@ def _render_admin_governance_tab(
                                 )
                                 st.success(f"Verification code resent to `{u['email']}`.")
                             except (AuthError, EmailConfigError) as err:
-                                st.error(str(err))
+                                st.error(sanitize_error_message(err))
 
     st.divider()
 
@@ -6226,7 +6236,7 @@ def _render_admin_governance_tab(
         try:
             events = auth_db.list_all_audit_events(current_user, limit=100)
         except AuthError as err:
-            st.error(str(err))
+            st.error(sanitize_error_message(err))
             events = []
         if not events:
             st.info("No audit events recorded yet.")
@@ -6737,7 +6747,7 @@ def _render_admin_governance_tab(
                         )
                         st.success(dl_res.get("message", f"Downloaded {dl_mid}"))
                     except Exception as dl_exc:
-                        st.error(f"Failed downloading `{dl_mid}`: {dl_exc}")
+                        st.error(f"Failed downloading `{dl_mid}`: {sanitize_error_message(dl_exc)}")
             st.rerun()
 
 
@@ -6774,6 +6784,291 @@ def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str,
             "config_warnings": [],
             "dependencies": {"items": [], "missing_required": [], "missing_optional": [], "all_core_ok": True, "fonts": {}},
         }
+
+
+def _render_predownload_viewer_and_hitl(
+    st: Any,
+    *,
+    file_bytes: bytes,
+    filename: str,
+    mime: str,
+    target_lang: str,
+    key_prefix: str,
+    pages: Optional[List[Dict[str, Any]]] = None,
+    source_pdf_path: Optional[str] = None,
+    exact_pdf_mode: bool = False,
+    on_accept_rebuild: Optional[Callable[[List[Dict[str, Any]], Dict[str, Any]], None]] = None,
+    save_validated_cb: Optional[Callable[[bytes, str], str]] = None,
+) -> None:
+    """
+    Reusable Pre-Download Output Viewer + Human-in-the-Loop (HITL) Prompt Correction panel.
+    Lazily renders 1 page at a time for CPU VPS safety and rebuilds the downloadable file
+    in-place when the user accepts an AI prompt correction.
+    """
+    ext = Path(filename or "output.pdf").suffix.lower() or ".pdf"
+    doc_stem = Path(filename or "output").stem
+    page_state_key = f"{key_prefix}_viewer_pg"
+    zoom_state_key = f"{key_prefix}_viewer_dpi"
+    hist_state_key = f"{key_prefix}_hitl_hist"
+    pending_state_key = f"{key_prefix}_hitl_pending"
+
+    active_pages = pages if pages is not None else extract_editable_pages_from_bytes(file_bytes, filename)
+    if hist_state_key not in st.session_state:
+        hist_obj = HitlRevisionHistory(max_revisions=10)
+        hist_obj.push(active_pages, label="Initial Output")
+        st.session_state[hist_state_key] = hist_obj
+    hist_obj: HitlRevisionHistory = st.session_state[hist_state_key]
+
+    cur_pg = int(st.session_state.get(page_state_key, 1))
+    cur_dpi = int(st.session_state.get(zoom_state_key, 130))
+
+    try:
+        preview = extract_structured_preview(file_bytes, filename, page_number=cur_pg, dpi=cur_dpi)
+    except Exception as prev_exc:
+        st.error(f"Could not render preview: {sanitize_error_message(prev_exc)}")
+        return
+
+    total_pgs = max(1, int(preview.get("page_count", 1)))
+    cur_pg = max(1, min(total_pgs, int(preview.get("page_number", cur_pg))))
+    st.session_state[page_state_key] = cur_pg
+
+    # Navigation & Zoom bar
+    nav1, nav2, nav3, nav4, nav5 = st.columns([0.8, 1.3, 0.8, 1.3, 1.5])
+    with nav1:
+        if st.button("◀ Prev", key=f"{key_prefix}_prev", disabled=(cur_pg <= 1), use_container_width=True):
+            st.session_state[page_state_key] = max(1, cur_pg - 1)
+            st.rerun()
+    with nav2:
+        chosen_pg = st.number_input(
+            "Page",
+            min_value=1,
+            max_value=total_pgs,
+            value=cur_pg,
+            step=1,
+            label_visibility="collapsed",
+            key=f"{key_prefix}_pg_num",
+        )
+        if int(chosen_pg) != cur_pg:
+            st.session_state[page_state_key] = int(chosen_pg)
+            st.rerun()
+    with nav3:
+        if st.button("Next ▶", key=f"{key_prefix}_next", disabled=(cur_pg >= total_pgs), use_container_width=True):
+            st.session_state[page_state_key] = min(total_pgs, cur_pg + 1)
+            st.rerun()
+    with nav4:
+        if preview.get("kind") == "pdf":
+            dpi_choice = st.selectbox(
+                "Zoom",
+                options=[100, 130, 165],
+                index=[100, 130, 165].index(cur_dpi) if cur_dpi in (100, 130, 165) else 1,
+                format_func=lambda d: {100: "🔍 100%", 130: "🔍 130%", 165: "🔍 165%"}[d],
+                label_visibility="collapsed",
+                key=f"{key_prefix}_dpi_sel",
+            )
+            if int(dpi_choice) != cur_dpi:
+                st.session_state[zoom_state_key] = int(dpi_choice)
+                st.rerun()
+        else:
+            st.caption(f"Page **{cur_pg} / {total_pgs}** · `{preview.get('size_kb', 0)} KB`")
+    with nav5:
+        show_sbs = False
+        if preview.get("kind") == "pdf" and source_pdf_path and Path(str(source_pdf_path)).is_file():
+            show_sbs = st.checkbox("🔀 Side-by-Side Original", value=False, key=f"{key_prefix}_sbs")
+        else:
+            st.caption(f"`{filename}` ({preview.get('size_kb', 0)} KB)")
+
+    # Visual Output Viewer Canvas
+    kind = preview.get("kind")
+    if kind == "pdf" and preview.get("png_bytes"):
+        if show_sbs and source_pdf_path and Path(str(source_pdf_path)).is_file():
+            try:
+                orig_view = render_pdf_page_preview_png(
+                    Path(str(source_pdf_path)).read_bytes(), page_number=cur_pg, dpi=cur_dpi
+                )
+                sc1, sc2 = st.columns(2)
+                with sc1:
+                    st.caption(f"Original — Page {cur_pg}")
+                    if orig_view.get("png_bytes"):
+                        st.image(orig_view["png_bytes"], use_container_width=True)
+                with sc2:
+                    st.caption(f"Final Output — Page {cur_pg} / {total_pgs}")
+                    st.image(preview["png_bytes"], use_container_width=True)
+            except Exception:
+                st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", use_container_width=True)
+        else:
+            st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", use_container_width=True)
+    elif kind == "image" and preview.get("png_bytes"):
+        st.image(preview["png_bytes"], caption=filename, use_container_width=True)
+    elif kind == "xlsx":
+        headers = preview.get("headers") or []
+        rows = preview.get("rows") or []
+        if headers or rows:
+            st.caption(f"📊 Excel Preview ({preview.get('total_rows_previewed', len(rows))} row(s) shown)")
+            table_rows = [
+                {
+                    (headers[i] if i < len(headers) and headers[i] else f"Col {i + 1}"): (r[i] if i < len(r) else "")
+                    for i in range(max(len(headers), len(r)))
+                }
+                for r in rows[:60]
+            ]
+            st.dataframe(table_rows, use_container_width=True)
+        else:
+            st.info("Spreadsheet has no previewable rows.")
+    elif kind == "html":
+        try:
+            import streamlit.components.v1 as st_components
+            st_components.html(preview.get("html", ""), height=480, scrolling=True)
+        except Exception:
+            st.code(preview.get("text_preview", "")[:4000], language="html")
+    else:
+        img_cnt = int(preview.get("image_count", 0))
+        if img_cnt > 0:
+            st.caption(f"🖼️ Embedded pictures preserved: **{img_cnt}** · Page {cur_pg}/{total_pgs}")
+        st.text_area(
+            "Output Preview",
+            value=str(preview.get("text_preview") or ""),
+            height=280,
+            disabled=True,
+            label_visibility="collapsed",
+            key=f"{key_prefix}_txt_prev_{cur_pg}",
+        )
+
+    # Human-in-the-Loop (HITL) Prompt Correction Loop
+    st.markdown("##### 💬 Human-in-the-Loop Validation & AI Prompt Correction")
+    hitl_prompt = st.text_area(
+        "Tell the AI what to fix before downloading",
+        placeholder=(
+            "Examples: 'Make the Hindi more formal and literary', "
+            "'Keep Maurya Empire consistently translated as मौर्य साम्राज्य', "
+            "'Fix awkward sentence flow on this page without changing any dates'..."
+        ),
+        height=78,
+        key=f"{key_prefix}_hitl_prompt",
+    )
+    hcol1, hcol2, hcol3 = st.columns([1.6, 1.4, 1.2])
+    with hcol1:
+        scope_choice = st.radio(
+            "Correction Scope",
+            options=["current_page", "all_pages"],
+            horizontal=True,
+            format_func=lambda s: f"Current Page ({cur_pg})" if s == "current_page" else f"All Pages ({len(active_pages)})",
+            label_visibility="collapsed",
+            key=f"{key_prefix}_hitl_scope",
+        )
+    with hcol2:
+        run_hitl = st.button(
+            "✨ Apply Prompt & Preview Diff",
+            type="secondary",
+            use_container_width=True,
+            disabled=(not (hitl_prompt or "").strip()),
+            key=f"{key_prefix}_hitl_run",
+        )
+    with hcol3:
+        if hist_obj.can_undo:
+            if st.button("⏪ Undo Version", use_container_width=True, key=f"{key_prefix}_hitl_undo"):
+                prev_pages = hist_obj.undo()
+                if prev_pages is not None:
+                    rebuilt_undo = rebuild_validated_output(
+                        prev_pages,
+                        output_format=ext.lstrip("."),
+                        target_lang=target_lang,
+                        doc_stem=doc_stem,
+                        source_pdf_path=source_pdf_path,
+                        exact_pdf_mode=exact_pdf_mode,
+                    )
+                    st.session_state.pop(pending_state_key, None)
+                    if on_accept_rebuild is not None:
+                        on_accept_rebuild(prev_pages, rebuilt_undo)
+                    st.rerun()
+
+    if run_hitl and (hitl_prompt or "").strip():
+        target_pns = [cur_pg] if scope_choice == "current_page" else None
+        ollama_model = st.session_state.get("ai_corr_model") or "qwen2.5:1.5b-instruct"
+        with st.spinner("Running Human-in-the-Loop AI correction..."):
+            try:
+                hitl_res = apply_hitl_prompt_correction(
+                    active_pages,
+                    user_prompt=hitl_prompt.strip(),
+                    page_numbers=target_pns,
+                    target_lang=target_lang,
+                    model_name=ollama_model,
+                )
+                st.session_state[pending_state_key] = {
+                    "prompt": hitl_prompt.strip(),
+                    "result": hitl_res,
+                }
+                st.rerun()
+            except Exception as hitl_exc:
+                st.error(f"Prompt correction failed: {sanitize_error_message(hitl_exc)}")
+
+    pending = st.session_state.get(pending_state_key)
+    if pending:
+        hres = pending["result"]
+        st.info(
+            f"🤖 **Proposed AI Correction** (Engine: `{hres.get('engine_used', 'local_ollama')}` · "
+            f"Modified pages: **{hres.get('changed_pages', 0)}**)"
+        )
+        if hres.get("fallback_reason"):
+            st.warning(
+                f"Local Ollama fallback notice: `{hres['fallback_reason']}` — "
+                "Start Ollama (`ollama serve`) or pull a model for full prompt rewriting."
+            )
+        for d in (hres.get("diffs") or [])[:5]:
+            s_badge = "✅ Safety OK" if d.get("safety_valid") else f"⚠️ Safety Warning: {', '.join(d.get('safety_flags', []))}"
+            st.caption(
+                f"**Page {d['page_number']}** · Readability: **{d['score_before']} → {d['score_after']}/100** "
+                f"(`{d['grade_after']}`) · {s_badge}"
+            )
+            st.markdown(d["diff_html"], unsafe_allow_html=True)
+
+        ac1, ac2 = st.columns(2)
+        with ac1:
+            if st.button("✅ Accept & Rebuild Final Output", type="primary", use_container_width=True, key=f"{key_prefix}_hitl_accept"):
+                try:
+                    new_pages = hres["proposed_pages"]
+                    hist_obj.push(new_pages, label=f"Prompt: {pending['prompt'][:40]}")
+                    rebuilt = rebuild_validated_output(
+                        new_pages,
+                        output_format=ext.lstrip("."),
+                        target_lang=target_lang,
+                        doc_stem=doc_stem,
+                        source_pdf_path=source_pdf_path,
+                        exact_pdf_mode=exact_pdf_mode,
+                    )
+                    st.session_state.pop(pending_state_key, None)
+                    if on_accept_rebuild is not None:
+                        on_accept_rebuild(new_pages, rebuilt)
+                    st.success("✅ Rebuilt final output with your accepted corrections!")
+                    st.rerun()
+                except Exception as reb_exc:
+                    st.error(f"Rebuild failed: {sanitize_error_message(reb_exc)}")
+        with ac2:
+            if st.button("↩️ Discard & Try Another Prompt", use_container_width=True, key=f"{key_prefix}_hitl_discard"):
+                st.session_state.pop(pending_state_key, None)
+                st.rerun()
+
+    # Revision history + Save Validated + Final Download
+    if hist_obj.count > 1:
+        st.caption("📜 Versions: " + " → ".join(hist_obj.history_labels()))
+    dl1, dl2 = st.columns([1.6, 1.4])
+    with dl1:
+        st.download_button(
+            label=f"⬇️ Download Validated Final Copy ({filename})",
+            data=file_bytes,
+            file_name=filename,
+            mime=mime,
+            type="primary",
+            use_container_width=True,
+            key=f"{key_prefix}_dl_validated_{filename}_{hist_obj.count}",
+        )
+    with dl2:
+        if save_validated_cb is not None:
+            if st.button("💾 Save Validated Copy to Book Library", use_container_width=True, key=f"{key_prefix}_save_val"):
+                try:
+                    saved_rel = save_validated_cb(file_bytes, filename)
+                    st.success(f"Saved validated copy to `{saved_rel}`")
+                except Exception as sv_exc:
+                    st.error(f"Save failed: {sanitize_error_message(sv_exc)}")
 
 
 def render_app() -> None:
@@ -6976,7 +7271,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 f"❌ **{res_smoke['engine']}** failed verification:\n\n{res_smoke['error']}"
                             )
                     except Exception as smoke_exc:
-                        st.error(f"❌ Model load/test failed: {smoke_exc}")
+                        st.error(f"❌ Model load/test failed: {sanitize_error_message(smoke_exc)}")
         with mc_unload:
             if st.button(
                 "🧹 Unload",
@@ -7470,7 +7765,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     except JobBusyError as busy_err:
                         st.warning(str(busy_err))
                     except Exception as exc:
-                        st.error(f"Could not start chunked job: {exc}")
+                        st.error(f"Could not start chunked job: {sanitize_error_message(exc)}")
                 else:
                     try:
                         ctx_bg = auth_db.mint_verified_context_for_session(session_token)
@@ -7524,7 +7819,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     except JobBusyError as busy_err:
                         st.warning(str(busy_err))
                     except Exception as exc:
-                        st.error(f"Could not start background job: {exc}")
+                        st.error(f"Could not start background job: {sanitize_error_message(exc)}")
 
         # ---- Step 2: Live Multi-Language 5-Stage Sequential Processing ----
         if run_clicked and uploaded_file is not None and target_langs:
@@ -7732,6 +8027,43 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 f"Graphic collisions: **{eart.get('collision_count', 0)}**"
                                 f"{diag_txt}"
                             )
+                    with st.expander("👁️ Preview & Validate Final Output (Human-in-the-Loop Prompt Correction)", expanded=False):
+                        view_lg = (
+                            exact_ready_langs[0]
+                            if len(exact_ready_langs) == 1
+                            else st.selectbox(
+                                "Language to Inspect",
+                                options=exact_ready_langs,
+                                format_func=lambda lg: code_to_label.get(lg, lg),
+                                key="step3_hitl_lang_sel",
+                            )
+                        )
+                        _s3_lang_bundle = multi_bundle["languages"][view_lg]
+                        _s3_art = _s3_lang_bundle["exact_copy_artifact"]
+
+                        def _on_s3_rebuild(updated_pages: List[Dict[str, Any]], rebuilt_art: Dict[str, Any], _lg: str = view_lg) -> None:
+                            multi_bundle["languages"][_lg]["pages"] = updated_pages
+                            multi_bundle["languages"][_lg]["exact_copy_artifact"] = {
+                                **multi_bundle["languages"][_lg]["exact_copy_artifact"],
+                                "bytes": rebuilt_art["bytes"],
+                                "filename": rebuilt_art["filename"],
+                                "mime": rebuilt_art["mime"],
+                                "format_ext": rebuilt_art["format_ext"],
+                                "preserved_images": int(rebuilt_art.get("preserved_images", 0)),
+                            }
+
+                        _render_predownload_viewer_and_hitl(
+                            st,
+                            file_bytes=_s3_art["bytes"],
+                            filename=_s3_art["filename"],
+                            mime=_s3_art["mime"],
+                            target_lang=view_lg,
+                            key_prefix=f"step3_viewer_{view_lg}",
+                            pages=_s3_lang_bundle.get("pages"),
+                            source_pdf_path=_s3_lang_bundle.get("input_pdf_path"),
+                            exact_pdf_mode=(_s3_art.get("format_ext") == ".pdf"),
+                            on_accept_rebuild=_on_s3_rebuild,
+                        )
                     st.divider()
                 st.write(
                     f"**Document:** `{multi_bundle['original_filename']}` · "
@@ -7875,7 +8207,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             st.rerun()
                         except Exception as exc:
                             exp_prog.empty()
-                            st.error(f"Publish failed: {exc}")
+                            st.error(f"Publish failed: {sanitize_error_message(exc)}")
 
         # ---- Published Downloads & Warnings ----
         last_publish = st.session_state.get("last_publish_result")
@@ -7947,6 +8279,59 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     key=f"dl_pub_{lg}_{fk}_{art['filename']}",
                                 )
 
+                pub_per_lang = last_publish.get("per_language") or {}
+                if pub_per_lang:
+                    with st.expander("👁️ Preview & Validate Published Output Before Download (Human-in-the-Loop)", expanded=False):
+                        pv_langs = list(pub_per_lang.keys())
+                        pv_lg = (
+                            pv_langs[0]
+                            if len(pv_langs) == 1
+                            else st.selectbox(
+                                "Published Language",
+                                options=pv_langs,
+                                format_func=lambda x: code_to_label.get(x, x),
+                                key="step4_hitl_lang",
+                            )
+                        )
+                        pv_fmts = list((pub_per_lang.get(pv_lg) or {}).keys())
+                        if pv_fmts:
+                            pv_fk = st.selectbox(
+                                "Published Format to Inspect",
+                                options=pv_fmts,
+                                format_func=lambda x: x.upper(),
+                                key=f"step4_hitl_fmt_{pv_lg}",
+                            )
+                            pv_art = pub_per_lang[pv_lg][pv_fk]
+                            _mb_lang = (multi_bundle.get("languages") or {}).get(pv_lg) if multi_bundle else None
+
+                            def _on_s4_rebuild(
+                                updated_pages: List[Dict[str, Any]],
+                                rebuilt_art: Dict[str, Any],
+                                _lg: str = pv_lg,
+                                _fk: str = pv_fk,
+                            ) -> None:
+                                if multi_bundle and _lg in (multi_bundle.get("languages") or {}):
+                                    multi_bundle["languages"][_lg]["pages"] = updated_pages
+                                last_publish["per_language"][_lg][_fk] = {
+                                    **last_publish["per_language"][_lg][_fk],
+                                    "bytes": rebuilt_art["bytes"],
+                                    "filename": rebuilt_art["filename"],
+                                    "mime": rebuilt_art["mime"],
+                                }
+
+                            _render_predownload_viewer_and_hitl(
+                                st,
+                                file_bytes=pv_art["bytes"],
+                                filename=pv_art["filename"],
+                                mime=pv_art["mime"],
+                                target_lang=pv_lg,
+                                key_prefix=f"step4_viewer_{pv_lg}_{pv_fk}",
+                                pages=_mb_lang.get("pages") if _mb_lang else None,
+                                source_pdf_path=_mb_lang.get("input_pdf_path") if _mb_lang else None,
+                                exact_pdf_mode=(pv_fk in ("precision_layout_pdf", "exact_pdf")),
+                                on_accept_rebuild=_on_s4_rebuild,
+                            )
+
     with tab_books:
         st.subheader("📚 Your Local Book Library")
         try:
@@ -7958,7 +8343,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 for book_name, files in grouped_books.items():
                     with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
                         for fpath in files:
-                            c1, c_fmt, c2, c3 = st.columns([2.2, 1.15, 1.05, 0.85])
+                            c1, c_fmt, c_prev, c2, c3 = st.columns([2.0, 1.1, 0.85, 1.0, 0.8])
                             rel_label = (
                                 f"{fpath.parent.name}/{fpath.name}"
                                 if fpath.parent.name != book_name
@@ -7983,6 +8368,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     label_visibility="collapsed",
                                     key=f"book_fmt_{book_name}_{rel_label}",
                                 )
+                            with c_prev:
+                                prev_token = f"{fpath_str}|{dl_fmt}"
+                                if st.button("👁️ View", key=f"view_book_{book_name}_{rel_label}"):
+                                    st.session_state["active_book_preview_token"] = prev_token
+                                    st.session_state.pop("active_book_preview_override", None)
+                                    st.rerun()
                             with c2:
                                 prep_token = f"{fpath_str}|{dl_fmt}"
                                 if st.session_state.get("prepared_book_dl_token") == prep_token:
@@ -8010,7 +8401,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             key=f"book_{book_name}_{rel_label}_{dl_fmt}",
                                         )
                                     except Exception as conv_exc:
-                                        st.error(f"Convert failed: {conv_exc}")
+                                        st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
                                 else:
                                     if st.button("📦 Prepare", key=f"prep_book_{book_name}_{rel_label}"):
                                         st.session_state["prepared_book_dl_token"] = prep_token
@@ -8020,6 +8411,86 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
                                     st.success(f"Moved `{fpath.name}` to 7-day recoverable Trash.")
                                     st.rerun()
+
+                            if st.session_state.get("active_book_preview_token") == f"{fpath_str}|{dl_fmt}":
+                                with st.container(border=True):
+                                    hdr_v1, hdr_v2 = st.columns([4.0, 0.8])
+                                    with hdr_v1:
+                                        st.markdown(f"**👁️ Pre-Download Viewer — `{rel_label}` (`{dl_fmt.upper()}`)**")
+                                    with hdr_v2:
+                                        if st.button("✖ Close", key=f"close_prev_{book_name}_{rel_label}"):
+                                            st.session_state.pop("active_book_preview_token", None)
+                                            st.session_state.pop("active_book_preview_override", None)
+                                            st.rerun()
+                                    try:
+                                        ov = st.session_state.get("active_book_preview_override")
+                                        if ov and ov.get("token") == f"{fpath_str}|{dl_fmt}":
+                                            pv_bytes = ov["bytes"]
+                                            pv_name = ov["filename"]
+                                            pv_mime = ov["mime"]
+                                            pv_pages = ov.get("pages")
+                                        elif dl_fmt == "original":
+                                            pv_bytes = fpath.read_bytes()
+                                            pv_name = fpath.name
+                                            pv_mime = _mime_for_path(fpath)
+                                            pv_pages = None
+                                        else:
+                                            conv_pv = convert_saved_book_file(
+                                                fpath,
+                                                dl_fmt,
+                                                ctx=ctx_books,
+                                                storage_manager=storage_manager,
+                                            )
+                                            pv_bytes = conv_pv["bytes"]
+                                            pv_name = conv_pv["filename"]
+                                            pv_mime = conv_pv["mime"]
+                                            pv_pages = None
+
+                                        inferred_lg = (
+                                            fpath.parent.name.lower()
+                                            if fpath.parent.name.lower() in SUPPORTED_LANGUAGES
+                                            else "hin"
+                                        )
+
+                                        def _on_lib_rebuild(
+                                            updated_pages: List[Dict[str, Any]],
+                                            rebuilt_art: Dict[str, Any],
+                                            _tok: str = f"{fpath_str}|{dl_fmt}",
+                                        ) -> None:
+                                            st.session_state["active_book_preview_override"] = {
+                                                "token": _tok,
+                                                "bytes": rebuilt_art["bytes"],
+                                                "filename": rebuilt_art["filename"],
+                                                "mime": rebuilt_art["mime"],
+                                                "pages": updated_pages,
+                                            }
+
+                                        def _save_lib_validated(
+                                            val_bytes: bytes,
+                                            val_name: str,
+                                            _dir: Path = fpath.parent,
+                                        ) -> str:
+                                            stem_v = sanitize_stem(Path(val_name).stem)
+                                            ext_v = Path(val_name).suffix or ".pdf"
+                                            out_name = f"{stem_v}_validated{ext_v}"
+                                            out_p = resolve_within(_dir, out_name)
+                                            storage_manager.verify_path_ownership(out_p, context=ctx_books, require_job=False)
+                                            atomic_write_bytes(out_p, val_bytes)
+                                            return out_name
+
+                                        _render_predownload_viewer_and_hitl(
+                                            st,
+                                            file_bytes=pv_bytes,
+                                            filename=pv_name,
+                                            mime=pv_mime,
+                                            target_lang=inferred_lg,
+                                            key_prefix=f"lib_viewer_{book_name}_{rel_label}_{dl_fmt}",
+                                            pages=pv_pages,
+                                            on_accept_rebuild=_on_lib_rebuild,
+                                            save_validated_cb=_save_lib_validated,
+                                        )
+                                    except Exception as pv_exc:
+                                        st.error(f"Preview failed: {sanitize_error_message(pv_exc)}")
 
             trashed = list_trashed_book_files(ctx_books, storage_manager)
             if trashed:
@@ -8035,7 +8506,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 st.success(f"Restored `{item['filename']}`!")
                                 st.rerun()
         except Exception as exc:
-            st.error(f"Could not load Book Library: {exc}")
+            st.error(f"Could not load Book Library: {sanitize_error_message(exc)}")
 
     with tab_history:
         st.subheader("Your Recent Jobs")

@@ -26,11 +26,13 @@ import html as html_lib
 import io
 import re
 import zipfile
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
 import pymupdf
 
+from exporters.layout_math import resolve_script_font_path
 from services.document_model import build_structured_pages, is_rtl, split_paragraph_texts
 
 SUPPORTED_OUTPUT_FORMATS: Tuple[str, ...] = ("pdf", "docx", "xlsx", "html", "txt", "md")
@@ -321,7 +323,10 @@ def write_structured_xlsx(
     ss_map: Dict[str, int] = {}
 
     def _ss_idx(val: str) -> int:
+        # Excel hard cell limit is 32,767 characters; cap safely at 32,700
         s = str(val or "")
+        if len(s) > 32700:
+            s = s[:32697] + "..."
         if s not in ss_map:
             ss_map[s] = len(ss_list)
             ss_list.append(s)
@@ -451,8 +456,20 @@ def write_structured_pdf(
     """Renders structured pages to a HarfBuzz-shaped PDF preserving indents, justify, RTL & images."""
     rtl = is_rtl(target_lang)
     dir_attr = "rtl" if rtl else "ltr"
+    font_path = resolve_script_font_path(target_lang)
+    archive = None
+    font_css_rule = ""
+    font_family = "sans-serif"
+    if font_path and Path(font_path).is_file():
+        fp = Path(font_path)
+        archive = pymupdf.Archive(str(fp.parent))
+        font_css_rule = f"@font-face {{ font-family: 'LocalScript'; src: url('{fp.name}'); }} "
+        font_family = "'LocalScript', sans-serif"
+
     doc = pymupdf.open()
     try:
+        if not structured_pages:
+            doc.new_page(width=595.0, height=842.0)
         for pg in structured_pages:
             pw = float(pg.get("width_pt", 595.0))
             ph = float(pg.get("height_pt", 842.0))
@@ -463,7 +480,8 @@ def write_structured_pdf(
                 page.insert_htmlbox(
                     pymupdf.Rect(m, 14, pw - m, m - 6),
                     f'<div dir="{dir_attr}">{html_lib.escape(str(pg["header_text"]))}</div>',
-                    css="div{font-family:sans-serif;font-size:8.5pt;color:#64748b;text-align:right;}",
+                    css=f"{font_css_rule}div{{font-family:{font_family};font-size:8.5pt;color:#64748b;text-align:right;}}",
+                    archive=archive,
                 )
 
             blocks = pg.get("blocks") or []
@@ -507,7 +525,8 @@ def write_structured_pdf(
                 page.insert_htmlbox(
                     body_rect,
                     f'<div dir="{dir_attr}">{"".join(html_parts)}</div>',
-                    css="div{font-family:sans-serif;color:#111827;}",
+                    css=f"{font_css_rule}div,p,h2{{font-family:{font_family};color:#111827;}}",
+                    archive=archive,
                     scale_low=0.45,
                 )
 
@@ -521,7 +540,8 @@ def write_structured_pdf(
                     page.insert_htmlbox(
                         pymupdf.Rect(m, ph - m + 8, pw - m, ph - 12),
                         f'<div>{html_lib.escape(" · ".join(ftr_bits))}</div>',
-                        css="div{font-family:sans-serif;font-size:8.5pt;color:#64748b;text-align:center;}",
+                        css=f"{font_css_rule}div{{font-family:{font_family};font-size:8.5pt;color:#64748b;text-align:center;}}",
+                        archive=archive,
                     )
 
         return doc.tobytes(garbage=3, deflate=True, clean=True)

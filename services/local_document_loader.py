@@ -468,7 +468,15 @@ def convert_saved_book_file(
             bundle = load_local_file_into_editor_bundle(verified, ctx=ctx, storage_manager=storage_manager)
             pages = bundle["pages"]
             target_lang = bundle.get("target_lang", DEFAULT_TARGET_LANGUAGE)
-            source_pdf_path = bundle.get("input_pdf_path")
+            raw_pdf_ref = bundle.get("input_pdf_path")
+            if raw_pdf_ref:
+                try:
+                    verified_pdf = storage_manager.verify_path_ownership(
+                        str(raw_pdf_ref), context=ctx, require_job=False
+                    )
+                    source_pdf_path = str(verified_pdf) if verified_pdf.is_file() else None
+                except Exception:
+                    source_pdf_path = None
         else:
             parsed = parse_document_to_pages(verified.read_bytes(), verified.name, prefer_docling=False)
             for idx, p in enumerate(parsed.get("pages") or [], start=1):

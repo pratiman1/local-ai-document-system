@@ -402,7 +402,10 @@ def run_literary_copy_editor_pass(
                 transport_fn=transport_fn,
             )
             if cand:
-                cleaned_cand = re.sub(r"</?page_to_polish>", "", cand).strip()
+                cleaned_cand = re.sub(
+                    r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand
+                )
+                cleaned_cand = re.sub(r"</?page_to_polish>", "", cleaned_cand).strip()
                 safety = EnhanceSafetyChecker.check_safety(
                     source_text=trans,
                     current_text=trans,

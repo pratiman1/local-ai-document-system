@@ -50,6 +50,21 @@ from translation.batch_optimizer import (
 MIN_DIAGRAM_WIDTH_PX = 60
 MIN_DIAGRAM_HEIGHT_PX = 30
 MAX_OCR_DIMENSION_PX = 2400
+MAX_DIAGRAM_PIXELS = 16_000_000  # ~4000x4000 VPS decompression-bomb safety cap
+
+
+def _to_rgb_white_bg(pil_img: Image.Image) -> Image.Image:
+    """
+    Converts any PIL image (including RGBA, LA, or palette-with-transparency PNGs) to RGB
+    by compositing transparent pixels over clean white instead of black.
+    """
+    if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+        rgba = pil_img.convert("RGBA")
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(white, rgba).convert("RGB")
+    if pil_img.mode == "RGB":
+        return pil_img.copy()
+    return pil_img.convert("RGB")
 
 _TESS_LANG_MAP: Dict[str, str] = {
     "eng": "eng",
@@ -502,11 +517,20 @@ def translate_image_bytes(
         }
 
     try:
-        pil_img = Image.open(io.BytesIO(image_bytes))
-        orig_format = (output_format or pil_img.format or "PNG").upper()
-        if orig_format not in ("PNG", "JPEG", "JPG", "WEBP"):
-            orig_format = "PNG"
-        pil_rgb = pil_img.convert("RGB")
+        with Image.open(io.BytesIO(image_bytes)) as pil_img:
+            orig_format = (output_format or pil_img.format or "PNG").upper()
+            if orig_format not in ("PNG", "JPEG", "JPG", "WEBP"):
+                orig_format = "PNG"
+            w0, h0 = pil_img.size
+            if (w0 * h0) > MAX_DIAGRAM_PIXELS:
+                return {
+                    "bytes": image_bytes,
+                    "changed": False,
+                    "label_count": 0,
+                    "translated_count": 0,
+                    "labels": [],
+                }
+            pil_rgb = _to_rgb_white_bg(pil_img)
     except Exception:
         return {
             "bytes": image_bytes,
