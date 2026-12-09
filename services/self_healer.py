@@ -51,6 +51,46 @@ def get_yanfu_auto_heal_state() -> Dict[str, Any]:
     with _YANFU_BG_LOCK:
         return dict(_YANFU_BG_STATE)
 
+
+# ---- Phase 22: Component & Library Version Audit + ABI-Safe Allowlisted Upgrader ----
+
+LIBRARY_VERSION_SPECS: Tuple[Dict[str, str], ...] = (
+    {"pip_name": "streamlit", "import_name": "streamlit", "min_version": "1.40.0", "category": "core", "purpose": "Web UI & Live Fragments"},
+    {"pip_name": "PyMuPDF", "import_name": "pymupdf", "min_version": "1.24.0", "category": "core", "purpose": "PDF Layout, HarfBuzz HTMLBox & Rendering"},
+    {"pip_name": "reportlab", "import_name": "reportlab", "min_version": "4.0.0", "category": "core", "purpose": "Book PDF Reconstruction"},
+    {"pip_name": "pypdf", "import_name": "pypdf", "min_version": "4.0.0", "category": "core", "purpose": "PDF Overlay Merge & Verification"},
+    {"pip_name": "pillow", "import_name": "PIL", "min_version": "10.0.0", "category": "core", "purpose": "Image OCR, FFT & Diagram Translation"},
+    {"pip_name": "numpy", "import_name": "numpy", "min_version": "1.26.0", "category": "core", "purpose": "2D FFT Spectral Scan Cleanup"},
+    {"pip_name": "psutil", "import_name": "psutil", "min_version": "5.9.0", "category": "core", "purpose": "CPU/RAM Telemetry & Safe Worker Capping"},
+    {"pip_name": "huggingface-hub", "import_name": "huggingface_hub", "min_version": "0.24.0", "category": "core", "purpose": "Allowlisted Disk-Only Model Downloads"},
+    {"pip_name": "onnxruntime", "import_name": "onnxruntime", "min_version": "1.18.0", "category": "core", "purpose": "Fast CPU/GPU ONNX Inference"},
+    {"pip_name": "python-docx", "import_name": "docx", "min_version": "1.1.0", "category": "office", "purpose": "Word (.docx) Exact-Format Export"},
+    {"pip_name": "openpyxl", "import_name": "openpyxl", "min_version": "3.1.0", "category": "office", "purpose": "Excel (.xlsx) Exact-Format Support"},
+    {"pip_name": "python-pptx", "import_name": "pptx", "min_version": "0.6.23", "category": "office", "purpose": "PowerPoint (.pptx) Exact-Format Support"},
+    {"pip_name": "torch", "import_name": "torch", "min_version": "2.2.0", "category": "ml_core", "purpose": "CPU & CUDA/MPS GPU ML Engine"},
+    {"pip_name": "transformers", "import_name": "transformers", "min_version": "4.40.0", "category": "ml_core", "purpose": "IndicTrans2 / Sarvam / Vak Loader"},
+    {"pip_name": "IndicTransToolkit", "import_name": "IndicTransToolkit", "min_version": "1.0.0", "category": "ml_core", "purpose": "IndicTrans2 Pre/Post Processor"},
+)
+
+UPGRADE_ALLOWLISTED_SPECS: Dict[str, Dict[str, str]] = {s["pip_name"]: s for s in LIBRARY_VERSION_SPECS}
+UPGRADE_ALLOWLISTED_PACKAGES: Tuple[str, ...] = tuple(UPGRADE_ALLOWLISTED_SPECS.keys())
+ML_CORE_PACKAGES: frozenset[str] = frozenset(
+    s["pip_name"] for s in LIBRARY_VERSION_SPECS if s["category"] == "ml_core"
+)
+
+
+def _parse_ver_tuple(ver_str: str) -> Tuple[int, ...]:
+    nums: List[int] = []
+    for part in str(ver_str or "").replace("-", ".").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if digits:
+            nums.append(int(digits))
+        if len(nums) >= 3:
+            break
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
 _REQUIRED_SPEED_MODE_DEFAULTS: Dict[str, Any] = {
     "label": "Balanced (Recommended)",
     "do_sample": False,
@@ -1091,6 +1131,162 @@ class SelfHealingManager:
         t = threading.Thread(target=_worker, name="self-heal-yanfu-tier2", daemon=True)
         t.start()
         return {"started": True, "already_running": False, "state": get_yanfu_auto_heal_state()}
+
+    # ---- Phase 22: Component & Library Version Audit + ABI-Safe 1-Click Upgrader ----
+
+    def check_library_versions(
+        self,
+        *,
+        check_pypi_outdated: bool = False,
+        subprocess_runner: Optional[Callable[..., Any]] = None,
+        version_fn: Optional[Callable[[str], str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Audits all core, office, and ML libraries against minimum recommended versions.
+        When `check_pypi_outdated=True` (opt-in Admin button), queries `pip list --outdated --format=json`
+        with `shell=False` to detect newer PyPI releases.
+        """
+        import json as _json
+
+        get_ver = version_fn if version_fn is not None else importlib.metadata.version
+        outdated_map: Dict[str, str] = {}
+        if check_pypi_outdated:
+            runner = subprocess_runner if subprocess_runner is not None else subprocess.run
+            try:
+                proc = runner(
+                    [sys.executable, "-m", "pip", "list", "--outdated", "--format=json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=35,
+                    check=False,
+                )
+                if getattr(proc, "returncode", 1) == 0:
+                    parsed = _json.loads(getattr(proc, "stdout", "") or "[]")
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            nm = str(item.get("name") or "").strip().lower()
+                            lat = str(item.get("latest_version") or "").strip()
+                            if nm and lat:
+                                outdated_map[nm] = lat
+            except Exception:
+                pass
+
+        rows: List[Dict[str, Any]] = []
+        for spec in LIBRARY_VERSION_SPECS:
+            pip_name = spec["pip_name"]
+            min_v = spec["min_version"]
+            try:
+                inst_v = str(get_ver(pip_name))
+            except Exception:
+                inst_v = ""
+
+            latest_v = outdated_map.get(pip_name.lower(), "")
+            if not inst_v:
+                status = "missing"
+                badge = "⬇️ Not Installed"
+            elif _parse_ver_tuple(inst_v) < _parse_ver_tuple(min_v):
+                status = "below_min"
+                badge = "⚠️ Upgrade Recommended"
+            elif latest_v and _parse_ver_tuple(latest_v) > _parse_ver_tuple(inst_v):
+                status = "upgrade_available"
+                badge = f"⬆️ Update ({latest_v})"
+            else:
+                status = "up_to_date"
+                badge = "✅ Up to Date"
+
+            rows.append({
+                "pip_name": pip_name,
+                "import_name": spec["import_name"],
+                "category": spec["category"],
+                "purpose": spec["purpose"],
+                "installed_version": inst_v or "Not Installed",
+                "min_version": min_v,
+                "latest_version": latest_v or (inst_v or "—"),
+                "status": status,
+                "badge": badge,
+                "needs_action": status in ("missing", "below_min", "upgrade_available"),
+            })
+        return rows
+
+    def upgrade_allowlisted_packages(
+        self,
+        packages: Sequence[str],
+        *,
+        allow_upgrade: bool = False,
+        include_ml_core: bool = False,
+        subprocess_runner: Optional[Callable[..., Any]] = None,
+        importer: Optional[Callable[[str], Any]] = None,
+        auth_db: Optional[Any] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Safely installs or upgrades allowlisted libraries via `pip install --no-input --upgrade`
+        (`shell=False`). Guards ML core packages (`torch`, `transformers`, `IndicTransToolkit`)
+        unless `include_ml_core=True` and runs a post-upgrade ABI check.
+        """
+        target_pkgs = [str(p).strip() for p in (packages or []) if str(p).strip()]
+        for pkg in target_pkgs:
+            if pkg not in UPGRADE_ALLOWLISTED_SPECS:
+                raise ValueError(f"Package '{pkg}' is not in the allowlisted upgrade registry.")
+            if pkg in ML_CORE_PACKAGES and not include_ml_core:
+                raise ValueError(
+                    f"Package '{pkg}' is an ML Core dependency. Enable 'Include ML Core' to upgrade it safely."
+                )
+
+        if not allow_upgrade:
+            return {
+                "upgraded": [],
+                "failed": [],
+                "skipped": target_pkgs,
+                "allowed": False,
+                "abi_check": {"ok": True},
+                "log": "Library upgrade disabled (opt-in Admin button required).",
+            }
+
+        runner = subprocess_runner if subprocess_runner is not None else subprocess.run
+        import_fn = importer if importer is not None else importlib.import_module
+        upgraded: List[str] = []
+        failed: List[Dict[str, str]] = []
+        logs: List[str] = []
+
+        for pkg in target_pkgs:
+            spec = UPGRADE_ALLOWLISTED_SPECS[pkg]
+            cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--upgrade", pkg]
+            try:
+                proc = runner(cmd, capture_output=True, text=True, timeout=300, check=False)
+                rc = getattr(proc, "returncode", 1)
+                if rc == 0:
+                    importlib.invalidate_caches()
+                    import_fn(spec["import_name"])
+                    upgraded.append(pkg)
+                    logs.append(f"✅ Upgraded & verified {pkg}")
+                else:
+                    err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:320]
+                    failed.append({"package": pkg, "error": err})
+                    logs.append(f"❌ Failed {pkg}: {err}")
+            except Exception as exc:
+                failed.append({"package": pkg, "error": str(exc)[:320]})
+                logs.append(f"❌ Exception upgrading {pkg}: {exc}")
+
+        abi_res = check_torchvision_abi()
+        if auth_db is not None and hasattr(auth_db, "log_audit_event"):
+            try:
+                auth_db.log_audit_event(
+                    action="upgrade_allowlisted_packages",
+                    actor_user_id=actor_user_id,
+                    details=f"upgraded={upgraded}; failed={[f['package'] for f in failed]}; include_ml_core={include_ml_core}",
+                )
+            except Exception:
+                pass
+
+        return {
+            "upgraded": upgraded,
+            "failed": failed,
+            "skipped": [],
+            "allowed": True,
+            "abi_check": abi_res,
+            "log": "\n".join(logs) if logs else "No packages selected.",
+        }
 
     def run_targeted_self_heal(
         self,

@@ -221,31 +221,32 @@ class IndicTrans2Translator(Translator):
     def unload_model(self):
         """
         Releases the currently loaded model from memory and forces garbage collection.
-        Essential for running smoothly on 8 GB RAM machines.
+        Uses `safe_empty_device_cache()` to prevent macOS MPS segfaults.
         """
         if self._model is not None or self._tokenizer is not None:
             self._model = None
             self._tokenizer = None
             self._ip = None
             self._current_direction = None
-            gc.collect()
-
-            if _TORCH_AVAILABLE and torch is not None:
-                try:
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    elif hasattr(torch, "backends") and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                        if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
-                            torch.mps.empty_cache()
-                except Exception:
-                    pass
+            from services.hardware_accelerator import safe_empty_device_cache
+            safe_empty_device_cache()
 
     def _determine_device(self) -> str:
-        """Determines best execution device for 8 GB RAM Mac / Windows / Linux.
-
-        Always forces 'cpu' to prevent Apple Silicon MPS datatype mismatch assertions
-        and ensure stable float32 inference across all platforms.
         """
+        Determines best execution device via `HardwareAccelerator`:
+        - Automatically enables NVIDIA CUDA GPU (`cuda`) with BF16/FP16 when available.
+        - Respects `LOCALAI_DEVICE` (`auto` | `cpu` | `cuda` | `mps`).
+        - Keeps Apple Silicon on `cpu` under `auto` unless `LOCALAI_DEVICE=mps` is explicitly
+          requested, avoiding MPS sinusoidal positional buffer dtype edge cases.
+        """
+        from services.hardware_accelerator import detect_hardware_profile
+
+        req = (os.environ.get("LOCALAI_DEVICE") or "auto").strip().lower()
+        prof = detect_hardware_profile(device_override=req)
+        if prof["device"] == "cuda":
+            return "cuda"
+        if prof["device"] == "mps" and req == "mps":
+            return "mps"
         return "cpu"
 
     @staticmethod
@@ -355,9 +356,19 @@ class IndicTrans2Translator(Translator):
         device = self._determine_device()
         self._device = device
 
-        if _TORCH_AVAILABLE and torch is not None:
+        from services.hardware_accelerator import detect_hardware_profile, resolve_torch_dtype
+
+        hw_prof = detect_hardware_profile(device_override=device)
+        target_dtype = resolve_torch_dtype(hw_prof["dtype_name"], torch_mod=torch) or torch.float32
+        if device == "cuda" and "LOCALAI_INDICTRANS_NUM_BEAMS" not in os.environ:
+            self._num_beams = int(hw_prof.get("recommended_num_beams", 4))
+        if device == "cuda" and "LOCALAI_INDICTRANS_BATCH_SIZE" not in os.environ:
+            self._batch_size = int(hw_prof.get("recommended_batch_size", 16))
+
+        if _TORCH_AVAILABLE and torch is not None and device == "cpu":
             try:
-                torch.set_num_threads(4)
+                t_threads = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "4")))
+                torch.set_num_threads(t_threads)
             except Exception:
                 pass
 
@@ -365,24 +376,24 @@ class IndicTrans2Translator(Translator):
         from IndicTransToolkit.processor import IndicProcessor
         self._ip = IndicProcessor(inference=True)
 
-        # Load Tokenizer & Model via Hugging Face Transformers strictly on CPU in float32
+        # Load Tokenizer & Model via Hugging Face Transformers (CPU float32 or CUDA BF16/FP16)
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
         self._tokenizer = AutoTokenizer.from_pretrained(str(dir_path), trust_remote_code=True)
         self._model = AutoModelForSeq2SeqLM.from_pretrained(
             str(dir_path),
             trust_remote_code=True,
             low_cpu_mem_usage=True,
-            dtype=torch.float32,
+            dtype=target_dtype,
         )
-        self._model.to("cpu")
+        self._model.to(device)
         self._model.eval()
 
-        # Re-initialize non-persistent sinusoidal positional buffers with mathematical precision on CPU float32
+        # Re-initialize non-persistent sinusoidal positional buffers on active device & dtype
         def reset_pos_emb(mod, max_pos, dim, pad_idx):
             weights = mod.get_embedding(max_pos + mod.offset, dim, pad_idx)
             mod.register_buffer(
                 "weights",
-                weights.to(dtype=torch.float32, device=torch.device("cpu")),
+                weights.to(dtype=target_dtype, device=torch.device(device)),
                 persistent=False,
             )
 

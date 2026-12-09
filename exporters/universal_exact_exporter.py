@@ -312,6 +312,9 @@ def _extract_ocr_block_regions(
         ent["y1"] = max(ent["y1"], y + h)
         ent["heights"].append(h)
 
+    from ocr.hybrid_page_router import infer_block_alignment
+
+    page_w_pt = float(page.rect.width or 595.0)
     rtl = is_rtl_language(target_lang)
     regions: List[Dict[str, Any]] = []
     for idx, bnum in enumerate(sorted(blocks.keys())):
@@ -321,13 +324,15 @@ def _extract_ocr_block_regions(
             continue
         avg_h = sum(ent["heights"]) / max(1, len(ent["heights"]))
         fs = round(max(8.0, min(22.0, avg_h * 0.85)), 1)
+        bb = (round(ent["x0"], 2), round(ent["y0"], 2), round(ent["x1"], 2), round(ent["y1"], 2))
+        inferred_align = infer_block_alignment(bb, page_w_pt, rtl=rtl)
         regions.append({
             "region_id": f"p{page_number}_ocr_b{idx}",
-            "bbox": [round(ent["x0"], 2), round(ent["y0"], 2), round(ent["x1"], 2), round(ent["y1"], 2)],
+            "bbox": list(bb),
             "text": text,
             "font_size": fs,
             "bold": fs >= 15.0,
-            "alignment": "right" if rtl else "left",
+            "alignment": inferred_align,
             "color_rgb": [0.08, 0.08, 0.08],
             "is_ocr_region": True,
         })

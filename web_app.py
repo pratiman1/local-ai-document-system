@@ -179,6 +179,7 @@ from services.proofreading_suggester import (
     generate_ai_suggestions,
     generate_offline_suggestions,
 )
+from services.hardware_accelerator import detect_hardware_profile
 from services.indictrans_openai_bridge import (
     get_bridge_runtime_status,
     start_bridge_background,
@@ -209,6 +210,10 @@ from services.output_viewer import (
     extract_editable_pages_from_bytes,
     extract_structured_preview,
     render_pdf_page_preview_png,
+)
+from services.page_queue_store import (
+    is_page_sequence_complete,
+    paginate_page_numbers,
 )
 from services.reconnect_manager import (
     build_reconnect_watchdog_html,
@@ -3542,7 +3547,7 @@ def _render_bg_tracker_body(
     in_fragment: bool = False,
 ) -> None:
     """Renders the persistent live visual workflow & language conversion panel."""
-    jobs = bg_runner.list_jobs(current_user.tenant_id)
+    jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False)
     if not jobs:
         return
     latest = jobs[0]
@@ -3621,49 +3626,193 @@ def _render_bg_tracker_body(
                     f"Speed: `{ppm} pg/min`"
                 )
 
-            comp_pages = latest.get("completed_pages") or {}
+            ready_page_nums = sorted(int(x) for x in (latest.get("completed_page_numbers") or []))
+            ready_set = set(ready_page_nums)
             page_states = latest.get("page_states") or {}
             gram_summary = latest.get("grammar_summary") or {}
             ev_log = latest.get("recent_events") or []
 
-            # ---- Phase 21: Interactive Per-Page Progress Grid & Live Grammar Check Inspector ----
-            if comp_pages or page_states or ev_log:
+            # ---- Phase 21+: Windowed Interactive Per-Page Queue with Live View Button & Lazy LRU Loader ----
+            if ready_page_nums or page_states or ev_log:
                 with st.expander(
                     f"📊 Live Per-Page Progress & Grammar Inspector ({done_pgs} page(s) ready · "
                     f"{int(gram_summary.get('total_corrections', 0))} grammar fix(es))",
                     expanded=True,
                 ):
                     tab_grid, tab_gram, tab_prev = st.tabs([
-                        "📋 Per-Page Matrix",
+                        "📋 Per-Page Queue & View",
                         "🔍 Live Grammar Check Inspector",
                         "👀 Side-by-Side Preview & Log",
                     ])
                     with tab_grid:
-                        all_pnums = sorted(set(list(comp_pages.keys()) + list(page_states.keys())))
+                        all_pnums = sorted(set(ready_page_nums + [int(k) for k in page_states.keys()]))
                         if all_pnums:
+                            job_id_cur = latest["job_id"]
                             badge_map = {"done": "✅", "running": "🔄", "pending": "⏳"}
-                            grid_rows = []
-                            for pn in all_pnums:
+
+                            # Filter & 15-row window pagination controls (keeps VPS DOM & RAM flat on 300+ page books)
+                            fc1, fc2, fc3, fc4 = st.columns([1.8, 0.9, 1.3, 0.9])
+                            with fc1:
+                                q_filter = st.radio(
+                                    "Queue Filter",
+                                    options=["all", "ready", "processing"],
+                                    horizontal=True,
+                                    format_func=lambda f: {
+                                        "all": f"All ({len(all_pnums)})",
+                                        "ready": f"✅ Ready ({len(ready_page_nums)})",
+                                        "processing": f"🔄 In Progress ({max(0, len(all_pnums) - len(ready_page_nums))})",
+                                    }[f],
+                                    label_visibility="collapsed",
+                                    key=f"pq_filter_{job_id_cur}",
+                                )
+                            if q_filter == "ready":
+                                filtered_pnums = [
+                                    pn for pn in all_pnums
+                                    if is_page_sequence_complete(page_states.get(pn), ready_set, pn)
+                                ]
+                            elif q_filter == "processing":
+                                filtered_pnums = [
+                                    pn for pn in all_pnums
+                                    if not is_page_sequence_complete(page_states.get(pn), ready_set, pn)
+                                ]
+                            else:
+                                filtered_pnums = all_pnums
+
+                            win_key = f"pq_win_{job_id_cur}"
+                            cur_win = int(st.session_state.get(win_key, 0))
+                            vis_pnums, safe_win, total_wins = paginate_page_numbers(
+                                filtered_pnums, window_index=cur_win, page_size=15
+                            )
+                            st.session_state[win_key] = safe_win
+
+                            with fc2:
+                                if st.button("◀ Prev", key=f"pq_prev_{job_id_cur}", disabled=(safe_win <= 0), use_container_width=True):
+                                    st.session_state[win_key] = max(0, safe_win - 1)
+                                    st.rerun()
+                            with fc3:
+                                if vis_pnums:
+                                    st.caption(f"Pages **{vis_pnums[0]}–{vis_pnums[-1]}** (Window {safe_win + 1}/{total_wins})")
+                                else:
+                                    st.caption("No matching pages")
+                            with fc4:
+                                if st.button("Next ▶", key=f"pq_next_{job_id_cur}", disabled=(safe_win >= total_wins - 1), use_container_width=True):
+                                    st.session_state[win_key] = min(total_wins - 1, safe_win + 1)
+                                    st.rerun()
+
+                            # Header row
+                            hc = st.columns([0.85, 0.9, 0.9, 1.05, 0.9, 0.85, 1.05])
+                            for col_h, lbl_h in zip(hc, ["**Page**", "**1. OCR**", "**2. Trans**", "**3. Grammar**", "**4. Align**", "**Time**", "**View**"]):
+                                col_h.markdown(lbl_h)
+
+                            active_view = st.session_state.get("active_live_view_page")
+                            for pn in vis_pnums:
                                 ps = page_states.get(pn) or {}
                                 ss = ps.get("stage_status") or {}
-                                gp = ps.get("grammar_report") or (comp_pages.get(pn) or {}).get("grammar_report") or {}
+                                gp = ps.get("grammar_report") or {}
                                 ms_map = ps.get("stage_ms") or {}
                                 total_ms = round(sum(float(v) for v in ms_map.values()), 1) if ms_map else 0.0
                                 g_badge = (
-                                    "⚠️ Reverted"
+                                    "⚠️ Rev"
                                     if gp.get("safety_status") == "reverted"
-                                    else (f"✅ {int(gp.get('corrections_count', 0))} fix(es)" if gp else badge_map.get(ss.get(3, "pending"), "⏳"))
+                                    else (f"✅ {int(gp.get('corrections_count', 0))}" if gp else badge_map.get(ss.get(3, "pending"), "⏳"))
                                 )
-                                grid_rows.append({
-                                    "Page": f"Page {pn}",
-                                    "1. Parse/OCR": badge_map.get(ss.get(1, "pending"), "⏳"),
-                                    "2. Translate": badge_map.get(ss.get(2, "pending"), "⏳"),
-                                    "3. Grammar Check": g_badge,
-                                    "4. Format/Align": badge_map.get(ss.get(4, "pending"), "⏳"),
-                                    "Rules Applied": ", ".join(gp.get("applied_rules") or [])[:60] if gp else "—",
-                                    "Time (ms)": total_ms if total_ms > 0 else "—",
-                                })
-                            st.dataframe(grid_rows, use_container_width=True, hide_index=True)
+                                seq_done = is_page_sequence_complete(ps, ready_set, pn)
+                                is_open_now = (active_view == (job_id_cur, pn))
+
+                                rc = st.columns([0.85, 0.9, 0.9, 1.05, 0.9, 0.85, 1.05])
+                                rc[0].write(f"**P.{pn}**")
+                                rc[1].write(badge_map.get(ss.get(1, "pending"), "⏳"))
+                                rc[2].write(badge_map.get(ss.get(2, "pending"), "⏳"))
+                                rc[3].write(g_badge)
+                                rc[4].write(badge_map.get(ss.get(4, "pending"), "⏳"))
+                                rc[5].write(f"{total_ms}ms" if total_ms > 0 else "—")
+                                with rc[6]:
+                                    if seq_done:
+                                        btn_lbl = "📖 Open" if is_open_now else "👁️ View"
+                                        if st.button(
+                                            btn_lbl,
+                                            type="primary" if not is_open_now else "secondary",
+                                            key=f"pq_view_{job_id_cur}_{pn}",
+                                            use_container_width=True,
+                                        ):
+                                            st.session_state["active_live_view_page"] = (job_id_cur, pn)
+                                            st.rerun()
+                                    else:
+                                        st.button(
+                                            "⏳ Wait",
+                                            disabled=True,
+                                            key=f"pq_wait_{job_id_cur}_{pn}",
+                                            use_container_width=True,
+                                        )
+
+                            # Memory-managed Single-Page Viewer Drawer (loads ONLY 1 page via bounded LRU!)
+                            if isinstance(active_view, tuple) and len(active_view) == 2 and active_view[0] == job_id_cur:
+                                view_pn = int(active_view[1])
+                                page_obj = bg_runner.get_completed_page(current_user.tenant_id, job_id_cur, view_pn)
+                                st.divider()
+                                with st.container(border=True):
+                                    vh1, vh2, vh3, vh4 = st.columns([2.6, 0.95, 0.95, 0.95])
+                                    ready_idx = ready_page_nums.index(view_pn) if view_pn in ready_page_nums else -1
+                                    with vh1:
+                                        st.markdown(f"##### 👁️ Live Page Viewer — Page {view_pn} (Lazy LRU Loaded)")
+                                    with vh2:
+                                        if st.button(
+                                            "◀ Prev Ready",
+                                            disabled=(ready_idx <= 0),
+                                            key=f"pq_drawer_prev_{job_id_cur}_{view_pn}",
+                                            use_container_width=True,
+                                        ):
+                                            st.session_state["active_live_view_page"] = (job_id_cur, ready_page_nums[ready_idx - 1])
+                                            st.rerun()
+                                    with vh3:
+                                        if st.button(
+                                            "Next Ready ▶",
+                                            disabled=(ready_idx < 0 or ready_idx >= len(ready_page_nums) - 1),
+                                            key=f"pq_drawer_next_{job_id_cur}_{view_pn}",
+                                            use_container_width=True,
+                                        ):
+                                            st.session_state["active_live_view_page"] = (job_id_cur, ready_page_nums[ready_idx + 1])
+                                            st.rerun()
+                                    with vh4:
+                                        if st.button(
+                                            "✖ Close",
+                                            key=f"pq_drawer_close_{job_id_cur}_{view_pn}",
+                                            use_container_width=True,
+                                        ):
+                                            st.session_state.pop("active_live_view_page", None)
+                                            st.rerun()
+
+                                    if page_obj:
+                                        vc1, vc2 = st.columns(2)
+                                        with vc1:
+                                            st.markdown("**Original Source**")
+                                            st.text_area(
+                                                "orig_drawer",
+                                                value=str(page_obj.get("original_text") or ""),
+                                                height=240,
+                                                disabled=True,
+                                                label_visibility="collapsed",
+                                                key=f"pq_drawer_orig_{job_id_cur}_{view_pn}",
+                                            )
+                                        with vc2:
+                                            st.markdown("**Converted Target Language**")
+                                            st.text_area(
+                                                "trans_drawer",
+                                                value=str(page_obj.get("translated_text") or ""),
+                                                height=240,
+                                                disabled=True,
+                                                label_visibility="collapsed",
+                                                key=f"pq_drawer_trans_{job_id_cur}_{view_pn}",
+                                            )
+                                        g_full = page_obj.get("grammar_report")
+                                        if isinstance(g_full, dict) and g_full.get("diff_html"):
+                                            with st.expander(
+                                                f"🔍 Grammar Diff for Page {view_pn} ({int(g_full.get('corrections_count', 0))} fix(es))",
+                                                expanded=False,
+                                            ):
+                                                st.markdown(g_full["diff_html"], unsafe_allow_html=True)
+                                    else:
+                                        st.info(f"Page {view_pn} is still finalizing...")
                         else:
                             st.info("Waiting for the first page to complete...")
 
@@ -3685,7 +3834,8 @@ def _render_bg_tracker_body(
                                 format_func=lambda x: f"Page {x}",
                                 key=f"live_gram_sel_{latest['job_id']}",
                             )
-                            g_rep = page_states[sel_gpn]["grammar_report"]
+                            lazy_g_page = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], sel_gpn) or {}
+                            g_rep = lazy_g_page.get("grammar_report") or page_states[sel_gpn]["grammar_report"]
                             st.caption(
                                 f"**Rule Family:** `{g_rep.get('rule_family', '')}` · "
                                 f"**Fixes:** `{int(g_rep.get('corrections_count', 0))}` · "
@@ -3704,22 +3854,22 @@ def _render_bg_tracker_body(
                             st.info("Grammar Check diffs will appear here live as pages reach Stage 3.")
 
                     with tab_prev:
-                        if comp_pages:
+                        if ready_page_nums:
                             sel_pn = st.selectbox(
                                 "Preview Page",
-                                options=sorted(comp_pages.keys()),
-                                index=len(comp_pages) - 1,
+                                options=ready_page_nums,
+                                index=len(ready_page_nums) - 1,
                                 format_func=lambda x: f"Page {x}",
                                 key=f"live_prev_sel_{latest['job_id']}",
                             )
-                            p_obj = comp_pages[sel_pn]
+                            p_obj = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], sel_pn) or {}
                             pc1, pc2 = st.columns(2)
                             with pc1:
                                 st.markdown("**Original Source**")
                                 st.text_area(
                                     "orig_live_prev",
-                                    value=str(p_obj.get("original_text", ""))[:1200],
-                                    height=150,
+                                    value=str(p_obj.get("original_text", ""))[:1800],
+                                    height=160,
                                     disabled=True,
                                     label_visibility="collapsed",
                                     key=f"live_orig_{latest['job_id']}_{sel_pn}",
@@ -3728,8 +3878,8 @@ def _render_bg_tracker_body(
                                 st.markdown("**Converted Target Language**")
                                 st.text_area(
                                     "trans_live_prev",
-                                    value=str(p_obj.get("translated_text", ""))[:1200],
-                                    height=150,
+                                    value=str(p_obj.get("translated_text", ""))[:1800],
+                                    height=160,
                                     disabled=True,
                                     label_visibility="collapsed",
                                     key=f"live_trans_{latest['job_id']}_{sel_pn}",
@@ -3843,7 +3993,7 @@ def _render_background_conversion_banner(
     Uses `@st.fragment(run_every="2s")` while a job is actively running so switching
     or working in other tabs NEVER loses progress view or resets user edits.
     """
-    jobs = bg_runner.list_jobs(current_user.tenant_id)
+    jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False)
     if not jobs:
         return
     latest_status = jobs[0].get("status")
@@ -6703,6 +6853,106 @@ def _render_admin_governance_tab(
                 "`./venv/bin/python scripts/run_microservice.py --service grammar_rag --port 8092`"
             )
 
+        # ---- Phase 22: Compute Hardware & Component Library Upgrade Center ----
+        st.divider()
+        st.markdown("##### ⚡ Compute Hardware & GPU Auto-Scaling Profile")
+        _hw_admin = detect_hardware_profile()
+        hw1, hw2, hw3, hw4 = st.columns(4)
+        hw1.metric("Active Device", _hw_admin["device"].upper(), _hw_admin["dtype_name"].upper())
+        hw2.metric("GPU / Accelerator", _hw_admin["gpu_name"] or "CPU Only", f"{_hw_admin['vram_total_gb']:.1f} GB VRAM" if _hw_admin["cuda_available"] else f"{_hw_admin['system_ram_gb']:.1f} GB RAM")
+        hw3.metric("Recommended Batch", str(_hw_admin["recommended_batch_size"]), f"Beams: {_hw_admin['recommended_num_beams']}")
+        hw4.metric("CPU Cores", str(_hw_admin["cpu_cores"]), "Auto-scales on GPU")
+
+        st.markdown("##### 📦 Component & Library Version Manager (1-Click Download & Upgrade)")
+        st.caption(
+            "Audits every core, Office (`.docx`/`.xlsx`/`.pptx`), and ML library. Click **Check for Online Updates** "
+            "to query PyPI, then select libraries to download & upgrade safely (`shell=False`, allowlisted, ABI-verified)."
+        )
+        _lib_rows = st.session_state.get("gov_lib_version_rows")
+        if _lib_rows is None:
+            _lib_rows = healer.check_library_versions(check_pypi_outdated=False)
+
+        st.dataframe(
+            [
+                {
+                    "Library": r["pip_name"],
+                    "Category": r["category"],
+                    "Installed": r["installed_version"],
+                    "Min Recommended": r["min_version"],
+                    "Latest": r["latest_version"],
+                    "Status": r["badge"],
+                    "Purpose": r["purpose"],
+                }
+                for r in _lib_rows
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        lu1, lu2 = st.columns([1.4, 2.6])
+        with lu1:
+            if st.button("🔍 Check for Online Library Updates", key="gov_check_lib_updates", use_container_width=True):
+                with st.spinner("Checking PyPI for newer library versions..."):
+                    _lib_rows = healer.check_library_versions(check_pypi_outdated=True)
+                st.session_state["gov_lib_version_rows"] = _lib_rows
+                n_act = sum(1 for r in _lib_rows if r["needs_action"])
+                st.session_state["gov_self_heal_notice"] = (
+                    "warning" if n_act > 0 else "success",
+                    f"Library audit complete: {n_act} library(s) missing or have updates available.",
+                )
+                st.rerun()
+        with lu2:
+            include_ml_upg = st.checkbox(
+                "Include ML Core (`torch`, `transformers`, `IndicTransToolkit`) — runs ABI check after upgrade",
+                value=False,
+                key="gov_include_ml_upgrade",
+            )
+
+        _upg_candidates = [
+            r["pip_name"]
+            for r in _lib_rows
+            if (include_ml_upg or r["category"] != "ml_core")
+        ]
+        _default_upg = [
+            r["pip_name"]
+            for r in _lib_rows
+            if r["needs_action"] and (include_ml_upg or r["category"] != "ml_core")
+        ]
+        up_c1, up_c2 = st.columns([2.3, 1.5])
+        with up_c1:
+            chosen_upg_pkgs = st.multiselect(
+                "Select Libraries to Download & Upgrade",
+                options=_upg_candidates,
+                default=_default_upg,
+                key="gov_selected_upgrade_libs",
+            )
+        with up_c2:
+            st.write("")
+            if st.button(
+                f"⬆️ Download & Upgrade ({len(chosen_upg_pkgs)})",
+                type="primary",
+                key="gov_run_lib_upgrade",
+                disabled=len(chosen_upg_pkgs) == 0,
+                use_container_width=True,
+            ):
+                with st.spinner(f"Downloading & upgrading {', '.join(chosen_upg_pkgs)}..."):
+                    upg_res = healer.upgrade_allowlisted_packages(
+                        chosen_upg_pkgs,
+                        allow_upgrade=True,
+                        include_ml_core=include_ml_upg,
+                        auth_db=auth_db,
+                        actor_user_id=current_user.user_id,
+                    )
+                st.session_state["gov_lib_version_rows"] = healer.check_library_versions(check_pypi_outdated=False)
+                st.session_state["gov_self_heal_notice"] = (
+                    "success" if not upg_res.get("failed") else "warning",
+                    f"Upgraded: {', '.join(upg_res.get('upgraded') or ['none'])}"
+                    + (f" · Failed: {len(upg_res['failed'])}" if upg_res.get("failed") else ""),
+                )
+                if upg_res.get("log"):
+                    st.code(upg_res["log"], language="text")
+                st.rerun()
+
         st.divider()
         st.markdown("##### 📦 Translation Models Server Checklist (Disk-Only — Zero RAM Loaded at Boot)")
         model_mgr_admin = _get_model_memory_manager()
@@ -7397,13 +7647,37 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
         translate_images = st.toggle(
             "🖼️ Translate Text Inside Diagrams & Pictures",
-            value=False,
+            value=True,
             key="translate_images",
             help=(
                 "Runs sparse-text OCR on embedded diagrams, flowcharts, and labeled figures "
                 "inside PDF/DOCX/PPTX/XLSX/EPUB/PNG files and re-renders translated labels in-place "
-                "while preserving arrows, colors, and pure photos. Slightly slower on CPU VPS."
+                "while preserving arrows, colors, and pure photos automatically."
             ),
+        )
+
+        # Phase 22: Seamless CPU -> GPU Hardware Switcher
+        _cur_dev_env = (os.environ.get("LOCALAI_DEVICE") or "auto").strip().lower()
+        _dev_opts = ["auto", "cpu", "cuda", "mps"]
+        _dev_idx = _dev_opts.index(_cur_dev_env) if _cur_dev_env in _dev_opts else 0
+        chosen_compute_device = st.selectbox(
+            "⚡ Compute Hardware (CPU / GPU)",
+            options=_dev_opts,
+            index=_dev_idx,
+            key="sidebar_compute_device",
+            format_func=lambda d: {
+                "auto": "🤖 Auto (Use GPU if present, else CPU)",
+                "cpu": "🖥️ CPU Only (VPS Safe · FP32)",
+                "cuda": "🚀 NVIDIA CUDA GPU (BF16/FP16 · Fast + Beams=4)",
+                "mps": "🍎 Apple Silicon GPU (MPS)",
+            }[d],
+            help="Automatically scales precision (BF16/FP16), batch size, and beam width (num_beams=4) when switched to a GPU host.",
+        )
+        os.environ["LOCALAI_DEVICE"] = chosen_compute_device
+        _hw_prof_sb = detect_hardware_profile(device_override=chosen_compute_device)
+        st.caption(
+            f"{_hw_prof_sb['status_badge']} · "
+            f"Batch `{_hw_prof_sb['recommended_batch_size']}` · Beams `{_hw_prof_sb['recommended_num_beams']}`"
         )
 
         st.divider()
@@ -7998,6 +8272,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         page_entry["original_text"] = ev.original_text
                                     if ev.translated_text is not None:
                                         page_entry["translated_text"] = ev.translated_text
+                                    # Bounded sliding window (max 20 pages in RAM during live streaming)
+                                    if len(live_pages) > 20:
+                                        for old_k in sorted(live_pages.keys())[:-20]:
+                                            live_pages.pop(old_k, None)
                                     _render_live_feed(live_feed_placeholder)
                             elif ev.kind == "heartbeat":
                                 stage_text_placeholder.markdown(f"**{ev.message}** *(working… Elapsed {elapsed_lbl})*")

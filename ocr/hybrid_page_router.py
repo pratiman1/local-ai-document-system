@@ -24,7 +24,7 @@ import re
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
@@ -149,16 +149,49 @@ def _int_color_to_rgb(color_int: int) -> Tuple[float, float, float]:
     return (round(r, 4), round(g, 4), round(b, 4))
 
 
-def _infer_alignment(bbox: Tuple[float, float, float, float], page_w: float) -> str:
-    x0, _y0, x1, _y1 = bbox
-    left_margin = x0
-    right_margin = max(0.0, page_w - x1)
-    width_ratio = (x1 - x0) / max(1.0, page_w)
-    if width_ratio < 0.75 and abs(left_margin - right_margin) <= 18.0:
+def infer_block_alignment(
+    bbox: Tuple[float, float, float, float],
+    page_w: float,
+    *,
+    line_boxes: Optional[Sequence[Tuple[float, float, float, float]]] = None,
+    rtl: bool = False,
+) -> str:
+    """
+    Infers exact horizontal alignment (`left`, `center`, `right`, `justify`) from a
+    block's bounding box and optional per-line bounding boxes relative to `page_w`.
+    """
+    x0, _y0, x1, _y1 = [float(v) for v in bbox[:4]]
+    pw = max(1.0, float(page_w))
+    left_margin = max(0.0, x0)
+    right_margin = max(0.0, pw - x1)
+    block_w = max(1.0, x1 - x0)
+    width_ratio = block_w / pw
+
+    # 1. Multi-line justify detection: non-final lines reach both left & right edges of block
+    if line_boxes and len(line_boxes) >= 2 and width_ratio >= 0.42:
+        non_last = line_boxes[:-1]
+        if len(non_last) >= 1:
+            aligned_both = sum(
+                1
+                for lb in non_last
+                if abs(float(lb[0]) - x0) <= 10.0 and abs(float(lb[2]) - x1) <= 12.0
+            )
+            if aligned_both / float(len(non_last)) >= 0.75:
+                return "justify"
+
+    # 2. Centered block: symmetric margins on a narrower-than-full-width block
+    if width_ratio < 0.78 and abs(left_margin - right_margin) <= max(18.0, pw * 0.04):
         return "center"
-    if left_margin > page_w * 0.45 and right_margin < 72.0:
+
+    # 3. Right-aligned block: pushed toward right margin with wide left margin
+    if left_margin > pw * 0.42 and right_margin < max(72.0, pw * 0.14):
         return "right"
-    return "left"
+
+    return "right" if rtl else "left"
+
+
+def _infer_alignment(bbox: Tuple[float, float, float, float], page_w: float) -> str:
+    return infer_block_alignment(bbox, page_w)
 
 
 def _extract_graphic_obstacles(page: pymupdf.Page) -> List[Dict[str, Any]]:

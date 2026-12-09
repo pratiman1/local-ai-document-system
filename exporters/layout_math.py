@@ -803,7 +803,15 @@ def _draw_line_safe(
         try:
             rtl = is_rtl_language(target_lang)
             dir_attr = "rtl" if rtl else "ltr"
-            align_css = "right" if rtl else (alignment if alignment in ("left", "center", "right") else "left")
+            if alignment == "center":
+                align_css = "center"
+            elif alignment == "justify":
+                align_css = "justify"
+            elif alignment == "right" or rtl:
+                align_css = "right"
+            else:
+                align_css = "left"
+            align_last_css = " text-align-last: right;" if (align_css == "justify" and rtl) else (" text-align-last: left;" if align_css == "justify" else "")
             r_int = max(0, min(255, int(round(color[0] * 255))))
             g_int = max(0, min(255, int(round(color[1] * 255))))
             b_int = max(0, min(255, int(round(color[2] * 255))))
@@ -829,7 +837,7 @@ def _draw_line_safe(
                 css = (
                     f"div {{ font-family: sans-serif; font-size: {font_size:.2f}pt; "
                     f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
-                    f"text-align: {align_css}; line-height: 1.25; margin: 0; padding: 0; }}"
+                    f"text-align: {align_css};{align_last_css} line-height: 1.25; margin: 0; padding: 0; }}"
                 )
                 rc = page.insert_htmlbox(rect, safe_html, css=css)
                 # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
