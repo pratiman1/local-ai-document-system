@@ -26,6 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from services.page_queue_store import PageQueueStore
 from services.pipeline_controller import JobCancelledByUser, JobExecutionController
 from services.thread_manager import (
     ThreadMonitorRegistry,
@@ -41,13 +42,14 @@ def _iso_now() -> str:
 class BackgroundJobRunner:
     """Thread-safe, tenant-isolated non-blocking background conversion runner."""
 
-    def __init__(self, max_jobs: int = 100) -> None:
+    def __init__(self, max_jobs: int = 100, page_cache_size: int = 8) -> None:
         self._lock = threading.RLock()
         self._max_jobs = max(10, int(max_jobs))
         self._jobs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._threads: Dict[Tuple[str, str], threading.Thread] = {}
         self._controllers: Dict[Tuple[str, str], JobExecutionController] = {}
         self._order: List[Tuple[str, str]] = []
+        self._page_store = PageQueueStore(max_cached_pages=page_cache_size)
 
     def _prune_if_needed(self) -> None:
         if len(self._order) <= self._max_jobs:
@@ -61,6 +63,10 @@ class BackgroundJobRunner:
                 self._jobs.pop(key, None)
                 self._threads.pop(key, None)
                 self._controllers.pop(key, None)
+                try:
+                    self._page_store.evict_job(key[0], key[1], delete_files=True)
+                except Exception:
+                    pass
                 removed += 1
             else:
                 keep.append(key)
@@ -293,6 +299,10 @@ class BackgroundJobRunner:
                             for _pg in _lg_pages.values()
                             if str(_pg.get("translated_text") or "").strip()
                         )
+                        try:
+                            self._page_store.save_page(clean_tenant, clean_job_id, p_int, existing)
+                        except Exception:
+                            pass
                     reg.update_thread(rec_id, status="running", stage=msg)
 
         call_kwargs = dict(runner_kwargs or {})
@@ -439,12 +449,49 @@ class BackgroundJobRunner:
         thread.start()
         return clean_job_id
 
-    def _public_snapshot(self, rec: Dict[str, Any]) -> Dict[str, Any]:
-        snap = {k: v for k, v in rec.items() if not k.startswith("_")}
+    def _public_snapshot(
+        self,
+        rec: Dict[str, Any],
+        *,
+        include_page_bodies: bool = True,
+    ) -> Dict[str, Any]:
+        snap = {
+            k: v
+            for k, v in rec.items()
+            if not k.startswith("_")
+            and (include_page_bodies or k not in ("completed_pages", "completed_pages_by_lang"))
+        }
         if rec["status"] == "running":
             snap["elapsed_seconds"] = round(max(0.0, time.monotonic() - rec["_started_mono"]), 2)
-        snap["completed_pages"] = copy.deepcopy(rec["completed_pages"])
-        snap["page_states"] = copy.deepcopy(rec.get("page_states") or {})
+        comp_keys = sorted(int(k) for k in (rec.get("completed_pages") or {}).keys())
+        snap["completed_page_numbers"] = comp_keys
+        snap["completed_pages_count"] = len(comp_keys)
+        if include_page_bodies:
+            snap["completed_pages"] = copy.deepcopy(rec["completed_pages"])
+            snap["page_states"] = copy.deepcopy(rec.get("page_states") or {})
+        else:
+            snap["completed_pages"] = {}
+            # Lightweight page_states: strip heavy HTML diff blobs from 2s polling snapshots
+            light_ps: Dict[int, Dict[str, Any]] = {}
+            for pn, ps in (rec.get("page_states") or {}).items():
+                gp = ps.get("grammar_report")
+                light_gp = None
+                if isinstance(gp, dict):
+                    light_gp = {
+                        "corrections_count": int(gp.get("corrections_count", 0)),
+                        "safety_status": gp.get("safety_status", "passed"),
+                        "applied_rules": list(gp.get("applied_rules") or [])[:6],
+                        "rule_family": gp.get("rule_family", ""),
+                        "elapsed_ms": gp.get("elapsed_ms", 0),
+                        "has_diff": bool(gp.get("diff_html")),
+                    }
+                light_ps[int(pn)] = {
+                    "page_number": int(ps.get("page_number", pn)),
+                    "stage_status": dict(ps.get("stage_status") or {}),
+                    "stage_ms": dict(ps.get("stage_ms") or {}),
+                    "grammar_report": light_gp,
+                }
+            snap["page_states"] = light_ps
         snap["grammar_summary"] = copy.deepcopy(rec.get("grammar_summary") or {})
         return snap
 
@@ -506,16 +553,53 @@ class BackgroundJobRunner:
             rec["updated_at"] = _iso_now()
             return True
 
-    def get_job(self, tenant_id: str, job_id: str) -> Optional[Dict[str, Any]]:
+    def get_job(
+        self,
+        tenant_id: str,
+        job_id: str,
+        *,
+        include_page_bodies: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Returns a tenant-isolated snapshot of a single background job, or None."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
         with self._lock:
             rec = self._jobs.get(key)
             if rec is None:
                 return None
-            return self._public_snapshot(rec)
+            return self._public_snapshot(rec, include_page_bodies=include_page_bodies)
 
-    def list_jobs(self, tenant_id: str, *, active_only: bool = False) -> List[Dict[str, Any]]:
+    def get_completed_page(
+        self,
+        tenant_id: str,
+        job_id: str,
+        page_number: int,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Tenant-isolated, memory-managed lazy loader for a SINGLE completed page.
+        Reads from the bounded-LRU disk spillover store (or in-memory fallback) without
+        copying other pages in the book.
+        """
+        clean_tenant = str(tenant_id or "").strip()
+        clean_job = str(job_id or "").strip()
+        if not clean_tenant or not clean_job:
+            return None
+        pn = int(page_number)
+        with self._lock:
+            rec = self._jobs.get((clean_tenant, clean_job))
+            if rec is None:
+                return None
+            in_mem = (rec.get("completed_pages") or {}).get(pn)
+            mem_copy = copy.deepcopy(in_mem) if isinstance(in_mem, dict) else None
+        disk_page = self._page_store.load_page(clean_tenant, clean_job, pn)
+        return disk_page if disk_page is not None else mem_copy
+
+    def list_jobs(
+        self,
+        tenant_id: str,
+        *,
+        active_only: bool = False,
+        include_page_bodies: bool = True,
+    ) -> List[Dict[str, Any]]:
         """Lists background jobs newest-first strictly scoped to `tenant_id`."""
         clean_tenant = str(tenant_id or "").strip()
         if not clean_tenant:
@@ -530,7 +614,7 @@ class BackgroundJobRunner:
                     continue
                 if active_only and rec["status"] != "running":
                     continue
-                out.append(self._public_snapshot(rec))
+                out.append(self._public_snapshot(rec, include_page_bodies=include_page_bodies))
             return out
 
     def get_partial_editor_bundle(
