@@ -208,6 +208,64 @@ class PageQueueStore:
         with self._lock:
             return len(self._lru)
 
+    def save_job_manifest(
+        self,
+        tenant_id: str,
+        job_id: str,
+        manifest: Dict[str, Any],
+    ) -> None:
+        """Atomically persists a lightweight ~1 KB job progress manifest so jobs survive restarts."""
+        jdir = self._job_dir(tenant_id, job_id)
+        jdir.mkdir(parents=True, exist_ok=True)
+        m_path = jdir / "job_manifest.json"
+        tmp_path = jdir / f".manifest.{os.getpid()}.{threading.get_ident()}.tmp"
+        encoded = json.dumps(manifest, ensure_ascii=False, default=str).encode("utf-8")
+        try:
+            tmp_path.write_bytes(encoded)
+            os.replace(tmp_path, m_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def load_job_manifest(self, tenant_id: str, job_id: str) -> Optional[Dict[str, Any]]:
+        """Loads a single persisted job manifest for `(tenant_id, job_id)` if present."""
+        m_path = self._job_dir(tenant_id, job_id) / "job_manifest.json"
+        if not m_path.is_file():
+            return None
+        try:
+            obj = json.loads(m_path.read_text(encoding="utf-8"))
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+    def list_persisted_manifests(self, tenant_id: str, *, limit: int = 10) -> List[Dict[str, Any]]:
+        """Lists persisted job manifests for `tenant_id` newest-first."""
+        t_dir = (self._base_dir / _safe_segment(tenant_id, "tenant")).resolve()
+        base_res = self._base_dir.resolve()
+        if base_res not in t_dir.parents and t_dir != base_res:
+            return []
+        if not t_dir.is_dir():
+            return []
+        found: List[Tuple[float, Dict[str, Any]]] = []
+        for jdir in t_dir.iterdir():
+            if not jdir.is_dir():
+                continue
+            m_path = jdir / "job_manifest.json"
+            if not m_path.is_file():
+                continue
+            try:
+                mtime = m_path.stat().st_mtime
+                obj = json.loads(m_path.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and str(obj.get("tenant_id") or "") == str(tenant_id):
+                    found.append((mtime, obj))
+            except Exception:
+                continue
+        found.sort(key=lambda x: x[0], reverse=True)
+        return [item[1] for item in found[: max(1, int(limit))]]
+
     def evict_job(self, tenant_id: str, job_id: str, *, delete_files: bool = False) -> None:
         """Evicts a job's pages from the LRU cache (and optionally deletes spillover files)."""
         t_str, j_str = str(tenant_id), str(job_id)

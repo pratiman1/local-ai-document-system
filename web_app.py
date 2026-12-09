@@ -1021,7 +1021,19 @@ def _get_cached_thread_registry() -> ThreadMonitorRegistry:
 
 @st.cache_resource(show_spinner=False)
 def _get_cached_background_job_runner() -> BackgroundJobRunner:
-    return get_default_background_job_runner()
+    runner = get_default_background_job_runner()
+    try:
+        cfg = load_server_settings()
+        base = Path(cfg.storage_root) if cfg.storage_root else (PROJECT_ROOT / "storage")
+        q_dir = base / "page_queue"
+        q_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(runner, "_page_store", None) is not None and runner._page_store._base_dir != q_dir:
+            from services.page_queue_store import PageQueueStore
+            runner._page_store = PageQueueStore(base_dir=q_dir, max_cached_pages=8)
+            runner._rehydrated_tenants.clear()
+    except Exception:
+        pass
+    return runner
 
 
 @st.cache_resource(show_spinner=False)
@@ -3937,16 +3949,30 @@ def _render_bg_tracker_body(
                         st.session_state["word_active_lang"] = first_lg
                     elif isinstance(res, dict) and "pages" in res:
                         st.session_state["processed_bundle"] = res
+                    else:
+                        partial_b = bg_runner.get_partial_editor_bundle(current_user.tenant_id, latest["job_id"])
+                        if partial_b:
+                            st.session_state["processed_bundle"] = partial_b
+                            st.session_state["word_active_lang"] = partial_b.get("target_lang", "hin")
                     st.session_state["last_loaded_bg_job_id"] = latest["job_id"]
                     st.rerun()
-    elif status == "cancelled" and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
+    elif status in ("cancelled", "interrupted") and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
+        ready_pnums_int = sorted(int(x) for x in (latest.get("completed_page_numbers") or []))
+        preserved_cnt = int(latest.get("completed_pages_count") or len(ready_pnums_int))
+        is_interrupted = (status == "interrupted")
         with st.container(border=True):
             cc1, cc2, cc3 = st.columns([3.4, 1.5, 0.9])
             with cc1:
-                st.warning(
-                    f"⏹️ Conversion stopped for `{latest['original_filename']}` — "
-                    f"{len(latest.get('completed_pages') or {})} completed page(s) preserved."
-                )
+                if is_interrupted:
+                    st.warning(
+                        f"🔄 Server restarted during `{latest['original_filename']}` — "
+                        f"**{preserved_cnt} completed page(s)** were preserved on disk and can be viewed below or loaded into Studio."
+                    )
+                else:
+                    st.warning(
+                        f"⏹️ Conversion stopped for `{latest['original_filename']}` — "
+                        f"**{preserved_cnt} completed page(s)** preserved."
+                    )
             with cc2:
                 if st.button("📥 Load Preserved Pages", type="primary", key=f"bg_load_part_{latest['job_id']}"):
                     partial_b = bg_runner.get_partial_editor_bundle(current_user.tenant_id, latest["job_id"])
@@ -3959,6 +3985,37 @@ def _render_bg_tracker_body(
                 if st.button("Dismiss", key=f"bg_dismiss_can_{latest['job_id']}"):
                     st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                     st.rerun()
+            if ready_pnums_int:
+                with st.expander(f"👁️ View Preserved Completed Pages ({preserved_cnt} page(s))", expanded=False):
+                    sel_int_pn = st.selectbox(
+                        "Select Completed Page to View",
+                        options=ready_pnums_int,
+                        format_func=lambda x: f"Page {x}",
+                        key=f"int_view_sel_{latest['job_id']}",
+                    )
+                    int_pg = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], int(sel_int_pn))
+                    if int_pg:
+                        ic1, ic2 = st.columns(2)
+                        with ic1:
+                            st.markdown("**Original Source**")
+                            st.text_area(
+                                "int_orig",
+                                value=str(int_pg.get("original_text") or ""),
+                                height=200,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"int_orig_{latest['job_id']}_{sel_int_pn}",
+                            )
+                        with ic2:
+                            st.markdown("**Converted Target Language**")
+                            st.text_area(
+                                "int_trans",
+                                value=str(int_pg.get("translated_text") or ""),
+                                height=200,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"int_trans_{latest['job_id']}_{sel_int_pn}",
+                            )
     elif status == "failed" and st.session_state.get("dismissed_bg_err_id") != latest["job_id"]:
         with st.container(border=True):
             st.markdown(
@@ -7427,10 +7484,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     if _restored_from_cookie:
         st.session_state["auth_session_token"] = session_token
-        try:
-            st.toast("✅ Reconnected to server — your session was restored automatically.")
-        except Exception:
-            pass
+        if not st.session_state.get("_reconnect_toast_shown"):
+            st.session_state["_reconnect_toast_shown"] = True
+            try:
+                st.toast("✅ Reconnected to server — your session was restored automatically.")
+            except Exception:
+                pass
     if _st_rc_components is not None and st.session_state.get("_synced_cookie_token") != session_token:
         try:
             _st_rc_components.html(

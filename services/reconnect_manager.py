@@ -25,9 +25,10 @@ import re
 from typing import Any, Mapping, Optional, Tuple
 
 SESSION_COOKIE_NAME = "localai_sid"
-DEFAULT_POLL_INTERVAL_MS = 4000
-DEFAULT_FETCH_TIMEOUT_MS = 2500
-DEFAULT_OFFLINE_THRESHOLD = 2
+DEFAULT_POLL_INTERVAL_MS = 10000
+DEFAULT_FETCH_TIMEOUT_MS = 8000
+DEFAULT_OFFLINE_THRESHOLD = 4
+DEFAULT_RELOAD_COOLDOWN_MS = 60000
 DEFAULT_COOKIE_MAX_AGE_SEC = 86400  # 24 hours (actual expiry still enforced by SQLite AuthDB)
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._\-~+=]{8,512}$")
@@ -66,16 +67,23 @@ def build_reconnect_watchdog_html(
     poll_interval_ms: int = DEFAULT_POLL_INTERVAL_MS,
     timeout_ms: int = DEFAULT_FETCH_TIMEOUT_MS,
     offline_threshold: int = DEFAULT_OFFLINE_THRESHOLD,
+    reload_cooldown_ms: int = DEFAULT_RELOAD_COOLDOWN_MS,
 ) -> str:
     """
     Returns an idempotent HTML/JS snippet injected via `st.components.v1.html(..., height=0)`.
     Attaches a singleton watchdog onto `window.parent.__localaiReconnectWatchdog` so
     Streamlit reruns never stack duplicate timers.
+
+    CPU-VPS Hardened:
+      - 10s poll interval, 8s timeout, 4 consecutive genuine failures before banner
+      - Ignores transient `AbortError` slow-CPU timeouts during heavy IndicTrans2/OCR work
+      - Enforces a 60-second reload cooldown (`localai_last_reload_ts`) to prevent reload loops
     """
     safe_health = json.dumps(str(health_path or "/_stcore/health"))
-    safe_poll = max(1500, min(30000, int(poll_interval_ms)))
-    safe_timeout = max(800, min(10000, int(timeout_ms)))
-    safe_thresh = max(1, min(5, int(offline_threshold)))
+    safe_poll = max(4000, min(60000, int(poll_interval_ms)))
+    safe_timeout = max(2500, min(20000, int(timeout_ms)))
+    safe_thresh = max(2, min(10, int(offline_threshold)))
+    safe_cooldown = max(15000, min(300000, int(reload_cooldown_ms)))
 
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"/></head><body style="margin:0;padding:0;">
@@ -89,11 +97,29 @@ def build_reconnect_watchdog_html(
   var POLL_MS = {safe_poll};
   var TIMEOUT_MS = {safe_timeout};
   var THRESHOLD = {safe_thresh};
+  var RELOAD_COOLDOWN_MS = {safe_cooldown};
 
   var failCount = 0;
   var wasOffline = false;
   var reloading = false;
   var checkAttempts = 0;
+
+  function canReloadNow() {{
+    try {{
+      var lastTs = parseInt(P.sessionStorage.getItem("localai_last_reload_ts") || "0", 10);
+      if (lastTs && (Date.now() - lastTs) < RELOAD_COOLDOWN_MS) {{
+        return false;
+      }}
+    }} catch (e) {{}}
+    return true;
+  }}
+
+  function markReloadNow() {{
+    try {{
+      P.sessionStorage.setItem("localai_last_reload_ts", String(Date.now()));
+      P.sessionStorage.setItem("localai_reconnected_ts", String(Date.now()));
+    }} catch (e) {{}}
+  }}
 
   function ensureBanner() {{
     var doc = P.document;
@@ -136,7 +162,7 @@ def build_reconnect_watchdog_html(
         "font-weight:600",
         "cursor:pointer"
       ].join(";");
-      btn.onclick = function() {{ P.location.reload(); }};
+      btn.onclick = function() {{ markReloadNow(); P.location.reload(); }};
       el.appendChild(msg);
       el.appendChild(btn);
       doc.body.appendChild(el);
@@ -162,8 +188,10 @@ def build_reconnect_watchdog_html(
 
   function probeHealth() {{
     if (reloading) return;
+    if (P.document && P.document.visibilityState === "hidden") return;
     var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function() {{ try {{ ctrl.abort(); }} catch (e) {{}} }}, TIMEOUT_MS) : null;
+    var timedOut = false;
+    var timer = ctrl ? setTimeout(function() {{ timedOut = true; try {{ ctrl.abort(); }} catch (e) {{}} }}, TIMEOUT_MS) : null;
 
     fetch(HEALTH_URL + "?_t=" + Date.now(), {{
       method: "GET",
@@ -174,20 +202,31 @@ def build_reconnect_watchdog_html(
       if (timer) clearTimeout(timer);
       if (resp && resp.ok) {{
         if (wasOffline) {{
-          reloading = true;
-          showBanner("✅ Server is back online — reconnecting your session...", true);
-          try {{ P.sessionStorage.setItem("localai_reconnected_ts", String(Date.now())); }} catch (e) {{}}
-          setTimeout(function() {{ P.location.reload(); }}, 450);
+          wasOffline = false;
+          failCount = 0;
+          checkAttempts = 0;
+          if (canReloadNow()) {{
+            reloading = true;
+            showBanner("✅ Server is back online — reconnecting your session...", true);
+            markReloadNow();
+            setTimeout(function() {{ P.location.reload(); }}, 500);
+          }} else {{
+            hideBanner();
+          }}
         }} else {{
           failCount = 0;
           checkAttempts = 0;
           hideBanner();
         }}
-      }} else {{
+      }} else if (resp && (resp.status === 502 || resp.status === 503 || resp.status === 504)) {{
         onFailure();
       }}
-    }}).catch(function() {{
+    }}).catch(function(err) {{
       if (timer) clearTimeout(timer);
+      // Do NOT treat slow CPU AbortError timeouts during heavy ML inference as a server crash!
+      if (timedOut || (err && err.name === "AbortError")) {{
+        return;
+      }}
       onFailure();
     }});
   }}
@@ -198,7 +237,7 @@ def build_reconnect_watchdog_html(
       wasOffline = true;
       checkAttempts += 1;
       showBanner(
-        "🔄 Server restarting or temporarily offline — reconnecting automatically... (check #" + checkAttempts + ")",
+        "🔄 Server restarting or offline — will reconnect automatically (check #" + checkAttempts + ")",
         false
       );
     }}

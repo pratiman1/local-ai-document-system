@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from services.page_queue_store import PageQueueStore
@@ -42,14 +43,93 @@ def _iso_now() -> str:
 class BackgroundJobRunner:
     """Thread-safe, tenant-isolated non-blocking background conversion runner."""
 
-    def __init__(self, max_jobs: int = 100, page_cache_size: int = 8) -> None:
+    def __init__(
+        self,
+        max_jobs: int = 100,
+        page_cache_size: int = 8,
+        store_dir: Optional[Path] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._max_jobs = max(10, int(max_jobs))
         self._jobs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._threads: Dict[Tuple[str, str], threading.Thread] = {}
         self._controllers: Dict[Tuple[str, str], JobExecutionController] = {}
         self._order: List[Tuple[str, str]] = []
-        self._page_store = PageQueueStore(max_cached_pages=page_cache_size)
+        self._rehydrated_tenants: set[str] = set()
+        self._page_store = PageQueueStore(base_dir=store_dir, max_cached_pages=page_cache_size)
+
+    def _persist_manifest(self, rec: Dict[str, Any]) -> None:
+        """Atomically writes lightweight job progress manifest to disk so progress survives restarts."""
+        try:
+            snap = self._public_snapshot(rec, include_page_bodies=False)
+            snap.pop("result_bundle", None)
+            self._page_store.save_job_manifest(
+                str(rec.get("tenant_id") or ""),
+                str(rec.get("job_id") or ""),
+                snap,
+            )
+        except Exception:
+            pass
+
+    def rehydrate_tenant_jobs(self, tenant_id: str) -> int:
+        """
+        Rehydrates persisted job manifests from disk for `tenant_id` (e.g. after a server restart).
+        Any job left in `running` from a dead process is marked `interrupted` with all completed
+        pages preserved and viewable via `get_completed_page(...)`.
+        """
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant:
+            return 0
+        manifests = self._page_store.list_persisted_manifests(clean_tenant, limit=10)
+        added = 0
+        with self._lock:
+            self._rehydrated_tenants.add(clean_tenant)
+            for m in reversed(manifests):
+                jid = str(m.get("job_id") or "").strip()
+                if not jid:
+                    continue
+                key = (clean_tenant, jid)
+                if key in self._jobs:
+                    continue
+                rec = dict(m)
+                rec.setdefault("tenant_id", clean_tenant)
+                rec.setdefault("job_id", jid)
+                rec.setdefault("completed_pages", {})
+                rec.setdefault("completed_pages_by_lang", {})
+                # Normalize integer keys in page_states after JSON round-trip
+                raw_ps = rec.get("page_states") or {}
+                norm_ps: Dict[int, Dict[str, Any]] = {}
+                for k_pn, v_ps in raw_ps.items():
+                    try:
+                        pn_i = int(k_pn)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(v_ps, dict):
+                        ss_raw = v_ps.get("stage_status") or {}
+                        ss_int = {int(sk): sv for sk, sv in ss_raw.items() if str(sk).isdigit()}
+                        ms_raw = v_ps.get("stage_ms") or {}
+                        ms_int = {int(sk): sv for sk, sv in ms_raw.items() if str(sk).isdigit()}
+                        norm_ps[pn_i] = {
+                            **v_ps,
+                            "page_number": pn_i,
+                            "stage_status": ss_int,
+                            "stage_ms": ms_int,
+                        }
+                rec["page_states"] = norm_ps
+                disk_ready = self._page_store.list_ready_page_numbers(clean_tenant, jid)
+                rec["_disk_ready_pages"] = disk_ready
+                rec["_started_mono"] = time.monotonic()
+                if rec.get("status") == "running":
+                    rec["status"] = "interrupted"
+                    rec["is_paused"] = False
+                    rec["message"] = (
+                        f"Server restarted mid-conversion — {len(disk_ready)} completed page(s) "
+                        "were preserved and can still be viewed or loaded into Studio."
+                    )
+                self._jobs[key] = rec
+                self._order.append(key)
+                added += 1
+        return added
 
     def _prune_if_needed(self) -> None:
         if len(self._order) <= self._max_jobs:
@@ -301,6 +381,7 @@ class BackgroundJobRunner:
                         )
                         try:
                             self._page_store.save_page(clean_tenant, clean_job_id, p_int, existing)
+                            self._persist_manifest(st_rec)
                         except Exception:
                             pass
                     reg.update_thread(rec_id, status="running", stage=msg)
@@ -364,11 +445,18 @@ class BackgroundJobRunner:
                         for fp in final_pages:
                             pn = int(fp.get("page_number", 0))
                             if pn > 0:
-                                st_rec["completed_pages"][pn] = dict(fp)
+                                prev_pg = st_rec["completed_pages"].get(pn)
+                                merged_pg = {**(prev_pg if isinstance(prev_pg, dict) else {}), **dict(fp)}
+                                st_rec["completed_pages"][pn] = merged_pg
+                                try:
+                                    self._page_store.save_page(clean_tenant, clean_job_id, pn, merged_pg)
+                                except Exception:
+                                    pass
                         st_rec["translated_pages_count"] = max(
                             st_rec.get("translated_pages_count", 0),
                             len(final_pages),
                         )
+                        self._persist_manifest(st_rec)
                 reg.complete_thread(rec_id, stage="Background conversion complete", auth_db=auth_db)
                 if job_coordinator is not None:
                     try:
@@ -395,6 +483,7 @@ class BackgroundJobRunner:
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]
                         st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
+                        self._persist_manifest(st_rec)
                 reg.complete_thread(rec_id, stage="Cancelled by user (partial pages preserved)", auth_db=auth_db)
                 if job_coordinator is not None:
                     try:
@@ -463,7 +552,10 @@ class BackgroundJobRunner:
         }
         if rec["status"] == "running":
             snap["elapsed_seconds"] = round(max(0.0, time.monotonic() - rec["_started_mono"]), 2)
-        comp_keys = sorted(int(k) for k in (rec.get("completed_pages") or {}).keys())
+        comp_keys_set = {int(k) for k in (rec.get("completed_pages") or {}).keys()}
+        for dpn in (rec.get("_disk_ready_pages") or []):
+            comp_keys_set.add(int(dpn))
+        comp_keys = sorted(comp_keys_set)
         snap["completed_page_numbers"] = comp_keys
         snap["completed_pages_count"] = len(comp_keys)
         if include_page_bodies:
@@ -561,7 +653,11 @@ class BackgroundJobRunner:
         include_page_bodies: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Returns a tenant-isolated snapshot of a single background job, or None."""
-        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        clean_tenant = str(tenant_id or "").strip()
+        clean_job = str(job_id or "").strip()
+        if clean_tenant and clean_tenant not in self._rehydrated_tenants:
+            self.rehydrate_tenant_jobs(clean_tenant)
+        key = (clean_tenant, clean_job)
         with self._lock:
             rec = self._jobs.get(key)
             if rec is None:
@@ -583,6 +679,8 @@ class BackgroundJobRunner:
         clean_job = str(job_id or "").strip()
         if not clean_tenant or not clean_job:
             return None
+        if clean_tenant not in self._rehydrated_tenants:
+            self.rehydrate_tenant_jobs(clean_tenant)
         pn = int(page_number)
         with self._lock:
             rec = self._jobs.get((clean_tenant, clean_job))
@@ -604,6 +702,8 @@ class BackgroundJobRunner:
         clean_tenant = str(tenant_id or "").strip()
         if not clean_tenant:
             return []
+        if clean_tenant not in self._rehydrated_tenants:
+            self.rehydrate_tenant_jobs(clean_tenant)
         with self._lock:
             out: List[Dict[str, Any]] = []
             for key in reversed(self._order):
@@ -644,8 +744,13 @@ class BackgroundJobRunner:
             if "pages" in res:
                 return res
 
-        # Otherwise build a live partial bundle from completed_pages so far
-        comp_pages = snap.get("completed_pages") or {}
+        # Otherwise build a live partial bundle from completed_pages so far (including disk spillover)
+        comp_pages = dict(snap.get("completed_pages") or {})
+        if not comp_pages:
+            for pn in (snap.get("completed_page_numbers") or []):
+                loaded_p = self.get_completed_page(tenant_id, job_id, int(pn))
+                if loaded_p:
+                    comp_pages[int(pn)] = loaded_p
         if not comp_pages:
             return None
 
@@ -669,8 +774,8 @@ class BackgroundJobRunner:
             "tenant_id": snap["tenant_id"],
             "user_id": snap.get("user_id", ""),
             "original_filename": snap["original_filename"],
-            "doc_stem": snap["book_context"],
-            "book_context": snap["book_context"],
+            "doc_stem": snap.get("book_context") or "my_book",
+            "book_context": snap.get("book_context") or "my_book",
             "source_lang": snap["source_lang"],
             "target_lang": active_tgt,
             "mode": "offline",
