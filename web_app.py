@@ -7798,11 +7798,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
     if is_admin:
-        tab_translate, tab_word, tab_ai_corr, tab_books, tab_history, tab_threads, tab_gov = st.tabs(
+        tab_translate, tab_word, tab_ai_corr, tab_nyayaflow, tab_books, tab_history, tab_threads, tab_gov = st.tabs(
             [
                 "📖 Translate & Convert",
                 "📝 Page Editing Studio",
                 "🤖 AI Correction",
+                "⚖️ NyayaFlow AI",
                 "📚 Book Library",
                 "🕘 My History",
                 "🧵 Threads & System Monitor",
@@ -7824,14 +7825,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 auth_db=auth_db,
             )
     else:
-        tab_translate, tab_word, tab_ai_corr, tab_books, tab_history = st.tabs(
+        tab_translate, tab_word, tab_ai_corr, tab_nyayaflow, tab_books, tab_history = st.tabs(
             [
                 "📖 Translate & Convert",
                 "📝 Page Editing Studio",
                 "🤖 AI Correction",
+                "⚖️ NyayaFlow AI",
                 "📚 Book Library",
                 "🕘 My History",
             ]
+        )
+
+    with tab_nyayaflow:
+        from nyayaflow.ui import render_nyayaflow_workspace
+
+        _render_with_error_boundary(
+            "nyayaflow_ai",
+            lambda: render_nyayaflow_workspace(
+                current_user=current_user,
+                storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                converted_bundle=st.session_state.get("multi_bundle") or st.session_state.get("processed_bundle"),
+            ),
         )
 
     with tab_ai_corr:
@@ -8379,6 +8393,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
             with st.container(border=True):
                 st.subheader("Step 3 — Instant Exact-Format Download & Proofreading Review")
+                # 1-Click Handoff from Document Conversion -> NyayaFlow AI Legal Case Module
+                try:
+                    from nyayaflow.ui import render_send_to_nyayaflow_widget
+
+                    render_send_to_nyayaflow_widget(
+                        multi_bundle=multi_bundle,
+                        storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.user_id,
+                        active_lang=avail_langs[0],
+                    )
+                except Exception:
+                    pass
                 # Immediate 1-click download of Exact Same-Format Converted Copy (all pictures & layout preserved)
                 exact_ready_langs = [
                     lg for lg in avail_langs if multi_bundle["languages"][lg].get("exact_copy_artifact")
