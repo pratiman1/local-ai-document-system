@@ -6418,6 +6418,11 @@ def _render_admin_governance_tab(
     st.subheader("🛡️ Admin Governance & System Controls")
     st.caption("All administrative actions are RBAC-enforced in SQLite and recorded in the metadata-only audit log.")
 
+    # ---- Cloud & AI Access Keys Vault (Zero-SSH Runtime Config) ----
+    with st.expander("🔑 Cloud & AI Access Keys Vault (DigitalOcean Inference, Spaces, Local Ollama & Failover)", expanded=True):
+        from services.admin_vault_ui import render_admin_access_keys_vault
+        render_admin_access_keys_vault(current_user)
+
     # ---- 0. Optional Feature Module Controls (Master ON/OFF Switch — Zero Data Loss) ----
     with st.container(border=True):
         st.markdown("##### ⚖️ Optional Module Controls — NyayaFlow AI [ON / OFF]")

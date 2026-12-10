@@ -1,0 +1,416 @@
+"""
+services/admin_vault_ui.py
+--------------------------
+Streamlit Admin UI for the Encrypted Cloud & AI Access Keys Vault (Zero-SSH Runtime Config).
+
+Renders 5 guided cards + Active Provider Priority Selector + Metadata-Only Vault Audit Log:
+  1. DigitalOcean Serverless Inference (Primary AI Engine — auto `/v1/models` dropdowns)
+  2. DigitalOcean Spaces (Cloud Document Storage — region dropdown + SigV4 Test Connection)
+  3. Local Ubuntu Ollama Subsystem (Start / Stop / Restart + installed models + RAM readiness)
+  4. DigitalOcean Personal Access Token (Optional Fallback Auth)
+  5. Optional External AI / Translation Keys (Gemini, OpenAI, Bhashini)
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+import streamlit as st
+
+from services.admin_vault import (
+    DEFAULT_PROVIDER_PRIORITY,
+    DO_SPACES_REGIONS,
+    assert_vault_admin,
+)
+from services.ollama_manager import (
+    get_ollama_status,
+    restart_ollama,
+    start_ollama,
+    stop_ollama,
+)
+from services.runtime_secrets import get_runtime_secrets_service
+from services.spaces_storage import derive_spaces_endpoint
+from services.thread_manager import sanitize_error_message
+
+
+_PROVIDER_LABELS: Dict[str, str] = {
+    "do_inference": "1. DigitalOcean Serverless Inference (Recommended for VPS)",
+    "ollama": "2. Local Ubuntu Ollama (Offline)",
+    "gemini": "3. Google Gemini API",
+    "openai": "4. OpenAI API",
+    "bhashini": "5. Bhashini / Custom Translation API",
+    "human_only": "6. Human-Only Fallback (Flag for Human Review)",
+}
+
+
+def _status_badge(rec: Dict[str, Any]) -> str:
+    st_code = str(rec.get("last_test_status") or "not_configured").lower()
+    lat = rec.get("last_latency_ms")
+    lat_str = f" · {lat} ms" if lat is not None else ""
+    if not rec.get("is_configured"):
+        return "⚪ Not Configured"
+    if not rec.get("is_enabled"):
+        return "⏸️ Configured (Disabled)"
+    if st_code == "connected":
+        return f"🟢 Connected{lat_str}"
+    if st_code == "invalid":
+        return "🔴 Invalid Key"
+    if st_code == "offline":
+        return "🟠 Offline / Unreachable"
+    return "🔵 Saved (Not Tested Yet)"
+
+
+def render_admin_access_keys_vault(current_user: Any) -> None:
+    """Renders the Admin-Only Cloud & AI Access Keys Vault console."""
+    try:
+        assert_vault_admin(current_user)
+    except PermissionError as err:
+        st.error(sanitize_error_message(err))
+        return
+
+    rts = get_runtime_secrets_service()
+    masked = rts.list_masked(current_user)
+    ai_sum = rts.get_active_ai_subsystem_summary()
+
+    st.markdown("### 🔑 Cloud & AI Access Keys Vault (Zero-SSH Runtime Config)")
+    st.caption(
+        f"Encrypted at rest (`{rts.vault.encryption_backend}`) · "
+        f"Active AI Engine: **{ai_sum['status_label']}** · "
+        "All changes take effect immediately across AI Polish, Translator, NyayaFlow & Background Workers with **zero server restart**."
+    )
+
+    notice = st.session_state.pop("admin_vault_notice", None)
+    if notice:
+        lvl, msg = notice
+        getattr(st, lvl if lvl in ("success", "warning", "error", "info") else "info")(msg)
+
+    # ---- Top Provider Priority Selector ----
+    with st.container(border=True):
+        st.markdown("##### 🔀 Active AI Provider Priority Order (Failover Chain)")
+        cur_prio = rts.get_provider_priority()
+        pc1, pc2 = st.columns([3.0, 1.2])
+        with pc1:
+            selected_prio = st.multiselect(
+                "Order of AI providers to try (top to bottom; always falls back safely to Human Review)",
+                options=list(DEFAULT_PROVIDER_PRIORITY),
+                default=[p for p in cur_prio if p in DEFAULT_PROVIDER_PRIORITY],
+                format_func=lambda k: _PROVIDER_LABELS.get(k, k),
+                key="vault_provider_priority_ms",
+            )
+        with pc2:
+            st.write("")
+            if st.button("💾 Save Priority Order", type="primary", use_container_width=True, key="vault_save_prio_btn"):
+                rts.set_provider_priority(current_user, selected_prio or list(DEFAULT_PROVIDER_PRIORITY))
+                st.session_state["admin_vault_notice"] = ("success", "Updated AI Provider Priority Order immediately (zero restart).")
+                st.rerun()
+
+    # =========================================================================
+    # CARD 1: DigitalOcean Serverless Inference (Primary AI Engine)
+    # =========================================================================
+    do_key_rec = masked["do_model_access_key"]
+    do_url_rec = masked["do_base_url"]
+    do_pol_rec = masked["do_polish_model"]
+    do_leg_rec = masked["do_legal_model"]
+    do_models: List[str] = list((do_key_rec.get("metadata") or {}).get("available_models") or [])
+    if not do_models:
+        do_models = ["llama3.3-70b-instruct", "openai-gpt-oss-120b", "deepseek-r1-distill-llama-70b", "qwen3-32b"]
+
+    with st.container(border=True):
+        h1, h2 = st.columns([3.2, 1.4])
+        with h1:
+            st.markdown(f"##### 🌊 Card 1 — DigitalOcean Serverless Inference (Primary AI Engine) · {_status_badge(do_key_rec)}")
+            st.caption("Copy your Model Access Key from DigitalOcean Control Panel → GenAI Platform → Serverless Inference → Create Model Access Key.")
+        with h2:
+            do_enabled = st.toggle(
+                "Active ON/OFF",
+                value=bool(do_key_rec.get("is_enabled")),
+                key="vault_do_inf_enabled",
+            )
+            if do_enabled != bool(do_key_rec.get("is_enabled")):
+                rts.set_enabled(current_user, key_name="do_model_access_key", enabled=do_enabled)
+                st.session_state["admin_vault_notice"] = (
+                    "info",
+                    f"DigitalOcean Serverless Inference switched {'ON' if do_enabled else 'OFF'}.",
+                )
+                st.rerun()
+
+        c1, c2 = st.columns(2)
+        with c1:
+            show_do_k = st.checkbox("Show key while pasting", value=False, key="vault_show_do_k")
+            do_key_in = st.text_input(
+                f"Model Access Key (Saved: `{do_key_rec['masked_preview'] or 'None'}`)",
+                value="",
+                type="default" if show_do_k else "password",
+                placeholder="Paste new DigitalOcean Model Access Key...",
+                key="vault_do_key_input",
+            )
+        with c2:
+            do_url_in = st.text_input(
+                "Base URL",
+                value=do_url_rec["masked_preview"] or "https://inference.do-ai.run/v1",
+                key="vault_do_url_input",
+            )
+
+        m1, m2 = st.columns(2)
+        cur_pol_val = do_pol_rec["masked_preview"] or do_models[0]
+        if cur_pol_val and cur_pol_val not in do_models:
+            do_models = [cur_pol_val] + do_models
+        cur_leg_val = do_leg_rec["masked_preview"] or do_models[0]
+        if cur_leg_val and cur_leg_val not in do_models:
+            do_models = [cur_leg_val] + do_models
+        with m1:
+            do_pol_sel = st.selectbox(
+                "Default Polishing Model (auto-populated via `/v1/models`)",
+                options=do_models,
+                index=do_models.index(cur_pol_val),
+                key="vault_do_pol_model",
+            )
+        with m2:
+            do_leg_sel = st.selectbox(
+                "Default Legal / NyayaFlow Model",
+                options=do_models,
+                index=do_models.index(cur_leg_val),
+                key="vault_do_leg_model",
+            )
+
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            if st.button("💾 Save DO Inference", type="primary", use_container_width=True, key="vault_save_do_btn"):
+                if do_key_in.strip():
+                    rts.save_credential(current_user, key_name="do_model_access_key", value=do_key_in.strip(), is_enabled=True)
+                rts.save_credential(current_user, key_name="do_base_url", value=do_url_in.strip() or "https://inference.do-ai.run/v1", is_enabled=True)
+                rts.save_credential(current_user, key_name="do_polish_model", value=do_pol_sel, is_enabled=True)
+                rts.save_credential(current_user, key_name="do_legal_model", value=do_leg_sel, is_enabled=True)
+                st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Serverless Inference settings (encrypted at rest).")
+                st.rerun()
+        with b2:
+            if st.button("🧪 Test Connection & Fetch Models", use_container_width=True, key="vault_test_do_btn"):
+                with st.spinner("Testing DigitalOcean Serverless Inference `/v1/models`..."):
+                    tres = rts.test_do_inference_connection(current_user)
+                st.session_state["admin_vault_notice"] = (
+                    "success" if tres["ok"] else "error",
+                    tres["message"],
+                )
+                st.rerun()
+        with b3:
+            if st.button("🗑️ Clear Key", use_container_width=True, key="vault_clear_do_btn"):
+                rts.clear_credential(current_user, key_name="do_model_access_key")
+                st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Model Access Key. AI subsystem updated immediately.")
+                st.rerun()
+        if do_key_rec.get("last_error_msg"):
+            st.caption(f"⚠️ Last error: `{do_key_rec['last_error_msg']}`")
+
+    # =========================================================================
+    # CARD 2: DigitalOcean Spaces (Cloud Document Storage)
+    # =========================================================================
+    sp_ak = masked["do_spaces_access_key"]
+    sp_sk = masked["do_spaces_secret_key"]
+    sp_bk = masked["do_spaces_bucket"]
+    sp_rg = masked["do_spaces_region"]
+
+    with st.container(border=True):
+        s1, s2 = st.columns([3.2, 1.4])
+        with s1:
+            st.markdown(f"##### ☁️ Card 2 — DigitalOcean Spaces (Cloud Storage) · {_status_badge(sp_ak)}")
+            st.caption("Copy Spaces Access Key & Secret from DigitalOcean → API → Spaces Keys.")
+        with s2:
+            sp_enabled = st.toggle("Active ON/OFF", value=bool(sp_ak.get("is_enabled")), key="vault_sp_enabled")
+            if sp_enabled != bool(sp_ak.get("is_enabled")):
+                rts.set_enabled(current_user, key_name="do_spaces_access_key", enabled=sp_enabled)
+                rts.set_enabled(current_user, key_name="do_spaces_secret_key", enabled=sp_enabled)
+                st.session_state["admin_vault_notice"] = ("info", f"DigitalOcean Spaces switched {'ON' if sp_enabled else 'OFF'}.")
+                st.rerun()
+
+        sc1, sc2 = st.columns(2)
+        with sc1:
+            sp_ak_in = st.text_input(
+                f"Spaces Access Key (Saved: `{sp_ak['masked_preview'] or 'None'}`)",
+                value="",
+                type="password",
+                key="vault_sp_ak_in",
+            )
+            sp_bk_in = st.text_input(
+                "Bucket Name",
+                value=sp_bk["masked_preview"] or "",
+                key="vault_sp_bk_in",
+            )
+        with sc2:
+            sp_sk_in = st.text_input(
+                f"Spaces Secret Key (Saved: `{sp_sk['masked_preview'] or 'None'}`)",
+                value="",
+                type="password",
+                key="vault_sp_sk_in",
+            )
+            cur_reg = sp_rg["masked_preview"] if sp_rg["masked_preview"] in DO_SPACES_REGIONS else "blr1"
+            sp_rg_in = st.selectbox(
+                "Region",
+                options=list(DO_SPACES_REGIONS),
+                index=DO_SPACES_REGIONS.index(cur_reg),
+                key="vault_sp_rg_in",
+            )
+        st.caption(f"Auto-derived S3 Endpoint: `{derive_spaces_endpoint(sp_rg_in)}`")
+
+        sb1, sb2, sb3 = st.columns(3)
+        with sb1:
+            if st.button("💾 Save Spaces Config", type="primary", use_container_width=True, key="vault_save_sp_btn"):
+                if sp_ak_in.strip():
+                    rts.save_credential(current_user, key_name="do_spaces_access_key", value=sp_ak_in.strip(), is_enabled=True)
+                if sp_sk_in.strip():
+                    rts.save_credential(current_user, key_name="do_spaces_secret_key", value=sp_sk_in.strip(), is_enabled=True)
+                rts.save_credential(current_user, key_name="do_spaces_bucket", value=sp_bk_in.strip(), is_enabled=True)
+                rts.save_credential(current_user, key_name="do_spaces_region", value=sp_rg_in, is_enabled=True)
+                st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Spaces credentials.")
+                st.rerun()
+        with sb2:
+            if st.button("🧪 Test Bucket Connection", use_container_width=True, key="vault_test_sp_btn"):
+                with st.spinner("Testing Spaces bucket access via AWS SigV4..."):
+                    sres = rts.test_spaces_connection(current_user)
+                st.session_state["admin_vault_notice"] = ("success" if sres["ok"] else "error", sres["message"])
+                st.rerun()
+        with sb3:
+            if st.button("🗑️ Clear Spaces Keys", use_container_width=True, key="vault_clear_sp_btn"):
+                rts.clear_credential(current_user, key_name="do_spaces_access_key")
+                rts.clear_credential(current_user, key_name="do_spaces_secret_key")
+                st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Spaces keys. Storage reverted to local disk.")
+                st.rerun()
+
+    # =========================================================================
+    # CARD 3: Local Ubuntu Ollama Subsystem (Start / Stop / Restart)
+    # =========================================================================
+    ol_host_rec = masked["ollama_host_url"]
+    ol_mod_rec = masked["ollama_default_model"]
+    cur_ol_host = ol_host_rec["masked_preview"] or "http://127.0.0.1:11434"
+    ol_status = get_ollama_status(cur_ol_host, timeout=1.0)
+
+    with st.container(border=True):
+        o1, o2 = st.columns([3.2, 1.4])
+        with o1:
+            ol_badge = "🟢 Running" if ol_status["running"] else ("🔴 Stopped" if ol_status["binary_installed"] else "⚠️ Not Installed")
+            ram_str = (
+                f" · Free RAM: `{ol_status['ram_available_gb']} / {ol_status['ram_total_gb']} GB`"
+                if ol_status.get("ram_total_gb") is not None
+                else ""
+            )
+            st.markdown(f"##### 🤖 Card 3 — Local Ubuntu Ollama Subsystem · {ol_badge}{ram_str}")
+            st.caption("Keep OFF on 4 GB CPU VPS when using DigitalOcean Serverless Inference; start only for 100% offline local polishing.")
+        with o2:
+            ol_en = st.toggle("Active ON/OFF", value=bool(ol_host_rec.get("is_enabled", True)), key="vault_ol_enabled")
+            if ol_en != bool(ol_host_rec.get("is_enabled", True)):
+                rts.set_enabled(current_user, key_name="ollama_host_url", enabled=ol_en)
+                st.session_state["admin_vault_notice"] = ("info", f"Local Ollama integration switched {'ON' if ol_en else 'OFF'}.")
+                st.rerun()
+
+        oc1, oc2 = st.columns(2)
+        with oc1:
+            ol_host_in = st.text_input("Ollama Host URL (Loopback Only)", value=cur_ol_host, key="vault_ol_host_in")
+        with oc2:
+            ol_models = ol_status.get("models") or ["qwen2.5:1.5b-instruct", "qwen2.5:3b-instruct", "qwen2.5:0.5b"]
+            cur_ol_m = ol_mod_rec["masked_preview"] or ol_status.get("recommended_model") or ol_models[0]
+            if cur_ol_m not in ol_models:
+                ol_models = [cur_ol_m] + ol_models
+            ol_mod_sel = st.selectbox("Default Local Polishing Model", options=ol_models, index=ol_models.index(cur_ol_m), key="vault_ol_mod_sel")
+
+        ob1, ob2, ob3, ob4 = st.columns(4)
+        with ob1:
+            if st.button("▶️ Start Ollama", use_container_width=True, key="vault_ol_start"):
+                res_o = start_ollama(current_user, host_url=ol_host_in)
+                st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
+                st.rerun()
+        with ob2:
+            if st.button("⏹️ Stop Ollama", use_container_width=True, key="vault_ol_stop"):
+                res_o = stop_ollama(current_user, host_url=ol_host_in)
+                st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
+                st.rerun()
+        with ob3:
+            if st.button("🔄 Restart Ollama", use_container_width=True, key="vault_ol_restart"):
+                res_o = restart_ollama(current_user, host_url=ol_host_in)
+                st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
+                st.rerun()
+        with ob4:
+            if st.button("💾 Save Ollama", type="primary", use_container_width=True, key="vault_ol_save"):
+                rts.save_credential(current_user, key_name="ollama_host_url", value=ol_host_in.strip(), is_enabled=True)
+                rts.save_credential(current_user, key_name="ollama_default_model", value=ol_mod_sel, is_enabled=True)
+                st.session_state["admin_vault_notice"] = ("success", "Saved Local Ollama settings.")
+                st.rerun()
+
+    # =========================================================================
+    # CARD 4: DigitalOcean Personal Access Token (Optional Fallback)
+    # =========================================================================
+    pat_rec = masked["do_personal_access_token"]
+    with st.container(border=True):
+        p1, p2 = st.columns([3.2, 1.4])
+        with p1:
+            st.markdown(f"##### 🪪 Card 4 — DigitalOcean Personal Access Token (Optional Fallback) · {_status_badge(pat_rec)}")
+            st.caption("Used automatically as fallback auth for Serverless Inference when no scoped Model Access Key is entered.")
+        with p2:
+            pat_en = st.toggle("Active ON/OFF", value=bool(pat_rec.get("is_enabled")), key="vault_pat_enabled")
+            if pat_en != bool(pat_rec.get("is_enabled")):
+                rts.set_enabled(current_user, key_name="do_personal_access_token", enabled=pat_en)
+                st.rerun()
+        pat_in = st.text_input(
+            f"Personal Access Token (Saved: `{pat_rec['masked_preview'] or 'None'}`)",
+            value="",
+            type="password",
+            key="vault_pat_in",
+        )
+        pb1, pb2 = st.columns(2)
+        with pb1:
+            if st.button("💾 Save DO PAT", use_container_width=True, key="vault_save_pat_btn"):
+                if pat_in.strip():
+                    rts.save_credential(current_user, key_name="do_personal_access_token", value=pat_in.strip(), is_enabled=True)
+                    st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Personal Access Token.")
+                    st.rerun()
+        with pb2:
+            if st.button("🗑️ Clear DO PAT", use_container_width=True, key="vault_clear_pat_btn"):
+                rts.clear_credential(current_user, key_name="do_personal_access_token")
+                st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Personal Access Token.")
+                st.rerun()
+
+    # =========================================================================
+    # CARD 5: Optional External AI / Translation Keys (Gemini, OpenAI, Bhashini)
+    # =========================================================================
+    gem_rec = masked["gemini_api_key"]
+    oai_rec = masked["openai_api_key"]
+    bha_rec = masked["bhashini_api_key"]
+    bha_url = masked["bhashini_endpoint_url"]
+
+    with st.container(border=True):
+        st.markdown("##### 🌐 Card 5 — Optional External AI & Translation Keys")
+        st.caption("Optional fallback providers when configured and placed in the Provider Priority Order above.")
+        e1, e2 = st.columns(2)
+        with e1:
+            gem_in = st.text_input(f"Gemini API Key (Saved: `{gem_rec['masked_preview'] or 'None'}`)", value="", type="password", key="vault_gem_in")
+            oai_in = st.text_input(f"OpenAI API Key (Saved: `{oai_rec['masked_preview'] or 'None'}`)", value="", type="password", key="vault_oai_in")
+        with e2:
+            bha_in = st.text_input(f"Bhashini / Custom API Key (Saved: `{bha_rec['masked_preview'] or 'None'}`)", value="", type="password", key="vault_bha_in")
+            bha_u_in = st.text_input("Bhashini / Custom Endpoint URL", value=bha_url["masked_preview"] or "", key="vault_bha_url_in")
+
+        eb1, eb2 = st.columns(2)
+        with eb1:
+            if st.button("💾 Save External Keys", type="primary", use_container_width=True, key="vault_save_ext_btn"):
+                if gem_in.strip():
+                    rts.save_credential(current_user, key_name="gemini_api_key", value=gem_in.strip(), is_enabled=True)
+                if oai_in.strip():
+                    rts.save_credential(current_user, key_name="openai_api_key", value=oai_in.strip(), is_enabled=True)
+                if bha_in.strip():
+                    rts.save_credential(current_user, key_name="bhashini_api_key", value=bha_in.strip(), is_enabled=True)
+                if bha_u_in.strip():
+                    rts.save_credential(current_user, key_name="bhashini_endpoint_url", value=bha_u_in.strip(), is_enabled=True)
+                st.session_state["admin_vault_notice"] = ("success", "Saved external AI/Translation keys (encrypted).")
+                st.rerun()
+        with eb2:
+            if st.button("🗑️ Clear All External Keys", use_container_width=True, key="vault_clear_ext_btn"):
+                for k_ext in ("gemini_api_key", "openai_api_key", "bhashini_api_key"):
+                    rts.clear_credential(current_user, key_name=k_ext)
+                st.session_state["admin_vault_notice"] = ("warning", "Cleared all external AI/Translation keys.")
+                st.rerun()
+
+    # ---- Metadata-Only Vault Audit Trail ----
+    with st.expander("📋 Vault Audit Trail (Metadata Only — Zero Secrets Logged)", expanded=False):
+        audit_rows = rts.list_audit(current_user, limit=30)
+        if audit_rows:
+            st.dataframe(audit_rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No vault changes recorded yet.")

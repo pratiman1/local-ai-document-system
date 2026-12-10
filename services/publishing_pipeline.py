@@ -354,14 +354,28 @@ def run_literary_copy_editor_pass(
     if norm_mode not in ("off", "smart_flagged", "all_pages"):
         norm_mode = "off"
 
-    # Skip LLM probing if mode is off; if no custom transport, check Ollama availability once
+    # Skip LLM probing if mode is off; otherwise check Admin Vault (DO Inference/External) + Ollama
     llm_ready = transport_fn is not None
+    active_provider = "injected" if transport_fn is not None else "human_only"
     if not llm_ready and norm_mode != "off":
-        health = check_local_llm_health(base_url=base_url, timeout=1.0)
-        llm_ready = bool(health.get("available"))
-        pulled = health.get("models") or []
-        if llm_ready and pulled and model_name not in pulled:
-            model_name = pulled[0]
+        if base_url is None:
+            try:
+                from services.runtime_secrets import get_runtime_secrets_service
+                rts = get_runtime_secrets_service()
+                ai_sum = rts.get_active_ai_subsystem_summary()
+                if ai_sum.get("active_provider") != "human_only":
+                    llm_ready = True
+                    active_provider = str(ai_sum["active_provider"])
+            except Exception:
+                pass
+        if not llm_ready:
+            health = check_local_llm_health(base_url=base_url, timeout=1.0)
+            llm_ready = bool(health.get("available"))
+            if llm_ready:
+                active_provider = "ollama"
+            pulled = health.get("models") or []
+            if llm_ready and pulled and model_name not in pulled:
+                model_name = pulled[0]
 
     sys_prompt = build_literary_rewrite_prompt(
         target_lang,
@@ -434,6 +448,11 @@ def run_literary_copy_editor_pass(
         sum(int(p.get("readability_score", 0)) for p in out_pages) / max(1, len(out_pages)),
         1,
     )
+    human_review_pages = [
+        int(p.get("page_number", idx + 1))
+        for idx, p in enumerate(out_pages)
+        if int(p.get("readability_score", 100)) < int(quality_threshold)
+    ]
     return {
         "pages": out_pages,
         "average_readability_score": avg_score,
@@ -442,4 +461,7 @@ def run_literary_copy_editor_pass(
         "safety_rejected": safety_rejected_count,
         "mode_used": norm_mode,
         "llm_available": llm_ready,
+        "active_provider": active_provider,
+        "human_review_recommended": bool(human_review_pages or (norm_mode != "off" and not llm_ready)),
+        "human_review_pages": human_review_pages,
     }

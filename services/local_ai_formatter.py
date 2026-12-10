@@ -278,9 +278,41 @@ def _call_local_chat_completion_with_reason(
         except Exception as exc:
             return None, f"transport_error: {type(exc).__name__}"
 
+    # Zero-SSH Admin Vault Priority Resolution (DO Serverless Inference -> Ollama -> External AI)
+    if base_url is None:
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            rts = get_runtime_secrets_service()
+            do_cfg = rts.get_do_inference_config()
+            gem_k, _ = rts.resolve("gemini_api_key", require_enabled=True)
+            oai_k, _ = rts.resolve("openai_api_key", require_enabled=True)
+            if do_cfg.get("configured") or gem_k or oai_k:
+                eff_timeout = get_local_llm_timeout() if timeout is None else max(1.0, float(timeout))
+                vres = rts.call_active_ai_polisher(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    purpose="polish",
+                    timeout=eff_timeout,
+                )
+                if not vres.get("used_fallback") and vres.get("text"):
+                    return str(vres["text"]).strip(), ""
+        except Exception:
+            pass
+
     url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
     if not url:
-        return None, "Local LLM is disabled (set LOCALAI_ENABLE_LOCAL_LLM=true)."
+        return None, "AI Polishing is offline (configure DigitalOcean Inference or start Local Ollama in Admin → Cloud & AI Access Keys)."
+
+    # Auto-select best installed Ollama model if requested model isn't pulled
+    if base_url is None:
+        try:
+            from services.ollama_manager import select_best_installed_ollama_model
+            hlth = check_local_llm_health(timeout=0.8)
+            pulled = hlth.get("models") or []
+            if hlth.get("available") and pulled and model_name not in pulled:
+                payload["model"] = select_best_installed_ollama_model(pulled, model_name)
+        except Exception:
+            pass
 
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(

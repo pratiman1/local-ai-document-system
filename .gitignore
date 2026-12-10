@@ -40,8 +40,10 @@ checkpoints/
 .env.*
 *.env
 .secrets/
+.localai_secrets/
 secrets.json
 *.secret
+*.master.key
 
 # 4. Virtual Environments
 venv/

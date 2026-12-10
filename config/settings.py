@@ -48,6 +48,7 @@ DEFAULT_SERVER_AI_ALLOWED_HOSTS = frozenset({
     "api.openai.com",
     "generativelanguage.googleapis.com",
     "api.deepseek.com",
+    "inference.do-ai.run",
 })
 
 

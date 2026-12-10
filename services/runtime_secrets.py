@@ -1,0 +1,564 @@
+"""
+services/runtime_secrets.py
+---------------------------
+Single Source of Truth for Runtime Credential & AI Provider Resolution (Zero-SSH).
+
+Resolution Order:
+  1. Admin Credential Vault SQLite DB (Primary — active & enabled keys)
+  2. Process `.env` / environment variables (Legacy Fallback Only)
+
+Cache Invalidation:
+  - Any Admin Save / Clear / Toggle / Priority change immediately invalidates the
+    in-memory cache so active web routes & background workers pick up changes on
+    the very next request with ZERO server restart.
+
+Unified AI Polishing Dispatch:
+  - Walks the Admin-configured Provider Priority Order:
+      e.g. `do_inference -> ollama -> gemini -> openai -> bhashini -> human_only`
+  - Automatically falls back safely to Human Review (`human_review_recommended=True`)
+    when all AI providers are disabled, cleared, or unreachable.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from services.admin_vault import (
+    AdminCredentialVault,
+    DEFAULT_PROVIDER_PRIORITY,
+    VAULT_KEY_SPECS,
+    assert_vault_admin,
+)
+from services.ai_provider import get_secure_ssl_context
+from services.ollama_manager import (
+    get_ollama_status,
+    normalize_ollama_host,
+    select_best_installed_ollama_model,
+)
+from services.spaces_storage import DigitalOceanSpacesClient
+
+
+class RuntimeSecretsService:
+    """Thread-safe runtime resolver backed by AdminCredentialVault with instant cache invalidation."""
+
+    def __init__(self, vault: Optional[AdminCredentialVault] = None) -> None:
+        self._vault = vault if vault is not None else AdminCredentialVault()
+        self._lock = threading.RLock()
+        self._cache: Dict[str, Tuple[str, bool, Dict[str, Any]]] = {}
+        self._version: int = 0
+
+    @property
+    def vault(self) -> AdminCredentialVault:
+        return self._vault
+
+    @property
+    def cache_version(self) -> int:
+        return self._version
+
+    def invalidate_cache(self) -> int:
+        """Immediately clears cached credentials so active workers pick up changes live."""
+        with self._lock:
+            self._cache.clear()
+            self._version += 1
+            return self._version
+
+    # ---- Admin Write Proxies (auto-invalidate cache) ----
+    def save_credential(
+        self,
+        actor: Any,
+        *,
+        key_name: str,
+        value: str,
+        is_enabled: Optional[bool] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        res = self._vault.save_credential(
+            actor,
+            key_name=key_name,
+            value=value,
+            is_enabled=is_enabled,
+            metadata=metadata,
+        )
+        self.invalidate_cache()
+        return res
+
+    def clear_credential(self, actor: Any, *, key_name: str) -> Dict[str, Any]:
+        res = self._vault.clear_credential(actor, key_name=key_name)
+        self.invalidate_cache()
+        return res
+
+    def set_enabled(self, actor: Any, *, key_name: str, enabled: bool) -> Dict[str, Any]:
+        res = self._vault.set_enabled(actor, key_name=key_name, enabled=enabled)
+        self.invalidate_cache()
+        return res
+
+    def set_provider_priority(self, actor: Any, priority_order: Sequence[str]) -> Dict[str, Any]:
+        valid = [p for p in priority_order if p in DEFAULT_PROVIDER_PRIORITY]
+        for p in DEFAULT_PROVIDER_PRIORITY:
+            if p not in valid:
+                valid.append(p)
+        res = self._vault.save_credential(
+            actor,
+            key_name="provider_priority",
+            value=json.dumps(valid),
+            is_enabled=True,
+        )
+        self.invalidate_cache()
+        return res
+
+    def list_masked(self, actor: Any) -> Dict[str, Dict[str, Any]]:
+        return self._vault.list_masked_credentials(actor)
+
+    def list_audit(self, actor: Any, *, limit: int = 50) -> List[Dict[str, Any]]:
+        return self._vault.list_audit_log(actor, limit=limit)
+
+    # ---- Backend-Only Runtime Resolution ----
+    def resolve(self, key_name: str, *, require_enabled: bool = True) -> Tuple[str, str]:
+        """
+        Resolves `(value, source)` where source is `'vault'`, `'env'`, `'default'`, or `'none'`.
+        If a key exists in the vault and was explicitly disabled (`is_enabled=False`) or cleared,
+        returns `('', 'disabled')` when `require_enabled=True` so disabling in Admin works immediately.
+        """
+        spec = VAULT_KEY_SPECS.get(key_name)
+        if spec is None:
+            return "", "none"
+
+        with self._lock:
+            cached = self._cache.get(key_name)
+        if cached is None:
+            rec = self._vault.get_internal_record(key_name)
+            if rec is not None:
+                cached = (rec["value"], bool(rec["is_enabled"]), rec["metadata"])
+            else:
+                cached = ("__UNSET__", False, {})
+            with self._lock:
+                self._cache[key_name] = cached
+
+        val, is_en, _meta = cached
+        if val != "__UNSET__":
+            if require_enabled and not is_en:
+                return "", "disabled"
+            if val:
+                return val, "vault"
+            # Key was explicitly cleared in vault -> do not resurrect from env if secret
+            if spec["is_secret"]:
+                return "", "cleared"
+
+        # Legacy `.env` fallback only when never configured/cleared in vault
+        for env_var in spec.get("env_fallback", ()):
+            ev = (os.environ.get(env_var) or "").strip()
+            if ev:
+                return ev, "env"
+
+        default_val = str(spec.get("default") or "")
+        return (default_val, "default") if default_val else ("", "none")
+
+    def get_provider_priority(self) -> List[str]:
+        raw, _src = self.resolve("provider_priority", require_enabled=False)
+        try:
+            parsed = json.loads(raw) if raw else list(DEFAULT_PROVIDER_PRIORITY)
+            if isinstance(parsed, list) and parsed:
+                return [str(p) for p in parsed]
+        except Exception:
+            pass
+        return list(DEFAULT_PROVIDER_PRIORITY)
+
+    def get_do_inference_config(self) -> Dict[str, Any]:
+        key, k_src = self.resolve("do_model_access_key", require_enabled=True)
+        if not key:
+            pat, pat_src = self.resolve("do_personal_access_token", require_enabled=True)
+            if pat:
+                key, k_src = pat, f"pat:{pat_src}"
+        base_url, _ = self.resolve("do_base_url", require_enabled=False)
+        polish_model, _ = self.resolve("do_polish_model", require_enabled=False)
+        legal_model, _ = self.resolve("do_legal_model", require_enabled=False)
+        rec = self._vault.get_internal_record("do_model_access_key")
+        models_cached = list((rec or {}).get("metadata", {}).get("available_models") or [])
+        return {
+            "configured": bool(key),
+            "api_key": key,
+            "key_source": k_src,
+            "base_url": (base_url or "https://inference.do-ai.run/v1").rstrip("/"),
+            "polish_model": polish_model or (models_cached[0] if models_cached else "llama3.3-70b-instruct"),
+            "legal_model": legal_model or polish_model or (models_cached[0] if models_cached else "llama3.3-70b-instruct"),
+            "available_models": models_cached,
+        }
+
+    def get_spaces_client(
+        self,
+        *,
+        transport_fn: Optional[Callable[[str, str, Dict[str, str], bytes], Tuple[int, bytes]]] = None,
+    ) -> Optional[DigitalOceanSpacesClient]:
+        ak, _ = self.resolve("do_spaces_access_key", require_enabled=True)
+        sk, _ = self.resolve("do_spaces_secret_key", require_enabled=True)
+        bucket, _ = self.resolve("do_spaces_bucket", require_enabled=False)
+        region, _ = self.resolve("do_spaces_region", require_enabled=False)
+        if not (ak and sk and bucket):
+            return None
+        return DigitalOceanSpacesClient(
+            access_key=ak,
+            secret_key=sk,
+            bucket=bucket,
+            region=region or "blr1",
+            transport_fn=transport_fn,
+        )
+
+    # ---- Live Connection Testers (Admin-Only) ----
+    def test_do_inference_connection(
+        self,
+        actor: Any,
+        *,
+        transport_fn: Optional[Callable[[str, Dict[str, str]], Tuple[int, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Tests DigitalOcean Serverless Inference via `GET {base_url}/models` and caches model list."""
+        assert_vault_admin(actor)
+        cfg = self.get_do_inference_config()
+        if not cfg["configured"]:
+            self._vault.record_test_result(
+                actor,
+                key_name="do_model_access_key",
+                status="not_configured",
+                error_message="No Model Access Key or DO PAT is configured/enabled.",
+            )
+            self.invalidate_cache()
+            return {"ok": False, "status": "not_configured", "models": [], "latency_ms": None, "message": "Not Configured"}
+
+        url = f"{cfg['base_url']}/models"
+        headers = {"Authorization": f"Bearer {cfg['api_key']}", "Accept": "application/json"}
+        t0 = time.monotonic()
+        try:
+            if transport_fn is not None:
+                code, body = transport_fn(url, headers)
+            else:
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=12.0, context=get_secure_ssl_context()) as resp:
+                    code = int(getattr(resp, "status", 200))
+                    body = resp.read().decode("utf-8", errors="replace")
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            if 200 <= code < 300:
+                payload = json.loads(body) if body.strip() else {}
+                models = [
+                    str(m.get("id") or m.get("name") or "")
+                    for m in (payload.get("data") or payload.get("models") or [])
+                    if isinstance(m, dict) and (m.get("id") or m.get("name"))
+                ]
+                self._vault.record_test_result(
+                    actor,
+                    key_name="do_model_access_key",
+                    status="connected",
+                    latency_ms=latency_ms,
+                    metadata={"available_models": models},
+                )
+                # Auto-populate default polish & legal models if not yet selected
+                if models:
+                    cur_pol, _ = self.resolve("do_polish_model", require_enabled=False)
+                    if not cur_pol:
+                        self._vault.save_credential(actor, key_name="do_polish_model", value=models[0], is_enabled=True)
+                    cur_leg, _ = self.resolve("do_legal_model", require_enabled=False)
+                    if not cur_leg:
+                        self._vault.save_credential(actor, key_name="do_legal_model", value=models[0], is_enabled=True)
+                self.invalidate_cache()
+                return {
+                    "ok": True,
+                    "status": "connected",
+                    "models": models,
+                    "latency_ms": latency_ms,
+                    "message": f"Connected to DigitalOcean Serverless Inference ({len(models)} model(s), {latency_ms} ms).",
+                }
+            status_lbl = "invalid" if code in (401, 403) else "offline"
+            msg = f"HTTP {code} from {cfg['base_url']}/models"
+            self._vault.record_test_result(actor, key_name="do_model_access_key", status=status_lbl, latency_ms=latency_ms, error_message=msg)
+            self.invalidate_cache()
+            return {"ok": False, "status": status_lbl, "models": [], "latency_ms": latency_ms, "message": msg}
+        except urllib.error.HTTPError as he:
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            status_lbl = "invalid" if he.code in (401, 403) else "offline"
+            msg = f"HTTP {he.code}: Invalid or rejected access key."
+            self._vault.record_test_result(actor, key_name="do_model_access_key", status=status_lbl, latency_ms=latency_ms, error_message=msg)
+            self.invalidate_cache()
+            return {"ok": False, "status": status_lbl, "models": [], "latency_ms": latency_ms, "message": msg}
+        except Exception as exc:
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            msg = self._vault.redact_secrets(f"Connection failed: {type(exc).__name__}")
+            self._vault.record_test_result(actor, key_name="do_model_access_key", status="offline", latency_ms=latency_ms, error_message=msg)
+            self.invalidate_cache()
+            return {"ok": False, "status": "offline", "models": [], "latency_ms": latency_ms, "message": msg}
+
+    def test_spaces_connection(
+        self,
+        actor: Any,
+        *,
+        transport_fn: Optional[Callable[[str, str, Dict[str, str], bytes], Tuple[int, bytes]]] = None,
+    ) -> Dict[str, Any]:
+        assert_vault_admin(actor)
+        client = self.get_spaces_client(transport_fn=transport_fn)
+        if client is None:
+            self._vault.record_test_result(
+                actor,
+                key_name="do_spaces_access_key",
+                status="not_configured",
+                error_message="Spaces access key, secret key, and bucket are required.",
+            )
+            self.invalidate_cache()
+            return {"ok": False, "status": "not_configured", "message": "Not Configured"}
+        res = client.test_connection()
+        self._vault.record_test_result(
+            actor,
+            key_name="do_spaces_access_key",
+            status=res["status"],
+            latency_ms=res.get("latency_ms"),
+            error_message="" if res["ok"] else res["message"],
+            metadata={"endpoint": res.get("endpoint", "")},
+        )
+        self.invalidate_cache()
+        return res
+
+    # ---- Unified Human-First AI Polishing Dispatcher ----
+    def get_active_ai_subsystem_summary(self) -> Dict[str, Any]:
+        """Returns safe, secret-free live status of the AI subsystem for UI badges."""
+        do_cfg = self.get_do_inference_config()
+        ol_host, ol_src = self.resolve("ollama_host_url", require_enabled=True)
+        gem_k, _ = self.resolve("gemini_api_key", require_enabled=True)
+        oai_k, _ = self.resolve("openai_api_key", require_enabled=True)
+        priority = self.get_provider_priority()
+        active_provider = "human_only"
+        for p in priority:
+            if p == "do_inference" and do_cfg["configured"]:
+                active_provider = "do_inference"
+                break
+            if p == "ollama" and ol_src != "disabled":
+                st = get_ollama_status(ol_host or "http://127.0.0.1:11434", timeout=0.6)
+                if st["running"]:
+                    active_provider = "ollama"
+                    break
+            if p == "gemini" and gem_k:
+                active_provider = "gemini"
+                break
+            if p == "openai" and oai_k:
+                active_provider = "openai"
+                break
+        return {
+            "active_provider": active_provider,
+            "priority": priority,
+            "do_inference_configured": do_cfg["configured"],
+            "do_polish_model": do_cfg["polish_model"],
+            "do_legal_model": do_cfg["legal_model"],
+            "status_label": (
+                f"🟢 DigitalOcean Serverless Inference ({do_cfg['polish_model']})"
+                if active_provider == "do_inference"
+                else "🟢 Local Ollama Connected"
+                if active_provider == "ollama"
+                else f"🟢 External Cloud AI ({active_provider.title()})"
+                if active_provider in ("gemini", "openai")
+                else "⚪ Not Configured / Offline — Human Review Priority"
+            ),
+        }
+
+    def call_active_ai_polisher(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        purpose: str = "polish",
+        preferred_model: str = "",
+        timeout: float = 45.0,
+        transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes a chat completion across the Admin-configured Provider Priority Chain
+        with zero restart lag. Falls back cleanly to Human Review if all providers are off.
+        """
+        priority = self.get_provider_priority()
+        reasons: List[str] = []
+
+        for prov in priority:
+            if prov == "human_only":
+                break
+
+            if prov == "do_inference":
+                cfg = self.get_do_inference_config()
+                if not cfg["configured"]:
+                    reasons.append("DO Inference not configured/enabled")
+                    continue
+                model = preferred_model or (cfg["legal_model"] if purpose == "legal" else cfg["polish_model"])
+                url = f"{cfg['base_url']}/chat/completions"
+                headers = {
+                    "Authorization": f"Bearer {cfg['api_key']}",
+                    "Content-Type": "application/json",
+                }
+                payload = {
+                    "model": model,
+                    "temperature": 0.25,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }
+                t0 = time.monotonic()
+                try:
+                    content = self._post_openai_chat(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+                    if content:
+                        return {
+                            "text": content,
+                            "provider": "do_inference",
+                            "model": model,
+                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "used_fallback": False,
+                            "human_review_recommended": False,
+                            "fallback_reason": "",
+                        }
+                except Exception as exc:
+                    reasons.append(self._vault.redact_secrets(f"DO Inference error: {type(exc).__name__}"))
+
+            elif prov == "ollama":
+                ol_host, ol_src = self.resolve("ollama_host_url", require_enabled=True)
+                if ol_src == "disabled":
+                    reasons.append("Local Ollama disabled in Admin Vault")
+                    continue
+                clean_host = normalize_ollama_host(ol_host or "http://127.0.0.1:11434")
+                ol_st = get_ollama_status(clean_host, timeout=0.8) if transport_fn is None else {"running": True, "models": [preferred_model or "qwen2.5:1.5b-instruct"]}
+                if not ol_st["running"]:
+                    reasons.append("Local Ollama is stopped/offline")
+                    continue
+                def_m, _ = self.resolve("ollama_default_model", require_enabled=False)
+                model = select_best_installed_ollama_model(ol_st.get("models") or [], preferred_model or def_m)
+                url = f"{clean_host}/v1/chat/completions"
+                payload = {
+                    "model": model,
+                    "temperature": 0.25,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }
+                t0 = time.monotonic()
+                try:
+                    content = self._post_openai_chat(url, {"Content-Type": "application/json"}, payload, timeout=timeout, transport_fn=transport_fn)
+                    if content:
+                        return {
+                            "text": content,
+                            "provider": "ollama",
+                            "model": model,
+                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "used_fallback": False,
+                            "human_review_recommended": False,
+                            "fallback_reason": "",
+                        }
+                except Exception as exc:
+                    reasons.append(self._vault.redact_secrets(f"Ollama error: {type(exc).__name__}"))
+
+            elif prov == "openai":
+                api_key, _ = self.resolve("openai_api_key", require_enabled=True)
+                if not api_key:
+                    continue
+                model = preferred_model or "gpt-4o-mini"
+                url = "https://api.openai.com/v1/chat/completions"
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                payload = {
+                    "model": model,
+                    "temperature": 0.25,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }
+                t0 = time.monotonic()
+                try:
+                    content = self._post_openai_chat(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+                    if content:
+                        return {
+                            "text": content,
+                            "provider": "openai",
+                            "model": model,
+                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "used_fallback": False,
+                            "human_review_recommended": False,
+                            "fallback_reason": "",
+                        }
+                except Exception as exc:
+                    reasons.append(self._vault.redact_secrets(f"OpenAI error: {type(exc).__name__}"))
+
+            elif prov == "gemini":
+                api_key, _ = self.resolve("gemini_api_key", require_enabled=True)
+                if not api_key:
+                    continue
+                model = preferred_model or "gemini-2.0-flash"
+                url = f"https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                payload = {
+                    "model": model,
+                    "temperature": 0.25,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }
+                t0 = time.monotonic()
+                try:
+                    content = self._post_openai_chat(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+                    if content:
+                        return {
+                            "text": content,
+                            "provider": "gemini",
+                            "model": model,
+                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "used_fallback": False,
+                            "human_review_recommended": False,
+                            "fallback_reason": "",
+                        }
+                except Exception as exc:
+                    reasons.append(self._vault.redact_secrets(f"Gemini error: {type(exc).__name__}"))
+
+        return {
+            "text": "",
+            "provider": "human_only",
+            "model": "offline_rules",
+            "latency_ms": 0,
+            "used_fallback": True,
+            "human_review_recommended": True,
+            "fallback_reason": "; ".join(reasons) if reasons else "No AI provider configured or enabled — Human Review recommended.",
+        }
+
+    @staticmethod
+    def _post_openai_chat(
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        *,
+        timeout: float = 45.0,
+        transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
+    ) -> str:
+        if transport_fn is not None:
+            return (transport_fn(url, headers, payload) or "").strip()
+        raw = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+        ctx = get_secure_ssl_context() if url.startswith("https://") else None
+        with urllib.request.urlopen(req, timeout=max(3.0, float(timeout)), context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            return str(msg.get("content") or "").strip()
+        return ""
+
+
+_DEFAULT_RUNTIME_SECRETS: Optional[RuntimeSecretsService] = None
+_SINGLETON_LOCK = threading.Lock()
+
+
+def get_runtime_secrets_service() -> RuntimeSecretsService:
+    global _DEFAULT_RUNTIME_SECRETS
+    with _SINGLETON_LOCK:
+        if _DEFAULT_RUNTIME_SECRETS is None:
+            _DEFAULT_RUNTIME_SECRETS = RuntimeSecretsService()
+        return _DEFAULT_RUNTIME_SECRETS
