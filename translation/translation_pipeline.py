@@ -1358,6 +1358,7 @@ def run_translation_job(
     storage_manager: Optional[StorageManager] = None,
     progress_cb: Optional[Callable[[Dict[str, Any], int, int, float], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """
     Headless, PySide6-free document translation runner reusable by desktop QThread
@@ -1540,7 +1541,11 @@ def run_translation_job(
         newly_translated_since_ckpt = 0
         resumed_count = 0
 
+        from services.pipeline_controller import JobCancelledByUser, active_cancel_check_scope
+
         for idx, page in enumerate(pages):
+            if pause_wait is not None and not pause_wait():
+                break
             if _is_cancelled():
                 break
 
@@ -1559,19 +1564,23 @@ def run_translation_job(
                     page["blocks"] = blocks_map[p_num]
 
                 try:
-                    trans_p = translate_page(
-                        page,
-                        norm_source,
-                        norm_target,
-                        primary_translator,
-                        secondary_translator=secondary_translator if effective_compare else None,
-                        compare_mode=effective_compare,
-                        agreement_threshold=agreement_threshold,
-                        glossary_manager=gm,
-                        consistency_memory=cm,
-                        post_editor=active_post_editor,
-                        domain_profile=norm_profile,
-                    )
+                    with active_cancel_check_scope(_is_cancelled):
+                        trans_p = translate_page(
+                            page,
+                            norm_source,
+                            norm_target,
+                            primary_translator,
+                            secondary_translator=secondary_translator if effective_compare else None,
+                            compare_mode=effective_compare,
+                            agreement_threshold=agreement_threshold,
+                            glossary_manager=gm,
+                            consistency_memory=cm,
+                            post_editor=active_post_editor,
+                            domain_profile=norm_profile,
+                        )
+                    if _is_cancelled():
+                        # Zero-write-after-stop guarantee: discard in-flight page if Stop fired mid-page
+                        break
                     if units_data and trans_p.get("units"):
                         units_data["pages"][str(p_num)] = trans_p["units"]
                         units_dirty = True
@@ -1593,6 +1602,8 @@ def run_translation_job(
                                 "Check that the selected translation model weights are installed or switch to a ready model in the sidebar and run 'Test Translation Model'.",
                             )
                     newly_translated_since_ckpt += 1
+                except JobCancelledByUser:
+                    break
                 except (TenantIsolationError, TranslationJobError):
                     _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                     raise

@@ -630,7 +630,11 @@ def run_web_pipeline(
                 tenant_context=ctx,
                 storage_manager=storage_manager,
                 progress_cb=_ocr_prog,
+                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
             )
+            if ocr_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
+                raise JobCancelledByUser("Conversion stopped by user during Stage 1 OCR.")
             if not ocr_res.get("success") or not ocr_res.get("pages"):
                 raise RuntimeError(ocr_res.get("error") or "OCR/extraction produced 0 pages.")
 
@@ -1172,7 +1176,11 @@ def run_processing_stages(
                 tenant_context=ctx,
                 storage_manager=storage_manager,
                 progress_cb=_ocr_prog,
+                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
             )
+            if ocr_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
+                raise JobCancelledByUser("Conversion stopped by user during Stage 1 OCR.")
             if not ocr_res.get("success") or not ocr_res.get("pages"):
                 raise RuntimeError(ocr_res.get("error") or "OCR/extraction produced 0 pages.")
 
@@ -1747,7 +1755,11 @@ def run_multilang_processing_stages(
                 tenant_context=ctx,
                 storage_manager=storage_manager,
                 progress_cb=_ocr_prog,
+                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
             )
+            if ocr_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
+                raise JobCancelledByUser("Conversion stopped by user during Stage 1 OCR.")
             if not ocr_res.get("success") or not ocr_res.get("pages"):
                 raise RuntimeError(ocr_res.get("error") or "OCR/extraction produced 0 pages.")
             extracted_pages = ocr_res["pages"]
@@ -1911,7 +1923,11 @@ def run_multilang_processing_stages(
                                 tenant_context=lang_ctx,
                                 storage_manager=storage_manager,
                                 progress_cb=_trans_prog,
+                                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                                pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
                             )
+                        if trans_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
+                            raise JobCancelledByUser("Conversion stopped by user during Stage 2 Translation.")
                         new_tm_pairs: List[Tuple[str, str]] = []
                         for tp in trans_res.get("translated_pages", []):
                             pn_t = int(tp.get("page_number", 0))
@@ -2011,6 +2027,8 @@ def run_multilang_processing_stages(
                                 tenant_context=lang_ctx,
                                 storage_manager=storage_manager,
                                 page_completed_cb=_enh_cb,
+                                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                                pause_check=(controller.is_paused_fn if controller is not None else None),
                             )
                     else:
                         enh_res = run_book_enhancement_job(
@@ -2025,7 +2043,11 @@ def run_multilang_processing_stages(
                             tenant_context=lang_ctx,
                             storage_manager=storage_manager,
                             page_completed_cb=_enh_cb,
+                            cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                            pause_check=(controller.is_paused_fn if controller is not None else None),
                         )
+                    if enh_res.get("cancelled") or (controller is not None and controller.is_cancelled):
+                        raise JobCancelledByUser("Conversion stopped by user during Stage 3 Enhancement.")
 
                     # Phase 21: Parallel deterministic language-specific grammar + safety check + word-level diff
                     _check_ctrl()
@@ -3574,16 +3596,24 @@ def _render_bg_tracker_body(
     targets = latest.get("target_langs") or []
     lang_status = latest.get("language_status") or {}
 
-    if status == "running":
+    if status in ("queued", "running", "pausing", "paused", "resuming", "stopping"):
         with st.container(border=True):
             hdr_c1, hdr_c2 = st.columns([4.6, 1.1])
             eta_s = latest.get("eta_seconds")
-            eta_str = f" · ETA ~{format_duration(eta_s)}" if eta_s is not None else ""
+            eta_str = f" · ETA ~{format_duration(eta_s)}" if (eta_s is not None and status == "running") else ""
             done_pgs = int(latest.get("translated_pages_count", 0))
             pct_int = int(round(float(latest.get("fraction", 0.0)) * 100))
+            state_badges = {
+                "queued": "⏳ Queued",
+                "running": "🔄 Live Conversion Workflow",
+                "pausing": "⏳ Pausing at Page Boundary…",
+                "paused": "⏸️ Paused (0% Active Inference)",
+                "resuming": "⏳ Resuming Conversion…",
+                "stopping": "⏳ Stopping & Releasing Resources…",
+            }
             with hdr_c1:
                 st.markdown(
-                    f"#### 🔄 Live Conversion Workflow — `{latest['original_filename']}` "
+                    f"#### {state_badges.get(status, '🔄 Live Conversion Workflow')} — `{latest['original_filename']}` "
                     f"({pct_int}% · Elapsed {format_duration(latest.get('elapsed_seconds', 0.0))}{eta_str})"
                 )
             with hdr_c2:
@@ -3605,24 +3635,38 @@ def _render_bg_tracker_body(
                 text=f"{latest.get('message', 'Working...')} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
             )
 
-            # ---- Phase 21: Active User Runtime Controls (Pause / Resume / Stop & Keep / Skip Grammar) ----
+            # ---- Phase 23: Strict State-Machine Runtime Controls (Zero Double-Click Races) ----
             ctrl_c1, ctrl_c2, ctrl_c3, ctrl_c4 = st.columns([1.2, 1.4, 1.4, 1.4])
-            is_paused_now = bool(latest.get("is_paused"))
+            is_stopping_now = status == "stopping"
+            is_pausing_now = status == "pausing"
+            is_resuming_now = status == "resuming"
             with ctrl_c1:
-                if is_paused_now:
-                    if st.button("▶️ Resume", type="primary", key=f"bg_resume_{latest['job_id']}", use_container_width=True):
+                if status in ("paused", "pausing"):
+                    if st.button(
+                        "▶️ Resume" if status == "paused" else "⏳ Pausing…",
+                        type="primary",
+                        key=f"bg_resume_{latest['job_id']}",
+                        disabled=(is_stopping_now or is_pausing_now),
+                        use_container_width=True,
+                    ):
                         bg_runner.resume_job(current_user.tenant_id, latest["job_id"])
                         st.rerun()
                 else:
-                    if st.button("⏸️ Pause", key=f"bg_pause_{latest['job_id']}", use_container_width=True):
+                    if st.button(
+                        "⏳ Resuming…" if is_resuming_now else "⏸️ Pause",
+                        key=f"bg_pause_{latest['job_id']}",
+                        disabled=(is_stopping_now or is_resuming_now or status == "queued"),
+                        use_container_width=True,
+                    ):
                         bg_runner.pause_job(current_user.tenant_id, latest["job_id"])
                         st.rerun()
             with ctrl_c2:
                 if st.button(
-                    "⏹️ Stop & Keep Pages",
+                    "⏳ Stopping…" if is_stopping_now else "⏹️ Stop & Keep Pages",
                     key=f"bg_cancel_{latest['job_id']}",
+                    disabled=is_stopping_now,
                     use_container_width=True,
-                    help="Stops conversion cleanly and keeps all already-completed pages ready to load into Studio.",
+                    help="Immediately aborts active inference/OCR, releases CPU/GPU locks, and preserves all completed pages.",
                 ):
                     bg_runner.cancel_job(current_user.tenant_id, latest["job_id"])
                     st.rerun()
@@ -3631,6 +3675,7 @@ def _render_bg_tracker_body(
                 if st.button(
                     "⏭️ Skip AI Grammar: ON" if cur_skip_g else "⏭️ Skip AI Grammar: OFF",
                     key=f"bg_skipg_{latest['job_id']}",
+                    disabled=is_stopping_now,
                     use_container_width=True,
                 ):
                     bg_runner.set_skip_grammar(current_user.tenant_id, latest["job_id"], not cur_skip_g)
@@ -3639,7 +3684,7 @@ def _render_bg_tracker_body(
                 elapsed_live = float(latest.get("elapsed_seconds") or 0.0)
                 ppm = round((done_pgs / (elapsed_live / 60.0)), 1) if (done_pgs > 0 and elapsed_live > 1.0) else 0.0
                 st.caption(
-                    f"{'⏸️ **Paused**' if is_paused_now else '⚡ **Active**'} · "
+                    f"**State:** `{status.upper()}` · "
                     f"Workers: `{int(latest.get('worker_count', 2))}` · "
                     f"Speed: `{ppm} pg/min`"
                 )
@@ -4060,7 +4105,7 @@ def _render_background_conversion_banner(
     if not jobs:
         return
     latest_status = jobs[0].get("status")
-    if latest_status == "running" and hasattr(st, "fragment"):
+    if latest_status in ("queued", "running", "pausing", "resuming", "stopping") and hasattr(st, "fragment"):
         @st.fragment(run_every="2s")
         def _live_poll_fragment() -> None:
             _render_bg_tracker_body(

@@ -560,6 +560,7 @@ def run_ocr_job(
     storage_manager: Optional[StorageManager] = None,
     progress_cb: Optional[Callable[[Dict[str, Any], int, int, float], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """
     Headless, PySide6-free document OCR runner reusable by desktop QThread wrappers,
@@ -648,6 +649,10 @@ def run_ocr_job(
                     page_cursor += 1
 
                 while future_to_page:
+                    if pause_wait is not None and not pause_wait():
+                        for fut in list(future_to_page.keys()):
+                            fut.cancel()
+                        break
                     if _is_cancelled():
                         # Drain completed tasks and stop submitting new ones
                         for fut in list(future_to_page.keys()):

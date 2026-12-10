@@ -54,6 +54,7 @@ class BackgroundJobRunner:
         self._jobs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._threads: Dict[Tuple[str, str], threading.Thread] = {}
         self._controllers: Dict[Tuple[str, str], JobExecutionController] = {}
+        self._coordinators: Dict[Tuple[str, str], Any] = {}
         self._order: List[Tuple[str, str]] = []
         self._rehydrated_tenants: set[str] = set()
         self._page_store = PageQueueStore(base_dir=store_dir, max_cached_pages=page_cache_size)
@@ -119,7 +120,7 @@ class BackgroundJobRunner:
                 disk_ready = self._page_store.list_ready_page_numbers(clean_tenant, jid)
                 rec["_disk_ready_pages"] = disk_ready
                 rec["_started_mono"] = time.monotonic()
-                if rec.get("status") == "running":
+                if rec.get("status") in ("running", "pausing", "paused", "resuming", "stopping"):
                     rec["status"] = "interrupted"
                     rec["is_paused"] = False
                     rec["message"] = (
@@ -189,6 +190,28 @@ class BackgroundJobRunner:
                 book_context=book_context,
             )
 
+        now_iso = _iso_now()
+        now_mono = time.monotonic()
+
+        def _on_ctrl_state(new_st: str) -> None:
+            with self._lock:
+                rec_s = self._jobs.get(key)
+                if rec_s is None or rec_s.get("status") in ("stopping", "cancelled", "completed", "failed"):
+                    return
+                if new_st == "paused" and rec_s.get("status") in ("running", "pausing"):
+                    rec_s["status"] = "paused"
+                    rec_s["is_paused"] = True
+                    rec_s["updated_at"] = _iso_now()
+                    rec_s["message"] = "Paused — 0% active inference. Click Resume to continue from next page."
+                    self._persist_manifest(rec_s)
+                elif new_st == "running" and rec_s.get("status") in ("paused", "resuming", "pausing"):
+                    rec_s["status"] = "running"
+                    rec_s["is_paused"] = False
+                    rec_s["updated_at"] = _iso_now()
+                    self._persist_manifest(rec_s)
+
+        controller = JobExecutionController(on_state_change=_on_ctrl_state)
+
         rec_id = reg.register_thread(
             job_id=clean_job_id,
             tenant_id=clean_tenant,
@@ -197,11 +220,9 @@ class BackgroundJobRunner:
             stage="Queued",
             status="queued",
             thread_name=f"bg-conv-{clean_job_id[:8]}",
+            cancel_event=controller.cancel_event,
         )
 
-        now_iso = _iso_now()
-        now_mono = time.monotonic()
-        controller = JobExecutionController()
         state: Dict[str, Any] = {
             "job_id": clean_job_id,
             "tenant_id": clean_tenant,
@@ -248,14 +269,20 @@ class BackgroundJobRunner:
         with self._lock:
             self._jobs[key] = state
             self._controllers[key] = controller
+            if job_coordinator is not None:
+                self._coordinators[key] = job_coordinator
             self._order.append(key)
             self._prune_if_needed()
+            self._persist_manifest(state)
 
         def _on_event(ev: Any) -> None:
             now_m = time.monotonic()
             with self._lock:
                 st_rec = self._jobs.get(key)
                 if st_rec is None:
+                    return
+                # Monotonic sync: never let a late progress event overwrite STOPPING / CANCELLED
+                if st_rec.get("status") in ("stopping", "cancelled", "completed", "failed") or controller.is_cancelled:
                     return
                 elapsed = max(0.0, now_m - st_rec["_started_mono"])
                 st_rec["elapsed_seconds"] = round(elapsed, 2)
@@ -550,7 +577,7 @@ class BackgroundJobRunner:
             if not k.startswith("_")
             and (include_page_bodies or k not in ("completed_pages", "completed_pages_by_lang"))
         }
-        if rec["status"] == "running":
+        if rec["status"] in ("running", "pausing", "resuming", "stopping"):
             snap["elapsed_seconds"] = round(max(0.0, time.monotonic() - rec["_started_mono"]), 2)
         comp_keys_set = {int(k) for k in (rec.get("completed_pages") or {}).keys()}
         for dpn in (rec.get("_disk_ready_pages") or []):
@@ -588,49 +615,68 @@ class BackgroundJobRunner:
         return snap
 
     def pause_job(self, tenant_id: str, job_id: str) -> bool:
-        """Pauses an active running job strictly scoped to `tenant_id`."""
+        """Immediately transitions an active job to PAUSING and signals worker to halt cleanly."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") != "running":
+            if ctrl is None or rec is None or rec.get("status") not in ("running", "resuming"):
                 return False
             changed = ctrl.pause()
             if changed:
+                rec["status"] = "pausing"
                 rec["is_paused"] = True
                 rec["updated_at"] = _iso_now()
-                rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏸️ Paused by user")
+                rec["message"] = "Pausing at active page boundary..."
+                rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏸️ Pause requested by user")
+                self._persist_manifest(rec)
             return changed
 
     def resume_job(self, tenant_id: str, job_id: str) -> bool:
-        """Resumes a paused job strictly scoped to `tenant_id`."""
+        """Immediately transitions a PAUSING/PAUSED job to RESUMING and unblocks the worker."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") != "running":
+            if ctrl is None or rec is None or rec.get("status") not in ("pausing", "paused"):
                 return False
             changed = ctrl.resume()
             if changed:
+                rec["status"] = "resuming"
                 rec["is_paused"] = False
                 rec["updated_at"] = _iso_now()
+                rec["message"] = "Resuming from saved page cursor..."
                 rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ▶️ Resumed by user")
+                self._persist_manifest(rec)
             return changed
 
     def cancel_job(self, tenant_id: str, job_id: str) -> bool:
-        """Cancels an active job cleanly, preserving all pages already completed."""
+        """
+        Immediately transitions job to STOPPING, triggers cooperative + mid-token abort,
+        terminates active child subprocesses, and signals JobCoordinator.
+        """
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        coord_ref = None
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") != "running":
+            if ctrl is None or rec is None or rec.get("status") not in ("queued", "running", "pausing", "paused", "resuming"):
                 return False
-            changed = ctrl.cancel()
+            rec["status"] = "stopping"
             rec["is_paused"] = False
             rec["is_cancelled"] = True
             rec["updated_at"] = _iso_now()
-            rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏹️ Stop requested — preserving completed pages")
-            return changed
+            rec["message"] = "Stopping conversion & releasing compute resources..."
+            rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏹️ Stop requested — aborting active inference")
+            coord_ref = self._coordinators.get(key)
+            self._persist_manifest(rec)
+        changed = ctrl.cancel()
+        if coord_ref is not None:
+            try:
+                coord_ref.request_cancel(key[1], key[0])
+            except Exception:
+                pass
+        return changed
 
     def set_skip_grammar(self, tenant_id: str, job_id: str, skip: bool) -> bool:
         """Toggles skipping optional Stage 3 enhancement on an active job."""
@@ -638,7 +684,7 @@ class BackgroundJobRunner:
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") != "running":
+            if ctrl is None or rec is None or rec.get("status") not in ("running", "pausing", "paused", "resuming"):
                 return False
             ctrl.set_skip_grammar(bool(skip))
             rec["skip_grammar"] = bool(skip)
@@ -712,7 +758,7 @@ class BackgroundJobRunner:
                 rec = self._jobs.get(key)
                 if rec is None:
                     continue
-                if active_only and rec["status"] != "running":
+                if active_only and rec["status"] not in ("queued", "running", "pausing", "paused", "resuming", "stopping"):
                     continue
                 out.append(self._public_snapshot(rec, include_page_bodies=include_page_bodies))
             return out

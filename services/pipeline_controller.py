@@ -17,16 +17,35 @@ Guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 try:
     import psutil as _psutil
 except Exception:  # pragma: no cover
     _psutil = None
+
+_THREAD_LOCAL = threading.local()
+
+
+def get_active_cancel_check() -> Optional[Callable[[], bool]]:
+    """Returns the current worker thread's active cooperative cancel check, if any."""
+    return getattr(_THREAD_LOCAL, "cancel_check", None)
+
+
+@contextlib.contextmanager
+def active_cancel_check_scope(cancel_check: Optional[Callable[[], bool]]) -> Iterator[None]:
+    """Binds `cancel_check` to the current worker thread so deep ML loops abort mid-token."""
+    prev = getattr(_THREAD_LOCAL, "cancel_check", None)
+    _THREAD_LOCAL.cancel_check = cancel_check
+    try:
+        yield
+    finally:
+        _THREAD_LOCAL.cancel_check = prev
 
 
 class JobCancelledByUser(RuntimeError):
@@ -36,7 +55,12 @@ class JobCancelledByUser(RuntimeError):
 class JobExecutionController:
     """Thread-safe runtime control handle for an active document conversion job."""
 
-    def __init__(self, *, skip_grammar: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        skip_grammar: bool = False,
+        on_state_change: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._run_gate = threading.Event()
         self._run_gate.set()  # set == running; cleared == paused
@@ -45,6 +69,14 @@ class JobExecutionController:
         self._pause_count = 0
         self._paused_at: Optional[float] = None
         self._total_paused_seconds = 0.0
+        self._on_state_change = on_state_change
+        self._worker_actually_paused = False
+        self._subprocesses: List[Any] = []
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        """Exposes the underlying cancel `threading.Event` for unified cross-tab Stop."""
+        return self._cancel_event
 
     @property
     def is_paused(self) -> bool:
@@ -53,6 +85,39 @@ class JobExecutionController:
     @property
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
+
+    def is_cancelled_fn(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def is_paused_fn(self) -> bool:
+        return self.is_paused
+
+    def register_subprocess(self, proc: Any) -> None:
+        with self._lock:
+            self._subprocesses.append(proc)
+
+    def unregister_subprocess(self, proc: Any) -> None:
+        with self._lock:
+            self._subprocesses = [p for p in self._subprocesses if p is not proc]
+
+    def terminate_subprocesses(self) -> int:
+        """Immediately terminates any registered child subprocesses (e.g., Tesseract OCR)."""
+        with self._lock:
+            procs = list(self._subprocesses)
+            self._subprocesses.clear()
+        killed = 0
+        for p in procs:
+            try:
+                if p is not None and p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=1.0)
+                    except Exception:
+                        p.kill()
+                    killed += 1
+            except Exception:
+                pass
+        return killed
 
     @property
     def skip_grammar(self) -> bool:
@@ -91,16 +156,39 @@ class JobExecutionController:
                 self._total_paused_seconds += max(0.0, time.monotonic() - self._paused_at)
                 self._paused_at = None
             self._run_gate.set()
-            return not already
+        self.terminate_subprocesses()
+        return not already
 
-    def wait_if_paused_or_cancelled(self, poll_interval: float = 0.15) -> bool:
+    def wait_if_paused_or_cancelled(self, poll_interval: float = 0.1) -> bool:
         """
-        Blocks while paused; returns `False` immediately if cancelled, else `True`.
+        Blocks cleanly while paused (0% CPU, fires `on_state_change("paused")` on entry
+        and `on_state_change("running")` on resume); returns `False` immediately if cancelled.
         """
-        while not self._run_gate.is_set():
+        if self._cancel_event.is_set():
+            return False
+        if not self._run_gate.is_set():
+            with self._lock:
+                self._worker_actually_paused = True
+            if self._on_state_change is not None:
+                try:
+                    self._on_state_change("paused")
+                except Exception:
+                    pass
+            while not self._run_gate.is_set():
+                if self._cancel_event.is_set():
+                    with self._lock:
+                        self._worker_actually_paused = False
+                    return False
+                self._run_gate.wait(timeout=max(0.02, float(poll_interval)))
+            with self._lock:
+                self._worker_actually_paused = False
             if self._cancel_event.is_set():
                 return False
-            self._run_gate.wait(timeout=max(0.02, float(poll_interval)))
+            if self._on_state_change is not None:
+                try:
+                    self._on_state_change("running")
+                except Exception:
+                    pass
         return not self._cancel_event.is_set()
 
     def snapshot(self) -> Dict[str, Any]:

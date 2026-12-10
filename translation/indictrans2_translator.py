@@ -717,7 +717,30 @@ class IndicTrans2Translator(Translator):
                     truncation=True,
                     max_length=max_length,
                 )
-                inputs = {k: v.to(device=torch.device("cpu")) for k, v in inputs.items()}
+                active_dev = torch.device(getattr(self, "_device", "cpu") or "cpu")
+                inputs = {k: v.to(device=active_dev) for k, v in inputs.items()}
+
+                # Phase 23: Mid-token cooperative cancellation via transformers.StoppingCriteria (<200ms abort)
+                from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
+
+                cancel_fn = get_active_cancel_check()
+                if cancel_fn is not None and cancel_fn():
+                    del inputs
+                    raise JobCancelledByUser("Translation cancelled before inference batch.")
+
+                gen_kwargs: Dict[str, Any] = {}
+                if cancel_fn is not None:
+                    try:
+                        from transformers import StoppingCriteria, StoppingCriteriaList
+
+                        class _CancelStop(StoppingCriteria):
+                            def __call__(self, input_ids, scores, **kwargs) -> bool:
+                                return bool(cancel_fn())
+
+                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_CancelStop()])
+                    except Exception:
+                        pass
+
                 with torch.inference_mode():
                     outputs = self._model.generate(
                         **inputs,
@@ -727,7 +750,13 @@ class IndicTrans2Translator(Translator):
                         max_length=max_length,
                         num_beams=num_beams,
                         num_return_sequences=1,
+                        **gen_kwargs,
                     )
+                if cancel_fn is not None and cancel_fn():
+                    del inputs, outputs
+                    from services.hardware_accelerator import safe_empty_device_cache
+                    safe_empty_device_cache()
+                    raise JobCancelledByUser("Translation aborted mid-generation by user.")
                 decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
                 translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
                 del inputs, outputs
