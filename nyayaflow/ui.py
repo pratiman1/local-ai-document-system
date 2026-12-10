@@ -232,9 +232,12 @@ def render_nyayaflow_workspace(
             unsafe_allow_html=True,
         )
 
-    allowed_secs = get_allowed_ui_sections(active_role)
+    allowed_secs = list(get_allowed_ui_sections(active_role))
+    if "solo_advocate" not in allowed_secs and active_role != LegalRole.CLIENT.value:
+        allowed_secs.insert(1, "solo_advocate")
     sec_labels = {
         "command_center": "🏛️ Command Center & Reminders",
+        "solo_advocate": "⚖️ Solo Advocate Daily-Driver",
         "legal_library": "📚 Local IPC/BNS Library",
         "counsel_stage0": "👤 Stage 0: Counsel & Intake",
         "fact_vault": "📂 Stage 1: Fact Vault & Evidence",
@@ -248,6 +251,18 @@ def render_nyayaflow_workspace(
     tab_map = dict(zip(allowed_secs, sub_tabs))
 
     # ==================== 1. COMMAND CENTER & MULTI-CASE REMINDERS ====================
+    if "solo_advocate" in tab_map:
+        with tab_map["solo_advocate"]:
+            try:
+                from nyayaflow.advocate_ui import render_solo_advocate_daily_driver
+                render_solo_advocate_daily_driver(
+                    current_user=current_user,
+                    storage_root=Path(storage_root),
+                )
+            except Exception as _adv_exc:
+                from services.thread_manager import sanitize_error_message
+                st.error(f"Solo Advocate module error: {sanitize_error_message(_adv_exc)}")
+
     if "command_center" in tab_map:
         with tab_map["command_center"]:
             reminders = collect_firm_reminders(db, tenant_id, matters=matters)

@@ -2,8 +2,8 @@
 nyayaflow/__init__.py
 ---------------------
 NyayaFlow AI — Modular Indian Judiciary Legal Case Handling, Local Statutory Library,
-Hybrid Case-History RAG (SQLite WAL + PostgreSQL pgvector), Judgment Predictor &
-Court-Ready Document Production Platform.
+Hybrid Case-History RAG (SQLite WAL + PostgreSQL pgvector), Judgment Predictor,
+Court-Ready Document Production Platform, and Solo Advocate Daily-Driver Modules.
 
 100% pure-Python — zero PySide6 and zero `ui/` imports.
 """
@@ -25,4 +25,14 @@ __all__ = [
     "drafter",
     "exporter",
     "seed_demo",
+    # Module 8 — Solo Advocate Daily-Driver Suite
+    "advocate_db",
+    "courtroom_center",
+    "efiling_preflight",
+    "mobile_clerk",
+    "vernacular_annexure",
+    "statutory_watchdogs",
+    "legal_billing",
+    "notices_portal_playbook",
+    "advocate_ui",
 ]

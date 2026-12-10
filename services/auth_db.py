@@ -589,8 +589,8 @@ class AuthDatabase:
         """
         require_admin(actor)
         clean_role = (role or "member").strip().lower()
-        if clean_role not in ("member", "admin"):
-            raise AuthError("Role must be either 'member' or 'admin'.")
+        if clean_role not in ("member", "admin", "clerk"):
+            raise AuthError("Role must be 'member', 'admin', or 'clerk'.")
 
         clean_user = (username or "").strip()
         clean_email = (email or "").strip().lower()
@@ -1346,8 +1346,8 @@ class AuthDatabase:
         """Admin-only role assignment; strictly prevents demoting the last active admin."""
         admin = require_admin(actor)
         clean_role = (new_role or "").strip().lower()
-        if clean_role not in ("admin", "member"):
-            raise AuthError("Role must be 'admin' or 'member'.")
+        if clean_role not in ("admin", "member", "clerk"):
+            raise AuthError("Role must be 'admin', 'member', or 'clerk'.")
 
         with self._connect() as conn:
             row = conn.execute(
