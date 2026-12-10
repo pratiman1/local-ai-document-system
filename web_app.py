@@ -1041,6 +1041,10 @@ def _get_cached_background_job_runner() -> BackgroundJobRunner:
             from services.page_queue_store import PageQueueStore
             runner._page_store = PageQueueStore(base_dir=q_dir, max_cached_pages=8)
             runner._rehydrated_tenants.clear()
+        if runner.durable_store is None:
+            from services.durable_job_store import DurableJobStore
+            d_store = DurableJobStore(db_path=base / "durable_jobs.db")
+            runner.attach_durable_store(d_store, self_heal_on_boot=True)
     except Exception:
         pass
     return runner
@@ -3586,9 +3590,72 @@ def _render_bg_tracker_body(
     bg_runner: BackgroundJobRunner,
     in_fragment: bool = False,
 ) -> None:
-    """Renders the persistent live visual workflow & language conversion panel."""
-    jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False)
+    """Renders the persistent live visual workflow, login-rehydrated durable tray & completed-while-away cards."""
+    # ---- Session-Independent Durable Rehydration: "Completed While You Were Away" & Checkpoints ----
+    durable_snap = bg_runner.get_active_and_recent_for_user(
+        user_id=current_user.user_id,
+        tenant_id=current_user.tenant_id,
+        limit=10,
+    )
+    unviewed = durable_snap.get("completed_unviewed") or []
+    if unviewed:
+        for u_job in unviewed[:3]:
+            ujid = str(u_job.get("id") or "")
+            with st.container(border=True):
+                uc1, uc2, uc3 = st.columns([3.8, 1.4, 1.0])
+                with uc1:
+                    st.markdown(
+                        f"#### 🎉 Completed While You Were Away — `{u_job.get('original_filename') or ujid}`\n"
+                        f"Module: `{u_job.get('module', 'translator')}` · "
+                        f"`{int(u_job.get('completed_units') or 0)}` unit(s) finished · "
+                        f"Completed at `{str(u_job.get('completed_at') or '')[:19].replace('T', ' ')} UTC`"
+                    )
+                with uc2:
+                    if u_job.get("final_output_path"):
+                        prep_key = f"durable_art_ready_{ujid}"
+                        if st.session_state.get(prep_key):
+                            art_tup = bg_runner.read_final_artifact_bytes(
+                                user_id=current_user.user_id,
+                                tenant_id=current_user.tenant_id,
+                                job_id=ujid,
+                            )
+                            if art_tup:
+                                st.download_button(
+                                    "⬇️ Download Output",
+                                    data=art_tup[0],
+                                    file_name=art_tup[1],
+                                    mime=art_tup[2],
+                                    key=f"durable_dl_{ujid}",
+                                    type="primary",
+                                    use_container_width=True,
+                                )
+                        else:
+                            if st.button("📦 Prepare Download", key=f"durable_prep_{ujid}", use_container_width=True):
+                                st.session_state[prep_key] = True
+                                st.rerun()
+                with uc3:
+                    if st.button("✓ Mark Viewed", key=f"durable_seen_{ujid}", use_container_width=True):
+                        bg_runner.mark_job_viewed(
+                            user_id=current_user.user_id,
+                            tenant_id=current_user.tenant_id,
+                            job_id=ujid,
+                        )
+                        st.rerun()
+
+    jobs = bg_runner.list_jobs(
+        current_user.tenant_id,
+        include_page_bodies=False,
+        user_id=current_user.user_id,
+    )
     if not jobs:
+        resumable = durable_snap.get("resumable_jobs") or []
+        if resumable:
+            r0 = resumable[0]
+            st.info(
+                f"⏸️ **Saved Server Checkpoint:** `{r0.get('original_filename')}` "
+                f"(`{r0.get('status')}`, {int(r0.get('completed_units') or 0)} unit(s) preserved). "
+                "Your input file and progress checkpoint are safely persisted on the server."
+            )
         return
     latest = jobs[0]
     status = latest["status"]
@@ -3649,7 +3716,7 @@ def _render_bg_tracker_body(
                         disabled=(is_stopping_now or is_pausing_now),
                         use_container_width=True,
                     ):
-                        bg_runner.resume_job(current_user.tenant_id, latest["job_id"])
+                        bg_runner.resume_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                         st.rerun()
                 else:
                     if st.button(
@@ -3658,7 +3725,7 @@ def _render_bg_tracker_body(
                         disabled=(is_stopping_now or is_resuming_now or status == "queued"),
                         use_container_width=True,
                     ):
-                        bg_runner.pause_job(current_user.tenant_id, latest["job_id"])
+                        bg_runner.pause_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                         st.rerun()
             with ctrl_c2:
                 if st.button(
@@ -3668,7 +3735,7 @@ def _render_bg_tracker_body(
                     use_container_width=True,
                     help="Immediately aborts active inference/OCR, releases CPU/GPU locks, and preserves all completed pages.",
                 ):
-                    bg_runner.cancel_job(current_user.tenant_id, latest["job_id"])
+                    bg_runner.cancel_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                     st.rerun()
             with ctrl_c3:
                 cur_skip_g = bool(latest.get("skip_grammar"))
@@ -4100,11 +4167,24 @@ def _render_background_conversion_banner(
     Persistent, auto-refreshing visual workflow tracker rendered above all tabs.
     Uses `@st.fragment(run_every="2s")` while a job is actively running so switching
     or working in other tabs NEVER loses progress view or resets user edits.
+    Also bootstraps authoritative durable jobs on login/reload (Completed While Away & checkpoints).
     """
-    jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False)
-    if not jobs:
+    jobs = bg_runner.list_jobs(
+        current_user.tenant_id,
+        include_page_bodies=False,
+        user_id=current_user.user_id,
+    )
+    durable_snap = bg_runner.get_active_and_recent_for_user(
+        user_id=current_user.user_id,
+        tenant_id=current_user.tenant_id,
+        limit=10,
+    )
+    has_durable = bool(
+        durable_snap.get("completed_unviewed") or durable_snap.get("resumable_jobs")
+    )
+    if not jobs and not has_durable:
         return
-    latest_status = jobs[0].get("status")
+    latest_status = jobs[0].get("status") if jobs else None
     if latest_status in ("queued", "running", "pausing", "resuming", "stopping") and hasattr(st, "fragment"):
         @st.fragment(run_every="2s")
         def _live_poll_fragment() -> None:
@@ -8279,6 +8359,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             custom_model_name=model_name,
                             speed_mode=speed_mode,
                         )
+                        raw_bg_bytes = uploaded_file.getvalue()
+                        req_sig = (
+                            f"{current_user.user_id}|{uploaded_file.name}|{len(raw_bg_bytes)}|"
+                            f"{','.join(target_langs)}|{mode_choice}|{int(time.time() // 10)}"
+                        )
+                        client_req_id = hashlib.sha256(req_sig.encode("utf-8")).hexdigest()[:24]
                         bg_job_id = bg_runner.start_job(
                             tenant_id=current_user.tenant_id,
                             user_id=current_user.user_id,
@@ -8289,7 +8375,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             book_context=book_context_input or default_book_name,
                             runner_fn=run_multilang_processing_stages,
                             runner_kwargs={
-                                "file_bytes": uploaded_file.getvalue(),
+                                "file_bytes": raw_bg_bytes,
                                 "original_filename": uploaded_file.name,
                                 "source_lang": source_lang,
                                 "target_langs": target_langs,
@@ -8314,6 +8400,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             thread_registry=thread_registry,
                             auth_db=auth_db,
                             job_coordinator=job_coordinator,
+                            module="translator",
+                            job_type="document_translation",
+                            client_request_id=client_req_id,
+                            input_bytes=raw_bg_bytes,
                         )
                         st.success(
                             f"🚀 Background job `{bg_job_id}` started! You can now switch to **📝 Proofreading Studio** "

@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from services.durable_job_store import DurableJobStore
 from services.page_queue_store import PageQueueStore
 from services.pipeline_controller import JobCancelledByUser, JobExecutionController
 from services.thread_manager import (
@@ -48,6 +49,7 @@ class BackgroundJobRunner:
         max_jobs: int = 100,
         page_cache_size: int = 8,
         store_dir: Optional[Path] = None,
+        durable_store: Optional[DurableJobStore] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._max_jobs = max(10, int(max_jobs))
@@ -58,6 +60,33 @@ class BackgroundJobRunner:
         self._order: List[Tuple[str, str]] = []
         self._rehydrated_tenants: set[str] = set()
         self._page_store = PageQueueStore(base_dir=store_dir, max_cached_pages=page_cache_size)
+        self._durable_store: Optional[DurableJobStore] = durable_store
+        self._boot_healed: bool = False
+
+    @property
+    def durable_store(self) -> Optional[DurableJobStore]:
+        return self._durable_store
+
+    def attach_durable_store(self, store: DurableJobStore, *, self_heal_on_boot: bool = True) -> int:
+        """Attaches a persistent SQLite WAL DurableJobStore and optionally self-heals stale jobs once."""
+        with self._lock:
+            self._durable_store = store
+            if self_heal_on_boot and not self._boot_healed:
+                self._boot_healed = True
+                try:
+                    return int(store.self_heal_interrupted_jobs_on_boot())
+                except Exception:
+                    return 0
+            return 0
+
+    def _mirror_durable_progress(self, job_id: str, **kwargs: Any) -> None:
+        store = self._durable_store
+        if store is None:
+            return
+        try:
+            store.update_job_progress(job_id, **kwargs)
+        except Exception:
+            pass
 
     def _persist_manifest(self, rec: Dict[str, Any]) -> None:
         """Atomically writes lightweight job progress manifest to disk so progress survives restarts."""
@@ -168,21 +197,50 @@ class BackgroundJobRunner:
         thread_registry: Optional[ThreadMonitorRegistry] = None,
         auth_db: Optional[Any] = None,
         job_coordinator: Optional[Any] = None,
+        module: str = "translator",
+        job_type: str = "document_translation",
+        client_request_id: str = "",
+        input_bytes: Optional[bytes] = None,
+        total_units: int = 0,
     ) -> str:
         """Launches `runner_fn` in a background daemon thread and returns `job_id` immediately."""
         clean_tenant = str(tenant_id or "").strip()
         if not clean_tenant:
             raise ValueError("tenant_id is required to launch a background job.")
+        clean_user = str(user_id or "").strip()
         clean_job_id = str(job_id or f"bg_{uuid.uuid4().hex[:12]}").strip()
-        key = (clean_tenant, clean_job_id)
         targets = [str(t) for t in (target_langs or ("hin",))]
+
+        # Durable ledger + idempotent duplicate submission guard (client_request_id)
+        if self._durable_store is not None and clean_user:
+            d_row, created = self._durable_store.create_or_get_job(
+                user_id=clean_user,
+                tenant_id=clean_tenant,
+                module=module,
+                job_type=job_type,
+                original_filename=original_filename,
+                job_id=clean_job_id,
+                client_request_id=client_request_id,
+                total_units=total_units,
+                input_bytes=input_bytes,
+                checkpoint_data={
+                    "source_lang": source_lang,
+                    "target_langs": targets,
+                    "book_context": book_context,
+                },
+            )
+            if not created:
+                return str(d_row["id"])
+            clean_job_id = str(d_row["id"])
+
+        key = (clean_tenant, clean_job_id)
         reg = thread_registry if thread_registry is not None else get_default_thread_registry()
 
         # Enforce server-wide single-active-job admission lock before spawning heavy ML work
         if job_coordinator is not None:
             job_coordinator.try_acquire_job_slot(
                 tenant_id=clean_tenant,
-                user_id=user_id,
+                user_id=clean_user,
                 job_id=clean_job_id,
                 original_filename=original_filename,
                 source_lang=source_lang,
@@ -204,11 +262,27 @@ class BackgroundJobRunner:
                     rec_s["updated_at"] = _iso_now()
                     rec_s["message"] = "Paused — 0% active inference. Click Resume to continue from next page."
                     self._persist_manifest(rec_s)
+                    self._mirror_durable_progress(
+                        clean_job_id,
+                        status="PAUSED",
+                        current_stage_label=rec_s["message"],
+                        event_type="status",
+                        event_message=rec_s["message"],
+                        event_payload={"status": "PAUSED"},
+                    )
                 elif new_st == "running" and rec_s.get("status") in ("paused", "resuming", "pausing"):
                     rec_s["status"] = "running"
                     rec_s["is_paused"] = False
                     rec_s["updated_at"] = _iso_now()
                     self._persist_manifest(rec_s)
+                    self._mirror_durable_progress(
+                        clean_job_id,
+                        status="RUNNING",
+                        current_stage_label=rec_s.get("message") or "Resumed",
+                        event_type="status",
+                        event_message="Worker resumed",
+                        event_payload={"status": "RUNNING"},
+                    )
 
         controller = JobExecutionController(on_state_change=_on_ctrl_state)
 
@@ -274,6 +348,15 @@ class BackgroundJobRunner:
             self._order.append(key)
             self._prune_if_needed()
             self._persist_manifest(state)
+            self._mirror_durable_progress(
+                clean_job_id,
+                status="RUNNING",
+                progress_percent=0.0,
+                current_stage_label=state["message"],
+                event_type="status",
+                event_message=f"Started conversion for {', '.join(targets)}",
+                event_payload={"status": "RUNNING"},
+            )
 
         def _on_event(ev: Any) -> None:
             now_m = time.monotonic()
@@ -411,6 +494,35 @@ class BackgroundJobRunner:
                             self._persist_manifest(st_rec)
                         except Exception:
                             pass
+                        self._mirror_durable_progress(
+                            clean_job_id,
+                            progress_percent=round(st_rec["fraction"] * 100.0, 2),
+                            completed_units=int(st_rec.get("completed_count") or len(st_rec["completed_pages"])),
+                            total_units=int(st_rec.get("total_count") or 0),
+                            current_stage_label=msg,
+                            eta_seconds=st_rec.get("eta_seconds"),
+                            checkpoint_data={
+                                "last_page": p_int,
+                                "stage_num": st_num,
+                                "completed_pages": sorted(int(k) for k in st_rec["completed_pages"].keys()),
+                                "current_lang": cur_lg,
+                            },
+                            event_type="page_done",
+                            event_message=msg,
+                            event_payload={"page_number": p_int, "stage_num": st_num, "fraction": st_rec["fraction"]},
+                        )
+                    else:
+                        self._mirror_durable_progress(
+                            clean_job_id,
+                            progress_percent=round(st_rec["fraction"] * 100.0, 2),
+                            completed_units=int(st_rec.get("completed_count") or 0),
+                            total_units=int(st_rec.get("total_count") or 0),
+                            current_stage_label=msg,
+                            eta_seconds=st_rec.get("eta_seconds"),
+                            event_type="progress",
+                            event_message=msg,
+                            event_payload={"stage_num": st_num, "fraction": st_rec["fraction"]},
+                        )
                     reg.update_thread(rec_id, status="running", stage=msg)
 
         call_kwargs = dict(runner_kwargs or {})
@@ -484,6 +596,41 @@ class BackgroundJobRunner:
                             len(final_pages),
                         )
                         self._persist_manifest(st_rec)
+                        if self._durable_store is not None:
+                            art = None
+                            if isinstance(bundle, dict):
+                                art = bundle.get("exact_copy_artifact")
+                                if not isinstance(art, dict) and isinstance(bundle.get("languages"), dict):
+                                    for _lb in bundle["languages"].values():
+                                        if isinstance(_lb, dict) and isinstance(_lb.get("exact_copy_artifact"), dict):
+                                            art = _lb["exact_copy_artifact"]
+                                            break
+                            if isinstance(art, dict) and isinstance(art.get("bytes"), (bytes, bytearray)) and art["bytes"]:
+                                try:
+                                    self._durable_store.save_final_artifact(
+                                        clean_job_id,
+                                        data=bytes(art["bytes"]),
+                                        filename=str(art.get("filename") or f"translated_{original_filename}"),
+                                        mime=str(art.get("mime") or "application/octet-stream"),
+                                    )
+                                except Exception:
+                                    pass
+                        self._mirror_durable_progress(
+                            clean_job_id,
+                            status="COMPLETED",
+                            progress_percent=100.0,
+                            completed_units=max(int(st_rec.get("completed_count") or 0), len(final_pages)),
+                            total_units=max(int(st_rec.get("total_count") or 0), len(final_pages)),
+                            current_stage_label=st_rec["message"],
+                            eta_seconds=0.0,
+                            checkpoint_data={
+                                "completed_pages": sorted(int(k) for k in st_rec["completed_pages"].keys()),
+                                "finished": True,
+                            },
+                            event_type="completed",
+                            event_message=st_rec["message"],
+                            event_payload={"status": "COMPLETED", "pages": len(final_pages)},
+                        )
                 reg.complete_thread(rec_id, stage="Background conversion complete", auth_db=auth_db)
                 if job_coordinator is not None:
                     try:
@@ -511,6 +658,14 @@ class BackgroundJobRunner:
                         st_rec["updated_at"] = st_rec["finished_at"]
                         st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
                         self._persist_manifest(st_rec)
+                        self._mirror_durable_progress(
+                            clean_job_id,
+                            status="STOPPED",
+                            current_stage_label=st_rec["message"],
+                            event_type="status",
+                            event_message=st_rec["message"],
+                            event_payload={"status": "STOPPED", "preserved_pages": done_n},
+                        )
                 reg.complete_thread(rec_id, stage="Cancelled by user (partial pages preserved)", auth_db=auth_db)
                 if job_coordinator is not None:
                     try:
@@ -535,6 +690,16 @@ class BackgroundJobRunner:
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]
                         st_rec["elapsed_seconds"] = round(max(0.0, now_m - st_rec["_started_mono"]), 2)
+                        self._persist_manifest(st_rec)
+                        self._mirror_durable_progress(
+                            clean_job_id,
+                            status="FAILED",
+                            current_stage_label=st_rec["message"],
+                            error_details=safe_err,
+                            event_type="error",
+                            event_message=safe_err,
+                            event_payload={"status": "FAILED"},
+                        )
                 reg.fail_thread(rec_id, exc, auth_db=auth_db)
                 if job_coordinator is not None:
                     try:
@@ -614,13 +779,21 @@ class BackgroundJobRunner:
         snap["grammar_summary"] = copy.deepcopy(rec.get("grammar_summary") or {})
         return snap
 
-    def pause_job(self, tenant_id: str, job_id: str) -> bool:
+    @staticmethod
+    def _matches_user(rec: Dict[str, Any], user_id: Optional[str]) -> bool:
+        if user_id is None or not str(user_id).strip():
+            return True
+        return str(rec.get("user_id") or "").strip() == str(user_id).strip()
+
+    def pause_job(self, tenant_id: str, job_id: str, *, user_id: Optional[str] = None) -> bool:
         """Immediately transitions an active job to PAUSING and signals worker to halt cleanly."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") not in ("running", "resuming"):
+            if ctrl is None or rec is None or not self._matches_user(rec, user_id):
+                return False
+            if rec.get("status") not in ("running", "resuming"):
                 return False
             changed = ctrl.pause()
             if changed:
@@ -630,15 +803,25 @@ class BackgroundJobRunner:
                 rec["message"] = "Pausing at active page boundary..."
                 rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏸️ Pause requested by user")
                 self._persist_manifest(rec)
+                self._mirror_durable_progress(
+                    key[1],
+                    status="PAUSING",
+                    current_stage_label=rec["message"],
+                    event_type="status",
+                    event_message="Pause requested by user",
+                    event_payload={"status": "PAUSING"},
+                )
             return changed
 
-    def resume_job(self, tenant_id: str, job_id: str) -> bool:
+    def resume_job(self, tenant_id: str, job_id: str, *, user_id: Optional[str] = None) -> bool:
         """Immediately transitions a PAUSING/PAUSED job to RESUMING and unblocks the worker."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") not in ("pausing", "paused"):
+            if ctrl is None or rec is None or not self._matches_user(rec, user_id):
+                return False
+            if rec.get("status") not in ("pausing", "paused"):
                 return False
             changed = ctrl.resume()
             if changed:
@@ -648,9 +831,17 @@ class BackgroundJobRunner:
                 rec["message"] = "Resuming from saved page cursor..."
                 rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ▶️ Resumed by user")
                 self._persist_manifest(rec)
+                self._mirror_durable_progress(
+                    key[1],
+                    status="RUNNING",
+                    current_stage_label=rec["message"],
+                    event_type="status",
+                    event_message="Resumed by user",
+                    event_payload={"status": "RUNNING"},
+                )
             return changed
 
-    def cancel_job(self, tenant_id: str, job_id: str) -> bool:
+    def cancel_job(self, tenant_id: str, job_id: str, *, user_id: Optional[str] = None) -> bool:
         """
         Immediately transitions job to STOPPING, triggers cooperative + mid-token abort,
         terminates active child subprocesses, and signals JobCoordinator.
@@ -660,7 +851,9 @@ class BackgroundJobRunner:
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or rec.get("status") not in ("queued", "running", "pausing", "paused", "resuming"):
+            if ctrl is None or rec is None or not self._matches_user(rec, user_id):
+                return False
+            if rec.get("status") not in ("queued", "running", "pausing", "paused", "resuming"):
                 return False
             rec["status"] = "stopping"
             rec["is_paused"] = False
@@ -670,6 +863,14 @@ class BackgroundJobRunner:
             rec.setdefault("recent_events", []).append(f"[{rec['updated_at'][11:19]}] ⏹️ Stop requested — aborting active inference")
             coord_ref = self._coordinators.get(key)
             self._persist_manifest(rec)
+            self._mirror_durable_progress(
+                key[1],
+                status="STOPPING",
+                current_stage_label=rec["message"],
+                event_type="status",
+                event_message="Stop requested by user",
+                event_payload={"status": "STOPPING"},
+            )
         changed = ctrl.cancel()
         if coord_ref is not None:
             try:
@@ -697,8 +898,9 @@ class BackgroundJobRunner:
         job_id: str,
         *,
         include_page_bodies: bool = True,
+        user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Returns a tenant-isolated snapshot of a single background job, or None."""
+        """Returns a tenant- and user-isolated snapshot of a single background job, or None."""
         clean_tenant = str(tenant_id or "").strip()
         clean_job = str(job_id or "").strip()
         if clean_tenant and clean_tenant not in self._rehydrated_tenants:
@@ -706,7 +908,7 @@ class BackgroundJobRunner:
         key = (clean_tenant, clean_job)
         with self._lock:
             rec = self._jobs.get(key)
-            if rec is None:
+            if rec is None or not self._matches_user(rec, user_id):
                 return None
             return self._public_snapshot(rec, include_page_bodies=include_page_bodies)
 
@@ -715,9 +917,11 @@ class BackgroundJobRunner:
         tenant_id: str,
         job_id: str,
         page_number: int,
+        *,
+        user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Tenant-isolated, memory-managed lazy loader for a SINGLE completed page.
+        Tenant- and user-isolated, memory-managed lazy loader for a SINGLE completed page.
         Reads from the bounded-LRU disk spillover store (or in-memory fallback) without
         copying other pages in the book.
         """
@@ -730,7 +934,7 @@ class BackgroundJobRunner:
         pn = int(page_number)
         with self._lock:
             rec = self._jobs.get((clean_tenant, clean_job))
-            if rec is None:
+            if rec is None or not self._matches_user(rec, user_id):
                 return None
             in_mem = (rec.get("completed_pages") or {}).get(pn)
             mem_copy = copy.deepcopy(in_mem) if isinstance(in_mem, dict) else None
@@ -743,8 +947,9 @@ class BackgroundJobRunner:
         *,
         active_only: bool = False,
         include_page_bodies: bool = True,
+        user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Lists background jobs newest-first strictly scoped to `tenant_id`."""
+        """Lists background jobs newest-first strictly scoped to `tenant_id` (and `user_id` if given)."""
         clean_tenant = str(tenant_id or "").strip()
         if not clean_tenant:
             return []
@@ -756,12 +961,126 @@ class BackgroundJobRunner:
                 if key[0] != clean_tenant:
                     continue
                 rec = self._jobs.get(key)
-                if rec is None:
+                if rec is None or not self._matches_user(rec, user_id):
                     continue
                 if active_only and rec["status"] not in ("queued", "running", "pausing", "paused", "resuming", "stopping"):
                     continue
                 out.append(self._public_snapshot(rec, include_page_bodies=include_page_bodies))
             return out
+
+    def get_active_and_recent_for_user(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        limit: int = 15,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Authoritative login-bootstrap snapshot from the persistent DurableJobStore."""
+        if self._durable_store is None:
+            return {"active_jobs": [], "completed_unviewed": [], "resumable_jobs": [], "recent_jobs": []}
+        return self._durable_store.get_active_and_recent_jobs(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            limit=limit,
+        )
+
+    def get_job_events_since(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        job_id: str,
+        last_seq_id: int = 0,
+    ) -> Dict[str, Any]:
+        """Ordered, duplicate-free event replay strictly scoped to `(user_id, tenant_id, job_id)`."""
+        if self._durable_store is None:
+            return {"events": [], "latest_seq_id": int(last_seq_id)}
+        return self._durable_store.get_events_since(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            job_id=job_id,
+            last_seq_id=last_seq_id,
+        )
+
+    def mark_job_viewed(self, *, user_id: str, tenant_id: str, job_id: str) -> bool:
+        if self._durable_store is None:
+            return False
+        return self._durable_store.mark_job_viewed(user_id=user_id, tenant_id=tenant_id, job_id=job_id)
+
+    def read_final_artifact_bytes(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        job_id: str,
+    ) -> Optional[Tuple[bytes, str, str]]:
+        if self._durable_store is None:
+            return None
+        return self._durable_store.read_final_artifact_bytes(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            job_id=job_id,
+        )
+
+    def resume_job_from_checkpoint(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        job_id: str,
+        runner_fn: Callable[..., Dict[str, Any]],
+        runner_kwargs: Optional[Dict[str, Any]] = None,
+        thread_registry: Optional[ThreadMonitorRegistry] = None,
+        auth_db: Optional[Any] = None,
+        job_coordinator: Optional[Any] = None,
+    ) -> Optional[str]:
+        """
+        Resumes a PAUSED/FAILED/STOPPED durable job from its persisted input & checkpoint
+        strictly for the owning `(user_id, tenant_id)`.
+        """
+        if self._durable_store is None:
+            return None
+        row = self._durable_store.get_job(user_id=user_id, tenant_id=tenant_id, job_id=job_id)
+        if row is None or row["status"] not in ("PAUSED", "FAILED", "STOPPED"):
+            return None
+        ckpt = row.get("checkpoint_data") or {}
+        in_bytes: Optional[bytes] = None
+        if row.get("input_payload_path"):
+            p = Path(row["input_payload_path"]).resolve()
+            if self._durable_store.artifacts_root.resolve() in p.parents and p.is_file():
+                in_bytes = p.read_bytes()
+        kw = dict(runner_kwargs or {})
+        try:
+            sig = inspect.signature(runner_fn)
+            if "resume_checkpoint" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            ):
+                kw.setdefault("resume_checkpoint", ckpt)
+            if in_bytes is not None and (
+                "file_bytes" in sig.parameters
+                or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+            ):
+                kw.setdefault("file_bytes", in_bytes)
+        except Exception:
+            pass
+        new_id = self.start_job(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            original_filename=row.get("original_filename") or "document.pdf",
+            source_lang=str(ckpt.get("source_lang") or "eng"),
+            target_langs=ckpt.get("target_langs") or ("hin",),
+            book_context=str(ckpt.get("book_context") or "my_book"),
+            runner_fn=runner_fn,
+            runner_kwargs=kw,
+            thread_registry=thread_registry,
+            auth_db=auth_db,
+            job_coordinator=job_coordinator,
+            module=row.get("module") or "translator",
+            job_type=row.get("job_type") or "document_translation",
+            input_bytes=in_bytes,
+            total_units=int(row.get("total_units") or 0),
+        )
+        return new_id
 
     def get_partial_editor_bundle(
         self,
@@ -769,12 +1088,13 @@ class BackgroundJobRunner:
         job_id: str,
         *,
         target_lang: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Builds a Proofreading Studio-compatible bundle from the pages completed so far
         (while the job is still running) OR returns the completed language bundle once finished.
         """
-        snap = self.get_job(tenant_id, job_id)
+        snap = self.get_job(tenant_id, job_id, user_id=user_id)
         if snap is None:
             return None
 

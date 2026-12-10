@@ -1,0 +1,500 @@
+"""
+services/durable_job_store.py
+-----------------------------
+Session-Independent Durable Background Job Ledger & Ordered Event Store (SQLite WAL).
+
+Guarantees:
+  - 100% decoupled from frontend sessions, JWT/cookie expiry, browser tab closes, or logout.
+  - Dedicated SQLite WAL DB (`storage/durable_jobs.db`, `busy_timeout=10000`) with zero lock
+    contention against AuthDB or NyayaFlowDB.
+  - Strict `user_id` + `tenant_id` ownership enforcement on every read, event stream,
+    Pause/Resume/Stop control, and artifact download.
+  - Idempotent submission via `client_request_id` (prevents duplicate jobs on double-click/retry).
+  - Atomic disk persistence for `input_payload`, `checkpoint.json`, and `final_output` so
+    failed/interrupted jobs can resume from the exact last checkpoint without re-uploading.
+  - Ordered event log (`background_job_events.seq_id`) for duplicate-free multi-tab replay.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+ACTIVE_STATUSES = frozenset({"QUEUED", "RUNNING", "PAUSING", "PAUSED", "STOPPING"})
+RESUMABLE_STATUSES = frozenset({"PAUSED", "FAILED", "STOPPED"})
+_SAFE_SEG_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_seg(raw: str, fallback: str = "item") -> str:
+    clean = _SAFE_SEG_RE.sub("_", str(raw or "").strip()).strip("._-")
+    return clean[:80] if clean else fallback
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+class DurableJobStore:
+    """Thread-safe, user-isolated SQLite WAL durable background job ledger & artifact store."""
+
+    def __init__(
+        self,
+        *,
+        db_path: Optional[Path] = None,
+        artifacts_root: Optional[Path] = None,
+    ) -> None:
+        base_storage = Path(__file__).resolve().parents[1] / "storage"
+        self.db_path = Path(db_path) if db_path is not None else (base_storage / "durable_jobs.db")
+        self.artifacts_root = Path(artifacts_root) if artifacts_root is not None else (self.db_path.parent / "durable_jobs")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.artifacts_root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS background_jobs (
+                    id                      TEXT PRIMARY KEY,
+                    user_id                 TEXT NOT NULL,
+                    tenant_id               TEXT NOT NULL,
+                    module                  TEXT NOT NULL DEFAULT 'translator',
+                    job_type                TEXT NOT NULL DEFAULT 'document_translation',
+                    client_request_id       TEXT NOT NULL DEFAULT '',
+                    original_filename       TEXT NOT NULL DEFAULT '',
+                    status                  TEXT NOT NULL DEFAULT 'QUEUED',
+                    progress_percent        REAL NOT NULL DEFAULT 0.0,
+                    completed_units         INTEGER NOT NULL DEFAULT 0,
+                    total_units             INTEGER NOT NULL DEFAULT 0,
+                    current_stage_label     TEXT NOT NULL DEFAULT 'Queued',
+                    eta_seconds             REAL,
+                    input_payload_path      TEXT NOT NULL DEFAULT '',
+                    checkpoint_json         TEXT NOT NULL DEFAULT '{}',
+                    partial_output_path     TEXT NOT NULL DEFAULT '',
+                    final_output_path       TEXT NOT NULL DEFAULT '',
+                    final_output_filename   TEXT NOT NULL DEFAULT '',
+                    final_output_mime       TEXT NOT NULL DEFAULT '',
+                    error_details           TEXT NOT NULL DEFAULT '',
+                    created_at              TEXT NOT NULL,
+                    started_at              TEXT NOT NULL DEFAULT '',
+                    updated_at              TEXT NOT NULL,
+                    completed_at            TEXT NOT NULL DEFAULT '',
+                    last_viewed_by_user_at  TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_bg_jobs_user_status
+                    ON background_jobs (user_id, tenant_id, updated_at DESC);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_bg_jobs_idempotency
+                    ON background_jobs (user_id, client_request_id)
+                    WHERE client_request_id != '';
+
+                CREATE TABLE IF NOT EXISTS background_job_events (
+                    seq_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id       TEXT NOT NULL REFERENCES background_jobs(id) ON DELETE CASCADE,
+                    user_id      TEXT NOT NULL,
+                    event_type   TEXT NOT NULL,
+                    message      TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at   TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bg_events_job_seq
+                    ON background_job_events (job_id, seq_id ASC);
+                """
+            )
+
+    def _job_artifact_dir(self, tenant_id: str, user_id: str, job_id: str) -> Path:
+        target = (
+            self.artifacts_root
+            / _safe_seg(tenant_id, "tenant")
+            / _safe_seg(user_id, "user")
+            / _safe_seg(job_id, "job")
+        ).resolve()
+        root_res = self.artifacts_root.resolve()
+        if root_res not in target.parents and target != root_res:
+            raise ValueError("Invalid artifact path.")
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        try:
+            d["checkpoint_data"] = json.loads(d.get("checkpoint_json") or "{}")
+        except Exception:
+            d["checkpoint_data"] = {}
+        return d
+
+    def create_or_get_job(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        module: str = "translator",
+        job_type: str = "document_translation",
+        original_filename: str = "document.pdf",
+        job_id: Optional[str] = None,
+        client_request_id: str = "",
+        total_units: int = 0,
+        input_bytes: Optional[bytes] = None,
+        checkpoint_data: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], bool]:
+        """
+        Creates a durable `QUEUED` job row (and persists input bytes if provided).
+        If `client_request_id` already exists for `user_id`, returns `(existing_job, False)`
+        (idempotent duplicate-submission guard!).
+        """
+        clean_uid = str(user_id or "").strip()
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_uid or not clean_tid:
+            raise ValueError("Both user_id and tenant_id are required.")
+        clean_req = str(client_request_id or "").strip()
+
+        with self._lock, self._connect() as conn:
+            if clean_req:
+                existing = conn.execute(
+                    "SELECT * FROM background_jobs WHERE user_id = ? AND client_request_id = ?",
+                    (clean_uid, clean_req),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_dict(existing), False
+
+            jid = str(job_id or f"bg_{uuid.uuid4().hex[:12]}").strip()
+            now = _iso_now()
+            input_path_str = ""
+            if input_bytes:
+                ext = Path(original_filename or "input.bin").suffix.lower() or ".bin"
+                jdir = self._job_artifact_dir(clean_tid, clean_uid, jid)
+                in_p = jdir / f"input_payload{ext}"
+                _atomic_write_bytes(in_p, input_bytes)
+                input_path_str = str(in_p)
+
+            ckpt_str = json.dumps(checkpoint_data or {}, ensure_ascii=False, default=str)
+            conn.execute(
+                """
+                INSERT INTO background_jobs (
+                    id, user_id, tenant_id, module, job_type, client_request_id,
+                    original_filename, status, progress_percent, completed_units,
+                    total_units, current_stage_label, input_payload_path,
+                    checkpoint_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0.0, 0, ?, 'Queued', ?, ?, ?, ?)
+                """,
+                (
+                    jid, clean_uid, clean_tid, str(module or "translator"),
+                    str(job_type or "document_translation"), clean_req,
+                    str(original_filename or ""), max(0, int(total_units)),
+                    input_path_str, ckpt_str, now, now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'status', 'Job queued on server', '{"status":"QUEUED"}', ?)
+                """,
+                (jid, clean_uid, now),
+            )
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (jid,)).fetchone()
+            assert row is not None
+            return self._row_to_dict(row), True
+
+    def update_job_progress(
+        self,
+        job_id: str,
+        *,
+        status: Optional[str] = None,
+        progress_percent: Optional[float] = None,
+        completed_units: Optional[int] = None,
+        total_units: Optional[int] = None,
+        current_stage_label: Optional[str] = None,
+        eta_seconds: Optional[float] = None,
+        checkpoint_data: Optional[Dict[str, Any]] = None,
+        error_details: Optional[str] = None,
+        event_type: Optional[str] = None,
+        event_message: Optional[str] = None,
+        event_payload: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically updates job progress, checkpoint, and optionally appends an ordered event."""
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            cur = dict(row)
+            new_status = str(status).upper() if status else cur["status"]
+            started_at = cur["started_at"] or (now if new_status == "RUNNING" else "")
+            completed_at = cur["completed_at"] or (now if new_status in ("COMPLETED", "FAILED", "STOPPED") else "")
+
+            ckpt_json = cur["checkpoint_json"]
+            if checkpoint_data is not None:
+                try:
+                    merged = {**json.loads(ckpt_json or "{}"), **checkpoint_data}
+                except Exception:
+                    merged = dict(checkpoint_data)
+                ckpt_json = json.dumps(merged, ensure_ascii=False, default=str)
+                # Mirror checkpoint atomically to disk
+                try:
+                    jdir = self._job_artifact_dir(cur["tenant_id"], cur["user_id"], job_id)
+                    _atomic_write_bytes(jdir / "checkpoint.json", ckpt_json.encode("utf-8"))
+                except Exception:
+                    pass
+
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = ?,
+                    progress_percent = ?,
+                    completed_units = ?,
+                    total_units = ?,
+                    current_stage_label = ?,
+                    eta_seconds = ?,
+                    checkpoint_json = ?,
+                    error_details = ?,
+                    started_at = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_status,
+                    round(max(0.0, min(100.0, float(progress_percent))) if progress_percent is not None else float(cur["progress_percent"]), 2),
+                    int(completed_units) if completed_units is not None else int(cur["completed_units"]),
+                    int(total_units) if total_units is not None else int(cur["total_units"]),
+                    str(current_stage_label) if current_stage_label is not None else cur["current_stage_label"],
+                    eta_seconds if eta_seconds is not None else cur["eta_seconds"],
+                    ckpt_json,
+                    str(error_details) if error_details is not None else cur["error_details"],
+                    started_at,
+                    now,
+                    completed_at,
+                    job_id,
+                ),
+            )
+            if event_type:
+                conn.execute(
+                    """
+                    INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        cur["user_id"],
+                        str(event_type),
+                        str(event_message or ""),
+                        json.dumps(event_payload or {}, ensure_ascii=False, default=str),
+                        now,
+                    ),
+                )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def save_final_artifact(
+        self,
+        job_id: str,
+        *,
+        data: bytes,
+        filename: str,
+        mime: str = "application/pdf",
+    ) -> Optional[str]:
+        """Persists the final deliverable artifact to durable disk and links it in `background_jobs`."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT tenant_id, user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            jdir = self._job_artifact_dir(row["tenant_id"], row["user_id"], job_id)
+            safe_name = _safe_seg(Path(filename).stem, "output") + (Path(filename).suffix.lower() or ".pdf")
+            out_path = jdir / safe_name
+            _atomic_write_bytes(out_path, data)
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET final_output_path = ?, final_output_filename = ?, final_output_mime = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (str(out_path), filename, mime, _iso_now(), job_id),
+            )
+            return str(out_path)
+
+    def get_job(self, *, user_id: str, tenant_id: str, job_id: str) -> Optional[Dict[str, Any]]:
+        """Strict user + tenant isolated job lookup."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM background_jobs WHERE id = ? AND user_id = ? AND tenant_id = ?",
+                (job_id, str(user_id).strip(), str(tenant_id).strip()),
+            ).fetchone()
+            return self._row_to_dict(row) if row else None
+
+    def get_active_and_recent_jobs(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        limit: int = 15,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Authoritative login-bootstrap snapshot for `user_id`:
+          - `active_jobs`: QUEUED, RUNNING, PAUSING, PAUSED, STOPPING
+          - `completed_unviewed`: COMPLETED jobs finished after `last_viewed_by_user_at`
+          - `resumable_jobs`: PAUSED, FAILED, or STOPPED jobs with saved input/checkpoint
+          - `recent_jobs`: latest N jobs newest-first
+        """
+        clean_uid = str(user_id or "").strip()
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_uid or not clean_tid:
+            return {"active_jobs": [], "completed_unviewed": [], "resumable_jobs": [], "recent_jobs": []}
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM background_jobs
+                WHERE user_id = ? AND tenant_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (clean_uid, clean_tid, max(1, int(limit))),
+            ).fetchall()
+        recent = [self._row_to_dict(r) for r in rows]
+        active = [j for j in recent if j["status"] in ACTIVE_STATUSES]
+        completed_unviewed = [
+            j for j in recent
+            if j["status"] == "COMPLETED"
+            and (not j["last_viewed_by_user_at"] or j["completed_at"] > j["last_viewed_by_user_at"])
+        ]
+        resumable = [
+            j for j in recent
+            if j["status"] in RESUMABLE_STATUSES and bool(j.get("input_payload_path"))
+        ]
+        return {
+            "active_jobs": active,
+            "completed_unviewed": completed_unviewed,
+            "resumable_jobs": resumable,
+            "recent_jobs": recent,
+        }
+
+    def get_events_since(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        job_id: str,
+        last_seq_id: int = 0,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Ordered, duplicate-free event replay strictly scoped to `(user_id, tenant_id, job_id)`."""
+        job = self.get_job(user_id=user_id, tenant_id=tenant_id, job_id=job_id)
+        if job is None:
+            return {"events": [], "latest_seq_id": int(last_seq_id)}
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq_id, job_id, event_type, message, payload_json, created_at
+                FROM background_job_events
+                WHERE job_id = ? AND user_id = ? AND seq_id > ?
+                ORDER BY seq_id ASC
+                LIMIT ?
+                """,
+                (job_id, str(user_id).strip(), int(last_seq_id), max(1, int(limit))),
+            ).fetchall()
+        events = []
+        latest_seq = int(last_seq_id)
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d.pop("payload_json", "{}") or "{}")
+            except Exception:
+                d["payload"] = {}
+            latest_seq = max(latest_seq, int(d["seq_id"]))
+            events.append(d)
+        return {"events": events, "latest_seq_id": latest_seq}
+
+    def mark_job_viewed(self, *, user_id: str, tenant_id: str, job_id: str) -> bool:
+        """Marks a completed job as viewed by its owner so 'Completed While Away' clears."""
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET last_viewed_by_user_at = ?
+                WHERE id = ? AND user_id = ? AND tenant_id = ?
+                """,
+                (now, job_id, str(user_id).strip(), str(tenant_id).strip()),
+            )
+            return cur.rowcount > 0
+
+    def read_final_artifact_bytes(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        job_id: str,
+    ) -> Optional[Tuple[bytes, str, str]]:
+        """Lazily reads persisted final artifact bytes strictly for the owning user."""
+        job = self.get_job(user_id=user_id, tenant_id=tenant_id, job_id=job_id)
+        if not job or not job.get("final_output_path"):
+            return None
+        p = Path(job["final_output_path"]).resolve()
+        root_res = self.artifacts_root.resolve()
+        if root_res not in p.parents or not p.is_file():
+            return None
+        return (
+            p.read_bytes(),
+            job.get("final_output_filename") or p.name,
+            job.get("final_output_mime") or "application/octet-stream",
+        )
+
+    def self_heal_interrupted_jobs_on_boot(self) -> int:
+        """
+        On server boot, transitions any stale QUEUED/RUNNING/PAUSING/STOPPING jobs from
+        an unexpected restart cleanly to PAUSED with prior progress & checkpoints intact.
+        """
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            stale = conn.execute(
+                "SELECT id, user_id, completed_units FROM background_jobs WHERE status IN ('QUEUED','RUNNING','PAUSING','STOPPING')"
+            ).fetchall()
+            for r in stale:
+                msg = f"Paused (Server Restarted — {int(r['completed_units'])} unit(s) preserved; click Resume)"
+                conn.execute(
+                    """
+                    UPDATE background_jobs
+                    SET status = 'PAUSED', current_stage_label = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (msg, now, r["id"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                    VALUES (?, ?, 'status', ?, '{"status":"PAUSED","interrupted_on_boot":true}', ?)
+                    """,
+                    (r["id"], r["user_id"], msg, now),
+                )
+            return len(stale)
