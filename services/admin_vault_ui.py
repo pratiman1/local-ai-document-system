@@ -123,18 +123,20 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
             st.markdown(f"##### 🌊 Card 1 — DigitalOcean Serverless Inference (Primary AI Engine) · {_status_badge(do_key_rec)}")
             st.caption("Copy your Model Access Key from DigitalOcean Control Panel → GenAI Platform → Serverless Inference → Create Model Access Key.")
         with h2:
-            do_enabled = st.toggle(
-                "Active ON/OFF",
-                value=bool(do_key_rec.get("is_enabled")),
-                key="vault_do_inf_enabled",
-            )
-            if do_enabled != bool(do_key_rec.get("is_enabled")):
-                rts.set_enabled(current_user, key_name="do_model_access_key", enabled=do_enabled)
+            def _on_toggle_do() -> None:
+                val = bool(st.session_state.get("vault_do_inf_enabled"))
+                rts.set_enabled(current_user, key_name="do_model_access_key", enabled=val)
                 st.session_state["admin_vault_notice"] = (
                     "info",
-                    f"DigitalOcean Serverless Inference switched {'ON' if do_enabled else 'OFF'}.",
+                    f"DigitalOcean Serverless Inference switched {'ON' if val else 'OFF'}.",
                 )
-                st.rerun()
+
+            st.session_state["vault_do_inf_enabled"] = bool(do_key_rec.get("is_enabled"))
+            st.toggle(
+                "Active ON/OFF",
+                key="vault_do_inf_enabled",
+                on_change=_on_toggle_do,
+            )
 
         c1, c2 = st.columns(2)
         with c1:
@@ -180,13 +182,20 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
             if st.button("💾 Save DO Inference", type="primary", use_container_width=True, key="vault_save_do_btn"):
                 if do_key_in.strip():
                     rts.save_credential(current_user, key_name="do_model_access_key", value=do_key_in.strip(), is_enabled=True)
+                elif do_key_rec.get("is_configured") and not do_key_rec.get("is_enabled"):
+                    rts.set_enabled(current_user, key_name="do_model_access_key", enabled=True)
                 rts.save_credential(current_user, key_name="do_base_url", value=do_url_in.strip() or "https://inference.do-ai.run/v1", is_enabled=True)
                 rts.save_credential(current_user, key_name="do_polish_model", value=do_pol_sel, is_enabled=True)
                 rts.save_credential(current_user, key_name="do_legal_model", value=do_leg_sel, is_enabled=True)
-                st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Serverless Inference settings (encrypted at rest).")
+                st.session_state["admin_vault_notice"] = ("success", "Saved & enabled DigitalOcean Serverless Inference settings (encrypted at rest).")
                 st.rerun()
         with b2:
             if st.button("🧪 Test Connection & Fetch Models", use_container_width=True, key="vault_test_do_btn"):
+                # Auto-save any newly pasted key/URL before testing so 1-click Paste -> Test works seamlessly
+                if do_key_in.strip():
+                    rts.save_credential(current_user, key_name="do_model_access_key", value=do_key_in.strip(), is_enabled=True)
+                if do_url_in.strip():
+                    rts.save_credential(current_user, key_name="do_base_url", value=do_url_in.strip(), is_enabled=True)
                 with st.spinner("Testing DigitalOcean Serverless Inference `/v1/models`..."):
                     tres = rts.test_do_inference_connection(current_user)
                 st.session_state["admin_vault_notice"] = (
@@ -216,12 +225,14 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
             st.markdown(f"##### ☁️ Card 2 — DigitalOcean Spaces (Cloud Storage) · {_status_badge(sp_ak)}")
             st.caption("Copy Spaces Access Key & Secret from DigitalOcean → API → Spaces Keys.")
         with s2:
-            sp_enabled = st.toggle("Active ON/OFF", value=bool(sp_ak.get("is_enabled")), key="vault_sp_enabled")
-            if sp_enabled != bool(sp_ak.get("is_enabled")):
-                rts.set_enabled(current_user, key_name="do_spaces_access_key", enabled=sp_enabled)
-                rts.set_enabled(current_user, key_name="do_spaces_secret_key", enabled=sp_enabled)
-                st.session_state["admin_vault_notice"] = ("info", f"DigitalOcean Spaces switched {'ON' if sp_enabled else 'OFF'}.")
-                st.rerun()
+            def _on_toggle_sp() -> None:
+                val = bool(st.session_state.get("vault_sp_enabled"))
+                rts.set_enabled(current_user, key_name="do_spaces_access_key", enabled=val)
+                rts.set_enabled(current_user, key_name="do_spaces_secret_key", enabled=val)
+                st.session_state["admin_vault_notice"] = ("info", f"DigitalOcean Spaces switched {'ON' if val else 'OFF'}.")
+
+            st.session_state["vault_sp_enabled"] = bool(sp_ak.get("is_enabled"))
+            st.toggle("Active ON/OFF", key="vault_sp_enabled", on_change=_on_toggle_sp)
 
         sc1, sc2 = st.columns(2)
         with sc1:
@@ -261,10 +272,17 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                     rts.save_credential(current_user, key_name="do_spaces_secret_key", value=sp_sk_in.strip(), is_enabled=True)
                 rts.save_credential(current_user, key_name="do_spaces_bucket", value=sp_bk_in.strip(), is_enabled=True)
                 rts.save_credential(current_user, key_name="do_spaces_region", value=sp_rg_in, is_enabled=True)
-                st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Spaces credentials.")
+                st.session_state["admin_vault_notice"] = ("success", "Saved & enabled DigitalOcean Spaces credentials.")
                 st.rerun()
         with sb2:
             if st.button("🧪 Test Bucket Connection", use_container_width=True, key="vault_test_sp_btn"):
+                if sp_ak_in.strip():
+                    rts.save_credential(current_user, key_name="do_spaces_access_key", value=sp_ak_in.strip(), is_enabled=True)
+                if sp_sk_in.strip():
+                    rts.save_credential(current_user, key_name="do_spaces_secret_key", value=sp_sk_in.strip(), is_enabled=True)
+                if sp_bk_in.strip():
+                    rts.save_credential(current_user, key_name="do_spaces_bucket", value=sp_bk_in.strip(), is_enabled=True)
+                rts.save_credential(current_user, key_name="do_spaces_region", value=sp_rg_in, is_enabled=True)
                 with st.spinner("Testing Spaces bucket access via AWS SigV4..."):
                     sres = rts.test_spaces_connection(current_user)
                 st.session_state["admin_vault_notice"] = ("success" if sres["ok"] else "error", sres["message"])
@@ -296,11 +314,13 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
             st.markdown(f"##### 🤖 Card 3 — Local Ubuntu Ollama Subsystem · {ol_badge}{ram_str}")
             st.caption("Keep OFF on 4 GB CPU VPS when using DigitalOcean Serverless Inference; start only for 100% offline local polishing.")
         with o2:
-            ol_en = st.toggle("Active ON/OFF", value=bool(ol_host_rec.get("is_enabled", True)), key="vault_ol_enabled")
-            if ol_en != bool(ol_host_rec.get("is_enabled", True)):
-                rts.set_enabled(current_user, key_name="ollama_host_url", enabled=ol_en)
-                st.session_state["admin_vault_notice"] = ("info", f"Local Ollama integration switched {'ON' if ol_en else 'OFF'}.")
-                st.rerun()
+            def _on_toggle_ol() -> None:
+                val = bool(st.session_state.get("vault_ol_enabled"))
+                rts.set_enabled(current_user, key_name="ollama_host_url", enabled=val)
+                st.session_state["admin_vault_notice"] = ("info", f"Local Ollama integration switched {'ON' if val else 'OFF'}.")
+
+            st.session_state["vault_ol_enabled"] = bool(ol_host_rec.get("is_enabled", True))
+            st.toggle("Active ON/OFF", key="vault_ol_enabled", on_change=_on_toggle_ol)
 
         oc1, oc2 = st.columns(2)
         with oc1:
@@ -345,10 +365,13 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
             st.markdown(f"##### 🪪 Card 4 — DigitalOcean Personal Access Token (Optional Fallback) · {_status_badge(pat_rec)}")
             st.caption("Used automatically as fallback auth for Serverless Inference when no scoped Model Access Key is entered.")
         with p2:
-            pat_en = st.toggle("Active ON/OFF", value=bool(pat_rec.get("is_enabled")), key="vault_pat_enabled")
-            if pat_en != bool(pat_rec.get("is_enabled")):
-                rts.set_enabled(current_user, key_name="do_personal_access_token", enabled=pat_en)
-                st.rerun()
+            def _on_toggle_pat() -> None:
+                val = bool(st.session_state.get("vault_pat_enabled"))
+                rts.set_enabled(current_user, key_name="do_personal_access_token", enabled=val)
+                st.session_state["admin_vault_notice"] = ("info", f"DigitalOcean PAT switched {'ON' if val else 'OFF'}.")
+
+            st.session_state["vault_pat_enabled"] = bool(pat_rec.get("is_enabled"))
+            st.toggle("Active ON/OFF", key="vault_pat_enabled", on_change=_on_toggle_pat)
         pat_in = st.text_input(
             f"Personal Access Token (Saved: `{pat_rec['masked_preview'] or 'None'}`)",
             value="",
