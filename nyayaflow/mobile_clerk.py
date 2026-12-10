@@ -40,7 +40,7 @@ def get_role_permissions(role: str) -> Dict[str, bool]:
     `clerk` (Munshi) is strictly blocked from fees, legal strategy, judge notes, and PIN vaults.
     """
     r = (role or "member").strip().lower()
-    is_clerk = r in ("clerk", "munshi")
+    is_clerk = r in ("clerk", "munshi", "court_clerk")
     return {
         "role": "clerk" if is_clerk else r,
         "can_view_daily_board": True,

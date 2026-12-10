@@ -206,6 +206,12 @@ from services.hitl_refiner import (
     apply_hitl_prompt_correction,
     rebuild_validated_output,
 )
+from services.module_registry import (
+    NYAYAFLOW_MODULE_KEY,
+    is_module_enabled,
+    set_module_enabled,
+    set_tenant_module_override,
+)
 from services.output_viewer import (
     extract_editable_pages_from_bytes,
     extract_structured_preview,
@@ -6287,6 +6293,51 @@ def _render_admin_governance_tab(
     st.subheader("🛡️ Admin Governance & System Controls")
     st.caption("All administrative actions are RBAC-enforced in SQLite and recorded in the metadata-only audit log.")
 
+    # ---- 0. Optional Feature Module Controls (Master ON/OFF Switch — Zero Data Loss) ----
+    with st.container(border=True):
+        st.markdown("##### ⚖️ Optional Module Controls — NyayaFlow AI [ON / OFF]")
+        nf_cfg = auth_db.get_module_config(NYAYAFLOW_MODULE_KEY, default_enabled=True)
+        mc1, mc2 = st.columns([2.2, 1.4])
+        with mc1:
+            nf_on_now = bool(nf_cfg["is_enabled"])
+            st.write(
+                f"Global Status: **{'🟢 ENABLED (ON)' if nf_on_now else '🔴 DISABLED (OFF)'}** · "
+                f"Last updated by `{nf_cfg.get('updated_by') or 'default'}`"
+                + (f" at `{str(nf_cfg.get('updated_at'))[:19]}`" if nf_cfg.get("updated_at") else "")
+            )
+            st.caption(
+                "Switching NyayaFlow AI OFF hides its navigation tab and Translator push buttons cleanly "
+                "with zero data loss — re-enabling restores all cases, vault documents & audit logs immediately."
+            )
+        with mc2:
+            if nf_on_now:
+                if st.button("🔴 Switch NyayaFlow AI OFF", use_container_width=True, key="admin_nf_toggle_off"):
+                    set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, False)
+                    st.warning("NyayaFlow AI module switched OFF. All case data is safely preserved.")
+                    st.rerun()
+            else:
+                if st.button("🟢 Switch NyayaFlow AI ON", type="primary", use_container_width=True, key="admin_nf_toggle_on"):
+                    set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, True)
+                    st.success("NyayaFlow AI module switched ON!")
+                    st.rerun()
+
+        with st.expander("🏢 Per-Workspace (Tenant) Module Overrides", expanded=False):
+            ov1, ov2, ov3 = st.columns([1.8, 1.3, 1.0])
+            with ov1:
+                ov_tid = st.text_input("Workspace / Tenant ID", value=current_user.tenant_id, key="admin_nf_ov_tid")
+            with ov2:
+                ov_val = st.selectbox("Override", options=["inherit", "on", "off"], key="admin_nf_ov_val")
+            with ov3:
+                st.write("")
+                if st.button("Apply Override", key="admin_nf_ov_apply", use_container_width=True):
+                    val_opt = None if ov_val == "inherit" else (ov_val == "on")
+                    set_tenant_module_override(auth_db, current_user, ov_tid, NYAYAFLOW_MODULE_KEY, val_opt)
+                    st.success(f"Applied override `{ov_val}` for `{ov_tid}`.")
+                    st.rerun()
+            cur_ovs = auth_db.list_tenant_module_overrides(NYAYAFLOW_MODULE_KEY)
+            if cur_ovs:
+                st.dataframe(cur_ovs, use_container_width=True, hide_index=True)
+
     # ---- 1. System Settings Form ----
     with st.container(border=True):
         st.markdown("##### ⚙️ Runtime System Settings")
@@ -7797,20 +7848,41 @@ def _render_app_core(settings: WebServerSettings) -> None:
             mc3.metric("App Memory (RSS)", f"{m['process_rss_mb']} MB", m["os_name"])
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
+    nyayaflow_enabled = is_module_enabled(
+        auth_db,
+        NYAYAFLOW_MODULE_KEY,
+        tenant_id=current_user.tenant_id,
+        default_enabled=True,
+    )
+
+    tab_defs: List[Tuple[str, str]] = [
+        ("translate", "📖 Translate & Convert"),
+        ("word", "📝 Page Editing Studio"),
+        ("ai_corr", "🤖 AI Correction"),
+    ]
+    if nyayaflow_enabled:
+        tab_defs.append(("nyayaflow", "⚖️ NyayaFlow AI"))
+    tab_defs.extend([
+        ("books", "📚 Book Library"),
+        ("history", "🕘 My History"),
+    ])
     if is_admin:
-        tab_translate, tab_word, tab_ai_corr, tab_nyayaflow, tab_books, tab_history, tab_threads, tab_gov = st.tabs(
-            [
-                "📖 Translate & Convert",
-                "📝 Page Editing Studio",
-                "🤖 AI Correction",
-                "⚖️ NyayaFlow AI",
-                "📚 Book Library",
-                "🕘 My History",
-                "🧵 Threads & System Monitor",
-                "🛡️ Admin Governance",
-            ]
-        )
-        with tab_threads:
+        tab_defs.extend([
+            ("threads", "🧵 Threads & System Monitor"),
+            ("gov", "🛡️ Admin Governance"),
+        ])
+
+    rendered_tabs = st.tabs([lbl for _, lbl in tab_defs])
+    top_tabs = {k: t for (k, _), t in zip(tab_defs, rendered_tabs)}
+
+    tab_translate = top_tabs["translate"]
+    tab_word = top_tabs["word"]
+    tab_ai_corr = top_tabs["ai_corr"]
+    tab_books = top_tabs["books"]
+    tab_history = top_tabs["history"]
+
+    if is_admin:
+        with top_tabs["threads"]:
             _render_threads_and_cloud_advisor_tab(
                 current_user=current_user,
                 thread_registry=thread_registry,
@@ -7819,34 +7891,25 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 source_lang=source_lang,
                 target_lang=target_langs[0] if target_langs else settings.default_target_lang,
             )
-        with tab_gov:
+        with top_tabs["gov"]:
             _render_admin_governance_tab(
                 current_user=current_user,
                 auth_db=auth_db,
             )
-    else:
-        tab_translate, tab_word, tab_ai_corr, tab_nyayaflow, tab_books, tab_history = st.tabs(
-            [
-                "📖 Translate & Convert",
-                "📝 Page Editing Studio",
-                "🤖 AI Correction",
-                "⚖️ NyayaFlow AI",
-                "📚 Book Library",
-                "🕘 My History",
-            ]
-        )
 
-    with tab_nyayaflow:
-        from nyayaflow.ui import render_nyayaflow_workspace
+    if nyayaflow_enabled and "nyayaflow" in top_tabs:
+        with top_tabs["nyayaflow"]:
+            from nyayaflow.ui import render_nyayaflow_workspace
 
-        _render_with_error_boundary(
-            "nyayaflow_ai",
-            lambda: render_nyayaflow_workspace(
-                current_user=current_user,
-                storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
-                converted_bundle=st.session_state.get("multi_bundle") or st.session_state.get("processed_bundle"),
-            ),
-        )
+            _render_with_error_boundary(
+                "nyayaflow_ai",
+                lambda: render_nyayaflow_workspace(
+                    current_user=current_user,
+                    storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                    converted_bundle=st.session_state.get("multi_bundle") or st.session_state.get("processed_bundle"),
+                    auth_db=auth_db,
+                ),
+            )
 
     with tab_ai_corr:
         _render_with_error_boundary(
@@ -8477,6 +8540,98 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             exact_pdf_mode=(_s3_art.get("format_ext") == ".pdf"),
                             on_accept_rebuild=_on_s3_rebuild,
                         )
+                    if nyayaflow_enabled:
+                        with st.expander("📤 Send to NyayaFlow Case (Auto-Route to Legal Stage)", expanded=False):
+                            try:
+                                from nyayaflow.ingestion_contract import (
+                                    build_contract_from_bundle,
+                                    ingest_translator_contract,
+                                    suggest_target_stage_and_slot,
+                                )
+                                from nyayaflow.stage_blueprint import STAGE_BLUEPRINTS
+                                from nyayaflow.ui import get_tenant_nyayaflow_services
+
+                                _nf_db, _nf_rag = get_tenant_nyayaflow_services(
+                                    settings.storage_root or (PROJECT_ROOT / "storage"),
+                                    current_user.tenant_id,
+                                )
+                                _nf_matters = _nf_db.list_matters(current_user.tenant_id)
+                                _push_lg = exact_ready_langs[0]
+                                _push_contract = build_contract_from_bundle(
+                                    multi_bundle,
+                                    tenant_id=current_user.tenant_id,
+                                    target_lang=_push_lg,
+                                )
+                                _sug = suggest_target_stage_and_slot(
+                                    filename=_push_contract.original_filename,
+                                    text=_push_contract.translated_text or _push_contract.original_text,
+                                )
+                                st.info(f"🤖 **AI Suggested Route:** `{_sug['stage_title']}` → `{_sug['slot_key']}` ({_sug['reason']})")
+                                pc1, pc2 = st.columns(2)
+                                with pc1:
+                                    _m_opts = {"__new__": "➕ Quick-Create New Case from Document"}
+                                    for _m in _nf_matters:
+                                        _m_opts[_m["matter_id"]] = f"{_m['title']} ({_m.get('case_category', '')})"
+                                    _chosen_mid = st.selectbox(
+                                        "Target NyayaFlow Case",
+                                        options=list(_m_opts.keys()),
+                                        format_func=lambda k: _m_opts[k],
+                                        key="tr_push_nf_mid",
+                                    )
+                                    _new_m_title = (
+                                        st.text_input(
+                                            "New Case Title",
+                                            value=Path(_push_contract.original_filename).stem.replace("_", " "),
+                                            key="tr_push_nf_new_t",
+                                        )
+                                        if _chosen_mid == "__new__"
+                                        else ""
+                                    )
+                                with pc2:
+                                    _st_idx_sel = st.selectbox(
+                                        "Target Stage (Override Optional)",
+                                        options=[bp["stage_index"] for bp in STAGE_BLUEPRINTS],
+                                        index=int(_sug["stage_index"]),
+                                        format_func=lambda i: STAGE_BLUEPRINTS[i]["title"],
+                                        key="tr_push_nf_stage",
+                                    )
+                                    _st_slots = STAGE_BLUEPRINTS[_st_idx_sel]["slots"]
+                                    _slot_keys = [s["slot_key"] for s in _st_slots]
+                                    _def_s_idx = _slot_keys.index(_sug["slot_key"]) if _sug["slot_key"] in _slot_keys else 0
+                                    _slot_sel = st.selectbox(
+                                        "Target Document Slot",
+                                        options=_slot_keys,
+                                        index=_def_s_idx,
+                                        format_func=lambda sk: next(s["label"] for s in _st_slots if s["slot_key"] == sk),
+                                        key="tr_push_nf_slot",
+                                    )
+                                if st.button("✅ Confirm & Ingest into NyayaFlow Case", type="primary", key="tr_push_nf_confirm"):
+                                    target_mid = _chosen_mid
+                                    if target_mid == "__new__":
+                                        created_m = _nf_db.create_matter(
+                                            tenant_id=current_user.tenant_id,
+                                            title=(_new_m_title or _push_contract.original_filename).strip(),
+                                            client_name=current_user.full_name or current_user.username,
+                                            opposite_party="Opposite Party",
+                                            case_category="Civil / Commercial Recovery Suit",
+                                            owner_user_id=current_user.user_id,
+                                        )
+                                        target_mid = created_m["matter_id"]
+                                    ing_res = ingest_translator_contract(
+                                        _nf_db,
+                                        _nf_rag,
+                                        auth_db=auth_db,
+                                        contract=_push_contract,
+                                        matter_id=target_mid,
+                                        stage_index=int(_st_idx_sel),
+                                        slot_key=str(_slot_sel),
+                                        actor_user_id=current_user.user_id,
+                                    )
+                                    st.session_state["nf_active_matter_id"] = target_mid
+                                    st.session_state["nf_guided_stage_idx"] = int(_st_idx_sel)
+                                    st.success(f"✅ {ing_res['prompt_review_message']}")
+                            except Exception as _nf_push_exc:
+                                st.error(f"Ingestion failed: {sanitize_error_message(_nf_push_exc)}")
                     st.divider()
                 st.write(
                     f"**Document:** `{multi_bundle['original_filename']}` · "

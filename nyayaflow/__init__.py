@@ -25,7 +25,7 @@ __all__ = [
     "drafter",
     "exporter",
     "seed_demo",
-    # Module 8 — Solo Advocate Daily-Driver Suite
+    # Module 8 — Solo Advocate Daily-Driver & Guided Modular Suite
     "advocate_db",
     "courtroom_center",
     "efiling_preflight",
@@ -35,4 +35,9 @@ __all__ = [
     "legal_billing",
     "notices_portal_playbook",
     "advocate_ui",
+    "module_guard",
+    "stage_blueprint",
+    "ingestion_contract",
+    "case_library",
+    "guided_ui",
 ]

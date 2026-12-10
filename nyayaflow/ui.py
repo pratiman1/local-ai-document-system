@@ -135,12 +135,26 @@ def render_nyayaflow_workspace(
     current_user: Any,
     storage_root: Path,
     converted_bundle: Optional[Dict[str, Any]] = None,
+    auth_db: Any = None,
 ) -> None:
     """Renders the complete, persona-aware NyayaFlow AI Indian Judiciary platform."""
     tenant_id = str(getattr(current_user, "tenant_id", "default"))
     user_id = str(getattr(current_user, "user_id", "user"))
     username = str(getattr(current_user, "username", "Advocate"))
     app_role = str(getattr(current_user, "role", "member"))
+
+    # Enforce Admin ON/OFF module feature-flag guard (zero data loss when OFF)
+    if auth_db is not None:
+        from nyayaflow.module_guard import (
+            ModuleDisabledError,
+            render_module_disabled_fallback,
+            require_nyayaflow_enabled,
+        )
+        try:
+            require_nyayaflow_enabled(auth_db, tenant_id=tenant_id)
+        except ModuleDisabledError:
+            render_module_disabled_fallback(st)
+            return
 
     db, rag = get_tenant_nyayaflow_services(storage_root, tenant_id)
     sm = CaseStateMachine(db)
@@ -187,7 +201,84 @@ def render_nyayaflow_workspace(
 
     st.caption(f"🎯 **Persona Focus ({LEGAL_ROLE_LABELS[active_role]}):** {PERSONA_DEFAULT_FOCUS.get(active_role, '')}")
 
-    # Load matters scoped to persona
+    # Zero-Overwhelm Guided Navigation Mode (Case Library -> Guided 7-Stage Case -> Daily-Driver -> Full Suite)
+    nav_modes = ["case_library", "guided_case", "daily_driver", "full_suite"]
+    cur_nav = st.session_state.get("nf_workspace_mode", "case_library")
+    if cur_nav not in nav_modes:
+        cur_nav = "case_library"
+    chosen_nav = st.radio(
+        "NyayaFlow Mode",
+        options=nav_modes,
+        index=nav_modes.index(cur_nav),
+        horizontal=True,
+        format_func=lambda m: {
+            "case_library": "📚 Case Library (Audit & Quick-Fix)",
+            "guided_case": "🧭 Guided 7-Stage Case",
+            "daily_driver": "🏛️ Solo Advocate Daily-Driver",
+            "full_suite": "⚙️ Full Legal Suite & RAG",
+        }[m],
+        label_visibility="collapsed",
+        key="nf_workspace_mode_radio",
+    )
+    st.session_state["nf_workspace_mode"] = chosen_nav
+
+    if chosen_nav == "case_library":
+        from nyayaflow.guided_ui import render_interactive_case_library
+
+        def _open_from_lib(mid: str, stage_idx: int) -> None:
+            st.session_state["nf_active_matter_id"] = mid
+            st.session_state["nf_guided_stage_idx"] = int(stage_idx)
+            st.session_state["nf_workspace_mode"] = "guided_case"
+
+        render_interactive_case_library(
+            st,
+            db=db,
+            rag=rag,
+            auth_db=auth_db,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            active_role=active_role,
+            converted_bundle=converted_bundle,
+            on_open_case=_open_from_lib,
+        )
+        return
+
+    if chosen_nav == "guided_case":
+        from nyayaflow.guided_ui import render_guided_case_workspace
+
+        all_m = db.list_matters(tenant_id)
+        active_mid = st.session_state.get("nf_active_matter_id") or (all_m[0]["matter_id"] if all_m else "")
+        if not active_mid:
+            st.info("No matters yet — switch to **📚 Case Library** or click **🌱 Load 2 Demo Indian Cases** above.")
+            return
+
+        def _back_to_lib() -> None:
+            st.session_state["nf_workspace_mode"] = "case_library"
+
+        render_guided_case_workspace(
+            st,
+            db=db,
+            rag=rag,
+            auth_db=auth_db,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            active_role=active_role,
+            matter_id=active_mid,
+            converted_bundle=converted_bundle,
+            on_back_to_library=_back_to_lib,
+        )
+        return
+
+    if chosen_nav == "daily_driver":
+        from nyayaflow.advocate_ui import render_solo_advocate_daily_driver
+        render_solo_advocate_daily_driver(
+            current_user=current_user,
+            storage_root=Path(storage_root),
+            active_role_override=active_role,
+        )
+        return
+
+    # Load matters scoped to persona (Full Legal Suite)
     matters = (
         db.list_matters(tenant_id, client_user_id=user_id)
         if active_role == LegalRole.CLIENT.value
@@ -258,6 +349,7 @@ def render_nyayaflow_workspace(
                 render_solo_advocate_daily_driver(
                     current_user=current_user,
                     storage_root=Path(storage_root),
+                    active_role_override=active_role,
                 )
             except Exception as _adv_exc:
                 from services.thread_manager import sanitize_error_message

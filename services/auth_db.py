@@ -337,6 +337,22 @@ class AuthDatabase:
                     updated_at            TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS system_module_config (
+                    module_key            TEXT PRIMARY KEY,
+                    is_enabled            INTEGER NOT NULL DEFAULT 1,
+                    updated_by            TEXT NOT NULL DEFAULT 'system',
+                    updated_at            TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tenant_module_overrides (
+                    tenant_id             TEXT NOT NULL,
+                    module_key            TEXT NOT NULL,
+                    is_enabled            INTEGER NOT NULL,
+                    updated_by            TEXT NOT NULL DEFAULT 'admin',
+                    updated_at            TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, module_key)
+                );
+
                 CREATE TABLE IF NOT EXISTS email_verifications (
                     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id               TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1248,6 +1264,145 @@ class AuthDatabase:
                 "updated_by": row["updated_by"],
                 "updated_at": row["updated_at"],
             }
+
+    def get_module_config(self, module_key: str, *, default_enabled: bool = True) -> Dict[str, Any]:
+        """Returns global SystemModuleConfig record for `module_key`."""
+        clean_key = str(module_key or "").strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT module_key, is_enabled, updated_by, updated_at FROM system_module_config WHERE module_key = ?",
+                (clean_key,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "module_key": clean_key,
+                    "is_enabled": bool(default_enabled),
+                    "updated_by": "default",
+                    "updated_at": "",
+                }
+            return {
+                "module_key": row["module_key"],
+                "is_enabled": bool(row["is_enabled"]),
+                "updated_by": row["updated_by"],
+                "updated_at": row["updated_at"],
+            }
+
+    def set_module_enabled(
+        self,
+        actor: AuthenticatedUser,
+        module_key: str,
+        is_enabled: bool,
+    ) -> Dict[str, Any]:
+        """Admin-only toggle for optional feature modules (zero data loss when OFF)."""
+        admin = require_admin(actor)
+        clean_key = str(module_key or "").strip().lower()
+        if not clean_key:
+            raise AuthError("module_key is required.")
+        now_s = _iso_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO system_module_config (module_key, is_enabled, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(module_key) DO UPDATE SET
+                    is_enabled = excluded.is_enabled,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, 1 if is_enabled else 0, admin.username or admin.user_id, now_s),
+            )
+        self.log_event(
+            tenant_id=admin.tenant_id,
+            user_id=admin.user_id,
+            event_type="module_toggle",
+            outcome="success",
+            details={"module_key": clean_key, "is_enabled": bool(is_enabled)},
+        )
+        return self.get_module_config(clean_key)
+
+    def set_tenant_module_override(
+        self,
+        actor: AuthenticatedUser,
+        tenant_id: str,
+        module_key: str,
+        is_enabled: Optional[bool],
+    ) -> None:
+        """Admin-only per-workspace override for a module (`None` removes override)."""
+        admin = require_admin(actor)
+        clean_key = str(module_key or "").strip().lower()
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_key or not clean_tid:
+            raise AuthError("tenant_id and module_key are required.")
+        now_s = _iso_now()
+        with self._connect() as conn:
+            if is_enabled is None:
+                conn.execute(
+                    "DELETE FROM tenant_module_overrides WHERE tenant_id = ? AND module_key = ?",
+                    (clean_tid, clean_key),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO tenant_module_overrides (tenant_id, module_key, is_enabled, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, module_key) DO UPDATE SET
+                        is_enabled = excluded.is_enabled,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """,
+                    (clean_tid, clean_key, 1 if is_enabled else 0, admin.username or admin.user_id, now_s),
+                )
+        self.log_event(
+            tenant_id=admin.tenant_id,
+            user_id=admin.user_id,
+            event_type="tenant_module_override",
+            outcome="success",
+            details={"target_tenant_id": clean_tid, "module_key": clean_key, "is_enabled": is_enabled},
+        )
+
+    def list_tenant_module_overrides(self, module_key: str) -> List[Dict[str, Any]]:
+        clean_key = str(module_key or "").strip().lower()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT tenant_id, module_key, is_enabled, updated_by, updated_at "
+                "FROM tenant_module_overrides WHERE module_key = ? ORDER BY tenant_id ASC",
+                (clean_key,),
+            ).fetchall()
+            return [
+                {
+                    "tenant_id": r["tenant_id"],
+                    "module_key": r["module_key"],
+                    "is_enabled": bool(r["is_enabled"]),
+                    "updated_by": r["updated_by"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+
+    def is_module_enabled(
+        self,
+        module_key: str,
+        *,
+        tenant_id: Optional[str] = None,
+        default_enabled: bool = True,
+    ) -> bool:
+        """Evaluates effective module flag: per-tenant override -> global flag -> default."""
+        clean_key = str(module_key or "").strip().lower()
+        with self._connect() as conn:
+            if tenant_id:
+                ov = conn.execute(
+                    "SELECT is_enabled FROM tenant_module_overrides WHERE tenant_id = ? AND module_key = ?",
+                    (str(tenant_id).strip(), clean_key),
+                ).fetchone()
+                if ov is not None:
+                    return bool(ov["is_enabled"])
+            row = conn.execute(
+                "SELECT is_enabled FROM system_module_config WHERE module_key = ?",
+                (clean_key,),
+            ).fetchone()
+            if row is not None:
+                return bool(row["is_enabled"])
+        return bool(default_enabled)
 
     def update_system_settings(
         self,

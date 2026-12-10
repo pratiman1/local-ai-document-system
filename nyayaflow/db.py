@@ -239,6 +239,19 @@ class NyayaFlowDB:
                 );
                 """
             )
+            # Safe additive column migrations for Guided 7-Stage Vault & Case Library inline editing
+            for alter_sql in (
+                "ALTER TABLE nf_evidence_documents ADD COLUMN stage_index INTEGER DEFAULT 1",
+                "ALTER TABLE nf_evidence_documents ADD COLUMN slot_key TEXT DEFAULT ''",
+                "ALTER TABLE nf_evidence_documents ADD COLUMN translated_file_path TEXT DEFAULT ''",
+                "ALTER TABLE nf_evidence_documents ADD COLUMN ocr_confidence REAL DEFAULT 0.0",
+                "ALTER TABLE nf_matters ADD COLUMN cnr_number TEXT DEFAULT ''",
+                "ALTER TABLE nf_matters ADD COLUMN opposing_counsel TEXT DEFAULT ''",
+            ):
+                try:
+                    conn.execute(alter_sql)
+                except sqlite3.OperationalError:
+                    pass
             try:
                 conn.execute(
                     """
@@ -418,6 +431,79 @@ class NyayaFlowDB:
         self.log_audit(tenant_id, "create_matter", matter_id=mid, actor_user_id=owner_user_id, details=f"Created '{title}' in {court_forum}")
         return self.get_matter(tenant_id, mid) or {"matter_id": mid, "active_proceeding_id": pid}
 
+    def update_matter_inline(
+        self,
+        tenant_id: str,
+        matter_id: str,
+        updates: Dict[str, Any],
+        *,
+        actor_user_id: str = "",
+        actor_role: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Inline Case Library record updater with automatic version audit logging.
+        Updates matter fields (`title`, `client_name`, `opposite_party`, `fact_summary`,
+        `cnr_number`, `opposing_counsel`, `state`, `city_district`) and active proceeding
+        fields (`court_forum`, `case_number`, `next_hearing_date`, `current_stage`, `status`).
+        """
+        existing = self.get_matter(tenant_id, matter_id)
+        if not existing:
+            return None
+        now = _utc_now()
+        matter_cols = (
+            "title", "client_name", "opposite_party", "fact_summary",
+            "cnr_number", "opposing_counsel", "state", "city_district",
+        )
+        m_sets: List[str] = []
+        m_vals: List[Any] = []
+        changed_fields: List[str] = []
+        for col in matter_cols:
+            if col in updates and updates[col] is not None:
+                m_sets.append(f"{col} = ?")
+                m_vals.append(str(updates[col]).strip())
+                changed_fields.append(col)
+
+        proc_cols = ("court_forum", "case_number", "next_hearing_date", "current_stage", "status")
+        p_sets: List[str] = []
+        p_vals: List[Any] = []
+        for col in proc_cols:
+            if col in updates and updates[col] is not None:
+                p_sets.append(f"{col} = ?")
+                p_vals.append(str(updates[col]).strip())
+                changed_fields.append(col)
+
+        with self._lock, self._connect() as conn:
+            if m_sets:
+                m_sets.append("updated_at = ?")
+                m_vals.extend([now, tenant_id, matter_id])
+                conn.execute(
+                    f"UPDATE nf_matters SET {', '.join(m_sets)} WHERE tenant_id = ? AND matter_id = ?",
+                    tuple(m_vals),
+                )
+            active_proc = existing.get("active_proceeding")
+            if p_sets and active_proc:
+                p_sets.append("updated_at = ?")
+                p_vals.extend([now, tenant_id, active_proc["proceeding_id"]])
+                conn.execute(
+                    f"UPDATE nf_court_proceedings SET {', '.join(p_sets)} WHERE tenant_id = ? AND proceeding_id = ?",
+                    tuple(p_vals),
+                )
+                conn.execute(
+                    "UPDATE nf_matters SET updated_at = ? WHERE tenant_id = ? AND matter_id = ?",
+                    (now, tenant_id, matter_id),
+                )
+
+        if changed_fields:
+            self.log_audit(
+                tenant_id,
+                "inline_update_matter",
+                matter_id=matter_id,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                details=f"Updated fields: {', '.join(sorted(set(changed_fields)))}",
+            )
+        return self.get_matter(tenant_id, matter_id)
+
     def list_matters(self, tenant_id: str, *, client_user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
             if client_user_id:
@@ -521,6 +607,10 @@ class NyayaFlowDB:
         file_path: str = "",
         proceeding_id: str = "",
         from_conversion_pipeline: bool = False,
+        stage_index: int = 1,
+        slot_key: str = "",
+        translated_file_path: str = "",
+        ocr_confidence: float = 0.0,
     ) -> str:
         did = _uid("doc")
         now = _utc_now()
@@ -536,14 +626,17 @@ class NyayaFlowDB:
                 INSERT INTO nf_evidence_documents (
                     doc_id, tenant_id, matter_id, proceeding_id, title, doc_role, annexure_label,
                     source_filename, source_lang, target_lang, page_count, extracted_text,
-                    original_text, pages_json, file_path, from_conversion_pipeline, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    original_text, pages_json, file_path, from_conversion_pipeline, created_at,
+                    stage_index, slot_key, translated_file_path, ocr_confidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     did, tenant_id, matter_id, proceeding_id, title.strip(), doc_role, annexure_label,
                     source_filename, source_lang, target_lang, max(1, int(page_count)),
                     extracted_text, original_text, json.dumps(pages or []), file_path,
                     1 if from_conversion_pipeline else 0, now,
+                    int(stage_index), str(slot_key or "").strip(),
+                    str(translated_file_path or "").strip(), float(ocr_confidence or 0.0),
                 ),
             )
             if self._fts5_enabled:

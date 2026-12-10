@@ -80,12 +80,13 @@ def render_solo_advocate_daily_driver(
     *,
     current_user: Any,
     storage_root: Path,
+    active_role_override: Optional[str] = None,
 ) -> None:
     """Renders all 7 Solo Advocate Daily-Driver Modules inside NyayaFlow AI."""
     import streamlit as st
 
     tenant_id = str(getattr(current_user, "tenant_id", "default"))
-    user_role = str(getattr(current_user, "role", "member")).strip().lower()
+    user_role = str(active_role_override or getattr(current_user, "role", "member")).strip().lower()
     advocate_name = str(getattr(current_user, "full_name", "") or getattr(current_user, "username", "Advocate Chambers"))
     perms = get_role_permissions(user_role)
 
