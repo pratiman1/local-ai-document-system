@@ -301,7 +301,7 @@ def _call_local_chat_completion_with_reason(
 
     url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
     if not url:
-        return None, "AI Polishing is offline (configure DigitalOcean Inference or start Local Ollama in Admin → Cloud & AI Access Keys)."
+        return None, "Local LLM is disabled / AI Polishing is offline (configure DigitalOcean Inference or start Local Ollama in Admin → Cloud & AI Access Keys)."
 
     # Auto-select best installed Ollama model if requested model isn't pulled
     if base_url is None:

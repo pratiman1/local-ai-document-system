@@ -317,6 +317,7 @@ def save_editor_bundle_to_book_folder(
     export_format: str = "pdf",
     ctx: TenantJobContext,
     storage_manager: StorageManager,
+    replace_latest: bool = True,
 ) -> Dict[str, Any]:
     """
     Saves the edited & formatted `bundle` cleanly into
@@ -410,6 +411,20 @@ def save_editor_bundle_to_book_folder(
             data = out_path.read_bytes()
             mime = "application/pdf"
 
+        replaced_duplicates: List[str] = []
+        if replace_latest and out_path.is_file():
+            target_norm = _normalize_logical_book_stem(out_path.stem)
+            target_ext = out_path.suffix.lower()
+            for cand in list(book_dir.iterdir()):
+                if not cand.is_file() or cand.resolve() == out_path.resolve():
+                    continue
+                if cand.suffix.lower() == target_ext and _normalize_logical_book_stem(cand.stem) == target_norm:
+                    try:
+                        cand.unlink()
+                        replaced_duplicates.append(cand.name)
+                    except OSError:
+                        pass
+
         return {
             "book_context": clean_book_ctx,
             "export_format": norm_fmt,
@@ -417,6 +432,7 @@ def save_editor_bundle_to_book_folder(
             "saved_path": str(out_path),
             "bytes": data,
             "mime": mime,
+            "replaced_duplicates": replaced_duplicates,
         }
 
 
@@ -506,3 +522,129 @@ def convert_saved_book_file(
             book_title=doc_stem.replace("_", " "),
             source_pdf_path=source_pdf_path,
         )
+
+
+# ------------------------------------------------------------------
+# Book Library Duplicate Detection & 1-Click Merge/Cleanup
+# ------------------------------------------------------------------
+
+_DUP_SUFFIX_RE = re.compile(
+    r"(?:_edited|_final|_copy|_proofread|_v\d+|_\d{8}(?:_\d{6})?|\(\d+\))+$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_logical_book_stem(stem: str) -> str:
+    clean = re.sub(r"[\s\-]+", "_", (stem or "").strip().lower())
+    prev = None
+    while prev != clean:
+        prev = clean
+        clean = _DUP_SUFFIX_RE.sub("", clean).strip("_")
+    return clean or "book"
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def detect_duplicate_books(grouped_books: Dict[str, List[Path]]) -> Dict[str, Any]:
+    """
+    Scans a tenant's Book Library for duplicate files using BOTH:
+      1. Exact SHA-256 content match across the library.
+      2. Logical duplicate stem + extension within the same book folder (e.g., older timestamped/draft copies).
+    Always keeps the newest file (latest mtime) in each group.
+    """
+    all_entries: List[Tuple[str, Path]] = []
+    for book_name, files in (grouped_books or {}).items():
+        for fp in files or []:
+            p = Path(fp)
+            if p.is_file():
+                all_entries.append((book_name, p))
+
+    by_logical: Dict[Tuple[str, str, str], List[Path]] = {}
+    by_hash: Dict[str, List[Path]] = {}
+    for book_name, p in all_entries:
+        lkey = (book_name.strip().lower(), _normalize_logical_book_stem(p.stem), p.suffix.lower())
+        by_logical.setdefault(lkey, []).append(p)
+        try:
+            by_hash.setdefault(_file_sha256(p), []).append(p)
+        except OSError:
+            pass
+
+    groups: List[Dict[str, Any]] = []
+    marked_remove: set[Path] = set()
+
+    def _register_group(reason: str, label: str, paths: List[Path]) -> None:
+        uniq = sorted({p.resolve() for p in paths}, key=lambda x: (x.stat().st_mtime, x.name), reverse=True)
+        if len(uniq) < 2:
+            return
+        keep = uniq[0]
+        to_rem = [p for p in uniq[1:] if p not in marked_remove]
+        if not to_rem:
+            return
+        for r in to_rem:
+            marked_remove.add(r)
+        groups.append({
+            "reason": reason,
+            "label": label,
+            "keep": keep,
+            "remove": to_rem,
+            "freed_bytes": sum(r.stat().st_size for r in to_rem if r.is_file()),
+        })
+
+    for (bname, nstem, ext), plist in by_logical.items():
+        if len(plist) >= 2:
+            _register_group("Same book & format (older copy)", f"{bname}/{nstem}{ext}", plist)
+
+    for digest, plist in by_hash.items():
+        if len(plist) >= 2:
+            _register_group("Exact identical file content", f"sha256:{digest[:10]}", plist)
+
+    total_remove = sum(len(g["remove"]) for g in groups)
+    total_freed = sum(int(g["freed_bytes"]) for g in groups)
+    return {
+        "has_duplicates": total_remove > 0,
+        "duplicate_groups": groups,
+        "duplicate_count": total_remove,
+        "freed_bytes": total_freed,
+    }
+
+
+def deduplicate_book_library(
+    grouped_books: Dict[str, List[Path]],
+    *,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    soft_delete_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Removes all older duplicate book files in a single click (keeping the newest copy in every group).
+    Uses `soft_delete_fn` (7-day recoverable Trash) when provided, with strict tenant ownership verification.
+    """
+    scan = detect_duplicate_books(grouped_books)
+    removed_names: List[str] = []
+    freed_bytes = 0
+    with tenant_job_scope(ctx):
+        for grp in scan["duplicate_groups"]:
+            for rem_p in grp["remove"]:
+                verified = storage_manager.verify_path_ownership(rem_p, context=ctx, require_job=False)
+                if not verified.is_file():
+                    continue
+                sz = verified.stat().st_size
+                if soft_delete_fn is not None:
+                    soft_delete_fn(verified, ctx=ctx, storage_manager=storage_manager)
+                else:
+                    verified.unlink()
+                removed_names.append(verified.name)
+                freed_bytes += sz
+    return {
+        "groups_cleaned": len(scan["duplicate_groups"]),
+        "removed_count": len(removed_names),
+        "removed_names": removed_names,
+        "freed_bytes": freed_bytes,
+    }

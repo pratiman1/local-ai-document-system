@@ -168,6 +168,8 @@ from services.local_ai_formatter import (
 )
 from services.local_document_loader import (
     convert_saved_book_file,
+    deduplicate_book_library,
+    detect_duplicate_books,
     list_tenant_editable_files,
     load_local_file_into_editor_bundle,
     save_editor_bundle_to_book_folder,
@@ -4449,24 +4451,74 @@ def _render_word_studio_tab(
                             st.rerun()
 
     if active_bundle and active_bundle.get("pages"):
-        if st.button(
-            "➡️ Hand Off Book to 🤖 AI Correction → ✍️ Editorial Studio (Glossary, Human Review, QA & EPUB 3)",
-            key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
-        ):
-            from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
-            chs_h = build_chapters_from_bundle(active_bundle)
-            st.session_state["segments"] = segment_chapters_to_records(chs_h)
-            st.session_state["editorial_book_title"] = str(
-                active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
+        _total_pg_s = len(active_bundle.get("pages") or [])
+        _appr_pg_s = sum(1 for _p in (active_bundle.get("pages") or []) if _p.get("approved"))
+        with st.container(border=True):
+            st.markdown(
+                f"**3-Step Proofreading Guide:** "
+                f"`1. Edit & Approve Pages ({_appr_pg_s}/{_total_pg_s})` → "
+                f"`2. Optional Layout / AI Polish` → "
+                f"`3. Complete & Move to 📚 Book Library`"
             )
-            st.session_state["editorial_chapter_reviews"] = {}
-            st.session_state["ed_active_stage"] = "editor"
-            st.session_state["ai_corr_workspace_mode"] = "editorial"
-            st.session_state["ed_status_notice"] = (
-                "success",
-                f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
-            )
-            st.success("Book loaded. Open the **🤖 AI Correction & Editorial Studio** tab above to continue.")
+            g_c1, g_c2, g_c3 = st.columns([1.2, 2.0, 2.0])
+            with g_c1:
+                _move_fmt = st.selectbox(
+                    "Library Format",
+                    options=["pdf", "docx", "txt", "md"],
+                    format_func=lambda f: {"pdf": "📄 PDF", "docx": "📝 DOCX", "txt": "📃 TXT", "md": "🧾 MD"}[f],
+                    key=f"quick_move_fmt_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
+                    label_visibility="collapsed",
+                )
+            with g_c2:
+                if st.button(
+                    "✅ Complete Proofreading & Move to Book Library",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"complete_and_move_lib_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
+                ):
+                    try:
+                        if multi_bundle and active_lang:
+                            mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
+                            st.session_state["multi_bundle"] = multi_bundle
+                        active_bundle["proofreading_complete"] = True
+                        ctx_mv = auth_db.mint_verified_context_for_session(session_token)
+                        mv_res = save_editor_bundle_to_book_folder(
+                            active_bundle,
+                            book_context=active_bundle.get("book_context") or active_bundle.get("doc_stem") or "my_book",
+                            export_format=_move_fmt,
+                            ctx=ctx_mv,
+                            storage_manager=storage_manager,
+                            replace_latest=True,
+                        )
+                        rep_n = len(mv_res.get("replaced_duplicates") or [])
+                        rep_note = f" Replaced {rep_n} older duplicate(s)." if rep_n else ""
+                        st.session_state["studio_action_notice"] = (
+                            "success",
+                            f"✅ Proofreading complete! Moved `{mv_res['filename']}` to **📚 Book Library** (`books/{mv_res['book_context']}/`).{rep_note}",
+                        )
+                        st.rerun()
+                    except Exception as mv_exc:
+                        st.error(f"Could not move book to Book Library: {sanitize_error_message(mv_exc)}")
+            with g_c3:
+                if st.button(
+                    "➡️ Hand Off to 🤖 AI Correction → ✍️ Editorial Studio",
+                    use_container_width=True,
+                    key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
+                ):
+                    from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+                    chs_h = build_chapters_from_bundle(active_bundle)
+                    st.session_state["segments"] = segment_chapters_to_records(chs_h)
+                    st.session_state["editorial_book_title"] = str(
+                        active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
+                    )
+                    st.session_state["editorial_chapter_reviews"] = {}
+                    st.session_state["ed_active_stage"] = "editor"
+                    st.session_state["ai_corr_workspace_mode"] = "editorial"
+                    st.session_state["ed_status_notice"] = (
+                        "success",
+                        f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
+                    )
+                    st.success("Book loaded. Open **🤖 AI Correction & Editorial Studio** above to continue.")
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -9319,8 +9371,53 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ctx_books = auth_db.mint_verified_context_for_session(session_token)
             grouped_books = list_saved_book_files(ctx_books, storage_manager)
             if not grouped_books:
-                st.info("No books saved yet. Enable 'Save to my local Book Folder' when publishing.")
+                st.info("No books saved yet. Complete proofreading in Page Editing Studio or enable 'Save to my local Book Folder' when publishing.")
             else:
+                dup_scan = detect_duplicate_books(grouped_books)
+                if dup_scan["has_duplicates"]:
+                    with st.container(border=True):
+                        dc1, dc2 = st.columns([2.6, 1.4])
+                        with dc1:
+                            st.warning(
+                                f"⚠️ Detected **{dup_scan['duplicate_count']} duplicate book file(s)** "
+                                f"across {len(dup_scan['duplicate_groups'])} group(s) "
+                                f"(`{dup_scan['freed_bytes'] / 1024:.1f} KB` reclaimable). "
+                                "Keep only the newest version and move older copies to recoverable Trash."
+                            )
+                        with dc2:
+                            st.write("")
+                            if st.button(
+                                f"🧹 Merge / Remove {dup_scan['duplicate_count']} Duplicate(s)",
+                                type="primary",
+                                use_container_width=True,
+                                key="book_lib_dedup_btn",
+                            ):
+                                dedup_res = deduplicate_book_library(
+                                    grouped_books,
+                                    ctx=ctx_books,
+                                    storage_manager=storage_manager,
+                                    soft_delete_fn=soft_delete_book_file,
+                                )
+                                st.success(
+                                    f"🧹 Cleaned {dedup_res['removed_count']} older duplicate file(s) "
+                                    f"(`{dedup_res['freed_bytes'] / 1024:.1f} KB` moved to 7-day recoverable Trash). Latest copies preserved!"
+                                )
+                                st.rerun()
+                        with st.expander("Inspect detected duplicates (Keep Latest vs Remove Older)", expanded=False):
+                            st.dataframe(
+                                [
+                                    {
+                                        "Reason": g["reason"],
+                                        "Keep (Latest)": g["keep"].name,
+                                        "Remove (Older Copies)": ", ".join(p.name for p in g["remove"]),
+                                        "Reclaimable (KB)": round(g["freed_bytes"] / 1024.0, 1),
+                                    }
+                                    for g in dup_scan["duplicate_groups"]
+                                ],
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+
                 for book_name, files in grouped_books.items():
                     with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
                         for fpath in files:
