@@ -4450,7 +4450,7 @@ def _render_word_studio_tab(
 
     if active_bundle and active_bundle.get("pages"):
         if st.button(
-            "➡️ Hand Off Book to ✍️ Editorial Studio (Glossary, Human Review, QA & EPUB 3)",
+            "➡️ Hand Off Book to 🤖 AI Correction → ✍️ Editorial Studio (Glossary, Human Review, QA & EPUB 3)",
             key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
         ):
             from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
@@ -4461,11 +4461,12 @@ def _render_word_studio_tab(
             )
             st.session_state["editorial_chapter_reviews"] = {}
             st.session_state["ed_active_stage"] = "editor"
+            st.session_state["ai_corr_workspace_mode"] = "editorial"
             st.session_state["ed_status_notice"] = (
                 "success",
                 f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
             )
-            st.success("Book loaded into **✍️ Editorial Studio**. Click the **✍️ Editorial Studio** tab above to continue.")
+            st.success("Book loaded. Open the **🤖 AI Correction & Editorial Studio** tab above to continue.")
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -8112,9 +8113,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     tab_defs: List[Tuple[str, str]] = [
         ("translate", "📖 Translate & Convert"),
-        ("editorial", "✍️ Editorial Studio"),
         ("word", "📝 Page Editing Studio"),
-        ("ai_corr", "🤖 AI Correction"),
+        ("ai_corr", "🤖 AI Correction & Editorial Studio"),
     ]
     if nyayaflow_enabled:
         tab_defs.append(("nyayaflow", "⚖️ NyayaFlow AI"))
@@ -8132,39 +8132,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
     top_tabs = {k: t for (k, _), t in zip(tab_defs, rendered_tabs)}
 
     tab_translate = top_tabs["translate"]
-    tab_editorial = top_tabs["editorial"]
     tab_word = top_tabs["word"]
     tab_ai_corr = top_tabs["ai_corr"]
     tab_books = top_tabs["books"]
     tab_history = top_tabs["history"]
-
-    with tab_editorial:
-        from services.editorial_studio_ui import render_editorial_book_studio
-
-        _ed_bundle = st.session_state.get("processed_bundle")
-        if not (_ed_bundle and _ed_bundle.get("pages")):
-            _mb = st.session_state.get("multi_bundle")
-            if isinstance(_mb, dict) and isinstance(_mb.get("languages"), dict) and _mb["languages"]:
-                _first_lg = next(iter(_mb["languages"].values()), None)
-                if isinstance(_first_lg, dict) and _first_lg.get("pages"):
-                    _ed_bundle = _first_lg
-        if not (_ed_bundle and _ed_bundle.get("pages")):
-            _recent_bg = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
-            if _recent_bg:
-                _ed_bundle = bg_runner.get_partial_editor_bundle(
-                    current_user.tenant_id,
-                    _recent_bg[0]["job_id"],
-                    user_id=current_user.user_id,
-                )
-
-        _render_with_error_boundary(
-            "editorial_studio",
-            lambda: render_editorial_book_studio(
-                current_user=current_user,
-                active_bundle=_ed_bundle,
-                default_target_lang=target_langs[0] if target_langs else settings.default_target_lang,
-            ),
-        )
 
     if is_admin:
         with top_tabs["threads"]:
@@ -8197,18 +8168,60 @@ def _render_app_core(settings: WebServerSettings) -> None:
             )
 
     with tab_ai_corr:
-        _render_with_error_boundary(
-            "ai_correction",
-            lambda: _render_ai_correction_tab(
-                processed_bundle=st.session_state.get("processed_bundle"),
-                multi_bundle=st.session_state.get("multi_bundle"),
-                code_to_label=code_to_label,
-                session_token=session_token,
-                auth_db=auth_db,
-                storage_manager=storage_manager,
-                current_user=current_user,
+        st.session_state.setdefault("ai_corr_workspace_mode", "editorial")
+        _ai_ws_mode = st.radio(
+            "Choose AI Workspace Mode",
+            options=["editorial", "quick_rag"],
+            format_func=lambda m: (
+                "✍️ Editorial Book Studio (5-Stage Segments, Glossary, Human Review, QA & EPUB 3)"
+                if m == "editorial"
+                else "⚡ Quick AI Correction & Offline Book RAG"
             ),
+            horizontal=True,
+            key="ai_corr_workspace_mode",
+            label_visibility="collapsed",
         )
+        st.divider()
+        if _ai_ws_mode == "editorial":
+            from services.editorial_studio_ui import render_editorial_book_studio
+
+            _ed_bundle = st.session_state.get("processed_bundle")
+            if not (_ed_bundle and _ed_bundle.get("pages")):
+                _mb = st.session_state.get("multi_bundle")
+                if isinstance(_mb, dict) and isinstance(_mb.get("languages"), dict) and _mb["languages"]:
+                    _first_lg = next(iter(_mb["languages"].values()), None)
+                    if isinstance(_first_lg, dict) and _first_lg.get("pages"):
+                        _ed_bundle = _first_lg
+            if not (_ed_bundle and _ed_bundle.get("pages")):
+                _recent_bg = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
+                if _recent_bg:
+                    _ed_bundle = bg_runner.get_partial_editor_bundle(
+                        current_user.tenant_id,
+                        _recent_bg[0]["job_id"],
+                        user_id=current_user.user_id,
+                    )
+
+            _render_with_error_boundary(
+                "editorial_studio",
+                lambda: render_editorial_book_studio(
+                    current_user=current_user,
+                    active_bundle=_ed_bundle,
+                    default_target_lang=target_langs[0] if target_langs else settings.default_target_lang,
+                ),
+            )
+        else:
+            _render_with_error_boundary(
+                "ai_correction",
+                lambda: _render_ai_correction_tab(
+                    processed_bundle=st.session_state.get("processed_bundle"),
+                    multi_bundle=st.session_state.get("multi_bundle"),
+                    code_to_label=code_to_label,
+                    session_token=session_token,
+                    auth_db=auth_db,
+                    storage_manager=storage_manager,
+                    current_user=current_user,
+                ),
+            )
 
     with tab_word:
         _render_with_error_boundary(
