@@ -36,6 +36,46 @@ LEGAL_DRAFT_TEMPLATES: Tuple[str, ...] = (
 )
 
 
+def polish_legal_draft_with_vault(
+    draft_markdown: str,
+    *,
+    template_name: str = "Legal Pleading",
+    transport_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Polishes an Indian court draft using the Admin Vault's `Default Legal / NyayaFlow Model`
+    (`purpose='legal'`) via RuntimeSecretsService, preserving all dates, sections, and annexures.
+    """
+    from services.runtime_secrets import get_runtime_secrets_service
+
+    rts = get_runtime_secrets_service()
+    sys_prompt = (
+        f"You are a senior Indian High Court / Supreme Court advocate refining a {template_name}. "
+        "Keep formal Indian court pleading structure, preserve ALL case numbers, dates, statutory sections, "
+        "party names, and Annexure labels strictly unchanged. Return ONLY the refined markdown draft."
+    )
+    res = rts.call_active_ai_polisher(
+        system_prompt=sys_prompt,
+        user_prompt=draft_markdown,
+        purpose="legal",
+        temperature=0.15,
+        transport_fn=transport_fn,
+    )
+    if not res.get("used_fallback") and res.get("text"):
+        return {
+            "content_markdown": str(res["text"]).strip(),
+            "ai_polished": True,
+            "provider": res.get("provider", ""),
+            "model": res.get("model", ""),
+        }
+    return {
+        "content_markdown": draft_markdown,
+        "ai_polished": False,
+        "provider": "offline_template",
+        "model": "",
+    }
+
+
 def generate_court_draft(
     *,
     template_name: str,
@@ -47,6 +87,8 @@ def generate_court_draft(
     rag_context_hits: Optional[List[Dict[str, Any]]] = None,
     counsel_name: str = "Advocate for Petitioner / Plaintiff",
     enrollment_no: str = "D/____/20__",
+    use_ai_legal_polish: bool = False,
+    transport_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Generates a structured Indian court-compliant legal draft grounded in matter records."""
     proc = proceeding or matter.get("active_proceeding") or {}
@@ -143,9 +185,16 @@ def generate_court_draft(
             f"**FILED THROUGH:** {counsel_name} (`{enrollment_no}`)"
         )
 
+    ai_meta = {"ai_polished": False, "provider": "offline_template", "model": ""}
+    if use_ai_legal_polish:
+        pol = polish_legal_draft_with_vault(body, template_name=template_name, transport_fn=transport_fn)
+        body = pol["content_markdown"]
+        ai_meta = {"ai_polished": pol["ai_polished"], "provider": pol["provider"], "model": pol["model"]}
+
     return {
         "title": f"{template_name} — {matter.get('title', 'Matter')}",
         "template_name": template_name,
         "content_markdown": body,
         "citations": precedents,
+        **ai_meta,
     }

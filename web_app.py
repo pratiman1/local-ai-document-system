@@ -8678,6 +8678,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     current_user=current_user,
                     active_bundle=_ed_bundle,
                     default_target_lang=target_langs[0] if target_langs else settings.default_target_lang,
+                    storage_manager=storage_manager,
+                    auth_db=auth_db,
+                    session_token=session_token,
                 ),
             )
         else:
@@ -9463,6 +9466,31 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
             if ready_langs:
                 with st.container(border=True):
+                    # ---- Guided Next-Step Hand-Off Strip (Translate -> Page Editing / Editorial Studio) ----
+                    with st.container(border=True):
+                        st.markdown("**Next Step — Proofread & Publish Your Converted Book:**")
+                        nh1, nh2 = st.columns(2)
+                        with nh1:
+                            st.info("👉 Open **📝 Page Editing Studio** above for 1-click full-book AI grammar, formatting, viewer & Book Library save.")
+                        with nh2:
+                            if st.button(
+                                "➡️ Send Book to ✍️ Editorial Studio (Glossary, Human Review & EPUB 3)",
+                                use_container_width=True,
+                                key="step3_handoff_to_editorial_btn",
+                            ):
+                                from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+                                _s3_b = st.session_state.get("processed_bundle")
+                                if not (_s3_b and _s3_b.get("pages")) and isinstance(st.session_state.get("multi_bundle"), dict):
+                                    _s3_lgs = st.session_state["multi_bundle"].get("languages") or {}
+                                    _s3_b = next(iter(_s3_lgs.values()), None)
+                                if isinstance(_s3_b, dict) and _s3_b.get("pages"):
+                                    st.session_state["segments"] = segment_chapters_to_records(build_chapters_from_bundle(_s3_b))
+                                    st.session_state["editorial_book_title"] = str(_s3_b.get("book_context") or _s3_b.get("original_filename") or "KLINGUA AI Book")
+                                    st.session_state["editorial_chapter_reviews"] = {}
+                                    st.session_state["ed_active_stage"] = "editor"
+                                    st.session_state["_pending_ai_corr_mode"] = "editorial"
+                                    st.success("Loaded into **✍️ Editorial Studio**! Click the **🤖 AI Correction & Editorial Studio** tab above.")
+
                     st.subheader("Step 4 — Save & Publish Proofread Documents")
                     col_fmt, col_save = st.columns(2)
                     with col_fmt:

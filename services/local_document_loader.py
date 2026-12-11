@@ -425,6 +425,17 @@ def save_editor_bundle_to_book_folder(
                     except OSError:
                         pass
 
+        spaces_synced = False
+        spaces_key = ""
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            sp_client = get_runtime_secrets_service().get_spaces_client()
+            if sp_client is not None and data:
+                spaces_key = f"{ctx.tenant_id}/books/{clean_book_ctx}/{filename}"
+                spaces_synced = bool(sp_client.upload_bytes(spaces_key, data, content_type=mime))
+        except Exception:
+            spaces_synced = False
+
         return {
             "book_context": clean_book_ctx,
             "export_format": norm_fmt,
@@ -433,6 +444,8 @@ def save_editor_bundle_to_book_folder(
             "bytes": data,
             "mime": mime,
             "replaced_duplicates": replaced_duplicates,
+            "spaces_synced": spaces_synced,
+            "spaces_key": spaces_key if spaces_synced else "",
         }
 
 

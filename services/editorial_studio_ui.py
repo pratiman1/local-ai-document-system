@@ -40,8 +40,10 @@ from services.editorial_studio import (
     compute_review_metrics,
     export_ordered_segments,
     get_genre_temperature,
+    load_editorial_draft_snapshot,
     normalize_glossary_rows,
     run_pre_export_qa,
+    save_editorial_draft_snapshot,
     segment_chapters_to_records,
     translate_single_segment,
     verify_glossary_on_segment,
@@ -146,6 +148,9 @@ def render_editorial_book_studio(
     current_user: Any,
     active_bundle: Optional[Dict[str, Any]] = None,
     default_target_lang: str = "hin",
+    storage_manager: Optional[Any] = None,
+    auth_db: Optional[Any] = None,
+    session_token: str = "",
 ) -> None:
     """Renders the KLINGUA AI Guided 5-Stage Editorial Book Studio using ASD-STE100 UI text."""
     st.subheader("✍️ Editorial Book Studio")
@@ -153,6 +158,44 @@ def render_editorial_book_studio(
         "Follow the 5 stages below in order. Use **📝 Page Editing Studio** for quick page layout fixes, "
         "or switch above to **⚡ Quick AI Correction & Offline Book RAG** for single-page diffs."
     )
+
+    # Tenant-isolated refresh-safe draft path & persistent SQLite RAG glossary handle
+    _draft_path: Optional[Path] = None
+    _rag_engine: Optional[Any] = None
+    _tenant_ctx: Optional[Any] = None
+    if storage_manager is not None and auth_db is not None and session_token:
+        try:
+            from services.offline_rag_engine import OfflineBookRAG
+            from services.storage_manager import resolve_within
+            from services.tenant_context import tenant_job_scope
+
+            _tenant_ctx = auth_db.mint_verified_context_for_session(session_token)
+            with tenant_job_scope(_tenant_ctx):
+                _t_root = storage_manager.get_tenant_root(_tenant_ctx)
+                _draft_path = resolve_within(_t_root, "editorial_drafts", "latest_editorial_draft.json")
+                _rag_db_p = resolve_within(_t_root, "rag", "knowledge_index.db")
+            _rag_engine = OfflineBookRAG(_rag_db_p)
+        except Exception:
+            _draft_path = None
+            _rag_engine = None
+
+    def _persist_draft() -> None:
+        if _draft_path is None:
+            return
+        try:
+            save_editorial_draft_snapshot(
+                _draft_path,
+                book_title=st.session_state.get("editorial_book_title", "KLINGUA AI Book"),
+                segments=st.session_state.get("segments", []),
+                chapter_reviews=st.session_state.get("editorial_chapter_reviews", {}),
+                chapter_styles=st.session_state.get("editorial_chapter_styles", {}),
+                author_voice=st.session_state.get("editorial_author_voice", ""),
+                genre=st.session_state.get("editorial_genre", "Fiction"),
+                editor_name=st.session_state.get("editorial_editor_name", ""),
+                original_css=st.session_state.get("editorial_original_css", ""),
+            )
+        except Exception:
+            pass
 
     # Initialize session state keys
     st.session_state.setdefault("segments", [])
@@ -167,6 +210,33 @@ def render_editorial_book_studio(
     st.session_state.setdefault("editorial_last_engine", "")
     st.session_state.setdefault("ed_active_stage", "editor")
     st.session_state.setdefault("ed_autoloaded_job_id", "")
+
+    # Auto-restore refresh-safe Editorial draft from disk if session_state is empty
+    if not st.session_state["segments"] and _draft_path is not None:
+        _snap = load_editorial_draft_snapshot(_draft_path)
+        if _snap and _snap.get("segments"):
+            st.session_state["segments"] = _snap["segments"]
+            st.session_state["editorial_book_title"] = _snap.get("book_title", "KLINGUA AI Book")
+            st.session_state["editorial_chapter_reviews"] = _snap.get("chapter_reviews", {})
+            st.session_state["editorial_chapter_styles"] = _snap.get("chapter_styles", {})
+            if _snap.get("author_voice"):
+                st.session_state["editorial_author_voice"] = _snap["author_voice"]
+            if _snap.get("genre") in GENRE_TEMPERATURES:
+                st.session_state["editorial_genre"] = _snap["genre"]
+            if _snap.get("editor_name"):
+                st.session_state["editorial_editor_name"] = _snap["editor_name"]
+            st.session_state["editorial_original_css"] = _snap.get("original_css", "")
+
+    # Auto-hydrate persistent RAG glossary into Editorial Studio on first open
+    if not st.session_state["editorial_glossary"] and _rag_engine is not None:
+        try:
+            _tid = str(getattr(current_user, "tenant_id", "") or "")
+            if _tid:
+                _persisted_g = _rag_engine.list_glossary(_tid, limit=100)
+                if _persisted_g:
+                    st.session_state["editorial_glossary"] = normalize_glossary_rows(_persisted_g)
+        except Exception:
+            pass
 
     # ---- Auto-Load Active Translation (So Editorial Studio Is Never Empty After Convert) ----
     if isinstance(active_bundle, dict) and active_bundle.get("pages"):
@@ -407,12 +477,14 @@ def render_editorial_book_studio(
                             segments[seg_idx] = apply_human_edit(
                                 seg, new_val, editor_name=editor_name, approve=False, glossary=glossary
                             )
+                            _persist_draft()
                             st.rerun()
                     with b_app:
                         if st.button("Approve", key=f"app_{seg['id']}", use_container_width=True):
                             segments[seg_idx] = apply_human_edit(
                                 seg, new_val, editor_name=editor_name, approve=True, glossary=glossary
                             )
+                            _persist_draft()
                             st.rerun()
 
         st.divider()
@@ -441,15 +513,29 @@ def render_editorial_book_studio(
             if st.button("Save Glossary & Check Segments", type="primary", use_container_width=True, key="ed_save_gloss_btn"):
                 clean_g = normalize_glossary_rows(edited_rows)
                 st.session_state["editorial_glossary"] = clean_g
+                # Bidirectional sync to persistent SQLite OfflineBookRAG glossary
+                if _rag_engine is not None and clean_g:
+                    try:
+                        _tid = str(getattr(current_user, "tenant_id", "") or "")
+                        if _tid:
+                            _rag_engine.add_glossary_entries(
+                                tenant_id=_tid,
+                                book_context=st.session_state.get("editorial_book_title", "global"),
+                                entries=[(g["source_term"], g["target_term"]) for g in clean_g],
+                                target_lang=default_target_lang,
+                            )
+                    except Exception:
+                        pass
                 failed_cnt = 0
                 for seg in segments:
                     errs = verify_glossary_on_segment(seg, clean_g)
                     if errs:
                         failed_cnt += 1
+                _persist_draft()
                 if failed_cnt:
                     st.session_state["ed_status_notice"] = ("error", f"Found {failed_cnt} failed segment(s). Fix them in 1. Editor.")
                 else:
-                    st.session_state["ed_status_notice"] = ("success", f"Saved {len(clean_g)} locked term(s). All segments pass.")
+                    st.session_state["ed_status_notice"] = ("success", f"Saved {len(clean_g)} locked term(s) to SQLite RAG Glossary. All segments pass.")
                 st.rerun()
         with g2:
             if st.button("➡️ Next Stage: 3. Human Review", use_container_width=True, key="ed_handoff_to_review"):
@@ -666,3 +752,37 @@ def render_editorial_book_studio(
                     use_container_width=True,
                     key="ed_dl_docx",
                 )
+
+            # Save finished human-reviewed book directly to Book Library (+ DO Spaces if enabled)
+            if _tenant_ctx is not None and storage_manager is not None:
+                st.divider()
+                if st.button("💾 Save Finished Book to 📚 Book Library (EPUB 3 + PDF)", type="primary", use_container_width=True, key="ed_save_to_book_lib_btn"):
+                    try:
+                        from services.local_document_loader import save_editor_bundle_to_book_folder
+                        from services.storage_manager import atomic_write_bytes, resolve_within, sanitize_stem
+                        from services.tenant_context import tenant_job_scope
+
+                        clean_bk = sanitize_stem(book_title or "klingua_book")
+                        with tenant_job_scope(_tenant_ctx):
+                            bdir = resolve_within(storage_manager.get_tenant_root(_tenant_ctx), "books", clean_bk)
+                            bdir.mkdir(parents=True, exist_ok=True)
+                            ep_path = resolve_within(bdir, f"{clean_bk}.epub")
+                            atomic_write_bytes(ep_path, epub_bytes)
+                        ed_bundle = {
+                            "doc_stem": clean_bk,
+                            "book_context": clean_bk,
+                            "target_lang": default_target_lang,
+                            "pages": pages_payload,
+                        }
+                        sv_pdf = save_editor_bundle_to_book_folder(
+                            ed_bundle,
+                            book_context=clean_bk,
+                            export_format="pdf",
+                            ctx=_tenant_ctx,
+                            storage_manager=storage_manager,
+                            replace_latest=True,
+                        )
+                        sp_note = " · Synced to DigitalOcean Spaces ☁️" if sv_pdf.get("spaces_synced") else ""
+                        st.success(f"Saved `{clean_bk}.epub` and `{sv_pdf['filename']}` into **📚 Book Library**{sp_note}.")
+                    except Exception as sv_exc:
+                        st.error(f"Could not save to Book Library: {sanitize_error_message(sv_exc)}")

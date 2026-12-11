@@ -623,3 +623,62 @@ def build_transparency_card(
         "qa_score": int(max(0, min(100, qa_score))),
         "date": date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     }
+
+
+# ------------------------------------------------------------------
+# Refresh-Safe Editorial Draft Persistence (Tenant-Isolated Disk JSON)
+# ------------------------------------------------------------------
+
+def save_editorial_draft_snapshot(
+    draft_path: Any,
+    *,
+    book_title: str,
+    segments: Sequence[Dict[str, Any]],
+    chapter_reviews: Dict[int, Dict[str, Any]],
+    chapter_styles: Dict[int, str],
+    author_voice: str,
+    genre: str,
+    editor_name: str,
+    original_css: str = "",
+) -> bool:
+    """Atomically persists Editorial Studio state to disk so F5 refresh never loses work."""
+    import json
+    import os
+    from pathlib import Path
+
+    p = Path(draft_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "book_title": str(book_title or "KLINGUA AI Book"),
+        "segments": list(segments or []),
+        "chapter_reviews": {str(k): v for k, v in (chapter_reviews or {}).items()},
+        "chapter_styles": {str(k): v for k, v in (chapter_styles or {}).items()},
+        "author_voice": str(author_voice or ""),
+        "genre": str(genre or "Fiction"),
+        "editor_name": str(editor_name or ""),
+        "original_css": str(original_css or ""),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+    os.replace(tmp, p)
+    return True
+
+
+def load_editorial_draft_snapshot(draft_path: Any) -> Optional[Dict[str, Any]]:
+    """Loads a persisted Editorial Studio snapshot from disk (normalizing integer chapter keys)."""
+    import json
+    from pathlib import Path
+
+    p = Path(draft_path)
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        raw["chapter_reviews"] = {int(k): v for k, v in (raw.get("chapter_reviews") or {}).items() if str(k).isdigit()}
+        raw["chapter_styles"] = {int(k): v for k, v in (raw.get("chapter_styles") or {}).items() if str(k).isdigit()}
+        return raw
+    except Exception:
+        return None
