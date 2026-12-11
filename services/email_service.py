@@ -73,7 +73,7 @@ class SmtpEmailSender:
         expires_minutes: int = 15,
     ) -> None:
         msg = EmailMessage()
-        msg["Subject"] = "Your Local AI Document System Verification Code"
+        msg["Subject"] = "Your KLINGUA AI Verification Code"
         msg["From"] = self.from_addr
         msg["To"] = to_email
         greeting = (full_name or "there").strip()

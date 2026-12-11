@@ -12,9 +12,9 @@ import sys
 from pathlib import Path
 
 # Application Metadata
-APP_NAME = "Local AI Multilingual Document Processing System"
+APP_NAME = "KLINGUA AI"
 APP_VERSION = "1.0.0"
-ORGANIZATION_NAME = "LocalAI"
+ORGANIZATION_NAME = "KLINGUA AI"
 
 # Execution Mode: "desktop" (default, PySide6 local app) vs "server" (multi-tenant cloud backend)
 EXECUTION_MODE_DESKTOP = "desktop"

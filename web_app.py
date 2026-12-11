@@ -1,7 +1,7 @@
 """
 web_app.py
 ----------
-Streamlit web interface for the Local AI Multilingual Document Processing System.
+Streamlit web interface for KLINGUA AI (Multilingual Book & Document Translation Platform).
 
 Architecture & Isolation Guarantees:
 - Calls the headless pipeline functions directly (`run_ocr_job`, `run_translation_job`,
@@ -6007,7 +6007,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
 
     # ---- Phase 15: One-Time Initial Administrator Setup (only when 0 users exist) ----
     if not auth_db.has_any_users():
-        st.title("🚀 Initial Administrator Setup")
+        st.title("🚀 KLINGUA AI — Initial Administrator Setup")
         st.info(
             "Welcome! No accounts exist yet on this server. Create the first **System Administrator** "
             "account below (no SMTP configuration required). Once created, this setup screen disappears permanently."
@@ -6039,7 +6039,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.error(sanitize_error_message(err))
         return
 
-    st.title("🔐 Local AI Document Translator — Sign In")
+    st.title("🔐 KLINGUA AI — Sign In")
     st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
 
     if "auth_gate_view" not in st.session_state:
@@ -7613,7 +7613,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
     effective_allow_online_ai = bool(gov_settings.get("allow_online_ai", True))
 
     st.set_page_config(
-        page_title="Local AI Document Translator",
+        page_title="KLINGUA AI",
         page_icon="📄",
         layout="wide",
     )
@@ -7683,7 +7683,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     is_admin = (current_user.role or "").strip().lower() == "admin"
 
-    st.title("📄 Local AI Multilingual Book & Document Translator")
+    st.title("📄 KLINGUA AI")
     st.caption(
         "Sequential Page-Wise Pipeline: **Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
         f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
