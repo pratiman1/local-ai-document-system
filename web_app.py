@@ -6007,7 +6007,15 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
 
     # ---- Phase 15: One-Time Initial Administrator Setup (only when 0 users exist) ----
     if not auth_db.has_any_users():
-        st.title("🚀 KLINGUA AI — Initial Administrator Setup")
+        _setup_logo = PROJECT_ROOT / "assets" / "klingua_ai_logo_web.png"
+        if _setup_logo.is_file():
+            _sc1, _sc2 = st.columns([0.14, 0.86], vertical_alignment="center")
+            with _sc1:
+                st.image(str(_setup_logo), width=76)
+            with _sc2:
+                st.title("KLINGUA AI — Initial Administrator Setup")
+        else:
+            st.title("🚀 KLINGUA AI — Initial Administrator Setup")
         st.info(
             "Welcome! No accounts exist yet on this server. Create the first **System Administrator** "
             "account below (no SMTP configuration required). Once created, this setup screen disappears permanently."
@@ -6039,8 +6047,17 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.error(sanitize_error_message(err))
         return
 
-    st.title("🔐 KLINGUA AI — Sign In")
-    st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
+    _auth_logo = PROJECT_ROOT / "assets" / "klingua_ai_logo_web.png"
+    if _auth_logo.is_file():
+        _ac1, _ac2 = st.columns([0.14, 0.86], vertical_alignment="center")
+        with _ac1:
+            st.image(str(_auth_logo), width=84)
+        with _ac2:
+            st.title("KLINGUA AI — Sign In")
+            st.caption("Translate. Refine. Reconstruct. · Sign in to access your isolated workspace, translation pipeline, and document history.")
+    else:
+        st.title("🔐 KLINGUA AI — Sign In")
+        st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
 
     if "auth_gate_view" not in st.session_state:
         st.session_state["auth_gate_view"] = "signin"
@@ -7612,9 +7629,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
     effective_allow_registration = bool(settings.allow_registration and gov_settings.get("allow_registration", True))
     effective_allow_online_ai = bool(gov_settings.get("allow_online_ai", True))
 
+    _klingua_icon = PROJECT_ROOT / "assets" / "klingua_ai_icon.png"
     st.set_page_config(
         page_title="KLINGUA AI",
-        page_icon="📄",
+        page_icon=str(_klingua_icon) if _klingua_icon.is_file() else "📄",
         layout="wide",
     )
 
@@ -7683,11 +7701,24 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     is_admin = (current_user.role or "").strip().lower() == "admin"
 
-    st.title("📄 KLINGUA AI")
-    st.caption(
-        "Sequential Page-Wise Pipeline: **Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
-        f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
-    )
+    _klingua_logo = PROJECT_ROOT / "assets" / "klingua_ai_logo_web.png"
+    if _klingua_logo.is_file():
+        _hdr_logo, _hdr_title = st.columns([0.09, 0.91], vertical_alignment="center")
+        with _hdr_logo:
+            st.image(str(_klingua_logo), width=74)
+        with _hdr_title:
+            st.title("KLINGUA AI")
+            st.caption(
+                "**Translate. Refine. Reconstruct.** · Sequential Page-Wise Pipeline: "
+                "**Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
+                f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
+            )
+    else:
+        st.title("📄 KLINGUA AI")
+        st.caption(
+            "Sequential Page-Wise Pipeline: **Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
+            f"· User: `{current_user.username}` · Workspace: `{current_user.tenant_id}`"
+        )
     can_submit_job = _render_coordinator_admission_panel(
         current_user=current_user,
         coordinator=job_coordinator,
@@ -7695,8 +7726,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
     )
     _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
 
-    # Sidebar: Account info, Sign Out, Languages, Mode, and Session-Only API Key
+    # Sidebar: KLINGUA AI brand, Account info, Sign Out, Languages, Mode, and Session-Only API Key
     with st.sidebar:
+        if _klingua_logo.is_file():
+            st.image(str(_klingua_logo), width=110)
         st.subheader(f"👤 {current_user.full_name}")
         st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         if st.button("Sign Out"):
