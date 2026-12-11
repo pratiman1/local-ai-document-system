@@ -1,0 +1,625 @@
+"""
+services/editorial_studio.py
+----------------------------
+Hardened Editorial Book Studio Engine for KLINGUA AI.
+
+Provides a real, publication-grade human-in-the-loop translation workflow:
+  1. Paragraph-locked segments (`ch01_p001`) with immutable source order.
+  2. Author Voice, Genre-tuned temperature, and per-chapter Style structured prompts.
+  3. Binding 1-to-1 Glossary lock & post-translation failure flagging.
+  4. Real Human Review workflow (edit tracking, edit %, read-aloud chapter gate,
+     cultural/idiom notes, Editor Name).
+  5. Chapter Rhythm / Sentence-Length Variation analyzer (warns on uniform rhythm,
+     never auto-rewrites).
+  6. Pre-Export QA Engine (placeholders, numbers, dropped negations = Critical,
+     protected URLs/code, glossary, omissions -> Accuracy/Terminology/Fluency/Style).
+  7. Editorial Transparency Card ("This book uses AI draft + Human Review.").
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+GENRE_TEMPERATURES: Dict[str, float] = {
+    "Fiction": 0.55,
+    "Textbook": 0.15,
+    "Self-help": 0.30,
+    "Children": 0.45,
+    "Technical": 0.10,
+}
+
+CHAPTER_STYLES: Tuple[str, ...] = (
+    "Narrative",
+    "Dialogue-rich",
+    "Reflective",
+    "Instructional",
+    "Formal",
+    "Conversational",
+)
+
+VALID_SEGMENT_STATUSES = frozenset({"pending", "translated", "edited", "approved", "failed"})
+
+_PLACEHOLDER_RE = re.compile(r"(\{\{[^}]+\}\}|\{[A-Za-z0-9_.-]+\}|%[sdfr]|%\([A-Za-z0-9_]+\)[sdfr])")
+_URL_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
+_CODE_RE = re.compile(r"`[^`]+`")
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])[\d\u0966-\u096F\u09E6-\u09EF\u0AE6-\u0AEF\u0BE6-\u0BEF\u0C66-\u0C6F\u0CE6-\u0CEF\u0D66-\u0D6F]+(?:[.,][\d\u0966-\u096F]+)*(?![A-Za-z0-9_])")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।॥])\s+|\n+")
+
+_EN_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no|none|nothing|nowhere|neither|nor|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|without|hardly|seldom)\b",
+    re.IGNORECASE,
+)
+_MULTILANG_NEGATION_TOKENS = frozenset({
+    # English
+    "not", "never", "no", "none", "nothing", "neither", "nor", "cannot", "can't",
+    "won't", "don't", "doesn't", "didn't", "isn't", "aren't", "wasn't", "weren't", "without",
+    # Hindi / Marathi / Nepali (Devanagari)
+    "नहीं", "नहि", "मत", "बिना", "नाही", "नको", "छैन", "होइन", "न",
+    # Bengali
+    "না", "নয়", "নেই", "নয়", "ছাড়া",
+    # Tamil
+    "இல்லை", "அல்ல", "வேண்டாம்", "இன்றி",
+    # Telugu
+    "కాదు", "లేదు", "వద్దు", "లేకుండా",
+    # Kannada
+    "ಇಲ್ಲ", "ಅಲ್ಲ", "ಬೇಡ", "ಇಲ್ಲದೆ",
+    # Malayalam
+    "ഇല്ല", "അല്ല", "വേണ്ട", "കൂടാതെ",
+    # Gujarati
+    "નહીં", "નથી", "ના", "વિના",
+    # Urdu
+    "نہیں", "نہ", "مت", "بغیر",
+})
+
+_INDIC_DIGIT_TRANS = str.maketrans(
+    "०१२३४५६७८९" "০১২৩৪৫৬৭৮৯" "૦૧૨૩૪૫૬૭૮૯" "௦௧௨௩௪௫௬௭௮௯" "౦౧౨౩౪౫౬౭౮౯" "೦೧೨೩೪೫೬೭೮೯" "൦൧൨൩൪൫൬൭൮൯",
+    "0123456789" * 7,
+)
+
+
+def _normalize_digits(text: str) -> str:
+    return (text or "").translate(_INDIC_DIGIT_TRANS)
+
+
+def get_genre_temperature(genre: str) -> float:
+    """Returns the genre-tuned LLM temperature (never one temperature for all books)."""
+    return float(GENRE_TEMPERATURES.get((genre or "").strip(), 0.30))
+
+
+# ------------------------------------------------------------------
+# Step 1: Paragraph Segmentation & Strict Source-Order Lock
+# ------------------------------------------------------------------
+
+def segment_chapters_to_records(chapters: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Splits chapters by paragraph and assigns immutable IDs (`ch01_p001`, `ch01_p002`, ...).
+    Preserves exact source order via `order_index`.
+    """
+    segments: List[Dict[str, Any]] = []
+    global_idx = 0
+    for ch_pos, ch in enumerate(chapters or [], start=1):
+        ch_num = int(ch.get("chapter") or ch_pos)
+        ch_title = str(ch.get("title") or f"Chapter {ch_num}").strip()
+        raw_src = str(ch.get("text") or ch.get("source") or "").replace("\r\n", "\n").strip()
+        raw_tgt = str(ch.get("translated_text") or ch.get("target") or "").replace("\r\n", "\n").strip()
+        src_paras = [p.strip() for p in re.split(r"\n\s*\n+", raw_src) if p.strip()]
+        if not src_paras and raw_src:
+            src_paras = [raw_src]
+        tgt_paras = [p.strip() for p in re.split(r"\n\s*\n+", raw_tgt) if p.strip()] if raw_tgt else []
+
+        for p_idx, src_p in enumerate(src_paras, start=1):
+            tgt_p = tgt_paras[p_idx - 1] if (len(tgt_paras) == len(src_paras)) else ""
+            seg_id = f"ch{ch_num:02d}_p{p_idx:03d}"
+            segments.append({
+                "id": seg_id,
+                "chapter": ch_num,
+                "chapter_title": ch_title,
+                "order_index": global_idx,
+                "source": src_p,
+                "target": tgt_p,
+                "status": "translated" if tgt_p else "pending",
+                "editor": "",
+                "edited": False,
+                "glossary_errors": [],
+            })
+            global_idx += 1
+    return segments
+
+
+def build_chapters_from_bundle(bundle: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Converts an active KLINGUA AI translated bundle into chapter dicts for the Editorial Studio."""
+    if not isinstance(bundle, dict):
+        return []
+    pages = bundle.get("pages") or []
+    chapters: List[Dict[str, Any]] = []
+    for idx, pg in enumerate(pages, start=1):
+        pn = int(pg.get("page_number") or idx)
+        src = str(pg.get("original_text") or "").strip()
+        tgt = str(pg.get("translated_text") or "").strip()
+        if not src and not tgt:
+            continue
+        chapters.append({
+            "chapter": pn,
+            "title": f"Section {pn}",
+            "text": src or tgt,
+            "translated_text": tgt,
+        })
+    return chapters
+
+
+def export_ordered_segments(segments: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Returns a deep copy of segments in strict immutable source order.
+    Raises ValueError if duplicate segment IDs are detected.
+    """
+    seen: set[str] = set()
+    for s in segments:
+        sid = str(s.get("id") or "")
+        if sid in seen:
+            raise ValueError(f"Duplicate segment ID detected: {sid}")
+        seen.add(sid)
+    ordered = sorted(
+        (copy.deepcopy(dict(s)) for s in segments),
+        key=lambda x: (int(x.get("chapter", 0)), int(x.get("order_index", 0)), str(x.get("id", ""))),
+    )
+    return ordered
+
+
+# ------------------------------------------------------------------
+# Step 3: Structured Author Voice / Genre / Chapter Style Prompt
+# ------------------------------------------------------------------
+
+def build_segment_translation_prompt(
+    segment_text: str,
+    *,
+    target_lang: str,
+    author_voice: str = "",
+    chapter_style: str = "Narrative",
+    glossary: Optional[Sequence[Dict[str, str]]] = None,
+) -> str:
+    """Builds the exact required binding-glossary, author-voice, chapter-style translation prompt."""
+    voice = (author_voice or "Clear, natural author voice").strip()
+    style = (chapter_style or "Narrative").strip()
+    lines = [
+        f"Translate this segment into {target_lang}.",
+        "Use the glossary.",
+        "Glossary is binding.",
+        f"Use the author voice: {voice}",
+        f"Use chapter style: {style}",
+        "Translate meaning, not word order.",
+        "Do not add new facts.",
+        "Return only translation.",
+    ]
+    clean_gloss = normalize_glossary_rows(glossary or [])
+    if clean_gloss:
+        lines.append("Glossary:")
+        for g in clean_gloss[:40]:
+            note_s = f" ({g['notes']})" if g.get("notes") else ""
+            lines.append(f"- {g['source_term']} => {g['target_term']}{note_s}")
+    lines.append(f"Source: {segment_text}")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------
+# Step 4: Binding Glossary Lock & Verification
+# ------------------------------------------------------------------
+
+def normalize_glossary_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Locks each source_term to exactly one target_term (first valid definition wins)."""
+    locked: Dict[str, Dict[str, str]] = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        src = str(r.get("source_term") or "").strip()
+        tgt = str(r.get("target_term") or "").strip()
+        notes = str(r.get("notes") or "").strip()
+        if not src or not tgt:
+            continue
+        key = src.lower()
+        if key not in locked:
+            locked[key] = {"source_term": src, "target_term": tgt, "notes": notes}
+    return list(locked.values())
+
+
+def verify_glossary_on_segment(
+    segment: Dict[str, Any],
+    glossary: Sequence[Dict[str, Any]],
+) -> List[str]:
+    """
+    Checks every locked glossary term appearing in `segment['source']`.
+    If `target_term` is missing from `segment['target']`, returns error messages and marks segment failed.
+    """
+    src = str(segment.get("source") or "")
+    tgt = str(segment.get("target") or "")
+    errors: List[str] = []
+    if not src or not tgt:
+        return errors
+    for g in normalize_glossary_rows(glossary):
+        s_term = g["source_term"]
+        t_term = g["target_term"]
+        pat = re.compile(rf"(?<!\w){re.escape(s_term)}(?!\w)", re.IGNORECASE)
+        if pat.search(src):
+            if t_term.lower() not in tgt.lower():
+                errors.append(f"Glossary mismatch: '{s_term}' must translate to '{t_term}'.")
+    segment["glossary_errors"] = errors
+    if errors:
+        segment["status"] = "failed"
+    return errors
+
+
+def translate_single_segment(
+    segment: Dict[str, Any],
+    *,
+    target_lang: str,
+    author_voice: str = "",
+    genre: str = "Fiction",
+    chapter_style: str = "Narrative",
+    glossary: Optional[Sequence[Dict[str, Any]]] = None,
+    transport_fn: Optional[Callable[[str, str, float], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Translates ONE segment at a time with genre-specific temperature and binding glossary check.
+    Never raises on provider/network outage; returns updated segment + metadata.
+    """
+    seg = copy.deepcopy(segment)
+    temp = get_genre_temperature(genre)
+    prompt = build_segment_translation_prompt(
+        seg["source"],
+        target_lang=target_lang,
+        author_voice=author_voice,
+        chapter_style=chapter_style,
+        glossary=glossary,
+    )
+    sys_prompt = (
+        "You are a senior literary translator. Follow the author voice, chapter style, "
+        "and binding glossary strictly. Return ONLY the translated paragraph."
+    )
+
+    engine_used = "offline_fallback"
+    translated = ""
+    error_msg = ""
+
+    if transport_fn is not None:
+        try:
+            translated = (transport_fn(sys_prompt, prompt, temp) or "").strip()
+            engine_used = "injected_llm"
+        except Exception as exc:
+            error_msg = f"Translation error: {type(exc).__name__}"
+    else:
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            rts = get_runtime_secrets_service()
+            res = rts.call_active_ai_polisher(
+                system_prompt=sys_prompt,
+                user_prompt=prompt,
+                purpose="polish",
+                temperature=temp,
+            )
+            if not res.get("used_fallback") and res.get("text"):
+                translated = str(res["text"]).strip()
+                engine_used = f"{res.get('provider')}:{res.get('model')}"
+            else:
+                error_msg = str(res.get("fallback_reason") or "AI provider offline.")
+        except Exception as exc:
+            error_msg = f"AI dispatch error: {type(exc).__name__}"
+
+    if translated:
+        seg["target"] = translated
+        seg["status"] = "translated"
+        errs = verify_glossary_on_segment(seg, glossary or [])
+        if errs:
+            seg["status"] = "failed"
+    else:
+        seg["status"] = "pending" if not seg.get("target") else seg["status"]
+
+    return {
+        "segment": seg,
+        "engine_used": engine_used,
+        "temperature": temp,
+        "prompt": prompt,
+        "error": error_msg,
+    }
+
+
+# ------------------------------------------------------------------
+# Step 5: Human Edit Workflow & Read-Aloud Export Gate
+# ------------------------------------------------------------------
+
+def apply_human_edit(
+    segment: Dict[str, Any],
+    new_target: str,
+    *,
+    editor_name: str = "",
+    approve: bool = False,
+    glossary: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Updates a segment from human editing, tracks `edited=True`, and re-checks glossary."""
+    seg = copy.deepcopy(segment)
+    old_t = str(seg.get("target") or "")
+    clean_new = str(new_target or "")
+    if clean_new != old_t:
+        seg["target"] = clean_new
+        seg["edited"] = True
+        if editor_name.strip():
+            seg["editor"] = editor_name.strip()
+        seg["status"] = "edited"
+    if approve:
+        if editor_name.strip():
+            seg["editor"] = editor_name.strip()
+        seg["status"] = "approved"
+    errs = verify_glossary_on_segment(seg, glossary or [])
+    if errs:
+        seg["status"] = "failed"
+    return seg
+
+
+def compute_review_metrics(
+    segments: Sequence[Dict[str, Any]],
+    chapter_reviews: Dict[int, Dict[str, Any]],
+    editor_name: str = "",
+) -> Dict[str, Any]:
+    """Computes edit %, approval %, and enforces the per-chapter read-aloud export gate."""
+    total = len(segments)
+    edited_n = sum(1 for s in segments if bool(s.get("edited")))
+    approved_n = sum(1 for s in segments if s.get("status") == "approved")
+    failed_n = sum(1 for s in segments if s.get("status") == "failed")
+    chapters = sorted({int(s.get("chapter", 1)) for s in segments})
+    read_aloud_chapters = [
+        ch for ch in chapters if bool((chapter_reviews.get(ch) or {}).get("read_aloud"))
+    ]
+    missing_chapters = [ch for ch in chapters if ch not in read_aloud_chapters]
+
+    block_reasons: List[str] = []
+    if total == 0:
+        block_reasons.append("Upload a book first.")
+    if not (editor_name or "").strip():
+        block_reasons.append("Enter Editor Name.")
+    if missing_chapters:
+        ch_list = ", ".join(str(c) for c in missing_chapters)
+        block_reasons.append(f"Check 'I read this chapter aloud.' for chapter(s): {ch_list}.")
+    if failed_n > 0:
+        block_reasons.append(f"Fix {failed_n} failed glossary segment(s).")
+
+    return {
+        "total_segments": total,
+        "edited_segments": edited_n,
+        "approved_segments": approved_n,
+        "failed_segments": failed_n,
+        "edit_percentage": round((edited_n / max(1, total)) * 100.0, 1) if total else 0.0,
+        "approved_percentage": round((approved_n / max(1, total)) * 100.0, 1) if total else 0.0,
+        "chapters": chapters,
+        "chapters_read_aloud": len(read_aloud_chapters),
+        "all_chapters_read_aloud": (len(chapters) > 0 and len(missing_chapters) == 0),
+        "can_export": len(block_reasons) == 0,
+        "block_reasons": block_reasons,
+    }
+
+
+# ------------------------------------------------------------------
+# Step 6: Chapter Rhythm / Sentence-Length Variation Analyzer
+# ------------------------------------------------------------------
+
+def analyze_chapter_rhythm(segments: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Computes per-chapter average, longest, and shortest sentence length (in words).
+    Warns if all chapters have the same rhythm (spread <= 1.5 words). Never auto-fixes.
+    """
+    by_ch: Dict[int, List[str]] = {}
+    for s in segments:
+        ch = int(s.get("chapter", 1))
+        txt = str(s.get("target") or s.get("source") or "").strip()
+        if txt:
+            by_ch.setdefault(ch, []).append(txt)
+
+    chapter_stats: List[Dict[str, Any]] = []
+    avgs: List[float] = []
+    for ch in sorted(by_ch.keys()):
+        combined = "\n".join(by_ch[ch])
+        sents = [p.strip() for p in _SENTENCE_SPLIT_RE.split(combined) if p.strip()]
+        word_counts = [len(re.findall(r"\S+", st_txt)) for st_txt in sents if re.findall(r"\S+", st_txt)]
+        if not word_counts:
+            chapter_stats.append({
+                "chapter": ch,
+                "sentence_count": 0,
+                "avg_length": 0.0,
+                "longest": 0,
+                "shortest": 0,
+            })
+            continue
+        avg_len = round(sum(word_counts) / float(len(word_counts)), 2)
+        avgs.append(avg_len)
+        chapter_stats.append({
+            "chapter": ch,
+            "sentence_count": len(word_counts),
+            "avg_length": avg_len,
+            "longest": max(word_counts),
+            "shortest": min(word_counts),
+        })
+
+    uniform_warning = False
+    if len(avgs) >= 2 and (max(avgs) - min(avgs)) <= 1.5:
+        uniform_warning = True
+
+    return {
+        "chapters": chapter_stats,
+        "uniform_rhythm_warning": uniform_warning,
+        "warning_message": "All chapters have same rhythm. Vary sentences." if uniform_warning else "",
+    }
+
+
+# ------------------------------------------------------------------
+# Step 7: Pre-Export QA Engine (Minor / Major / Critical)
+# ------------------------------------------------------------------
+
+def _has_negation_in_target(text: str) -> bool:
+    low = (text or "").lower()
+    if _EN_NEGATION_RE.search(low):
+        return True
+    tokens = set(re.findall(r"[^\s.,!?।॥;:\"'()\[\]{}]+", low))
+    return not tokens.isdisjoint(_MULTILANG_NEGATION_TOKENS)
+
+
+def run_pre_export_qa(
+    segments: Sequence[Dict[str, Any]],
+    glossary: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Runs deterministic QA checks across all segments before export:
+      - Placeholders (`Critical` / `Accuracy`)
+      - Numbers (`Critical` / `Accuracy`)
+      - Dropped Negation (`Critical` / `Accuracy`)
+      - Protected URLs & inline code (`Critical` / `Accuracy`)
+      - Binding Glossary terms (`Major` / `Terminology`)
+      - Length / Omission (`Major` / `Fluency`)
+      - Uniform chapter rhythm (`Minor` / `Style`)
+    """
+    issues: List[Dict[str, Any]] = []
+    clean_gloss = normalize_glossary_rows(glossary or [])
+
+    for seg in segments:
+        sid = str(seg.get("id") or "")
+        ch = int(seg.get("chapter", 1))
+        src = str(seg.get("source") or "")
+        tgt = str(seg.get("target") or "")
+
+        if not tgt.strip():
+            issues.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "category": "Fluency",
+                "severity": "Major",
+                "message": "Translation is empty.",
+            })
+            continue
+
+        # 1. Placeholders
+        for ph in _PLACEHOLDER_RE.findall(src):
+            if ph not in tgt:
+                issues.append({
+                    "segment_id": sid,
+                    "chapter": ch,
+                    "category": "Accuracy",
+                    "severity": "Critical",
+                    "message": f"Missing placeholder: {ph}",
+                })
+
+        # 2. Numbers (normalized ASCII + Indic digits)
+        src_nums = sorted(_NUMBER_RE.findall(_normalize_digits(src)))
+        tgt_nums = sorted(_NUMBER_RE.findall(_normalize_digits(tgt)))
+        if src_nums != tgt_nums:
+            issues.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "category": "Accuracy",
+                "severity": "Critical",
+                "message": f"Number mismatch: source={src_nums} vs target={tgt_nums}",
+            })
+
+        # 3. Dropped Negation (Critical)
+        if _EN_NEGATION_RE.search(src) and not _has_negation_in_target(tgt):
+            issues.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "category": "Accuracy",
+                "severity": "Critical",
+                "message": "Dropped negation detected in translation.",
+            })
+
+        # 4. Protected strings (URLs and inline code)
+        for url in _URL_RE.findall(src):
+            if url not in tgt:
+                issues.append({
+                    "segment_id": sid,
+                    "chapter": ch,
+                    "category": "Accuracy",
+                    "severity": "Critical",
+                    "message": f"Protected URL changed or removed: {url}",
+                })
+        for code_tok in _CODE_RE.findall(src):
+            if code_tok not in tgt:
+                issues.append({
+                    "segment_id": sid,
+                    "chapter": ch,
+                    "category": "Accuracy",
+                    "severity": "Critical",
+                    "message": f"Protected code span changed: {code_tok}",
+                })
+
+        # 5. Binding Glossary
+        for g in clean_gloss:
+            pat = re.compile(rf"(?<!\w){re.escape(g['source_term'])}(?!\w)", re.IGNORECASE)
+            if pat.search(src) and g["target_term"].lower() not in tgt.lower():
+                issues.append({
+                    "segment_id": sid,
+                    "chapter": ch,
+                    "category": "Terminology",
+                    "severity": "Major",
+                    "message": f"Glossary term missing: '{g['source_term']}' -> '{g['target_term']}'",
+                })
+
+        # 6. Length / Omission check
+        if len(src.strip()) >= 40 and (len(tgt.strip()) / float(max(1, len(src.strip())))) < 0.35:
+            issues.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "category": "Fluency",
+                "severity": "Major",
+                "message": "Translation looks truncated compared to source.",
+            })
+
+    # 7. Style / Rhythm check
+    rhythm = analyze_chapter_rhythm(segments)
+    if rhythm["uniform_rhythm_warning"]:
+        issues.append({
+            "segment_id": "ALL",
+            "chapter": 0,
+            "category": "Style",
+            "severity": "Minor",
+            "message": rhythm["warning_message"],
+        })
+
+    by_sev = {"Minor": 0, "Major": 0, "Critical": 0}
+    by_cat = {"Accuracy": 0, "Terminology": 0, "Fluency": 0, "Style": 0}
+    for iss in issues:
+        by_sev[iss["severity"]] = by_sev.get(iss["severity"], 0) + 1
+        by_cat[iss["category"]] = by_cat.get(iss["category"], 0) + 1
+
+    penalty = by_sev["Critical"] * 18 + by_sev["Major"] * 8 + by_sev["Minor"] * 3
+    qa_score = max(0, min(100, 100 - penalty))
+
+    return {
+        "qa_score": qa_score,
+        "counts_by_severity": by_sev,
+        "counts_by_category": by_cat,
+        "issues": issues,
+        "has_critical": by_sev["Critical"] > 0,
+        "rhythm": rhythm,
+    }
+
+
+# ------------------------------------------------------------------
+# Step 8: Editorial Transparency Card
+# ------------------------------------------------------------------
+
+def build_transparency_card(
+    *,
+    engine_used: str,
+    editor_name: str,
+    edit_percentage: float,
+    qa_score: int,
+    date_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds the mandatory Editorial Transparency Card metadata for export."""
+    return {
+        "statement": "This book uses AI draft + Human Review.",
+        "engine_used": (engine_used or "KLINGUA AI").strip(),
+        "editor_name": (editor_name or "Unassigned").strip(),
+        "edit_percentage": round(float(edit_percentage), 1),
+        "qa_score": int(max(0, min(100, qa_score))),
+        "date": date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    }

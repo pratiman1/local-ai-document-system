@@ -371,6 +371,7 @@ class RuntimeSecretsService:
         user_prompt: str,
         purpose: str = "polish",
         preferred_model: str = "",
+        temperature: float = 0.25,
         timeout: float = 45.0,
         transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
     ) -> Dict[str, Any]:
@@ -398,7 +399,7 @@ class RuntimeSecretsService:
                 }
                 payload = {
                     "model": model,
-                    "temperature": 0.25,
+                    "temperature": float(temperature),
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -435,7 +436,7 @@ class RuntimeSecretsService:
                 url = f"{clean_host}/v1/chat/completions"
                 payload = {
                     "model": model,
-                    "temperature": 0.25,
+                    "temperature": float(temperature),
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -466,7 +467,7 @@ class RuntimeSecretsService:
                 headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                 payload = {
                     "model": model,
-                    "temperature": 0.25,
+                    "temperature": float(temperature),
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -497,7 +498,7 @@ class RuntimeSecretsService:
                 headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                 payload = {
                     "model": model,
-                    "temperature": 0.25,
+                    "temperature": float(temperature),
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},

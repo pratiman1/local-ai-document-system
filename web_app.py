@@ -8020,6 +8020,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     tab_defs: List[Tuple[str, str]] = [
         ("translate", "📖 Translate & Convert"),
+        ("editorial", "✍️ Editorial Studio"),
         ("word", "📝 Page Editing Studio"),
         ("ai_corr", "🤖 AI Correction"),
     ]
@@ -8039,10 +8040,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
     top_tabs = {k: t for (k, _), t in zip(tab_defs, rendered_tabs)}
 
     tab_translate = top_tabs["translate"]
+    tab_editorial = top_tabs["editorial"]
     tab_word = top_tabs["word"]
     tab_ai_corr = top_tabs["ai_corr"]
     tab_books = top_tabs["books"]
     tab_history = top_tabs["history"]
+
+    with tab_editorial:
+        from services.editorial_studio_ui import render_editorial_book_studio
+
+        _render_with_error_boundary(
+            "editorial_studio",
+            lambda: render_editorial_book_studio(
+                current_user=current_user,
+                active_bundle=st.session_state.get("processed_bundle"),
+                default_target_lang=target_langs[0] if target_langs else settings.default_target_lang,
+            ),
+        )
 
     if is_admin:
         with top_tabs["threads"]:
