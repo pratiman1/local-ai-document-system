@@ -5185,16 +5185,24 @@ def _render_word_studio_tab(
                 return f"✅ {base_lbl} (Installed)" if k in pulled_set else f"⬇️ {base_lbl} (Not pulled)"
             return base_lbl
 
-        st.subheader("🤖 Local Offline AI Proofreading & Formatting Assistant (Zero Paid APIs)")
-        installed_hint = f" · Installed: `{', '.join(pulled_models)}`" if pulled_models else ""
-        st.caption(
-            f"Status: **{loc_health['status_label']}**{installed_hint} · Uses your local loopback Ollama model when enabled "
-            "(`LOCALAI_ENABLE_LOCAL_LLM=true`), or falls back automatically to deterministic offline rules."
+        from services.hitl_refiner import build_xss_safe_word_diff_html as _build_studio_diff
+        from services.runtime_secrets import get_runtime_secrets_service as _get_rts_studio
+
+        _book_disp_name = str(
+            active_bundle.get("book_context") or active_bundle.get("original_filename") or "Current Book"
+        )
+        _tgt_disp_lang = str(active_bundle.get("target_lang", "hin"))
+        _rts_studio_sum = _get_rts_studio().get_active_ai_subsystem_summary()
+
+        st.subheader("🤖 AI Proofreading & Formatting Assistant")
+        st.info(
+            f"**Target:** 📖 Book `{_book_disp_name}` · 📄 **Page {cur_p_num} of {len(page_numbers)}** · 🌐 `{_tgt_disp_lang}`  \n"
+            f"**Active AI Engine:** {_rts_studio_sum['status_label']} · Local Ollama: {loc_health['status_label']}"
         )
         lm1, lm2 = st.columns([2.2, 2.0])
         with lm1:
             local_model = st.selectbox(
-                "Local Model",
+                "Local Fallback Model (used when Ollama is active)",
                 options=model_options,
                 format_func=_fmt_local_model,
                 key="studio_local_llm_model",
@@ -5212,13 +5220,15 @@ def _render_word_studio_tab(
 
         la1, la2, la3 = st.columns(3)
         with la1:
-            if st.button("🪄 Fix Grammar (Local AI)", key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
-                with st.spinner(f"Fixing grammar on Page {cur_p_num} with `{local_model}`..."):
+            if st.button(f"🪄 Fix Grammar — Page {cur_p_num}", use_container_width=True, key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
+                _t0 = time.monotonic()
+                with st.spinner(f"Fixing grammar on '{_book_disp_name}' — Page {cur_p_num}..."):
                     res_g = local_ai_fix_grammar(
                         edited_text,
-                        target_lang=active_bundle.get("target_lang", "hin"),
+                        target_lang=_tgt_disp_lang,
                         model_name=local_model,
                     )
+                _el = round(time.monotonic() - _t0, 2)
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_g["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
                 _queue_editor_sync(res_g["text"])
                 if editing_local_file:
@@ -5227,26 +5237,38 @@ def _render_word_studio_tab(
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                if res_g.get("used_fallback"):
-                    reason = res_g.get("fallback_reason") or "Local LLM unavailable."
-                    st.session_state["studio_action_notice"] = (
-                        "warning",
-                        f"Grammar cleaned via `offline_rules` fallback — {reason}",
-                    )
-                else:
-                    st.session_state["studio_action_notice"] = (
-                        "success",
-                        f"Grammar fixed via Local Ollama (`{local_model}`).",
-                    )
+                _changed_g = (res_g["text"].strip() != (edited_text or "").strip())
+                st.session_state["studio_local_ai_last_result"] = {
+                    "action": "🪄 Fix Grammar",
+                    "book": _book_disp_name,
+                    "page": cur_p_num,
+                    "engine": "offline_rules" if res_g.get("used_fallback") else _rts_studio_sum["active_provider"],
+                    "model": res_g.get("model") or local_model,
+                    "elapsed": _el,
+                    "used_fallback": bool(res_g.get("used_fallback")),
+                    "fallback_reason": res_g.get("fallback_reason") or "",
+                    "changed": _changed_g,
+                    "summary": (
+                        f"Updated grammar & punctuation on Page {cur_p_num} of '{_book_disp_name}'."
+                        if _changed_g
+                        else f"Checked Page {cur_p_num} of '{_book_disp_name}' — no grammar changes needed."
+                    ),
+                    "before": edited_text or "",
+                    "after": res_g["text"] or "",
+                    "suggestions": [],
+                }
                 st.rerun()
+            st.caption(f"Fixes grammar, spelling & punctuation on **Page {cur_p_num}** of `{_book_disp_name}`.")
         with la2:
-            if st.button("📐 Auto-Format Page & Paragraphs (Local AI)", key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
-                with st.spinner(f"Auto-formatting Page {cur_p_num} with `{local_model}`..."):
+            if st.button(f"📐 Auto-Format Page {cur_p_num}", use_container_width=True, key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
+                _t0 = time.monotonic()
+                with st.spinner(f"Auto-formatting '{_book_disp_name}' — Page {cur_p_num}..."):
                     res_f = local_ai_auto_format_page(
                         edited_text,
-                        target_lang=active_bundle.get("target_lang", "hin"),
+                        target_lang=_tgt_disp_lang,
                         model_name=local_model,
                     )
+                _el = round(time.monotonic() - _t0, 2)
                 apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_f["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
                 _queue_editor_sync(res_f["text"])
                 if editing_local_file:
@@ -5255,27 +5277,39 @@ def _render_word_studio_tab(
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                if res_f.get("used_fallback"):
-                    reason = res_f.get("fallback_reason") or "Local LLM unavailable."
-                    st.session_state["studio_action_notice"] = (
-                        "warning",
-                        f"Page auto-formatted via `offline_rules` fallback — {reason}",
-                    )
-                else:
-                    st.session_state["studio_action_notice"] = (
-                        "success",
-                        f"Page auto-formatted via Local Ollama (`{local_model}`).",
-                    )
+                _changed_f = (res_f["text"].strip() != (edited_text or "").strip())
+                st.session_state["studio_local_ai_last_result"] = {
+                    "action": "📐 Auto-Format Page & Paragraphs",
+                    "book": _book_disp_name,
+                    "page": cur_p_num,
+                    "engine": "offline_rules" if res_f.get("used_fallback") else _rts_studio_sum["active_provider"],
+                    "model": res_f.get("model") or local_model,
+                    "elapsed": _el,
+                    "used_fallback": bool(res_f.get("used_fallback")),
+                    "fallback_reason": res_f.get("fallback_reason") or "",
+                    "changed": _changed_f,
+                    "summary": (
+                        f"Joined broken line wraps & formatted paragraphs on Page {cur_p_num} of '{_book_disp_name}'."
+                        if _changed_f
+                        else f"Checked Page {cur_p_num} of '{_book_disp_name}' — paragraph formatting is already clean."
+                    ),
+                    "before": edited_text or "",
+                    "after": res_f["text"] or "",
+                    "suggestions": [],
+                }
                 st.rerun()
+            st.caption(f"Joins broken lines, cleans spacing & structures paragraphs on **Page {cur_p_num}**.")
         with la3:
-            if st.button("💡 Suggest Better Words (Local AI)", key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
-                with st.spinner(f"Generating word suggestions for Page {cur_p_num} with `{local_model}`..."):
+            if st.button(f"💡 Suggest Better Words — Page {cur_p_num}", use_container_width=True, key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
+                _t0 = time.monotonic()
+                with st.spinner(f"Analyzing word choices on '{_book_disp_name}' — Page {cur_p_num}..."):
                     res_s = local_ai_suggest_word_improvements(
                         edited_text,
-                        target_lang=active_bundle.get("target_lang", "hin"),
+                        target_lang=_tgt_disp_lang,
                         model_name=local_model,
                         page_number=cur_p_num,
                     )
+                _el = round(time.monotonic() - _t0, 2)
                 new_sugs = res_s.get("suggestions", [])
                 if new_sugs:
                     active_bundle.setdefault("suggestions", []).extend(new_sugs)
@@ -5285,23 +5319,65 @@ def _render_word_studio_tab(
                         multi_bundle["languages"][active_lang] = active_bundle
                         st.session_state["multi_bundle"] = multi_bundle
                     st.session_state["processed_bundle"] = active_bundle
-                    if res_s.get("used_fallback"):
-                        reason = res_s.get("fallback_reason") or "Local LLM unavailable."
-                        st.session_state["studio_action_notice"] = (
-                            "warning",
-                            f"Added {len(new_sugs)} suggestion(s) via `offline_rules` fallback — {reason}",
-                        )
-                    else:
-                        st.session_state["studio_action_notice"] = (
-                            "success",
-                            f"Added {len(new_sugs)} suggestion(s) via Local Ollama (`{local_model}`).",
-                        )
-                    st.rerun()
-                else:
-                    if res_s.get("used_fallback") and res_s.get("fallback_reason"):
-                        st.warning(f"No suggestions found (`offline_rules` fallback — {res_s['fallback_reason']}).")
-                    else:
-                        st.info("No additional word-choice improvements found for this page.")
+                st.session_state["studio_local_ai_last_result"] = {
+                    "action": "💡 Suggest Better Words",
+                    "book": _book_disp_name,
+                    "page": cur_p_num,
+                    "engine": "offline_rules" if res_s.get("used_fallback") else _rts_studio_sum["active_provider"],
+                    "model": res_s.get("model") or local_model,
+                    "elapsed": _el,
+                    "used_fallback": bool(res_s.get("used_fallback")),
+                    "fallback_reason": res_s.get("fallback_reason") or "",
+                    "changed": bool(new_sugs),
+                    "summary": (
+                        f"Added {len(new_sugs)} word-choice suggestion(s) for Page {cur_p_num} of '{_book_disp_name}'."
+                        if new_sugs
+                        else f"Checked Page {cur_p_num} of '{_book_disp_name}' — no additional word suggestions found."
+                    ),
+                    "before": "",
+                    "after": "",
+                    "suggestions": new_sugs,
+                }
+                st.rerun()
+            st.caption(f"Finds awkward phrases on **Page {cur_p_num}** and lists 1-click replacements.")
+
+        # ---- Inline Interactive Result & Before/After Effect Card ----
+        _last_ai_res = st.session_state.get("studio_local_ai_last_result")
+        if isinstance(_last_ai_res, dict):
+            with st.container(border=True):
+                rc1, rc2 = st.columns([4.2, 0.8])
+                with rc1:
+                    _badge_t = "⚠️ Offline Rules Fallback" if _last_ai_res.get("used_fallback") else "✅ AI Completed"
+                    st.markdown(
+                        f"**{_badge_t} · {_last_ai_res['action']}** — Book `{_last_ai_res['book']}` · "
+                        f"Page `{_last_ai_res['page']}` · Engine: `{_last_ai_res['engine']}` (`{_last_ai_res['elapsed']}s`)"
+                    )
+                    st.write(_last_ai_res["summary"])
+                    if _last_ai_res.get("used_fallback") and _last_ai_res.get("fallback_reason"):
+                        st.caption(f"Fallback reason: {_last_ai_res['fallback_reason']}")
+                with rc2:
+                    if st.button("✖️ Clear", key=f"clr_loc_ai_res_{lang_key}_{cur_p_num}", use_container_width=True):
+                        st.session_state.pop("studio_local_ai_last_result", None)
+                        st.rerun()
+                if _last_ai_res.get("changed") and _last_ai_res.get("before") and _last_ai_res.get("after"):
+                    st.markdown("**Before vs. After Effect (Green = Added, Red = Removed):**")
+                    st.markdown(
+                        _build_studio_diff(_last_ai_res["before"], _last_ai_res["after"]),
+                        unsafe_allow_html=True,
+                    )
+                elif _last_ai_res.get("suggestions"):
+                    st.dataframe(
+                        [
+                            {
+                                "Original Phrase": s.get("original_phrase", ""),
+                                "Suggested Replacement": s.get("suggested_phrase", ""),
+                                "Reason": s.get("reason", ""),
+                            }
+                            for s in _last_ai_res["suggestions"]
+                        ],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
     # ---- Suggested AI Enhancement Panel (Claude / ChatGPT / Gemini / DeepSeek) ----
     st.divider()
