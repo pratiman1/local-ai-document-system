@@ -4332,62 +4332,77 @@ def _render_word_studio_tab(
                                 st.rerun()
                             except Exception as exc:
                                 st.error(f"Failed to load file: {sanitize_error_message(exc)}")
-            elif bg_runner is not None and current_user is not None:
-                all_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=False)
-                active_bg = [j for j in all_bg if j.get("status") == "running"]
-                completed_bg = [j for j in all_bg if j.get("status") == "completed" and j.get("result_bundle")]
-                if active_bg:
-                    bg_job = active_bg[0]
-                    done_cnt = len(bg_job.get("completed_pages") or {})
-                    bc1, bc2 = st.columns([3.0, 1.4])
-                    with bc1:
-                        st.info(
-                            f"🔄 Live conversion running (`{bg_job['original_filename']}`): "
-                            f"**{done_cnt} page(s)** completed so far."
-                        )
-                    with bc2:
-                        if st.button("👀 Inspect Completed Pages", disabled=(done_cnt == 0), key="studio_load_partial_btn"):
-                            partial = bg_runner.get_partial_editor_bundle(current_user.tenant_id, bg_job["job_id"])
-                            if partial:
-                                st.session_state["processed_bundle"] = partial
+            elif source_mode == "conversion":
+                # Always show which active/completed book needs proofreading right now
+                _cur_conv_b = processed_bundle
+                if _cur_conv_b is None and isinstance(multi_bundle, dict) and isinstance(multi_bundle.get("languages"), dict) and multi_bundle["languages"]:
+                    _cur_conv_b = next(iter(multi_bundle["languages"].values()), None)
+                if isinstance(_cur_conv_b, dict) and _cur_conv_b.get("pages"):
+                    _cb_name = str(_cur_conv_b.get("original_filename") or _cur_conv_b.get("book_context") or "Converted Book")
+                    _cb_lang = lang_label(str(_cur_conv_b.get("target_lang") or ""))
+                    _cb_pgs = len(_cur_conv_b.get("pages") or [])
+                    _cb_done = bool(_cur_conv_b.get("proofreading_complete"))
+                    st.info(
+                        f"📖 **Book to Proofread:** `{_cb_name}` · **{_cb_pgs} page(s)** · "
+                        f"Target: `{_cb_lang}` · Status: **{'✅ Proofreading Complete' if _cb_done else '⏳ Proofreading Pending'}**"
+                    )
+                if bg_runner is not None and current_user is not None:
+                    all_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=False, user_id=current_user.user_id)
+                    active_bg = [j for j in all_bg if j.get("status") == "running"]
+                    completed_bg = [j for j in all_bg if j.get("status") == "completed" and j.get("result_bundle")]
+                    if active_bg:
+                        bg_job = active_bg[0]
+                        done_cnt = len(bg_job.get("completed_pages") or {})
+                        bc1, bc2 = st.columns([3.0, 1.4])
+                        with bc1:
+                            st.info(
+                                f"🔄 Live conversion running (`{bg_job['original_filename']}`): "
+                                f"**{done_cnt} page(s)** completed so far."
+                            )
+                        with bc2:
+                            if st.button("👀 Inspect Completed Pages", disabled=(done_cnt == 0), key="studio_load_partial_btn"):
+                                partial = bg_runner.get_partial_editor_bundle(current_user.tenant_id, bg_job["job_id"], user_id=current_user.user_id)
+                                if partial:
+                                    st.session_state["processed_bundle"] = partial
+                                    st.session_state.pop("studio_local_bundle", None)
+                                    st.rerun()
+                    elif completed_bg:
+                        latest_done = completed_bg[0]
+                        if processed_bundle is None and multi_bundle is None:
+                            res_done = latest_done["result_bundle"]
+                            if isinstance(res_done, dict) and "languages" in res_done:
+                                multi_bundle = res_done
+                                first_lg = res_done["target_langs"][0]
+                                processed_bundle = res_done["languages"][first_lg]
+                                st.session_state["multi_bundle"] = multi_bundle
+                                st.session_state["processed_bundle"] = processed_bundle
+                                st.session_state["word_active_lang"] = first_lg
+                            elif isinstance(res_done, dict) and "pages" in res_done:
+                                processed_bundle = res_done
+                                st.session_state["processed_bundle"] = processed_bundle
+                        cc1, cc2 = st.columns([3.0, 1.4])
+                        with cc1:
+                            picked_done = st.selectbox(
+                                "Completed Conversion Jobs Ready to Proofread",
+                                options=completed_bg,
+                                format_func=lambda j: f"📖 {j['original_filename']} ({', '.join(j.get('target_langs') or [])})",
+                                key="studio_completed_job_select",
+                            )
+                        with cc2:
+                            st.write("")
+                            if st.button("📝 Load Book", type="primary", key="studio_open_completed_btn"):
+                                res_p = picked_done["result_bundle"]
+                                if isinstance(res_p, dict) and "languages" in res_p:
+                                    st.session_state["multi_bundle"] = res_p
+                                    first_lg = res_p["target_langs"][0]
+                                    st.session_state["processed_bundle"] = res_p["languages"][first_lg]
+                                    st.session_state["word_active_lang"] = first_lg
+                                elif isinstance(res_p, dict) and "pages" in res_p:
+                                    st.session_state["processed_bundle"] = res_p
                                 st.session_state.pop("studio_local_bundle", None)
                                 st.rerun()
-                elif completed_bg:
-                    # Auto-attach latest completed conversion so the output file is ALWAYS visible for editing
-                    latest_done = completed_bg[0]
-                    if processed_bundle is None and multi_bundle is None:
-                        res_done = latest_done["result_bundle"]
-                        if isinstance(res_done, dict) and "languages" in res_done:
-                            multi_bundle = res_done
-                            first_lg = res_done["target_langs"][0]
-                            processed_bundle = res_done["languages"][first_lg]
-                            st.session_state["multi_bundle"] = multi_bundle
-                            st.session_state["processed_bundle"] = processed_bundle
-                            st.session_state["word_active_lang"] = first_lg
-                        elif isinstance(res_done, dict) and "pages" in res_done:
-                            processed_bundle = res_done
-                            st.session_state["processed_bundle"] = processed_bundle
-                    cc1, cc2 = st.columns([3.0, 1.4])
-                    with cc1:
-                        picked_done = st.selectbox(
-                            "Completed Conversion Jobs Ready to Edit",
-                            options=completed_bg,
-                            format_func=lambda j: f"✅ {j['original_filename']} ({', '.join(j.get('target_langs') or [])})",
-                            key="studio_completed_job_select",
-                        )
-                    with cc2:
-                        st.write("")
-                        if st.button("📝 Open for Editing", type="primary", key="studio_open_completed_btn"):
-                            res_p = picked_done["result_bundle"]
-                            if isinstance(res_p, dict) and "languages" in res_p:
-                                st.session_state["multi_bundle"] = res_p
-                                first_lg = res_p["target_langs"][0]
-                                st.session_state["processed_bundle"] = res_p["languages"][first_lg]
-                                st.session_state["word_active_lang"] = first_lg
-                            elif isinstance(res_p, dict) and "pages" in res_p:
-                                st.session_state["processed_bundle"] = res_p
-                            st.session_state.pop("studio_local_bundle", None)
-                            st.rerun()
+                    elif not (isinstance(_cur_conv_b, dict) and _cur_conv_b.get("pages")):
+                        st.info("No converted book loaded yet. Convert a book in **📖 Translate & Convert** or choose **📂 Local Book Folder File**.")
 
     active_lang: Optional[str] = None
     active_bundle: Optional[Dict[str, Any]] = None
@@ -4483,6 +4498,7 @@ def _render_word_studio_tab(
                     af_prog.progress(1.0, text="Done!")
                     _lk = active_lang or active_bundle.get("target_lang", "tgt")
                     for _apg in active_bundle.get("pages", []):
+                        _apg["approved"] = True
                         _apn = int(_apg.get("page_number", 0))
                         if _apn > 0:
                             st.session_state[f"_pending_sync_{_lk}_{_apn}"] = _apg.get("translated_text", "")
@@ -4494,9 +4510,9 @@ def _render_word_studio_tab(
                     st.session_state["processed_bundle"] = active_bundle
                     st.session_state["studio_action_notice"] = (
                         "success",
-                        f"🤖 Auto-aligned & formatted all {af_res['total_pages']} page(s) "
+                        f"🤖 1-Click Proofread & Formatted all {af_res['total_pages']} page(s) and approved all pages "
                         f"(Alignment: `{af_res['alignment_applied']}` · AI: `{af_res['llm_formatted_pages']}` pg, "
-                        f"Offline Rules: `{af_res['fallback_formatted_pages']}` pg).",
+                        f"Offline Rules: `{af_res['fallback_formatted_pages']}` pg). Click **✅ Finish & Save to Book Library** next!",
                     )
                     st.rerun()
             with g_c1:
@@ -4565,7 +4581,26 @@ def _render_word_studio_tab(
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
             "Upload and process a document in the **Translate & Publish** tab first. "
-            "Once processed, your pages and editing suggestions will open here in the MS Word–style Proofreading Studio."
+            "Once processed, your book will appear here for 1-click full-book proofreading."
+        )
+        return
+
+    # Show 1-click status notice cleanly right below the 3-step bar too
+    _top_notice = st.session_state.pop("studio_action_notice", None)
+    if _top_notice:
+        _nlvl, _nmsg = _top_notice
+        getattr(st, _nlvl if _nlvl in ("success", "warning", "error", "info") else "info")(_nmsg)
+
+    # Keep page-by-page manual editor collapsed by default until user explicitly turns it ON
+    _open_page_editor = st.toggle(
+        f"✏️ Open Manual Page-by-Page Editor (Optional — pick a specific page of `{active_bundle.get('original_filename', 'Book')}` to edit)",
+        value=False,
+        key=f"studio_manual_page_toggle_{active_bundle.get('job_id', 'cur')}",
+    )
+    if not _open_page_editor:
+        st.caption(
+            "1-Click mode is active: use **🤖 Auto-Align & Format Entire Book** above to proofread all pages at once, "
+            "then click **✅ Finish & Save to Book Library**. Turn on the toggle above only if you want to edit a specific page manually."
         )
         return
 
