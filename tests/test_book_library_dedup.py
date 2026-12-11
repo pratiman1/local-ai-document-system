@@ -85,3 +85,34 @@ def test_replace_latest_and_deduplicate_book_library(tmp_path: Path) -> None:
     assert not dup_old.exists()
     assert not exact_dup.exists()
     assert set(trashed) == {"novel_hin_v1.txt", "copy_identical.txt"}
+
+
+def test_auto_format_and_align_entire_book_all_pages() -> None:
+    from services.local_ai_formatter import auto_format_and_align_entire_book
+
+    bundle = {
+        "target_lang": "hin",
+        "pages": [
+            {"page_number": 1, "translated_text": "यह पहली पंक्ति है\nजो टूटी हुई थी ."},
+            {"page_number": 2, "translated_text": "यह दूसरी पंक्ति है\nऔर सही होनी चाहिए ."},
+        ],
+    }
+    res = auto_format_and_align_entire_book(
+        bundle,
+        transport_fn=lambda payload: payload["messages"][1]["content"].replace("\n", " ").replace(" .", "।"),
+    )
+    assert res["total_pages"] == 2
+    assert res["llm_formatted_pages"] == 2
+    assert res["alignment_applied"] == "justify"
+    assert all(p["alignment"] == "justify" and p["font_family"] == "Noto Serif" for p in bundle["pages"])
+    assert "।" in bundle["pages"][0]["translated_text"]
+
+
+def test_handoff_never_mutates_ai_corr_widget_key_directly() -> None:
+    """Guard against StreamlitAPIException: tab_word runs AFTER tab_ai_corr, so it must use _pending_ai_corr_mode."""
+    web_src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
+    word_start = web_src.index("def _render_word_studio_tab(")
+    word_end = web_src.index("def _render_ai_correction_tab(")
+    word_body = web_src[word_start:word_end]
+    assert 'st.session_state["ai_corr_workspace_mode"] =' not in word_body
+    assert '_pending_ai_corr_mode' in word_body

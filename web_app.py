@@ -155,6 +155,7 @@ from services.humanizer_engine import (
 from services.local_ai_formatter import (
     CORRECTION_MODES,
     SUGGESTED_LOCAL_MODELS,
+    auto_format_and_align_entire_book,
     check_local_llm_health,
     fix_indic_punctuation_and_spacing,
     format_bullet_lists,
@@ -4455,12 +4456,49 @@ def _render_word_studio_tab(
         _appr_pg_s = sum(1 for _p in (active_bundle.get("pages") or []) if _p.get("approved"))
         with st.container(border=True):
             st.markdown(
-                f"**3-Step Proofreading Guide:** "
-                f"`1. Edit & Approve Pages ({_appr_pg_s}/{_total_pg_s})` → "
-                f"`2. Optional Layout / AI Polish` → "
-                f"`3. Complete & Move to 📚 Book Library`"
+                f"**3-Step Book Finishing Guide:** "
+                f"`1. Auto-Align & Format Entire Book` → "
+                f"`2. Spot-Check Pages ({_appr_pg_s}/{_total_pg_s} approved)` → "
+                f"`3. Finish & Save Final Book to 📚 Book Library`"
             )
-            g_c1, g_c2, g_c3 = st.columns([1.2, 2.0, 2.0])
+            st.caption(
+                "**What each button does:** `Auto-Align & Format Entire Book` uses your active AI model to fix line breaks, paragraphs, "
+                "alignment, and typography across ALL pages at once. `Finish & Save to Book Library` marks proofreading done and moves your "
+                "clean final copy directly into **📚 Book Library** (replacing older drafts)."
+            )
+            g_c0, g_c1, g_c2, g_c3 = st.columns([1.8, 0.95, 1.85, 1.65])
+            with g_c0:
+                if st.button(
+                    f"🤖 Auto-Align & Format Entire Book ({_total_pg_s} Pages)",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"auto_fmt_book_btn_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
+                ):
+                    af_prog = st.progress(0.0, text=f"Auto-formatting all {_total_pg_s} pages...")
+                    af_res = auto_format_and_align_entire_book(
+                        active_bundle,
+                        model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                        progress_cb=lambda c, t, m: af_prog.progress(min(1.0, c / max(1, t)), text=m),
+                    )
+                    af_prog.progress(1.0, text="Done!")
+                    _lk = active_lang or active_bundle.get("target_lang", "tgt")
+                    for _apg in active_bundle.get("pages", []):
+                        _apn = int(_apg.get("page_number", 0))
+                        if _apn > 0:
+                            st.session_state[f"_pending_sync_{_lk}_{_apn}"] = _apg.get("translated_text", "")
+                    if editing_local_file:
+                        st.session_state["studio_local_bundle"] = active_bundle
+                    elif multi_bundle and active_lang:
+                        multi_bundle["languages"][active_lang] = active_bundle
+                        st.session_state["multi_bundle"] = multi_bundle
+                    st.session_state["processed_bundle"] = active_bundle
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"🤖 Auto-aligned & formatted all {af_res['total_pages']} page(s) "
+                        f"(Alignment: `{af_res['alignment_applied']}` · AI: `{af_res['llm_formatted_pages']}` pg, "
+                        f"Offline Rules: `{af_res['fallback_formatted_pages']}` pg).",
+                    )
+                    st.rerun()
             with g_c1:
                 _move_fmt = st.selectbox(
                     "Library Format",
@@ -4471,8 +4509,7 @@ def _render_word_studio_tab(
                 )
             with g_c2:
                 if st.button(
-                    "✅ Complete Proofreading & Move to Book Library",
-                    type="primary",
+                    "✅ Finish & Save to Book Library",
                     use_container_width=True,
                     key=f"complete_and_move_lib_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
                 ):
@@ -4494,14 +4531,14 @@ def _render_word_studio_tab(
                         rep_note = f" Replaced {rep_n} older duplicate(s)." if rep_n else ""
                         st.session_state["studio_action_notice"] = (
                             "success",
-                            f"✅ Proofreading complete! Moved `{mv_res['filename']}` to **📚 Book Library** (`books/{mv_res['book_context']}/`).{rep_note}",
+                            f"✅ Proofreading finished! Saved `{mv_res['filename']}` into **📚 Book Library** (`books/{mv_res['book_context']}/`).{rep_note}",
                         )
                         st.rerun()
                     except Exception as mv_exc:
-                        st.error(f"Could not move book to Book Library: {sanitize_error_message(mv_exc)}")
+                        st.error(f"Could not save book to Book Library: {sanitize_error_message(mv_exc)}")
             with g_c3:
                 if st.button(
-                    "➡️ Hand Off to 🤖 AI Correction → ✍️ Editorial Studio",
+                    "➡️ Send to ✍️ Editorial Studio",
                     use_container_width=True,
                     key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
                 ):
@@ -4513,12 +4550,17 @@ def _render_word_studio_tab(
                     )
                     st.session_state["editorial_chapter_reviews"] = {}
                     st.session_state["ed_active_stage"] = "editor"
-                    st.session_state["ai_corr_workspace_mode"] = "editorial"
+                    # Safe pending-sync key: consumed BEFORE st.radio(key="ai_corr_workspace_mode") on next rerun
+                    st.session_state["_pending_ai_corr_mode"] = "editorial"
                     st.session_state["ed_status_notice"] = (
                         "success",
                         f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
                     )
-                    st.success("Book loaded. Open **🤖 AI Correction & Editorial Studio** above to continue.")
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        "➡️ Book sent to **✍️ Editorial Studio**! Click the **🤖 AI Correction & Editorial Studio** tab above to continue.",
+                    )
+                    st.rerun()
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -8323,6 +8365,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             )
 
     with tab_ai_corr:
+        _pend_ai_mode = st.session_state.pop("_pending_ai_corr_mode", None)
+        if _pend_ai_mode in ("editorial", "quick_rag"):
+            st.session_state["ai_corr_workspace_mode"] = _pend_ai_mode
         st.session_state.setdefault("ai_corr_workspace_mode", "editorial")
         _ai_ws_mode = st.radio(
             "Choose AI Workspace Mode",

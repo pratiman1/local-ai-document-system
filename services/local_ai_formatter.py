@@ -531,6 +531,95 @@ def local_ai_auto_format_page(
     }
 
 
+def auto_format_and_align_entire_book(
+    bundle: Dict[str, Any],
+    *,
+    model_name: str = "qwen2.5:1.5b-instruct",
+    font_family: str = "Noto Serif",
+    font_size: float = 11.5,
+    line_spacing: float = 1.5,
+    paragraph_spacing: int = 6,
+    first_line_indent_em: float = 1.0,
+    margin_preset: str = "normal",
+    show_page_numbers: bool = True,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Automates Page Alignment, Typography, Paragraph Cleanup, and Punctuation across the
+    ENTIRE book in one pass using the active AI model (Admin Vault: DigitalOcean Inference
+    -> Local Ollama -> External AI) with automatic safety-checked offline fallback.
+    """
+    pages = bundle.get("pages") or []
+    target_lang = str(bundle.get("target_lang") or "hin").strip().lower()
+    default_align = "right" if target_lang in ("urd", "ara") else "justify"
+    total = len(pages)
+    llm_pages = 0
+    fallback_pages = 0
+    engines_seen: List[str] = []
+
+    for idx, pg in enumerate(pages, start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Auto-aligning & formatting Page {p_num} of {total}...")
+            except Exception:
+                pass
+        raw_txt = str(pg.get("translated_text") or "").strip()
+        if raw_txt:
+            res = local_ai_auto_format_page(
+                raw_txt,
+                target_lang=target_lang,
+                model_name=model_name,
+                transport_fn=transport_fn,
+            )
+            pg["translated_text"] = res["text"]
+            if res.get("used_fallback"):
+                fallback_pages += 1
+            else:
+                llm_pages += 1
+            eng = str(res.get("engine") or "offline_rules")
+            if eng not in engines_seen:
+                engines_seen.append(eng)
+
+        # Apply uniform book-wide alignment & typography automatically
+        pg["alignment"] = default_align
+        pg["font_family"] = font_family
+        pg["font_size"] = float(font_size)
+        pg["line_spacing"] = float(line_spacing)
+        pg["paragraph_spacing"] = int(paragraph_spacing)
+        pg["first_line_indent_em"] = float(first_line_indent_em)
+        pg["indent_em"] = float(first_line_indent_em)
+        pg["margin_preset"] = margin_preset
+        pg["show_page_numbers"] = bool(show_page_numbers)
+
+    # Keep export_pages_dict synchronized
+    exp_dict = bundle.setdefault("export_pages_dict", {})
+    for pg in pages:
+        pn_key = str(int(pg.get("page_number") or 0))
+        if pn_key != "0":
+            exp_dict[pn_key] = {
+                "page_number": int(pn_key),
+                "translated_text": pg.get("translated_text", ""),
+                "alignment": pg.get("alignment", default_align),
+                "font_family": pg.get("font_family", font_family),
+                "font_size": pg.get("font_size", font_size),
+                "line_spacing": pg.get("line_spacing", line_spacing),
+                "paragraph_spacing": pg.get("paragraph_spacing", paragraph_spacing),
+                "first_line_indent_em": pg.get("first_line_indent_em", first_line_indent_em),
+                "margin_preset": pg.get("margin_preset", margin_preset),
+                "show_page_numbers": pg.get("show_page_numbers", show_page_numbers),
+            }
+
+    return {
+        "total_pages": total,
+        "llm_formatted_pages": llm_pages,
+        "fallback_formatted_pages": fallback_pages,
+        "alignment_applied": default_align,
+        "engines_used": engines_seen or ["offline_rules"],
+    }
+
+
 def local_ai_suggest_word_improvements(
     text: str,
     target_lang: str = "hin",
