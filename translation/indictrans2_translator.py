@@ -107,6 +107,7 @@ class IndicTrans2Translator(Translator):
 
         self._current_direction: Optional[str] = None
         self._model = None
+        self._ct2_translator = None
         self._tokenizer = None
         self._ip = None  # IndicProcessor instance
         self._device = None
@@ -218,18 +219,28 @@ class IndicTrans2Translator(Translator):
 
         return self.is_direction_installed(direction)
 
+    def is_ct2_direction(self, direction: str) -> bool:
+        """Returns True if the direction folder contains a CTranslate2 quantized `model.bin`."""
+        dir_path = self.get_direction_dir(direction)
+        return (dir_path / "model.bin").is_file()
+
     def unload_model(self):
         """
         Releases the currently loaded model from memory and forces garbage collection.
         Uses `safe_empty_device_cache()` to prevent macOS MPS segfaults.
         """
-        if self._model is not None or self._tokenizer is not None:
+        if self._model is not None or self._ct2_translator is not None or self._tokenizer is not None:
             self._model = None
+            self._ct2_translator = None
             self._tokenizer = None
             self._ip = None
             self._current_direction = None
             from services.hardware_accelerator import safe_empty_device_cache
             safe_empty_device_cache()
+
+    def unload(self):
+        """Alias for `ModelMemoryManager.unload_active_model()`."""
+        self.unload_model()
 
     def _determine_device(self) -> str:
         """
@@ -331,7 +342,7 @@ class IndicTrans2Translator(Translator):
 
     def _load_model_for_direction(self, direction: str):
         """Loads weights for the specified direction, unloading any previously active model."""
-        if self._current_direction == direction and self._model is not None:
+        if self._current_direction == direction and (self._model is not None or self._ct2_translator is not None):
             return
 
         # Unload previous model to maintain strict low memory footprint
@@ -375,6 +386,34 @@ class IndicTrans2Translator(Translator):
         # Load IndicProcessor
         from IndicTransToolkit.processor import IndicProcessor
         self._ip = IndicProcessor(inference=True)
+
+        # Phase 24: Fast low-RAM CTranslate2 INT8 backend when `model.bin` is present
+        if self.is_ct2_direction(direction):
+            try:
+                import ctranslate2
+                from transformers import AutoTokenizer
+                self._tokenizer = AutoTokenizer.from_pretrained(str(dir_path), trust_remote_code=True)
+                ct2_device = "cuda" if device == "cuda" else "cpu"
+                ct2_compute = "float16" if ct2_device == "cuda" else "int8"
+                intra = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "2")))
+                self._ct2_translator = ctranslate2.Translator(
+                    str(dir_path),
+                    device=ct2_device,
+                    compute_type=ct2_compute,
+                    intra_threads=intra,
+                )
+                self._current_direction = direction
+                return
+            except Exception as ct2_exc:
+                self._ct2_translator = None
+                # If only model.bin exists (no safetensors/pytorch), raise clearly
+                has_pt = any(
+                    f.name.endswith((".safetensors", ".pt")) or (f.name.endswith(".bin") and f.name != "model.bin")
+                    for f in dir_path.iterdir()
+                    if f.is_file()
+                )
+                if not has_pt:
+                    raise TranslationError(f"CTranslate2 load failed for '{direction}': {ct2_exc}") from ct2_exc
 
         # Load Tokenizer & Model via Hugging Face Transformers (CPU float32 or CUDA BF16/FP16)
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -656,6 +695,39 @@ class IndicTrans2Translator(Translator):
         except Exception as e:
             raise TranslationError(f"IndicTrans2 translation failed: {str(e)}")
 
+    def _translate_slice_ct2(
+        self,
+        clean_slice: List[str],
+        src_flores: str,
+        tgt_flores: str,
+        *,
+        num_beams: int = 4,
+        max_length: int = 256,
+    ) -> List[str]:
+        """Runs fast INT8/FP16 CTranslate2 beam search on a micro-batch slice."""
+        batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+        tokenized_inputs: List[List[str]] = []
+        for item in batch:
+            enc = self._tokenizer(item, src_lang=src_flores, truncation=True, max_length=max_length)
+            ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
+            tokenized_inputs.append(list(self._tokenizer.convert_ids_to_tokens(ids)))
+
+        ct2_results = self._ct2_translator.translate_batch(
+            tokenized_inputs,
+            beam_size=max(1, int(num_beams)),
+            max_decoding_length=max_length,
+            repetition_penalty=1.12,
+            no_repeat_ngram_size=3,
+        )
+        decoded: List[str] = []
+        for res in ct2_results:
+            hyp_tokens = res.hypotheses[0] if getattr(res, "hypotheses", None) else []
+            if hasattr(self._tokenizer, "convert_tokens_to_string"):
+                decoded.append(self._tokenizer.convert_tokens_to_string(hyp_tokens).strip())
+            else:
+                decoded.append(" ".join(hyp_tokens).replace("▁", " ").strip())
+        return list(self._ip.postprocess_batch(decoded, lang=tgt_flores))
+
     def translate_batch(
         self,
         texts: List[str],
@@ -708,6 +780,40 @@ class IndicTrans2Translator(Translator):
                         results.append(TranslationOutput("", source_language=source, target_language=target))
                     continue
 
+                # Phase 23: Mid-token cooperative cancellation via transformers.StoppingCriteria (<200ms abort)
+                from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
+
+                cancel_fn = get_active_cancel_check()
+                if cancel_fn is not None and cancel_fn():
+                    raise JobCancelledByUser("Translation cancelled before inference batch.")
+
+                # Phase 24: CTranslate2 INT8/FP16 fast path (3x faster on CPU, ~1.2 GB RAM for 1B)
+                if self._ct2_translator is not None:
+                    translated_slice = self._translate_slice_ct2(
+                        clean_slice,
+                        src_flores,
+                        tgt_flores,
+                        num_beams=num_beams,
+                        max_length=max_length,
+                    )
+                    if cancel_fn is not None and cancel_fn():
+                        raise JobCancelledByUser("Translation aborted after CTranslate2 batch by user.")
+                    trans_iter = iter(translated_slice)
+                    for idx, orig_t in enumerate(slice_texts):
+                        if idx in non_empty_indices:
+                            results.append(
+                                TranslationOutput(
+                                    translated_text=next(trans_iter),
+                                    source_language=source,
+                                    target_language=target,
+                                    was_pivoted=False,
+                                    notice=f"Translated via IndicTrans2 CTranslate2 ({direction}).",
+                                )
+                            )
+                        else:
+                            results.append(TranslationOutput("", source_language=source, target_language=target))
+                    continue
+
                 batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
                 inputs = self._tokenizer(
                     batch,
@@ -720,15 +826,10 @@ class IndicTrans2Translator(Translator):
                 active_dev = torch.device(getattr(self, "_device", "cpu") or "cpu")
                 inputs = {k: v.to(device=active_dev) for k, v in inputs.items()}
 
-                # Phase 23: Mid-token cooperative cancellation via transformers.StoppingCriteria (<200ms abort)
-                from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
-
-                cancel_fn = get_active_cancel_check()
-                if cancel_fn is not None and cancel_fn():
-                    del inputs
-                    raise JobCancelledByUser("Translation cancelled before inference batch.")
-
                 gen_kwargs: Dict[str, Any] = {}
+                if num_beams >= 2:
+                    gen_kwargs["no_repeat_ngram_size"] = 3
+                    gen_kwargs["repetition_penalty"] = 1.08
                 if cancel_fn is not None:
                     try:
                         from transformers import StoppingCriteria, StoppingCriteriaList

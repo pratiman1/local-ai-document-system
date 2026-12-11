@@ -206,3 +206,70 @@ def verify_target_script(
         "target_letter_ratio": ratio,
         "reason": "",
     }
+
+
+def score_translation_fluency(
+    source_text: str,
+    translated_text: str,
+    source_lang: str,
+    target_lang: str,
+) -> Dict[str, Any]:
+    """
+    Phase 24: Lightweight deterministic Human-Fluency & Adequacy Quality Gate (0–100).
+    Flags untranslated Latin bleed-through, repeated n-gram stutter loops, and severe
+    truncation so the pipeline can automatically retry with deeper beam search.
+    """
+    import re
+    from collections import Counter
+
+    src = (source_text or "").strip()
+    out = (translated_text or "").strip()
+    if not src:
+        return {"score": 100, "needs_retry": False, "issues": [], "latin_bleed_ratio": 0.0}
+
+    issues: list[str] = []
+    score = 100
+
+    script_chk = verify_target_script(src, out, source_lang, target_lang)
+    if not script_chk.get("ok", True):
+        issues.append(f"script_mismatch: {script_chk.get('reason', '')}")
+        score -= 55
+
+    tgt_code = _norm_lang(target_lang)
+    is_non_latin = tgt_code in _TARGET_SCRIPT_RANGES
+
+    # 1. Detect untranslated English/Latin bleed-through inside non-Latin output
+    words = [w for w in re.split(r"\s+", out) if w]
+    latin_bleed_ratio = 0.0
+    if is_non_latin and len(words) >= 4:
+        # Exclude ALL-CAPS acronyms (e.g. FIR, IPC, BNS, PDF, AI)
+        bleed_words = [
+            w for w in words
+            if re.fullmatch(r"[A-Za-z][a-z]{3,}[.,;:!?]?", w)
+        ]
+        latin_bleed_ratio = round(len(bleed_words) / float(len(words)), 3)
+        if latin_bleed_ratio > 0.15:
+            issues.append(f"latin_bleed_through ({latin_bleed_ratio * 100:.1f}% untranslated words)")
+            score -= min(35, int(latin_bleed_ratio * 100))
+
+    # 2. Detect NMT stutter / repeated 3-gram loops
+    if len(words) >= 9:
+        trigrams = [tuple(words[i : i + 3]) for i in range(len(words) - 2)]
+        most_common_tg, tg_count = Counter(trigrams).most_common(1)[0]
+        if tg_count >= 3:
+            issues.append(f"ngram_repetition ('{' '.join(most_common_tg)}' x{tg_count})")
+            score -= 30
+
+    # 3. Detect severe truncation / under-translation on multi-word sentences
+    if len(src) >= 40 and len(out) < max(10, int(len(src) * 0.25)):
+        issues.append("severe_truncation")
+        score -= 30
+
+    score = max(0, min(100, score))
+    return {
+        "score": score,
+        "needs_retry": bool(score < 72 or len(issues) > 0),
+        "issues": issues,
+        "latin_bleed_ratio": latin_bleed_ratio,
+    }
+

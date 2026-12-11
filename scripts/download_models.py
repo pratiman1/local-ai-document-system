@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from services.translation_models import (
     ALLOWLISTED_DOWNLOAD_MODEL_IDS,
+    HUMANIZER_OLLAMA_MODELS,
     download_model_to_disk,
     get_model_disk_checklist,
 )
@@ -45,6 +46,7 @@ def main(
     *,
     hf_downloader: Optional[Callable[[str, Path], Path]] = None,
     subprocess_runner: Optional[Callable[..., Any]] = None,
+    ct2_converter: Optional[Callable[[Path, Path, str], Path]] = None,
 ) -> int:
     parser = argparse.ArgumentParser(
         description="Disk-only downloader and status checklist for commercial-safe translation models."
@@ -57,6 +59,12 @@ def main(
         nargs="+",
         metavar="MODEL_ID",
         help=f"Download specific allowlisted model IDs ({', '.join(sorted(ALLOWLISTED_DOWNLOAD_MODEL_IDS))}).",
+    )
+    group.add_argument(
+        "--humanizer-models",
+        nargs="+",
+        metavar="OLLAMA_TAG",
+        help=f"Pull allowlisted Pass-2 Bilingual Humanizer models via Ollama ({', '.join(HUMANIZER_OLLAMA_MODELS.keys())}).",
     )
     parser.add_argument(
         "--models-root",
@@ -75,6 +83,33 @@ def main(
     if args.status:
         _print_status_table(models_root, probe_ollama=False)
         return 0
+
+    if args.humanizer_models:
+        import subprocess as _sp
+        runner = subprocess_runner if subprocess_runner is not None else _sp.run
+        if subprocess_runner is None and shutil.which("ollama") is None:
+            print("[ERROR] Ollama CLI not installed on this machine.", file=sys.stderr)
+            return 1
+        exit_code = 0
+        for tag in args.humanizer_models:
+            clean_tag = str(tag).strip()
+            if clean_tag not in HUMANIZER_OLLAMA_MODELS:
+                print(
+                    f"[ERROR] '{clean_tag}' is not in the allowlisted Humanizer Ollama models: "
+                    f"{sorted(HUMANIZER_OLLAMA_MODELS.keys())}",
+                    file=sys.stderr,
+                )
+                exit_code = 1
+                continue
+            proc = runner(["ollama", "pull", clean_tag], capture_output=True, text=True, timeout=600, check=False)
+            rc = getattr(proc, "returncode", 1)
+            if rc == 0:
+                print(f"[OK] Pulled humanizer model '{clean_tag}' via Ollama.")
+            else:
+                err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:300]
+                print(f"[FAILED] ollama pull {clean_tag}: {err}", file=sys.stderr)
+                exit_code = 1
+        return exit_code
 
     targets = sorted(ALLOWLISTED_DOWNLOAD_MODEL_IDS) if args.all else list(args.models or [])
     exit_code = 0
@@ -97,6 +132,7 @@ def main(
                 models_root=models_root,
                 hf_downloader=hf_downloader,
                 subprocess_runner=subprocess_runner,
+                ct2_converter=ct2_converter,
             )
             status = res.get("status", "unknown")
             if status == "requires_hf_token":

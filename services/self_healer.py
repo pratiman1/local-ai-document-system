@@ -70,6 +70,8 @@ LIBRARY_VERSION_SPECS: Tuple[Dict[str, str], ...] = (
     {"pip_name": "torch", "import_name": "torch", "min_version": "2.2.0", "category": "ml_core", "purpose": "CPU & CUDA/MPS GPU ML Engine"},
     {"pip_name": "transformers", "import_name": "transformers", "min_version": "4.40.0", "category": "ml_core", "purpose": "IndicTrans2 / Sarvam / Vak Loader"},
     {"pip_name": "IndicTransToolkit", "import_name": "IndicTransToolkit", "min_version": "1.0.0", "category": "ml_core", "purpose": "IndicTrans2 Pre/Post Processor"},
+    {"pip_name": "ctranslate2", "import_name": "ctranslate2", "min_version": "4.0.0", "category": "ml_core", "purpose": "Fast INT8 IndicTrans2-1B CPU/GPU Inference"},
+    {"pip_name": "accelerate", "import_name": "accelerate", "min_version": "0.30.0", "category": "ml_core", "purpose": "Low-RAM Sharded FP16/BF16 Model Loading"},
 )
 
 UPGRADE_ALLOWLISTED_SPECS: Dict[str, Dict[str, str]] = {s["pip_name"]: s for s in LIBRARY_VERSION_SPECS}

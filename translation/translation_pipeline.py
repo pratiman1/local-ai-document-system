@@ -90,7 +90,7 @@ from translation.indic_text_processor import (
     normalize_visarga_colon,
 )
 from translation.hindi_rules import apply_pre_editor_hindi_rules
-from translation.script_guard import verify_target_script
+from translation.script_guard import score_translation_fluency, verify_target_script
 
 
 def chunk_text(text: str, max_chunk_chars: int = TRANSLATION_CHUNK_SIZE) -> List[str]:
@@ -336,42 +336,62 @@ def translate_units_batch(
             elif is_english_target:
                 restored_t = postprocess_english_translation(restored_t, return_records=False)
 
-            # 6. Language-aware quality validation (never flags English Latin output)
+            # 6. Language-aware quality & fluency validation (Phase 24: detects bleed-through & stutter loops)
             is_empty = not restored_t.strip()
             is_too_short = (len(restored_t.strip()) < len(u["english_text"].strip()) * 0.3) if len(u["english_text"].strip()) > 15 else False
             is_mostly_latin = _is_wrong_latin_output(restored_t)
+            fluency_chk = score_translation_fluency(u["english_text"], restored_t, norm_src, norm_tgt)
+            fluency_retry = bool(fluency_chk.get("needs_retry"))
 
-            if is_empty or is_too_short or is_mostly_latin:
+            if is_empty or is_too_short or is_mostly_latin or fluency_retry:
                 log_human_review_flag(
                     page_number,
-                    f"Unit Quality Flag ({u.get('unit_id')} empty={is_empty}, short={is_too_short}, latin={is_mostly_latin})",
+                    f"Unit Quality Flag ({u.get('unit_id')} empty={is_empty}, short={is_too_short}, "
+                    f"latin={is_mostly_latin}, fluency={fluency_chk.get('score')})",
                     f"{u['english_text'][:80]} -> {restored_t[:80]}"
                 )
-                # Retry once with max_length=512
+                # Retry once with max_length=512 and deeper beam search (num_beams=4) when supported
+                prev_beams = getattr(translator, "_num_beams", None)
+                bumped_beams = False
                 try:
+                    if hasattr(translator, "configure_decoding") and isinstance(prev_beams, int) and prev_beams < 4:
+                        translator.configure_decoding(num_beams=4)
+                        bumped_beams = True
                     if hasattr(translator, "translate_batch"):
                         single_retry = translator.translate_batch([u["english_text"]], source=norm_src, target=norm_tgt, max_length=512)
                         retry_text = single_retry[0].translated_text if single_retry else ""
                     else:
                         retry_text = translator.translate(u["english_text"], source=norm_src, target=norm_tgt).translated_text
                     if retry_text and retry_text.strip():
-                        restored_t = retry_text
-                        if is_hindi_target:
-                            restored_t = apply_pre_editor_hindi_rules(
-                                u["english_text"],
-                                restored_t,
-                                page_number=page_number,
-                                target_lang=norm_tgt,
-                                domain_profile=profile,
-                            )
-                        restored_t = cm.enforce_consistency(u["english_text"], restored_t, page_number=page_number)
-                        if is_english_target:
-                            restored_t = postprocess_english_translation(restored_t, return_records=False)
+                        cand_fluency = score_translation_fluency(u["english_text"], retry_text, norm_src, norm_tgt)
+                        # Accept retry if original was empty/bad or retry improved fluency score
+                        if is_empty or is_too_short or is_mostly_latin or cand_fluency["score"] >= fluency_chk["score"]:
+                            restored_t = retry_text
+                            fluency_chk = cand_fluency
+                            if is_hindi_target and verify_target_script(u["english_text"], restored_t, norm_src, norm_tgt)["ok"]:
+                                restored_t = apply_pre_editor_hindi_rules(
+                                    u["english_text"],
+                                    restored_t,
+                                    page_number=page_number,
+                                    target_lang=norm_tgt,
+                                    domain_profile=profile,
+                                )
+                            restored_t = cm.enforce_consistency(u["english_text"], restored_t, page_number=page_number)
+                            if is_english_target:
+                                restored_t = postprocess_english_translation(restored_t, return_records=False)
                 except TenantIsolationError:
                     raise
                 except Exception:
                     pass
+                finally:
+                    if bumped_beams and prev_beams is not None:
+                        try:
+                            translator.configure_decoding(num_beams=prev_beams)
+                        except Exception:
+                            pass
 
+            u["fluency_score"] = int(fluency_chk.get("score", 100))
+            u["fluency_issues"] = list(fluency_chk.get("issues", []))
             u["translated_text"] = restored_t
             u["hindi_text"] = restored_t
 

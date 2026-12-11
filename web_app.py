@@ -147,6 +147,11 @@ from services.pipeline_controller import (
     run_parallel_page_stage,
 )
 from services.service_mesh import get_default_microservice_client
+from services.humanizer_engine import (
+    HUMANIZER_TONE_PROFILES,
+    TRANSLATION_QUALITY_MODES,
+    humanize_translation_page,
+)
 from services.local_ai_formatter import (
     CORRECTION_MODES,
     SUGGESTED_LOCAL_MODELS,
@@ -1635,6 +1640,8 @@ def run_multilang_processing_stages(
     preferred_output_format: str = "same_as_input",
     literary_polish_mode: str = "smart_flagged",
     translate_images: bool = False,
+    quality_mode: str = "balanced_1b",
+    tone_profile: str = "natural_book",
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -2052,6 +2059,49 @@ def run_multilang_processing_stages(
                         )
                     if enh_res.get("cancelled") or (controller is not None and controller.is_cancelled):
                         raise JobCancelledByUser("Conversion stopped by user during Stage 3 Enhancement.")
+
+                    # Phase 24: Optional Pass-2 Bilingual LLM Humanizer (Studio 100% Human mode)
+                    if quality_mode == "studio_human" and norm_mode == "offline":
+                        try:
+                            llm_health = check_local_llm_health(timeout=1.0)
+                            if llm_health.get("available"):
+                                avail_models = llm_health.get("models") or []
+                                hum_model = avail_models[0] if avail_models else "qwen2.5:3b-instruct"
+                                for pref_m in ("gemma3:4b", "qwen2.5:7b-instruct", "qwen2.5:3b-instruct"):
+                                    if any(m.startswith(pref_m) for m in avail_models):
+                                        hum_model = next(m for m in avail_models if m.startswith(pref_m))
+                                        break
+                                enh_pages_map = enh_res.get("pages", {})
+                                for idx_h, p_h in enumerate(translated_pages, start=1):
+                                    _check_ctrl()
+                                    pn_h = int(p_h.get("page_number", idx_h))
+                                    e_pg = enh_pages_map.get(pn_h) or {}
+                                    draft_txt = (
+                                        e_pg.get("enhanced_translation")
+                                        if e_pg.get("status") == "Done" and e_pg.get("enhanced_translation")
+                                        else p_h.get("translated_text", "")
+                                    )
+                                    src_txt = p_h.get("original_text") or e_pg.get("source_text") or ""
+                                    h_res = humanize_translation_page(
+                                        source_text=src_txt,
+                                        draft_translation=draft_txt,
+                                        source_lang=source_lang,
+                                        target_lang=tgt_lang,
+                                        tone_profile=tone_profile,
+                                        model_name=hum_model,
+                                        cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                                    )
+                                    if h_res.get("used_llm") and h_res.get("humanized_text"):
+                                        p_h["translated_text"] = h_res["humanized_text"]
+                                        p_h["humanizer_diff_html"] = h_res.get("diff_html", "")
+                                        p_h["humanizer_polished"] = h_res.get("paragraphs_polished", 0)
+                                        p_h["humanizer_reverted"] = h_res.get("reverted_paragraphs", 0)
+                                        if isinstance(e_pg, dict) and e_pg:
+                                            e_pg["enhanced_translation"] = h_res["humanized_text"]
+                        except JobCancelledByUser:
+                            raise
+                        except Exception:
+                            pass
 
                     # Phase 21: Parallel deterministic language-specific grammar + safety check + word-level diff
                     _check_ctrl()
@@ -4397,6 +4447,25 @@ def _render_word_studio_tab(
                             mark_language_proofreading_complete(multi_bundle, active_lang, complete=False)
                             st.session_state["multi_bundle"] = multi_bundle
                             st.rerun()
+
+    if active_bundle and active_bundle.get("pages"):
+        if st.button(
+            "➡️ Hand Off Book to ✍️ Editorial Studio (Glossary, Human Review, QA & EPUB 3)",
+            key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
+        ):
+            from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+            chs_h = build_chapters_from_bundle(active_bundle)
+            st.session_state["segments"] = segment_chapters_to_records(chs_h)
+            st.session_state["editorial_book_title"] = str(
+                active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
+            )
+            st.session_state["editorial_chapter_reviews"] = {}
+            st.session_state["ed_active_stage"] = "editor"
+            st.session_state["ed_status_notice"] = (
+                "success",
+                f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
+            )
+            st.success("Book loaded into **✍️ Editorial Studio**. Click the **✍️ Editorial Studio** tab above to continue.")
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -7821,6 +7890,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
             if selected_model_meta.get("remediation"):
                 st.caption(f"Fix: {selected_model_meta['remediation']}")
 
+        # Phase 24: Human-Quality Mode & Tone / Register Profile
+        _q_keys = list(TRANSLATION_QUALITY_MODES.keys())
+        _sel_q_mode = st.selectbox(
+            "✨ Human-Quality Mode",
+            options=_q_keys,
+            index=_q_keys.index(st.session_state.get("translation_quality_mode", "balanced_1b"))
+            if st.session_state.get("translation_quality_mode") in _q_keys else 1,
+            key="translation_quality_mode",
+            format_func=lambda k: TRANSLATION_QUALITY_MODES[k]["label"],
+            help="Studio 100% Human adds a safety-checked Pass-2 Bilingual LLM Humanizer via local Ollama.",
+        )
+        _t_keys = list(HUMANIZER_TONE_PROFILES.keys())
+        st.selectbox(
+            "🎭 Tone / Register",
+            options=_t_keys,
+            index=_t_keys.index(st.session_state.get("humanizer_tone_profile", "natural_book"))
+            if st.session_state.get("humanizer_tone_profile") in _t_keys else 0,
+            key="humanizer_tone_profile",
+            format_func=lambda k: HUMANIZER_TONE_PROFILES[k]["label"],
+            help="Controls literary, formal legal, business, or conversational register during polishing.",
+        )
+        st.caption(TRANSLATION_QUALITY_MODES[_sel_q_mode]["description"])
+
         mc_load, mc_unload = st.columns([1.6, 1.0])
         with mc_load:
             if st.button("🧠 Load & Test Model", key="smoke_test_model_btn"):
@@ -8049,11 +8141,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
     with tab_editorial:
         from services.editorial_studio_ui import render_editorial_book_studio
 
+        _ed_bundle = st.session_state.get("processed_bundle")
+        if not (_ed_bundle and _ed_bundle.get("pages")):
+            _mb = st.session_state.get("multi_bundle")
+            if isinstance(_mb, dict) and isinstance(_mb.get("languages"), dict) and _mb["languages"]:
+                _first_lg = next(iter(_mb["languages"].values()), None)
+                if isinstance(_first_lg, dict) and _first_lg.get("pages"):
+                    _ed_bundle = _first_lg
+        if not (_ed_bundle and _ed_bundle.get("pages")):
+            _recent_bg = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
+            if _recent_bg:
+                _ed_bundle = bg_runner.get_partial_editor_bundle(
+                    current_user.tenant_id,
+                    _recent_bg[0]["job_id"],
+                    user_id=current_user.user_id,
+                )
+
         _render_with_error_boundary(
             "editorial_studio",
             lambda: render_editorial_book_studio(
                 current_user=current_user,
-                active_bundle=st.session_state.get("processed_bundle"),
+                active_bundle=_ed_bundle,
                 default_target_lang=target_langs[0] if target_langs else settings.default_target_lang,
             ),
         )
@@ -8573,6 +8681,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             preferred_output_format=preferred_output_format,
                             literary_polish_mode=literary_polish_mode,
                             translate_images=bool(translate_images),
+                            quality_mode=str(st.session_state.get("translation_quality_mode", "balanced_1b")),
+                            tone_profile=str(st.session_state.get("humanizer_tone_profile", "natural_book")),
                         ):
                             elapsed_s = time.monotonic() - started_at
                             elapsed_lbl = format_duration(elapsed_s)

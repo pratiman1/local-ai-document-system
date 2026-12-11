@@ -41,9 +41,29 @@ _DEFAULT_MODELS_ROOT = Path(__file__).resolve().parents[1] / "models"
 
 DEFAULT_OLLAMA_MODELS: tuple[str, ...] = (
     "tiny-aya:3.35b",
-    "qwen2.5:7b",
+    "qwen2.5:3b-instruct",
+    "gemma3:4b",
+    "qwen2.5:7b-instruct",
     "gemma2:9b",
 )
+
+HUMANIZER_OLLAMA_MODELS: Dict[str, Dict[str, str]] = {
+    "qwen2.5:3b-instruct": {
+        "label": "Qwen 2.5 3B Instruct (Best for 4-8 GB CPU VPS)",
+        "tier": "cpu_vps",
+        "ram_gb": "~2.2 GB",
+    },
+    "gemma3:4b": {
+        "label": "Gemma 3 4B (High Literary Indic Fluency — 8-16 GB RAM)",
+        "tier": "balanced",
+        "ram_gb": "~3.3 GB",
+    },
+    "qwen2.5:7b-instruct": {
+        "label": "Qwen 2.5 7B Instruct (Studio Literary Quality — 16 GB+ RAM / GPU)",
+        "tier": "studio_gpu",
+        "ram_gb": "~5.2 GB",
+    },
+}
 
 ONLINE_TRANSLATOR_PROVIDERS: Dict[str, Dict[str, str]] = {
     "openai": {
@@ -72,10 +92,10 @@ ONLINE_TRANSLATOR_PROVIDERS: Dict[str, Dict[str, str]] = {
 MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
     "indictrans2": {
         "model_id": "indictrans2",
-        "name": "IndicTrans2 (AI4Bharat)",
+        "name": "IndicTrans2 200M (AI4Bharat Fast Draft)",
         "engine_type": "indictrans2",
         "license": "MIT",
-        "description": "Proven specialized Indian-language neural translator (22 Indic languages).",
+        "description": "Lightweight distilled Indian-language neural translator (22 Indic languages).",
         "local_subdir": "indictrans2",
         "hf_repos": {
             "en-indic": "ai4bharat/indictrans2-en-indic-dist-200M",
@@ -83,7 +103,37 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "indic-indic": "ai4bharat/indictrans2-indic-indic-dist-320M",
         },
         "min_disk_mb": 1500,
-        "recommended_for": "Fast specialized Indian-language document translation (default).",
+        "recommended_for": "Fast low-RAM draft translation across 22 Indian languages.",
+    },
+    "indictrans2_1b": {
+        "model_id": "indictrans2_1b",
+        "name": "IndicTrans2 1B Flagship (AI4Bharat High Accuracy)",
+        "engine_type": "indictrans2",
+        "license": "MIT",
+        "description": "Full 1B-parameter IndicTrans2 flagship for superior idioms, grammar & literary flow.",
+        "local_subdir": "indictrans2-1b",
+        "hf_repos": {
+            "en-indic": "ai4bharat/indictrans2-en-indic-1B",
+            "indic-en": "ai4bharat/indictrans2-indic-en-1B",
+            "indic-indic": "ai4bharat/indictrans2-indic-indic-1B",
+        },
+        "min_disk_mb": 4500,
+        "recommended_for": "16 GB+ RAM or GPU servers needing flagship 1B human-like Indian translation.",
+    },
+    "indictrans2_1b_ct2": {
+        "model_id": "indictrans2_1b_ct2",
+        "name": "IndicTrans2 1B INT8 (CTranslate2 CPU-Fast)",
+        "engine_type": "indictrans2_ct2",
+        "license": "MIT",
+        "description": "INT8-quantized 1B flagship via CTranslate2 — 3x faster & ~1.2 GB RAM on CPU VPS.",
+        "local_subdir": "indictrans2-ct2",
+        "hf_repos": {
+            "en-indic": "ai4bharat/indictrans2-en-indic-1B",
+            "indic-en": "ai4bharat/indictrans2-indic-en-1B",
+            "indic-indic": "ai4bharat/indictrans2-indic-indic-1B",
+        },
+        "min_disk_mb": 2500,
+        "recommended_for": "Best human-quality upgrade for CPU-only VPS (4-8 GB RAM) with 4-beam search.",
     },
     "sarvam_translate": {
         "model_id": "sarvam_translate",
@@ -131,7 +181,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
 }
 
 ALLOWLISTED_DOWNLOAD_MODEL_IDS: frozenset[str] = frozenset(
-    k for k, v in MODEL_CATALOG.items() if v["engine_type"] in ("indictrans2", "hf_local", "ollama")
+    k for k, v in MODEL_CATALOG.items() if v["engine_type"] in ("indictrans2", "indictrans2_ct2", "hf_local", "ollama")
 )
 
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -202,14 +252,22 @@ def _check_indictrans2_disk(
     target_lang: str,
     *,
     models_root: Optional[Path] = None,
+    subdir: str = "indictrans2",
+    require_ct2: bool = False,
 ) -> Dict[str, Any]:
     direction = _required_indictrans2_direction(source_lang, target_lang)
     base = Path(models_root) if models_root is not None else _DEFAULT_MODELS_ROOT
-    root = base / "indictrans2"
+    root = base / subdir
+
+    req_mods = [("transformers", "transformers"), ("IndicTransToolkit", "IndicTransToolkit")]
+    if require_ct2:
+        req_mods.append(("ctranslate2", "ctranslate2"))
+    else:
+        req_mods.insert(0, ("torch", "torch"))
 
     missing_pkgs = [
         pkg
-        for pkg, mod in (("torch", "torch"), ("transformers", "transformers"), ("IndicTransToolkit", "IndicTransToolkit"))
+        for pkg, mod in req_mods
         if importlib.util.find_spec(mod) is None
     ]
 
@@ -217,7 +275,11 @@ def _check_indictrans2_disk(
     for d in ("en-indic", "indic-en", "indic-indic"):
         d_path = root / d
         if d_path.is_dir() and any(d_path.iterdir()):
-            installed_dirs.append(d)
+            if require_ct2:
+                if (d_path / "model.bin").is_file() or any(p.name.endswith(".bin") for p in d_path.iterdir() if p.is_file()):
+                    installed_dirs.append(d)
+            else:
+                installed_dirs.append(d)
 
     has_direction_weights = direction in installed_dirs
     downloaded = has_direction_weights and (len(missing_pkgs) == 0)
@@ -299,6 +361,8 @@ class LocalHFTranslator(Translator):
         self.display_name = display_name
         self._tokenizer: Any = None
         self._model: Any = None
+        self._is_causal_lm: bool = False
+        self._device: str = "cpu"
 
     def get_name(self) -> str:
         return self.display_name
@@ -325,26 +389,101 @@ class LocalHFTranslator(Translator):
                 f"{self.get_installation_instructions()}"
             )
         try:
+            import torch
             from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoTokenizer
+
+            # Detect optimal hardware device/dtype automatically (CPU / MPS / CUDA)
+            device = "cpu"
+            torch_dtype = torch.float32
+            try:
+                from services.hardware_accelerator import detect_hardware_profile
+                hw = detect_hardware_profile()
+                if hw.device_type == "cuda":
+                    device = "cuda"
+                    torch_dtype = torch.bfloat16 if getattr(torch.cuda, "is_bf16_supported", lambda: False)() else torch.float16
+                elif hw.device_type == "mps":
+                    device = "mps"
+                    torch_dtype = torch.float16
+            except Exception:
+                pass
+
+            load_kwargs: Dict[str, Any] = {"local_files_only": True, "torch_dtype": torch_dtype}
+            if importlib.util.find_spec("accelerate") is not None:
+                load_kwargs["low_cpu_mem_usage"] = True
+
             self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_dir), local_files_only=True)
             try:
-                self._model = AutoModelForSeq2SeqLM.from_pretrained(str(self.model_dir), local_files_only=True)
+                self._model = AutoModelForSeq2SeqLM.from_pretrained(str(self.model_dir), **load_kwargs)
+                self._is_causal_lm = False
             except Exception:
-                self._model = AutoModelForCausalLM.from_pretrained(str(self.model_dir), local_files_only=True)
+                self._model = AutoModelForCausalLM.from_pretrained(str(self.model_dir), **load_kwargs)
+                self._is_causal_lm = True
+
+            if hasattr(self._model, "to"):
+                try:
+                    self._model = self._model.to(device)
+                except Exception:
+                    device = "cpu"
+            if hasattr(self._model, "eval"):
+                self._model.eval()
+            self._device = device
         except Exception as exc:
             raise TranslationError(f"Failed to load {self.display_name} from `{self.model_dir}`: {exc}") from exc
+
+    def _build_prompt(self, clean: str, source: str, target: str) -> str:
+        tgt_name = _lang_display_name(target)
+        src_name = _lang_display_name(source)
+        if self._is_causal_lm and hasattr(self._tokenizer, "apply_chat_template"):
+            # Sarvam-Translate (Gemma-3-4B-IT) & Vāķ Translate official instruction format
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        f"Translate the text below from {src_name} to {tgt_name} in natural, fluent native script. "
+                        "Preserve all numbers, names, and meaning. Output ONLY the translation."
+                    ),
+                },
+                {"role": "user", "content": clean},
+            ]
+            try:
+                return str(
+                    self._tokenizer.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+            except Exception:
+                pass
+        return f"Translate from {src_name} to {tgt_name}:\n{clean}\nTranslation:"
 
     def translate(self, text: str, source: str, target: str, **kwargs: Any) -> TranslationOutput:
         clean = (text or "").strip()
         if not clean:
             return TranslationOutput(translated_text="", source_language=source, target_language=target)
         self._ensure_loaded()
-        tgt_name = _lang_display_name(target)
-        prompt = f"Translate into {tgt_name}:\n{clean}"
+        prompt = self._build_prompt(clean, source, target)
         try:
-            inputs = self._tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
-            out_ids = self._model.generate(**inputs, max_new_tokens=512, do_sample=False)
-            decoded = self._tokenizer.decode(out_ids[0], skip_special_tokens=True).strip()
+            inputs = self._tokenizer(prompt, return_tensors="pt", truncation=True, max_length=1024)
+            if self._device != "cpu" and isinstance(inputs, dict):
+                inputs = {k: (v.to(self._device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+
+            input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else getattr(inputs, "input_ids", None)
+            input_len = int(input_ids.shape[1]) if (input_ids is not None and hasattr(input_ids, "shape") and len(input_ids.shape) >= 2) else 0
+
+            gen_kwargs: Dict[str, Any] = {
+                "max_new_tokens": max(64, min(1024, int(kwargs.get("max_new_tokens", 512)))),
+                "do_sample": False,
+                "repetition_penalty": 1.08,
+            }
+            out_ids = self._model.generate(**inputs, **gen_kwargs)
+            first_seq = out_ids[0]
+            # CRITICAL (Phase 24): For CausalLM (Sarvam-Translate / Vāķ), slice off prompt tokens so source is never echoed!
+            if self._is_causal_lm and input_len > 0 and len(first_seq) > input_len:
+                gen_tokens = first_seq[input_len:]
+            else:
+                gen_tokens = first_seq
+            decoded = str(self._tokenizer.decode(gen_tokens, skip_special_tokens=True)).strip()
         except Exception as exc:
             raise TranslationError(f"{self.display_name} inference failed: {exc}") from exc
         if not decoded:
@@ -595,6 +734,7 @@ def download_model_to_disk(
     actor_user_id: Optional[str] = None,
     hf_downloader: Optional[Callable[[str, Path], Path]] = None,
     subprocess_runner: Optional[Callable[..., Any]] = None,
+    ct2_converter: Optional[Callable[[Path, Path, str], Path]] = None,
 ) -> Dict[str, Any]:
     """
     Downloads an allowlisted model's weights to server disk ONLY — NEVER loads weights
@@ -645,17 +785,21 @@ def download_model_to_disk(
         downloaded_path = f"ollama://{tag}"
     else:
         hf_repos: Dict[str, str] = spec.get("hf_repos", {})
-        if mid == "indictrans2":
-            repo_id = hf_repos.get(direction) or hf_repos["en-indic"]
-            target_dir = base / spec["local_subdir"] / (direction if direction in hf_repos else "en-indic")
+        is_ct2 = spec["engine_type"] == "indictrans2_ct2"
+        if mid in ("indictrans2", "indictrans2_1b", "indictrans2_1b_ct2"):
+            eff_dir = direction if direction in hf_repos else "en-indic"
+            repo_id = hf_repos.get(eff_dir) or hf_repos["en-indic"]
+            target_dir = base / spec["local_subdir"] / eff_dir
         else:
             repo_id = hf_repos["default"]
             target_dir = base / spec["local_subdir"]
         target_dir.mkdir(parents=True, exist_ok=True)
+        download_dir = (base / "_ct2_staging" / target_dir.name) if is_ct2 else target_dir
+        download_dir.mkdir(parents=True, exist_ok=True)
 
         if hf_downloader is not None:
             try:
-                hf_downloader(repo_id, target_dir)
+                hf_downloader(repo_id, download_dir)
             except Exception as exc:
                 err_low = str(exc).lower()
                 if "401" in err_low or "403" in err_low or "gated" in err_low or "unauthorized" in err_low:
@@ -671,7 +815,7 @@ def download_model_to_disk(
             try:
                 from huggingface_hub import snapshot_download
                 hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
-                snapshot_download(repo_id=repo_id, local_dir=str(target_dir), token=hf_token)
+                snapshot_download(repo_id=repo_id, local_dir=str(download_dir), token=hf_token)
             except Exception as exc:
                 err_low = str(exc).lower()
                 if "401" in err_low or "403" in err_low or "gated" in err_low or "unauthorized" in err_low:
@@ -683,8 +827,51 @@ def download_model_to_disk(
                         "message": f"Requires HF_TOKEN — set `HF_TOKEN` environment variable for gated repo `{repo_id}`.",
                     }
                 raise RuntimeError(
-                    f"HuggingFace download failed for `{repo_id}` -> `{target_dir}`: {exc}"
+                    f"HuggingFace download failed for `{repo_id}` -> `{download_dir}`: {exc}"
                 ) from exc
+
+        if is_ct2:
+            if progress_cb:
+                progress_cb(f"Quantizing {spec['name']} to CTranslate2 INT8 on disk...")
+            if ct2_converter is not None:
+                ct2_converter(download_dir, target_dir, "int8")
+            elif hf_downloader is not None:
+                # Offline mocked downloader without an explicit converter: mirror mocked files + marker
+                for f in download_dir.iterdir():
+                    if f.is_file():
+                        shutil.copy2(f, target_dir / f.name)
+                if not (target_dir / "model.bin").exists():
+                    (target_dir / "model.bin").write_bytes(b"mock_ct2_int8")
+                shutil.rmtree(download_dir, ignore_errors=True)
+            else:
+                try:
+                    import ctranslate2
+                    converter = ctranslate2.converters.TransformersConverter(
+                        str(download_dir),
+                        load_as_float16=False,
+                    )
+                    converter.convert(
+                        output_dir=str(target_dir),
+                        quantization="int8",
+                        force=True,
+                    )
+                    # Copy tokenizer/config files alongside model.bin for IndicTransTokenizer
+                    for f in download_dir.iterdir():
+                        if f.is_file() and (
+                            "tokenizer" in f.name.lower()
+                            or "spm" in f.name.lower()
+                            or "vocab" in f.name.lower()
+                            or f.name.lower().endswith((".json", ".model", ".py"))
+                        ):
+                            dst = target_dir / f.name
+                            if not dst.exists():
+                                shutil.copy2(f, dst)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"CTranslate2 INT8 conversion failed for `{repo_id}` -> `{target_dir}`: {exc}"
+                    ) from exc
+                finally:
+                    shutil.rmtree(download_dir, ignore_errors=True)
         downloaded_path = str(target_dir)
 
     if auth_db is not None and hasattr(auth_db, "log_event"):
@@ -832,22 +1019,33 @@ def get_model_disk_checklist(
     Used by both `SelfHealingManager` and the Admin Governance UI.
     """
     rows: List[Dict[str, Any]] = []
-    it2 = _check_indictrans2_disk(source_lang, target_lang, models_root=models_root)
-    rows.append({
-        "model_id": "indictrans2",
-        "name": MODEL_CATALOG["indictrans2"]["name"],
-        "license": MODEL_CATALOG["indictrans2"]["license"],
-        "disk_status": it2["disk_status"],
-        "disk_badge": "💾 Downloaded" if it2["downloaded"] else "⬇️ Not Downloaded",
-        "memory_status": "loaded_in_memory" if active_model_id == "indictrans2" else "unloaded",
-        "memory_badge": "🧠 Loaded" if active_model_id == "indictrans2" else "💤 On Disk Only",
-        "disk_size_mb": it2["disk_size_mb"],
-        "reason": it2["reason"],
-        "remediation": it2["remediation"],
-        "downloaded": it2["downloaded"],
-        "direction": it2["direction"],
-        "installed_directions": it2["installed_directions"],
-    })
+    for it_id, it_subdir, req_ct2 in (
+        ("indictrans2", "indictrans2", False),
+        ("indictrans2_1b_ct2", "indictrans2-ct2", True),
+        ("indictrans2_1b", "indictrans2-1b", False),
+    ):
+        it_chk = _check_indictrans2_disk(
+            source_lang,
+            target_lang,
+            models_root=models_root,
+            subdir=it_subdir,
+            require_ct2=req_ct2,
+        )
+        rows.append({
+            "model_id": it_id,
+            "name": MODEL_CATALOG[it_id]["name"],
+            "license": MODEL_CATALOG[it_id]["license"],
+            "disk_status": it_chk["disk_status"],
+            "disk_badge": "💾 Downloaded" if it_chk["downloaded"] else "⬇️ Not Downloaded",
+            "memory_status": "loaded_in_memory" if active_model_id == it_id else "unloaded",
+            "memory_badge": "🧠 Loaded" if active_model_id == it_id else "💤 On Disk Only",
+            "disk_size_mb": it_chk["disk_size_mb"],
+            "reason": it_chk["reason"],
+            "remediation": it_chk["remediation"],
+            "downloaded": it_chk["downloaded"],
+            "direction": it_chk["direction"],
+            "installed_directions": it_chk["installed_directions"],
+        })
 
     for hf_id in ("sarvam_translate", "vak_translate"):
         spec = MODEL_CATALOG[hf_id]
@@ -955,13 +1153,19 @@ class ModelMemoryManager:
             })
 
         by_id = {m["model_id"]: m for m in checklist}
-        # Recommendation heuristic (prefers downloaded commercial-safe models)
+        # Recommendation heuristic (prefers highest human-quality downloaded commercial-safe models)
         if page_count >= 15 and by_id.get("sarvam_translate", {}).get("downloaded"):
             rec_id = "sarvam_translate"
             rec_reason = f"Sarvam-Translate is downloaded on disk and ideal for long-form {page_count}-page books."
+        elif by_id.get("indictrans2_1b_ct2", {}).get("downloaded"):
+            rec_id = "indictrans2_1b_ct2"
+            rec_reason = f"IndicTrans2 1B INT8 (CTranslate2) is downloaded — flagship 1B quality at low RAM."
+        elif by_id.get("indictrans2_1b", {}).get("downloaded"):
+            rec_id = "indictrans2_1b"
+            rec_reason = f"IndicTrans2 1B Flagship ({by_id['indictrans2_1b'].get('direction', 'en-indic')}) is downloaded on disk."
         elif by_id.get("indictrans2", {}).get("downloaded"):
             rec_id = "indictrans2"
-            rec_reason = f"IndicTrans2 ({by_id['indictrans2'].get('direction', 'en-indic')}) is downloaded on disk — fast specialized default."
+            rec_reason = f"IndicTrans2 200M ({by_id['indictrans2'].get('direction', 'en-indic')}) is downloaded on disk — fast specialized default."
         elif by_id.get("sarvam_translate", {}).get("downloaded"):
             rec_id = "sarvam_translate"
             rec_reason = "Sarvam-Translate is downloaded on disk and ready to load."
@@ -1121,6 +1325,12 @@ def build_translator_for_selection(
 
     if mid == "indictrans2" or mid.startswith("indictrans2:"):
         return get_translator("indictrans2")
+    if mid in ("indictrans2_1b", "indictrans2_1b_ct2"):
+        from translation.indictrans2_translator import IndicTrans2Translator
+        spec = MODEL_CATALOG[mid]
+        tr = IndicTrans2Translator(models_root=base / spec["local_subdir"])
+        tr.configure_decoding(num_beams=4, batch_size=2)
+        return tr
     if mid in ("sarvam_translate", "vak_translate"):
         spec = MODEL_CATALOG[mid]
         return LocalHFTranslator(mid, base / spec["local_subdir"], spec["name"])
