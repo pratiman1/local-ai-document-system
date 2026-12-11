@@ -151,6 +151,7 @@ from services.humanizer_engine import (
     HUMANIZER_TONE_PROFILES,
     TRANSLATION_QUALITY_MODES,
     humanize_translation_page,
+    run_human_quality_book_benchmark,
 )
 from services.local_ai_formatter import (
     CORRECTION_MODES,
@@ -959,6 +960,7 @@ def _resolve_selected_translator(
     provider: str = "openai",
     custom_model_name: str = "",
     speed_mode: str = "balanced",
+    quality_mode: Optional[str] = None,
 ) -> Any:
     """Lazily loads ONLY the confirmed model into memory (unloading any previous heavy model first)."""
     mgr = _get_model_memory_manager()
@@ -970,9 +972,12 @@ def _resolve_selected_translator(
     )
     if hasattr(translator, "configure_decoding"):
         sm_cfg = SPEED_MODE_CONFIGS.get(speed_mode) or SPEED_MODE_CONFIGS.get("balanced") or {}
+        eff_q = quality_mode or str(st.session_state.get("translation_quality_mode", "balanced_1b"))
+        qm_cfg = TRANSLATION_QUALITY_MODES.get(eff_q) or {}
+        target_beams = max(int(sm_cfg.get("num_beams", 2)), int(qm_cfg.get("num_beams", 2)))
         try:
             translator.configure_decoding(
-                num_beams=int(sm_cfg.get("num_beams", 2)),
+                num_beams=target_beams,
                 batch_size=2,
             )
         except Exception:
@@ -8412,6 +8417,50 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 model_mgr.unload_active_model()
                 st.info("Translation model unloaded from memory.")
                 st.rerun()
+
+        if st.button(
+            "📖 Run Human-Quality Book AI Test",
+            key="book_human_quality_test_btn",
+            use_container_width=True,
+            help="Translates a multi-paragraph literary book excerpt (idioms, dialogue, dates) through Pass 1 + Pass 2 Humanizer and grades fluency (0-100).",
+        ):
+            if not target_langs or source_lang == primary_tgt_preview:
+                st.warning("Select a target language different from the source language to run the Book AI Test.")
+            else:
+                try:
+                    bench_tr = _resolve_selected_translator(
+                        selected_translation_model_id,
+                        api_key=st.session_state.get("online_api_key", ""),
+                        quality_mode=str(st.session_state.get("translation_quality_mode", "balanced_1b")),
+                    )
+                    llm_h = check_local_llm_health(timeout=1.0)
+                    h_models = llm_h.get("models") or []
+                    h_mod = h_models[0] if h_models else "qwen2.5:3b-instruct"
+                    use_hum = bool(
+                        st.session_state.get("translation_quality_mode") == "studio_human"
+                        and llm_h.get("available")
+                    )
+                    b_res = run_human_quality_book_benchmark(
+                        bench_tr,
+                        source_lang=source_lang,
+                        target_lang=primary_tgt_preview,
+                        tone_profile=str(st.session_state.get("humanizer_tone_profile", "natural_book")),
+                        enable_humanizer=use_hum,
+                        humanizer_model=h_mod,
+                    )
+                    if b_res["passed"]:
+                        st.success(f"✅ {b_res['verdict']} ({b_res['elapsed_ms']} ms)")
+                    else:
+                        st.warning(f"⚠️ {b_res['verdict']} ({b_res['elapsed_ms']} ms)")
+                    with st.expander("📖 Book AI Test Output (Pass 1 vs Humanized)", expanded=True):
+                        st.markdown(f"**Pass-1 Fluency:** `{b_res['pass1_fluency_score']}/100` · **Final Fluency:** `{b_res['pass2_fluency_score']}/100` · **Numbers Preserved:** `{b_res['numbers_preserved']}`")
+                        st.markdown("**Pass-1 Neural Draft:**")
+                        st.write(b_res["pass1_draft"])
+                        if b_res["used_humanizer"]:
+                            st.markdown("**Pass-2 Human-Polished Book Output:**")
+                            st.write(b_res["pass2_humanized"])
+                except Exception as bench_exc:
+                    st.error(f"❌ Book AI Test failed: {sanitize_error_message(bench_exc)}")
 
         profile_keys = sorted(VALID_DOMAIN_PROFILES)
         domain_profile = st.selectbox(

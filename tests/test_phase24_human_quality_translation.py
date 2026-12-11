@@ -326,3 +326,79 @@ def test_05_catalog_ct2_disk_only_download_cli_and_headless_guard(tmp_path: Path
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 assert not mod.startswith(("PySide6", "ui.")), f"Forbidden import {mod} in {rel}"
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End Human-Quality Book AI Benchmark & CLI
+# ---------------------------------------------------------------------------
+
+def test_06_human_quality_book_benchmark_and_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    import scripts.run_human_quality_book_test as book_cli
+    from services.humanizer_engine import run_human_quality_book_benchmark
+    from translation.base_translator import TranslationOutput
+
+    class _MockBookTranslator:
+        def __init__(self) -> None:
+            self.beams = 2
+
+        def get_name(self) -> str:
+            return "IndicTrans2-1B-CT2-Mock"
+
+        def configure_decoding(self, *, num_beams: int = 2, batch_size: int = 2) -> None:
+            self.beams = num_beams
+
+        def translate_batch(self, texts: List[str], source: str, target: str) -> List[TranslationOutput]:
+            samples = [
+                "अध्याय 1: मानसून का पत्र",
+                "जुलाई 1947 में श्री शर्मा दिल्ली में अपने शांत अध्ययन कक्ष की पीतल की खिड़की के पास खड़े होकर एक ऐसा पत्र पढ़ रहे थे जिसे आने में 14 दिन लगे थे।",
+                "\"आखिरकार, सच्चाई कभी धुंधली नहीं होती,\" उन्होंने 2024 की बही को पुरानी पारिवारिक डायरी के पास रखते हुए धीमे से कहा।",
+            ]
+            return [
+                TranslationOutput(
+                    translated_text=samples[i % len(samples)],
+                    source_language=source,
+                    target_language=target,
+                )
+                for i in range(len(texts))
+            ]
+
+    def _mock_humanizer_ollama(url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: float) -> Dict[str, Any]:
+        # Extract the draft paragraph and polish one phrase while preserving all numbers
+        user_msg = payload["messages"][-1]["content"]
+        if "1947" in user_msg:
+            polished = "जुलाई 1947 की एक शाम श्री शर्मा दिल्ली में अपने शांत अध्ययन कक्ष की पीतल की खिड़की के पास खड़े वह पत्र पढ़ रहे थे जिसे पहुँचने में 14 दिन लगे थे।"
+        elif "2024" in user_msg:
+            polished = "\"अंततः सत्य कभी धूमिल नहीं होता,\" उन्होंने 2024 की बही को पुरानी पारिवारिक डायरी के पास सँभालकर रखते हुए धीमे स्वर में कहा।"
+        else:
+            polished = "अध्याय 1: मानसून की चिट्ठी"
+        return {"choices": [{"message": {"content": polished}}]}
+
+    tr = _MockBookTranslator()
+    rep = run_human_quality_book_benchmark(
+        tr,
+        source_lang="eng",
+        target_lang="hin",
+        tone_profile="natural_book",
+        enable_humanizer=True,
+        ollama_base_url="http://127.0.0.1:11434/v1",
+        http_post_fn=_mock_humanizer_ollama,
+    )
+    assert rep["passed"] is True
+    assert rep["used_humanizer"] is True
+    assert rep["script_ok"] is True
+    assert rep["numbers_preserved"] is True
+    assert rep["pass2_fluency_score"] >= 85
+    assert "Studio 2-Pass Human Book Quality" in rep["verdict"]
+
+    # CLI exit code 0 and num_beams bumped to 4
+    rc = book_cli.main(
+        ["--model", "indictrans2_1b_ct2", "--target", "hin", "--tone", "natural_book"],
+        translator_override=tr,
+        http_post_fn=_mock_humanizer_ollama,
+    )
+    assert rc == 0
+    assert tr.beams == 4
+    captured = capsys.readouterr()
+    assert "HUMAN-QUALITY BOOK AI TEST" in captured.out
+    assert "PASS 2 — HUMANIZED BOOK OUTPUT" in captured.out
+

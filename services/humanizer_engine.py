@@ -424,3 +424,118 @@ def humanize_translation_page(
         "diff_html": _build_xss_safe_word_diff(draft_translation, final_text),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Multi-Paragraph Book Human-Quality AI Benchmark
+# ---------------------------------------------------------------------------
+
+DEFAULT_BOOK_BENCHMARK_EXCERPT = (
+    "Chapter 1: The Monsoon Letter\n\n"
+    "In July 1947, Mr. Sharma stood by the brass window of his quiet study in Delhi, "
+    "reading a letter that had taken 14 days to arrive. Outside, the monsoon rain hammered "
+    "against the courtyard stones, turning the evening air cool and fragrant.\n\n"
+    "\"At the end of the day, truth never fades,\" he whispered softly to himself, folding "
+    "the 2024 ledger carefully beside the old family diary."
+)
+
+
+def run_human_quality_book_benchmark(
+    translator: Any,
+    *,
+    source_lang: str = "eng",
+    target_lang: str = "hin",
+    tone_profile: str = "natural_book",
+    sample_book_text: str = DEFAULT_BOOK_BENCHMARK_EXCERPT,
+    enable_humanizer: bool = True,
+    humanizer_model: str = "qwen2.5:3b-instruct",
+    ollama_base_url: Optional[str] = None,
+    http_post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str], float], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Runs a realistic multi-paragraph literary book excerpt (headings, idioms, dialogue,
+    proper nouns, and dates/numbers) through:
+      Pass 1: Primary Translator (IndicTrans2 / Sarvam / etc.)
+      Pass 2: Bilingual LLM Humanizer (when enabled & Ollama reachable)
+      Quality Audit: Target-script guard, fluency score (0-100), and strict number preservation.
+    """
+    from translation.script_guard import score_translation_fluency
+
+    t0 = time.perf_counter()
+    src_paras = [p.strip() for p in re.split(r"\n\s*\n", (sample_book_text or "").replace("\r\n", "\n")) if p.strip()]
+    if not src_paras:
+        return {"passed": False, "verdict": "Empty benchmark excerpt.", "elapsed_ms": 0.0}
+
+    # Pass 1: Translate each paragraph cleanly
+    pass1_paras: List[str] = []
+    if hasattr(translator, "translate_batch"):
+        outs = translator.translate_batch(src_paras, source=source_lang, target=target_lang)
+        for o in outs:
+            pass1_paras.append((o.translated_text if hasattr(o, "translated_text") else str(o)).strip())
+    else:
+        for sp in src_paras:
+            o = translator.translate(sp, source=source_lang, target=target_lang)
+            pass1_paras.append((o.translated_text if hasattr(o, "translated_text") else str(o)).strip())
+
+    pass1_draft = "\n\n".join(pass1_paras)
+    p1_fluency = score_translation_fluency(sample_book_text, pass1_draft, source_lang, target_lang)
+
+    # Pass 2: Bilingual Humanizer (optional, loopback-only, auto-reverts unsafe edits)
+    pass2_text = pass1_draft
+    used_humanizer = False
+    reverted_count = 0
+    diff_html = ""
+    if enable_humanizer:
+        h_res = humanize_translation_page(
+            source_text=sample_book_text,
+            draft_translation=pass1_draft,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            tone_profile=tone_profile,
+            model_name=humanizer_model,
+            base_url=ollama_base_url,
+            http_post_fn=http_post_fn,
+        )
+        pass2_text = h_res["humanized_text"]
+        used_humanizer = bool(h_res["used_llm"])
+        reverted_count = int(h_res["reverted_paragraphs"])
+        diff_html = h_res.get("diff_html", "")
+
+    p2_fluency = score_translation_fluency(sample_book_text, pass2_text, source_lang, target_lang)
+    script_chk = verify_target_script(sample_book_text, pass2_text, source_lang, target_lang)
+
+    src_nums = sorted(re.findall(r"\d+(?:[.,:/-]\d+)*", sample_book_text))
+    out_nums = sorted(re.findall(r"\d+(?:[.,:/-]\d+)*", pass2_text))
+    numbers_preserved = (src_nums == out_nums)
+
+    passed = bool(script_chk["ok"] and p2_fluency["score"] >= 75 and numbers_preserved)
+    if passed and used_humanizer:
+        verdict = f"PASS — Studio 2-Pass Human Book Quality ({p2_fluency['score']}/100, 0 numbers altered)."
+    elif passed:
+        verdict = f"PASS — Pass-1 Neural Book Quality ({p2_fluency['score']}/100, 0 numbers altered; Pass-2 Ollama optional)."
+    else:
+        reasons = list(p2_fluency.get("issues", []))
+        if not numbers_preserved:
+            reasons.append(f"numbers_mismatch ({src_nums} vs {out_nums})")
+        verdict = f"NEEDS ATTENTION — Score {p2_fluency['score']}/100 ({'; '.join(reasons) or 'check weights/Ollama'})."
+
+    return {
+        "passed": passed,
+        "verdict": verdict,
+        "engine": translator.get_name() if hasattr(translator, "get_name") else type(translator).__name__,
+        "source_text": sample_book_text,
+        "pass1_draft": pass1_draft,
+        "pass2_humanized": pass2_text,
+        "used_humanizer": used_humanizer,
+        "humanizer_model": humanizer_model,
+        "tone_profile": tone_profile,
+        "pass1_fluency_score": int(p1_fluency["score"]),
+        "pass2_fluency_score": int(p2_fluency["score"]),
+        "fluency_issues": list(p2_fluency.get("issues", [])),
+        "script_ok": bool(script_chk["ok"]),
+        "numbers_preserved": numbers_preserved,
+        "reverted_paragraphs": reverted_count,
+        "diff_html": diff_html,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
