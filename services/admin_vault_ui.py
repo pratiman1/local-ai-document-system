@@ -398,36 +398,47 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
     oai_rec = masked["openai_api_key"]
     bha_rec = masked["bhashini_api_key"]
     bha_url = masked["bhashini_endpoint_url"]
+    hf_rec = masked["huggingface_token"]
 
     with st.container(border=True):
-        st.markdown("##### 🌐 Card 5 — Optional External AI & Translation Keys")
-        st.caption("Optional fallback providers when configured and placed in the Provider Priority Order above.")
+        st.markdown("##### 🌐 Card 5 — External AI, Translation & Hugging Face Model Hub Keys")
+        st.caption("Paste your Hugging Face Token (`hf_...`) here to download gated IndicTrans2 models with zero SSH.")
         e1, e2 = st.columns(2)
         with e1:
             gem_in = st.text_input(f"Gemini API Key (Saved: `{gem_rec['masked_preview'] or 'None'}`)", value="", type="password", key="vault_gem_in")
             oai_in = st.text_input(f"OpenAI API Key (Saved: `{oai_rec['masked_preview'] or 'None'}`)", value="", type="password", key="vault_oai_in")
+            hf_in = st.text_input(
+                f"Hugging Face Access Token / HF_TOKEN (Saved: `{hf_rec['masked_preview'] or 'None'}`)",
+                value="",
+                type="password",
+                placeholder="hf_...",
+                help="Copy from huggingface.co/settings/tokens and accept the license on ai4bharat/indictrans2-en-indic-1B.",
+                key="vault_hf_in",
+            )
         with e2:
             bha_in = st.text_input(f"Bhashini / Custom API Key (Saved: `{bha_rec['masked_preview'] or 'None'}`)", value="", type="password", key="vault_bha_in")
             bha_u_in = st.text_input("Bhashini / Custom Endpoint URL", value=bha_url["masked_preview"] or "", key="vault_bha_url_in")
 
         eb1, eb2 = st.columns(2)
         with eb1:
-            if st.button("💾 Save External Keys", type="primary", use_container_width=True, key="vault_save_ext_btn"):
+            if st.button("💾 Save External & HF Keys", type="primary", use_container_width=True, key="vault_save_ext_btn"):
                 if gem_in.strip():
                     rts.save_credential(current_user, key_name="gemini_api_key", value=gem_in.strip(), is_enabled=True)
                 if oai_in.strip():
                     rts.save_credential(current_user, key_name="openai_api_key", value=oai_in.strip(), is_enabled=True)
+                if hf_in.strip():
+                    rts.save_credential(current_user, key_name="huggingface_token", value=hf_in.strip(), is_enabled=True)
                 if bha_in.strip():
                     rts.save_credential(current_user, key_name="bhashini_api_key", value=bha_in.strip(), is_enabled=True)
                 if bha_u_in.strip():
                     rts.save_credential(current_user, key_name="bhashini_endpoint_url", value=bha_u_in.strip(), is_enabled=True)
-                st.session_state["admin_vault_notice"] = ("success", "Saved external AI/Translation keys (encrypted).")
+                st.session_state["admin_vault_notice"] = ("success", "Saved external AI & Hugging Face keys (encrypted at rest).")
                 st.rerun()
         with eb2:
-            if st.button("🗑️ Clear All External Keys", use_container_width=True, key="vault_clear_ext_btn"):
-                for k_ext in ("gemini_api_key", "openai_api_key", "bhashini_api_key"):
+            if st.button("🗑️ Clear All External & HF Keys", use_container_width=True, key="vault_clear_ext_btn"):
+                for k_ext in ("gemini_api_key", "openai_api_key", "bhashini_api_key", "huggingface_token"):
                     rts.clear_credential(current_user, key_name=k_ext)
-                st.session_state["admin_vault_notice"] = ("warning", "Cleared all external AI/Translation keys.")
+                st.session_state["admin_vault_notice"] = ("warning", "Cleared all external AI & Hugging Face keys.")
                 st.rerun()
 
     # ---- Metadata-Only Vault Audit Trail ----

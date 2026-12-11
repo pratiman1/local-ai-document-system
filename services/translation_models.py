@@ -814,7 +814,16 @@ def download_model_to_disk(
         else:
             try:
                 from huggingface_hub import snapshot_download
-                hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
+                hf_token = None
+                try:
+                    from services.runtime_secrets import get_runtime_secrets_service
+                    v_tok, _ = get_runtime_secrets_service().resolve("huggingface_token", require_enabled=True)
+                    if v_tok:
+                        hf_token = v_tok.strip()
+                except Exception:
+                    pass
+                if not hf_token:
+                    hf_token = (os.environ.get("HF_TOKEN") or "").strip() or None
                 snapshot_download(repo_id=repo_id, local_dir=str(download_dir), token=hf_token)
             except Exception as exc:
                 err_low = str(exc).lower()
@@ -824,7 +833,10 @@ def download_model_to_disk(
                         "status": "requires_hf_token",
                         "allowed": True,
                         "path": "",
-                        "message": f"Requires HF_TOKEN — set `HF_TOKEN` environment variable for gated repo `{repo_id}`.",
+                        "message": (
+                            f"Requires HF_TOKEN — paste your Hugging Face Token in Admin → 🔑 Cloud & AI Access Keys (Card 5) "
+                            f"and accept access on `{repo_id}`."
+                        ),
                     }
                 raise RuntimeError(
                     f"HuggingFace download failed for `{repo_id}` -> `{download_dir}`: {exc}"

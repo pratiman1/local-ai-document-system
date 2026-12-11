@@ -153,6 +153,12 @@ VAULT_KEY_SPECS: Dict[str, Dict[str, Any]] = {
         "env_fallback": ("BHASHINI_ENDPOINT_URL",),
         "default": "",
     },
+    "huggingface_token": {
+        "category": "external_ai",
+        "is_secret": True,
+        "env_fallback": ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"),
+        "default": "",
+    },
     # Provider Priority Routing
     "provider_priority": {
         "category": "routing",
