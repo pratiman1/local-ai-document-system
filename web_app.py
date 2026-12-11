@@ -7755,13 +7755,39 @@ def _render_admin_governance_tab(
             probe_ollama=False,
             active_model_id=model_mgr_admin.active_model_id,
         )
+
+        # ---- Top Live Status Metrics Strip ----
+        _dl_done_cnt = sum(1 for r in model_rows if r.get("downloaded"))
+        _tot_disk_mb = round(sum(float(r.get("disk_size_mb") or 0.0) for r in model_rows), 1)
+        _active_ram_id = model_mgr_admin.active_model_id
+        _applied_def_id = st.session_state.get("gov_applied_translation_model") or (_active_ram_id or "indictrans2")
+
+        mm1, mm2, mm3, mm4 = st.columns(4)
+        mm1.metric("Running in RAM", f"🟢 {_active_ram_id}" if _active_ram_id else "⚪ Idle (0 MB)")
+        mm2.metric("Applied Default", f"✅ {_applied_def_id}")
+        mm3.metric("Downloaded on Disk", f"{_dl_done_cnt} / {len(model_rows)}")
+        mm4.metric("Total Disk Used", f"{_tot_disk_mb} MB")
+
+        # Persistent visual notice (survives st.rerun so success/error never flashes & disappears)
+        _m_notice = st.session_state.get("gov_model_action_notice")
+        if _m_notice:
+            _mn_c1, _mn_c2 = st.columns([4.4, 0.7])
+            with _mn_c1:
+                _mlvl, _mmsg = _m_notice
+                getattr(st, _mlvl if _mlvl in ("success", "warning", "error", "info") else "info")(_mmsg)
+            with _mn_c2:
+                if st.button("✖️", key="gov_clr_model_notice", use_container_width=True):
+                    st.session_state.pop("gov_model_action_notice", None)
+                    st.rerun()
+
         st.dataframe(
             [
                 {
                     "Model": r["name"],
+                    "Applied": "⭐ Active Default" if r["model_id"] == _applied_def_id else "",
                     "License": r["license"],
                     "Disk Status": r["disk_badge"],
-                    "Memory Status": r["memory_badge"],
+                    "Running / RAM Status": r["memory_badge"],
                     "Disk Size (MB)": r["disk_size_mb"],
                     "Notes": r["reason"],
                 }
@@ -7770,6 +7796,43 @@ def _render_admin_governance_tab(
             use_container_width=True,
             hide_index=True,
         )
+
+        # ---- Apply Default Model / Unload from RAM Row ----
+        _downloaded_ids = [r["model_id"] for r in model_rows if r.get("downloaded")]
+        _all_ids = [r["model_id"] for r in model_rows]
+        _id_to_name = {r["model_id"]: f"{r['name']} ({r['disk_badge']})" for r in model_rows}
+        ap1, ap2, ap3 = st.columns([2.2, 1.4, 1.2])
+        with ap1:
+            _apply_opts = _downloaded_ids if _downloaded_ids else _all_ids
+            _cur_ap_idx = _apply_opts.index(_applied_def_id) if _applied_def_id in _apply_opts else 0
+            _pick_apply = st.selectbox(
+                "Choose Model to Apply as Active Default",
+                options=_apply_opts,
+                index=_cur_ap_idx,
+                format_func=lambda mid: _id_to_name.get(mid, mid),
+                key="gov_pick_apply_model",
+            )
+        with ap2:
+            st.write("")
+            if st.button("✅ Apply Selected Model", type="primary", use_container_width=True, key="gov_apply_model_btn"):
+                st.session_state["gov_applied_translation_model"] = _pick_apply
+                st.session_state["gov_model_action_notice"] = (
+                    "success",
+                    f"✅ Model `{_pick_apply}` applied successfully as the active default translation model!",
+                )
+                st.rerun()
+        with ap3:
+            st.write("")
+            if st.button("🧠 Unload RAM", use_container_width=True, key="gov_unload_model_btn", disabled=(not _active_ram_id)):
+                _prev = model_mgr_admin.active_model_id
+                model_mgr_admin.unload_active_model()
+                st.session_state["gov_model_action_notice"] = (
+                    "info",
+                    f"🧠 Unloaded `{_prev}` from RAM (0 MB active). Model stays safely downloaded on disk.",
+                )
+                st.rerun()
+
+        # ---- Visual Download with Live Progress Bar ----
         dl_choices = [r["model_id"] for r in model_rows if r["model_id"] in ALLOWLISTED_DOWNLOAD_MODEL_IDS]
         dl_labels = {r["model_id"]: f"{r['name']} ({r['disk_badge']})" for r in model_rows}
         selected_dl_models = st.multiselect(
@@ -7784,20 +7847,52 @@ def _render_admin_governance_tab(
             key="gov_download_models_btn",
             disabled=(len(selected_dl_models) == 0),
         ):
-            for dl_mid in selected_dl_models:
-                with st.spinner(f"Downloading `{dl_mid}` to server disk (0 MB loaded into RAM)..."):
-                    try:
-                        dl_res = download_model_to_disk(
-                            dl_mid,
-                            allow_download=True,
-                            models_root=PROJECT_ROOT / "models",
-                            auth_db=auth_db,
-                            actor_user_id=current_user.user_id,
-                        )
-                        st.success(dl_res.get("message", f"Downloaded {dl_mid}"))
-                    except Exception as dl_exc:
-                        st.error(f"Failed downloading `{dl_mid}`: {sanitize_error_message(dl_exc)}")
+            _tot_dl = len(selected_dl_models)
+            _dl_prog = st.progress(0.0, text=f"Starting download of {_tot_dl} model(s) to server disk...")
+            _dl_results: List[Dict[str, Any]] = []
+            _ok_cnt = 0
+            for _idx_dl, dl_mid in enumerate(selected_dl_models, start=1):
+                _dl_prog.progress(
+                    (_idx_dl - 0.5) / max(1, _tot_dl),
+                    text=f"⬇️ Downloading `{dl_mid}` ({_idx_dl} / {_tot_dl}) to server disk (0 MB loaded in RAM)...",
+                )
+                _t0_dl = time.monotonic()
+                try:
+                    dl_res = download_model_to_disk(
+                        dl_mid,
+                        allow_download=True,
+                        models_root=PROJECT_ROOT / "models",
+                        auth_db=auth_db,
+                        actor_user_id=current_user.user_id,
+                    )
+                    _el_dl = round(time.monotonic() - _t0_dl, 1)
+                    _ok_cnt += 1
+                    _dl_results.append({
+                        "Model": dl_mid,
+                        "Status": "✅ Downloaded & Ready on Disk",
+                        "Time (s)": _el_dl,
+                        "Details": dl_res.get("message", "Downloaded successfully"),
+                    })
+                except Exception as dl_exc:
+                    _el_dl = round(time.monotonic() - _t0_dl, 1)
+                    _dl_results.append({
+                        "Model": dl_mid,
+                        "Status": "❌ Failed",
+                        "Time (s)": _el_dl,
+                        "Details": sanitize_error_message(dl_exc),
+                    })
+                _dl_prog.progress(_idx_dl / max(1, _tot_dl), text=f"Finished `{dl_mid}` ({_idx_dl} / {_tot_dl})")
+            st.session_state["gov_last_dl_log"] = _dl_results
+            st.session_state["gov_model_action_notice"] = (
+                "success" if _ok_cnt == _tot_dl else ("warning" if _ok_cnt > 0 else "error"),
+                f"Model download finished: **{_ok_cnt} / {_tot_dl}** downloaded cleanly to server disk (0 MB loaded in RAM).",
+            )
             st.rerun()
+
+        _last_dl_log = st.session_state.get("gov_last_dl_log")
+        if _last_dl_log:
+            st.markdown("**Last Model Download Result:**")
+            st.dataframe(_last_dl_log, use_container_width=True, hide_index=True)
 
 
 @st.cache_resource(show_spinner=False)
