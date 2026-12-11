@@ -6571,6 +6571,11 @@ def _render_admin_governance_tab(
                 ret_days = st.number_input("Retention Days", min_value=1, max_value=365, value=int(cur_cfg["retention_days"]))
                 allow_reg = st.checkbox("Allow Self-Registration (Email OTP)", value=bool(cur_cfg["allow_self_registration"]))
                 allow_online = st.checkbox("Allow Online Cloud AI Polish", value=bool(cur_cfg["allow_online_ai"]))
+                enable_pii = st.checkbox(
+                    "🛡️ Enable PII Redaction Check for Book Processing",
+                    value=bool(cur_cfg.get("enable_pii_redaction", True)),
+                    help="When ON, emails, phone numbers, and IDs are masked before sending text to AI models. Turn OFF if you want raw book text processed without PII masking.",
+                )
             allowed_domains_txt = st.text_input(
                 "Allowed Signup Email Domains (optional, comma-separated)",
                 value=str(cur_cfg.get("allowed_signup_domains") or ""),
@@ -6589,6 +6594,7 @@ def _render_admin_governance_tab(
                         "retention_days": int(ret_days),
                         "allow_self_registration": bool(allow_reg),
                         "allow_online_ai": bool(allow_online),
+                        "enable_pii_redaction": bool(enable_pii),
                         "allowed_signup_domains": allowed_domains_txt,
                     },
                 )
@@ -6710,18 +6716,111 @@ def _render_admin_governance_tab(
 
     st.divider()
 
-    # ---- 3. Metadata-Only Audit Log Viewer ----
+    # ---- 3. Admin Unified Log Center (View All Logs + Safe Clear) ----
     with st.container(border=True):
-        st.markdown("##### 📜 Metadata-Only Governance & Security Audit Log")
-        try:
-            events = auth_db.list_all_audit_events(current_user, limit=100)
-        except AuthError as err:
-            st.error(sanitize_error_message(err))
-            events = []
-        if not events:
-            st.info("No audit events recorded yet.")
-        else:
-            st.dataframe(events, use_container_width=True, hide_index=True)
+        st.markdown("##### 📜 Admin Unified Log Center (Security, Vault, Server & Job Logs)")
+        st.caption(
+            "Governance & Security Audit Logs record who signed in, changed settings, or ran jobs — "
+            "**never** passwords, API keys, or private book text. All server log output is automatically secret-redacted."
+        )
+        lt1, lt2, lt3, lt4 = st.tabs([
+            "🛡️ Governance & Security Audit",
+            "🔑 Vault Audit Log",
+            "🖥️ Live Server Log (streamlit.log)",
+            "⚙️ Background Job Events",
+        ])
+
+        with lt1:
+            try:
+                events = auth_db.list_all_audit_events(current_user, limit=200)
+            except AuthError as err:
+                st.error(sanitize_error_message(err))
+                events = []
+            if not events:
+                st.info("No governance audit events recorded yet.")
+            else:
+                st.dataframe(events, use_container_width=True, hide_index=True)
+            c_g1, c_g2 = st.columns([2.2, 1.2])
+            with c_g1:
+                confirm_clear_gov = st.checkbox("Confirm clearing Governance Audit Log", key="gov_confirm_clear_audit")
+            with c_g2:
+                if st.button("🗑️ Clear Governance Log", disabled=not confirm_clear_gov, use_container_width=True, key="gov_btn_clear_audit"):
+                    n_del = auth_db.clear_audit_events(current_user)
+                    st.success(f"Cleared {n_del} old audit record(s) (accountability marker preserved).")
+                    st.rerun()
+
+        with lt2:
+            from services.runtime_secrets import get_runtime_secrets_service
+            _rts_log = get_runtime_secrets_service()
+            v_events = _rts_log.list_audit(current_user, limit=200)
+            if not v_events:
+                st.info("No Credential Vault events recorded yet.")
+            else:
+                st.dataframe(v_events, use_container_width=True, hide_index=True)
+            c_v1, c_v2 = st.columns([2.2, 1.2])
+            with c_v1:
+                confirm_clear_v = st.checkbox("Confirm clearing Vault Audit Log", key="gov_confirm_clear_vault")
+            with c_v2:
+                if st.button("🗑️ Clear Vault Log", disabled=not confirm_clear_v, use_container_width=True, key="gov_btn_clear_vault"):
+                    n_v = _rts_log.vault.clear_audit_log(current_user)
+                    st.success(f"Cleared {n_v} vault audit record(s).")
+                    st.rerun()
+
+        with lt3:
+            from services.admin_logs import read_server_log_tail, truncate_server_log
+            from services.runtime_secrets import get_runtime_secrets_service
+            _rts_srv = get_runtime_secrets_service()
+            sl1, sl2 = st.columns([1.2, 2.2])
+            with sl1:
+                n_tail = st.selectbox("Show last lines", options=[50, 200, 500], index=1, key="gov_srv_log_n")
+            with sl2:
+                kw_filt = st.text_input("Filter by keyword (optional)", value="", placeholder="e.g. ERROR, traceback, uvicorn", key="gov_srv_log_kw")
+            srv_log = read_server_log_tail(
+                current_user,
+                max_lines=int(n_tail),
+                keyword=kw_filt,
+                redact_fn=_rts_srv.vault.redact_secrets,
+            )
+            st.caption(f"File: `{srv_log['path']}` · Size: `{round(srv_log['size_bytes'] / 1024.0, 1)} KB`")
+            if srv_log["text"]:
+                st.code(srv_log["text"], language="text")
+                st.download_button(
+                    "⬇️ Download Redacted Server Log",
+                    data=srv_log["text"].encode("utf-8"),
+                    file_name="klingua_server_log.txt",
+                    mime="text/plain",
+                    key="gov_dl_srv_log",
+                )
+            else:
+                st.info("Server log is empty or no lines match your filter.")
+            c_s1, c_s2 = st.columns([2.2, 1.2])
+            with c_s1:
+                confirm_clear_srv = st.checkbox("Confirm truncating logs/streamlit.log in-place", key="gov_confirm_clear_srv")
+            with c_s2:
+                if st.button("🗑️ Clear Server Log", disabled=not confirm_clear_srv, use_container_width=True, key="gov_btn_clear_srv"):
+                    t_res = truncate_server_log(current_user)
+                    st.success(t_res["message"])
+                    st.rerun()
+
+        with lt4:
+            _bg_log_runner = _get_cached_background_job_runner()
+            _d_store = getattr(_bg_log_runner, "durable_store", None)
+            if _d_store is None:
+                st.info("Durable job event log is not initialized yet.")
+            else:
+                j_events = _d_store.list_recent_job_events(limit=200)
+                if not j_events:
+                    st.info("No background job events recorded yet.")
+                else:
+                    st.dataframe(j_events, use_container_width=True, hide_index=True)
+                c_j1, c_j2 = st.columns([2.2, 1.2])
+                with c_j1:
+                    confirm_clear_j = st.checkbox("Confirm pruning finished Background Job Events", key="gov_confirm_clear_jobs")
+                with c_j2:
+                    if st.button("🗑️ Prune Finished Job Events", disabled=not confirm_clear_j, use_container_width=True, key="gov_btn_clear_jobs"):
+                        n_j = _d_store.prune_completed_job_events()
+                        st.success(f"Pruned {n_j} finished job event(s). Active jobs remain untouched.")
+                        st.rerun()
 
     st.divider()
 
@@ -7698,6 +7797,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
     gov_settings = auth_db.get_system_settings()
     effective_allow_registration = bool(settings.allow_registration and gov_settings.get("allow_registration", True))
     effective_allow_online_ai = bool(gov_settings.get("allow_online_ai", True))
+    effective_pii_redaction = bool(gov_settings.get("enable_pii_redaction", True))
 
     _klingua_icon = PROJECT_ROOT / "assets" / "klingua_ai_icon.png"
     st.set_page_config(
@@ -8059,7 +8159,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
         provider_name = "openai"
         model_name = ""
-        redaction_enabled = True
+        redaction_enabled = effective_pii_redaction
+        st.caption(
+            "🛡️ PII Redaction: **ON** (Admin)" if effective_pii_redaction else "⚪ PII Redaction: **OFF** (Admin)"
+        )
 
         needs_sidebar_online_key = (
             mode_choice == "online" or selected_translation_model_id.startswith("online:")
@@ -8068,7 +8171,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.warning("Online AI sends document text to your chosen provider. Keep PII redaction enabled.")
             provider_name = st.selectbox("AI Provider", options=list(_SERVER_ONLINE_PROVIDERS), index=0)
             model_name = st.text_input("Model Name (optional)", value="", placeholder="e.g. gpt-4o-mini")
-            redaction_enabled = st.checkbox("Redact PII before sending", value=True)
+            redaction_enabled = st.checkbox("Redact PII before sending", value=effective_pii_redaction)
             st.text_input(
                 "Provider API Key",
                 type="password",

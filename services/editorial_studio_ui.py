@@ -46,6 +46,7 @@ from services.editorial_studio import (
     translate_single_segment,
     verify_glossary_on_segment,
 )
+from services.originality_audit import run_naturalness_and_originality_audit
 from services.runtime_secrets import get_runtime_secrets_service
 from services.thread_manager import sanitize_error_message
 
@@ -520,6 +521,31 @@ def render_editorial_book_studio(
                 st.dataframe(qa["issues"], use_container_width=True, hide_index=True)
             else:
                 st.success("All QA checks pass.")
+
+            st.divider()
+            st.markdown("##### 📊 Naturalness, Burstiness & Originality (Plagiarism-Safety Audit)")
+            st.caption("Check for stiff translation patterns, flat sentence rhythm, and repeated passages.")
+            ref_txt = st.text_area(
+                "Optional: Paste a reference text to check overlap %.",
+                value=st.session_state.get("ed_ref_overlap_text", ""),
+                height=80,
+                key="ed_ref_overlap_text",
+            )
+            nat = run_naturalness_and_originality_audit(segments, reference_text=ref_txt)
+            n1, n2, n3, n4 = st.columns(4)
+            n1.metric("Naturalness", f"{nat['naturalness_score']} / 100")
+            n2.metric("Burstiness", f"{nat['burstiness']['burstiness_score']} / 100", f"CV {nat['burstiness']['cv']}")
+            n3.metric("Originality", f"{nat['originality']['originality_score']} / 100")
+            n4.metric("Ref Overlap", f"{nat['originality']['reference_overlap_pct']}%")
+
+            for rec_msg in nat["recommendations"]:
+                st.write(f"- {rec_msg}")
+            if nat["calque_hits"]:
+                st.markdown("**Stiff Translation Patterns Found**")
+                st.dataframe(nat["calque_hits"], use_container_width=True, hide_index=True)
+            if nat["originality"]["duplicate_spans"]:
+                st.markdown("**Repeated Passages Found**")
+                st.dataframe(nat["originality"]["duplicate_spans"], use_container_width=True, hide_index=True)
 
         st.divider()
         if st.button("➡️ Next Stage: 5. Export", type="primary", key="ed_handoff_to_export"):

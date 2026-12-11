@@ -498,3 +498,30 @@ class DurableJobStore:
                     (r["id"], r["user_id"], msg, now),
                 )
             return len(stale)
+
+    def list_recent_job_events(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        """Lists the most recent durable background job events across jobs (Admin Log Center)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq_id, job_id, user_id, event_type, message, created_at
+                FROM background_job_events
+                ORDER BY seq_id DESC
+                LIMIT ?
+                """,
+                (max(1, min(500, int(limit))),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def prune_completed_job_events(self) -> int:
+        """Deletes event rows for finished jobs (COMPLETED/FAILED/STOPPED) while preserving active jobs."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM background_job_events
+                WHERE job_id IN (
+                    SELECT id FROM background_jobs WHERE status IN ('COMPLETED', 'FAILED', 'STOPPED')
+                )
+                """
+            )
+            return int(cur.rowcount or 0)

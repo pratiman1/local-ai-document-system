@@ -86,6 +86,7 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, Any] = {
     "allow_online_ai": True,
     "retention_days": 30,
     "allowed_signup_domains": "",
+    "enable_pii_redaction": True,
 }
 
 
@@ -333,6 +334,7 @@ class AuthDatabase:
                     allow_online_ai       INTEGER NOT NULL DEFAULT 1,
                     retention_days        INTEGER NOT NULL DEFAULT 30,
                     allowed_signup_domains TEXT NOT NULL DEFAULT '',
+                    enable_pii_redaction  INTEGER NOT NULL DEFAULT 1,
                     updated_by            TEXT,
                     updated_at            TEXT
                 );
@@ -436,6 +438,8 @@ class AuthDatabase:
             }
             if "allowed_signup_domains" not in settings_cols:
                 conn.execute("ALTER TABLE system_settings ADD COLUMN allowed_signup_domains TEXT NOT NULL DEFAULT ''")
+            if "enable_pii_redaction" not in settings_cols:
+                conn.execute("ALTER TABLE system_settings ADD COLUMN enable_pii_redaction INTEGER NOT NULL DEFAULT 1")
 
     # ------------------------------------------------------------------
     # Users & Authentication
@@ -1022,6 +1026,21 @@ class AuthDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
+        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
+        admin = require_admin(actor)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM audit_logs")
+            deleted = int(cur.rowcount or 0)
+        self.log_event(
+            tenant_id=admin.tenant_id,
+            user_id=admin.user_id,
+            event_type="governance.audit_log_cleared",
+            outcome="success",
+            details={"deleted_rows": deleted},
+        )
+        return deleted
+
     def mark_job_interrupted(
         self,
         *,
@@ -1172,6 +1191,21 @@ class AuthDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
+        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
+        admin = require_admin(actor)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM audit_logs")
+            deleted = int(cur.rowcount or 0)
+        self.log_event(
+            tenant_id=admin.tenant_id,
+            user_id=admin.user_id,
+            event_type="governance.audit_log_cleared",
+            outcome="success",
+            details={"deleted_rows": deleted},
+        )
+        return deleted
+
     def get_job_for_tenant(self, *, job_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
         """Fetches a single job ONLY if it belongs to `tenant_id` (returns None otherwise)."""
         clean_tenant = validate_identifier(tenant_id, "tenant_id")
@@ -1231,6 +1265,21 @@ class AuthDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
+        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
+        admin = require_admin(actor)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM audit_logs")
+            deleted = int(cur.rowcount or 0)
+        self.log_event(
+            tenant_id=admin.tenant_id,
+            user_id=admin.user_id,
+            event_type="governance.audit_log_cleared",
+            outcome="success",
+            details={"deleted_rows": deleted},
+        )
+        return deleted
+
     # ------------------------------------------------------------------
     # Phase 10: Admin-Gated Governance, System Settings & User Management
     # ------------------------------------------------------------------
@@ -1242,7 +1291,7 @@ class AuthDatabase:
                 """
                 SELECT max_upload_mb, ocr_dpi, max_concurrent_jobs, chunk_workers,
                        allow_registration, allow_online_ai, retention_days,
-                       allowed_signup_domains, updated_by, updated_at
+                       allowed_signup_domains, enable_pii_redaction, updated_by, updated_at
                 FROM system_settings
                 WHERE id = 1
                 LIMIT 1
@@ -1261,6 +1310,7 @@ class AuthDatabase:
                 "allow_online_ai": bool(row["allow_online_ai"]),
                 "retention_days": int(row["retention_days"]),
                 "allowed_signup_domains": str(row["allowed_signup_domains"] or ""),
+                "enable_pii_redaction": bool(row["enable_pii_redaction"]),
                 "updated_by": row["updated_by"],
                 "updated_at": row["updated_at"],
             }
@@ -1429,6 +1479,7 @@ class AuthDatabase:
             "allow_online_ai": bool(updates.get("allow_online_ai", current["allow_online_ai"])),
             "retention_days": max(1, min(365, int(updates.get("retention_days", current["retention_days"])))),
             "allowed_signup_domains": clean_domains,
+            "enable_pii_redaction": bool(updates.get("enable_pii_redaction", current.get("enable_pii_redaction", True))),
         }
         now_s = _iso_now()
         with self._connect() as conn:
@@ -1443,6 +1494,7 @@ class AuthDatabase:
                     allow_online_ai = ?,
                     retention_days = ?,
                     allowed_signup_domains = ?,
+                    enable_pii_redaction = ?,
                     updated_by = ?,
                     updated_at = ?
                 WHERE id = 1
@@ -1456,6 +1508,7 @@ class AuthDatabase:
                     1 if new_cfg["allow_online_ai"] else 0,
                     new_cfg["retention_days"],
                     new_cfg["allowed_signup_domains"],
+                    1 if new_cfg["enable_pii_redaction"] else 0,
                     admin.user_id,
                     now_s,
                 ),
@@ -1632,6 +1685,21 @@ class AuthDatabase:
                 (max(1, min(500, int(limit))),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
+        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
+        admin = require_admin(actor)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM audit_logs")
+            deleted = int(cur.rowcount or 0)
+        self.log_event(
+            tenant_id=admin.tenant_id,
+            user_id=admin.user_id,
+            event_type="governance.audit_log_cleared",
+            outcome="success",
+            details={"deleted_rows": deleted},
+        )
+        return deleted
 
     # ------------------------------------------------------------------
     # Phase 11: Email Verification (OTP) Onboarding & Google OAuth State

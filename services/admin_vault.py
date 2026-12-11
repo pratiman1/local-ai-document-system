@@ -655,6 +655,15 @@ class AdminCredentialVault:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def clear_audit_log(self, actor: Any) -> int:
+        """Admin-only: clears vault audit entries and leaves a single VAULT_AUDIT_CLEARED marker."""
+        admin_uid = assert_vault_admin(actor)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM vault_audit_log")
+            deleted = int(cur.rowcount or 0)
+            self._audit(conn, admin_uid, "vault_audit_log", "VAULT_AUDIT_CLEARED", f"deleted={deleted}")
+        return deleted
+
     # ---- Backend-only internal decryption (never exposed to frontend) ----
     def get_internal_record(self, key_name: str) -> Optional[Dict[str, Any]]:
         """Backend-only decrypted read used exclusively by RuntimeSecretsService."""
