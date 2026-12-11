@@ -157,6 +157,7 @@ from services.local_ai_formatter import (
     SUGGESTED_LOCAL_MODELS,
     auto_format_and_align_entire_book,
     check_local_llm_health,
+    fix_grammar_entire_book,
     fix_indic_punctuation_and_spacing,
     format_bullet_lists,
     get_local_llm_timeout,
@@ -166,6 +167,7 @@ from services.local_ai_formatter import (
     local_ai_correct_text,
     local_ai_fix_grammar,
     local_ai_suggest_word_improvements,
+    suggest_word_improvements_entire_book,
 )
 from services.local_document_loader import (
     convert_saved_book_file,
@@ -4591,6 +4593,165 @@ def _render_word_studio_tab(
         _nlvl, _nmsg = _top_notice
         getattr(st, _nlvl if _nlvl in ("success", "warning", "error", "info") else "info")(_nmsg)
 
+    # ---- Entire-Book Automated AI Proofreading & Formatting Assistant + Full-Book Document Viewer ----
+    with st.container(border=True):
+        from services.runtime_secrets import get_runtime_secrets_service as _get_rts_top
+        _rts_top_sum = _get_rts_top().get_active_ai_subsystem_summary()
+        _bk_title_top = str(active_bundle.get("original_filename") or active_bundle.get("book_context") or "Current Book")
+        _bk_lang_top = str(active_bundle.get("target_lang") or "hin")
+        _bk_pg_cnt = len(active_bundle.get("pages") or [])
+        _lk_top = active_lang or _bk_lang_top
+
+        st.markdown(f"##### 🤖 AI Proofreading & Formatting Assistant — Entire Book (`{_bk_title_top}` · {_bk_pg_cnt} Pages)")
+        st.caption(
+            f"Active AI Engine: **{_rts_top_sum['status_label']}** · Runs automatically across **all {_bk_pg_cnt} page(s)** with a live progress bar."
+        )
+        ba1, ba2, ba3, ba4 = st.columns(4)
+        with ba1:
+            if st.button(f"🪄 Fix Grammar (All {_bk_pg_cnt} Pages)", use_container_width=True, key=f"book_ai_gram_{_lk_top}"):
+                _t0 = time.monotonic()
+                _pbar = st.progress(0.0, text=f"Fixing grammar across {_bk_pg_cnt} page(s)...")
+                _gres = fix_grammar_entire_book(
+                    active_bundle,
+                    model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
+                )
+                _pbar.progress(1.0, text="Grammar fix complete!")
+                for _apg in active_bundle.get("pages", []):
+                    _apn = int(_apg.get("page_number", 0))
+                    if _apn > 0:
+                        st.session_state[f"_pending_sync_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_book_ai_result"] = {
+                    "action": "🪄 Fix Grammar (Entire Book)",
+                    "book": _bk_title_top,
+                    "pages": _gres["total_pages"],
+                    "detail": f"Updated {_gres['changed_pages']} of {_gres['total_pages']} page(s) · AI: {_gres['llm_pages']} pg, Offline Rules: {_gres['fallback_pages']} pg.",
+                    "elapsed": round(time.monotonic() - _t0, 2),
+                    "suggestions": [],
+                }
+                st.rerun()
+            st.caption("Fixes grammar, spelling & punctuation across the entire book.")
+        with ba2:
+            if st.button(f"📐 Auto-Format (All {_bk_pg_cnt} Pages)", use_container_width=True, key=f"book_ai_fmt_{_lk_top}"):
+                _t0 = time.monotonic()
+                _pbar = st.progress(0.0, text=f"Auto-formatting & aligning {_bk_pg_cnt} page(s)...")
+                _fres = auto_format_and_align_entire_book(
+                    active_bundle,
+                    model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
+                )
+                _pbar.progress(1.0, text="Formatting & alignment complete!")
+                for _apg in active_bundle.get("pages", []):
+                    _apg["approved"] = True
+                    _apn = int(_apg.get("page_number", 0))
+                    if _apn > 0:
+                        st.session_state[f"_pending_sync_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_book_ai_result"] = {
+                    "action": "📐 Auto-Format & Align (Entire Book)",
+                    "book": _bk_title_top,
+                    "pages": _fres["total_pages"],
+                    "detail": f"Aligned ({_fres['alignment_applied']}), formatted & approved all {_fres['total_pages']} page(s) · AI: {_fres['llm_formatted_pages']} pg, Offline Rules: {_fres['fallback_formatted_pages']} pg.",
+                    "elapsed": round(time.monotonic() - _t0, 2),
+                    "suggestions": [],
+                }
+                st.rerun()
+            st.caption("Aligns, formats paragraphs & approves every page at once.")
+        with ba3:
+            if st.button(f"💡 Suggest Words (All {_bk_pg_cnt} Pages)", use_container_width=True, key=f"book_ai_sug_{_lk_top}"):
+                _t0 = time.monotonic()
+                _pbar = st.progress(0.0, text=f"Scanning word choices across {_bk_pg_cnt} page(s)...")
+                _sres = suggest_word_improvements_entire_book(
+                    active_bundle,
+                    model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
+                )
+                _pbar.progress(1.0, text="Word scan complete!")
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_book_ai_result"] = {
+                    "action": "💡 Suggest Better Words (Entire Book)",
+                    "book": _bk_title_top,
+                    "pages": _sres["total_pages"],
+                    "detail": f"Scanned {_sres['total_pages']} page(s) — found {_sres['suggestions_count']} word-choice suggestion(s).",
+                    "elapsed": round(time.monotonic() - _t0, 2),
+                    "suggestions": _sres["suggestions"][:30],
+                }
+                st.rerun()
+            st.caption("Scans all pages and lists better word choices across the book.")
+        with ba4:
+            _viewer_open_now = bool(st.session_state.get("studio_full_book_viewer_open", False))
+            if st.button(
+                "✖️ Close Book Viewer" if _viewer_open_now else f"👁️ View Final Book ({_bk_pg_cnt} Pages)",
+                type="secondary" if _viewer_open_now else "primary",
+                use_container_width=True,
+                key=f"book_ai_view_btn_{_lk_top}",
+            ):
+                st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
+                st.rerun()
+            st.caption("Opens the final output document viewer for the entire book.")
+
+        # Inline Book-Level Effect Summary
+        _bk_ai_res = st.session_state.get("studio_book_ai_result")
+        if isinstance(_bk_ai_res, dict):
+            st.success(
+                f"**{_bk_ai_res['action']}** on `{_bk_ai_res['book']}` (`{_bk_ai_res['elapsed']}s`) — {_bk_ai_res['detail']}"
+            )
+            if _bk_ai_res.get("suggestions"):
+                st.dataframe(
+                    [
+                        {
+                            "Page": s.get("page_number", ""),
+                            "Original": s.get("original_phrase", ""),
+                            "Suggested": s.get("suggested_phrase", ""),
+                            "Reason": s.get("reason", ""),
+                        }
+                        for s in _bk_ai_res["suggestions"]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+        # ---- Full-Book Final Output Document Viewer ----
+        if st.session_state.get("studio_full_book_viewer_open", False):
+            st.divider()
+            st.markdown(f"#### 📖 Final Output Document Viewer — `{_bk_title_top}` (All {_bk_pg_cnt} Pages)")
+            _all_pages_sorted = sorted(active_bundle.get("pages") or [], key=lambda p: int(p.get("page_number", 0)))
+            _v_html_parts: List[str] = []
+            for _vp in _all_pages_sorted:
+                _vpn = int(_vp.get("page_number", 0))
+                _valign = str(_vp.get("alignment") or ("right" if _bk_lang_top in ("urd", "ara") else "justify"))
+                _vdir = "rtl" if _bk_lang_top in ("urd", "ara") else "ltr"
+                _vtxt = html_lib.escape(str(_vp.get("translated_text") or "")).replace("\n", "<br/>")
+                _v_html_parts.append(
+                    f"<div style='background:#ffffff;color:#111827;padding:24px 28px;margin-bottom:16px;"
+                    f"border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,0.06);"
+                    f"text-align:{_valign};direction:{_vdir};line-height:1.7;font-family:Noto Serif,Georgia,serif;'>"
+                    f"<div style='font-size:12px;color:#64748b;margin-bottom:10px;border-bottom:1px solid #e2e8f0;padding-bottom:4px;'>"
+                    f"Page {_vpn} of {_bk_pg_cnt}</div>{_vtxt}</div>"
+                )
+            st.markdown(
+                "<div style='max-height:560px;overflow-y:auto;padding:12px;background:#f1f5f9;border-radius:10px;'>"
+                + "".join(_v_html_parts)
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+
     # Keep page-by-page manual editor collapsed by default until user explicitly turns it ON
     _open_page_editor = st.toggle(
         f"✏️ Open Manual Page-by-Page Editor (Optional — pick a specific page of `{active_bundle.get('original_filename', 'Book')}` to edit)",
@@ -4599,8 +4760,7 @@ def _render_word_studio_tab(
     )
     if not _open_page_editor:
         st.caption(
-            "1-Click mode is active: use **🤖 Auto-Align & Format Entire Book** above to proofread all pages at once, "
-            "then click **✅ Finish & Save to Book Library**. Turn on the toggle above only if you want to edit a specific page manually."
+            "1-Click Entire-Book mode is active above. Turn on the toggle only if you want to edit a specific page manually."
         )
         return
 

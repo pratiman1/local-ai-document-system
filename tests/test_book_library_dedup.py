@@ -107,6 +107,22 @@ def test_auto_format_and_align_entire_book_all_pages() -> None:
     assert all(p["alignment"] == "justify" and p["font_family"] == "Noto Serif" for p in bundle["pages"])
     assert "।" in bundle["pages"][0]["translated_text"]
 
+    from services.local_ai_formatter import fix_grammar_entire_book, suggest_word_improvements_entire_book
+
+    g_res = fix_grammar_entire_book(
+        bundle,
+        transport_fn=lambda payload: payload["messages"][1]["content"] + " (शुद्ध)",
+    )
+    assert g_res["total_pages"] == 2
+    assert g_res["changed_pages"] == 2
+
+    s_res = suggest_word_improvements_entire_book(
+        bundle,
+        transport_fn=lambda payload: '[{"original_phrase": "पहली", "suggested_phrase": "प्रथम", "reason": "Formal tone"}]',
+    )
+    assert s_res["total_pages"] == 2
+    assert s_res["suggestions_count"] >= 1
+
 
 def test_handoff_never_mutates_ai_corr_widget_key_directly() -> None:
     """Guard against StreamlitAPIException: tab_word runs AFTER tab_ai_corr, so it must use _pending_ai_corr_mode."""

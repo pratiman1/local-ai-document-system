@@ -620,6 +620,114 @@ def auto_format_and_align_entire_book(
     }
 
 
+def fix_grammar_entire_book(
+    bundle: Dict[str, Any],
+    *,
+    model_name: str = "qwen2.5:1.5b-instruct",
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """Fixes grammar, spelling, and punctuation across ALL pages of the book automatically."""
+    pages = bundle.get("pages") or []
+    target_lang = str(bundle.get("target_lang") or "hin").strip().lower()
+    total = len(pages)
+    changed_pages = 0
+    llm_pages = 0
+    fallback_pages = 0
+    engines_seen: List[str] = []
+
+    for idx, pg in enumerate(pages, start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Fixing grammar on Page {p_num} of {total}...")
+            except Exception:
+                pass
+        raw_txt = str(pg.get("translated_text") or "").strip()
+        if not raw_txt:
+            continue
+        res = local_ai_fix_grammar(
+            raw_txt,
+            target_lang=target_lang,
+            model_name=model_name,
+            transport_fn=transport_fn,
+        )
+        if res["text"].strip() != raw_txt:
+            pg["translated_text"] = res["text"]
+            changed_pages += 1
+        if res.get("used_fallback"):
+            fallback_pages += 1
+        else:
+            llm_pages += 1
+        eng = str(res.get("engine") or "offline_rules")
+        if eng not in engines_seen:
+            engines_seen.append(eng)
+
+    exp_dict = bundle.setdefault("export_pages_dict", {})
+    for pg in pages:
+        pn_key = str(int(pg.get("page_number") or 0))
+        if pn_key != "0" and pn_key in exp_dict:
+            exp_dict[pn_key]["translated_text"] = pg.get("translated_text", "")
+
+    return {
+        "total_pages": total,
+        "changed_pages": changed_pages,
+        "llm_pages": llm_pages,
+        "fallback_pages": fallback_pages,
+        "engines_used": engines_seen or ["offline_rules"],
+    }
+
+
+def suggest_word_improvements_entire_book(
+    bundle: Dict[str, Any],
+    *,
+    model_name: str = "qwen2.5:1.5b-instruct",
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """Scans ALL pages of the book and collects word-choice improvement suggestions."""
+    pages = bundle.get("pages") or []
+    target_lang = str(bundle.get("target_lang") or "hin").strip().lower()
+    total = len(pages)
+    all_sugs: List[Dict[str, Any]] = []
+    llm_pages = 0
+    fallback_pages = 0
+
+    for idx, pg in enumerate(pages, start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Checking word choices on Page {p_num} of {total}...")
+            except Exception:
+                pass
+        raw_txt = str(pg.get("translated_text") or "").strip()
+        if not raw_txt:
+            continue
+        res = local_ai_suggest_word_improvements(
+            raw_txt,
+            target_lang=target_lang,
+            model_name=model_name,
+            page_number=p_num,
+            transport_fn=transport_fn,
+        )
+        all_sugs.extend(res.get("suggestions") or [])
+        if res.get("used_fallback"):
+            fallback_pages += 1
+        else:
+            llm_pages += 1
+
+    if all_sugs:
+        bundle.setdefault("suggestions", []).extend(all_sugs)
+
+    return {
+        "total_pages": total,
+        "suggestions_count": len(all_sugs),
+        "suggestions": all_sugs,
+        "llm_pages": llm_pages,
+        "fallback_pages": fallback_pages,
+    }
+
+
 def local_ai_suggest_word_improvements(
     text: str,
     target_lang: str = "hin",
