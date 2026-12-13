@@ -288,10 +288,15 @@ def _call_local_chat_completion_with_reason(
             oai_k, _ = rts.resolve("openai_api_key", require_enabled=True)
             if do_cfg.get("configured") or gem_k or oai_k:
                 eff_timeout = get_local_llm_timeout() if timeout is None else max(1.0, float(timeout))
+                # Pass user-selected DO model if it is not an Ollama local tag (or matches available DO models)
+                avail_do = set(rts.get_available_do_models())
+                pref_m = model_name if (model_name and (model_name in avail_do or ":" not in model_name)) else ""
                 vres = rts.call_active_ai_polisher(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                     purpose="polish",
+                    preferred_model=pref_m,
+                    prefer_do_inference=bool(do_cfg.get("configured")),
                     timeout=eff_timeout,
                 )
                 if not vres.get("used_fallback") and vres.get("text"):

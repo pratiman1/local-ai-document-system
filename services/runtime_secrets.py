@@ -364,6 +364,25 @@ class RuntimeSecretsService:
             ),
         }
 
+    def get_available_do_models(self) -> List[str]:
+        """Returns cached DigitalOcean Serverless Inference model IDs from Admin Vault metadata."""
+        models: List[str] = []
+        try:
+            rec = self._vault.get_internal_record("do_model_access_key")
+            meta = (rec or {}).get("metadata") or {}
+            for m in (meta.get("available_models") or []):
+                s = str(m or "").strip()
+                if s and s not in models:
+                    models.append(s)
+        except Exception:
+            pass
+        cfg = self.get_do_inference_config()
+        for m in (cfg.get("polish_model", ""), cfg.get("legal_model", "")):
+            s = str(m or "").strip()
+            if s and s not in models:
+                models.insert(0, s)
+        return models
+
     def call_active_ai_polisher(
         self,
         *,
@@ -371,6 +390,7 @@ class RuntimeSecretsService:
         user_prompt: str,
         purpose: str = "polish",
         preferred_model: str = "",
+        prefer_do_inference: bool = False,
         temperature: float = 0.25,
         timeout: float = 45.0,
         transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
@@ -379,7 +399,10 @@ class RuntimeSecretsService:
         Executes a chat completion across the Admin-configured Provider Priority Chain
         with zero restart lag. Falls back cleanly to Human Review if all providers are off.
         """
-        priority = self.get_provider_priority()
+        priority = list(self.get_provider_priority())
+        if prefer_do_inference and "do_inference" in priority:
+            priority.remove("do_inference")
+            priority.insert(0, "do_inference")
         reasons: List[str] = []
 
         for prov in priority:

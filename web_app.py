@@ -6131,10 +6131,10 @@ def _render_ai_correction_tab(
     - Batch page-range correction + Tenant-isolated SQLite FTS5 Offline Book RAG & Q&A.
     """
     lang_label = lambda code: (code_to_label or {}).get(code, code)
-    st.subheader("🤖 Local AI Correction & Offline Book RAG")
+    st.subheader("🤖 DigitalOcean AI Correction & Offline Book RAG")
     st.caption(
-        "Polish translations with your local Ollama model, inspect Before vs. After diffs with "
-        "exact engine/latency proof, and keep terminology consistent across chapters using Offline Book RAG."
+        "Polish translations with your DigitalOcean Serverless Inference AI model (with automatic Local Ollama / offline fallback), "
+        "inspect Before vs. After word diffs, and keep terminology consistent across chapters using Offline Book RAG."
     )
 
     # Tenant-isolated SQLite FTS5 Offline RAG store
@@ -6143,71 +6143,10 @@ def _render_ai_correction_tab(
         rag_db_path = resolve_within(storage_manager.get_tenant_root(ctx_rag), "rag", "knowledge_index.db")
     rag_engine = OfflineBookRAG(rag_db_path)
 
-    # ---- 1. Live Local Ollama Health & 1-Click Proof Bar ----
-    loc_health = check_local_llm_health()
-    pulled_models = list(loc_health.get("models") or [])
-    pulled_set = set(pulled_models)
-    model_options: List[str] = []
-    for pm in pulled_models:
-        if pm not in model_options:
-            model_options.append(pm)
-    for sm in SUGGESTED_LOCAL_MODELS.keys():
-        if sm not in model_options:
-            model_options.append(sm)
-
-    def _fmt_corr_model(k: str) -> str:
-        base_lbl = SUGGESTED_LOCAL_MODELS[k]["label"] if k in SUGGESTED_LOCAL_MODELS else k
-        if loc_health.get("available"):
-            return f"✅ {base_lbl} (Installed)" if k in pulled_set else f"⬇️ {base_lbl} (Not pulled)"
-        return base_lbl
-
-    with st.container(border=True):
-        hc1, hc2, hc3 = st.columns([2.2, 2.0, 1.3])
-        with hc1:
-            st.markdown(f"**Status:** {loc_health['status_label']}")
-            installed_txt = f"`{', '.join(pulled_models)}`" if pulled_models else "None detected"
-            st.caption(
-                f"Endpoint: `{loc_health.get('endpoint') or 'Disabled'}` · "
-                f"Timeout: `{int(get_local_llm_timeout())}s` · Installed: {installed_txt}"
-            )
-        with hc2:
-            chosen_model = st.selectbox(
-                "Local Ollama Model",
-                options=model_options,
-                format_func=_fmt_corr_model,
-                key="ai_corr_model_select",
-            )
-        with hc3:
-            st.write("")
-            if st.button("⚡ Test Local AI Now", key="ai_corr_quick_test_btn", use_container_width=True):
-                sample_hi = "हमारे होटल में आपका स्वागत है . और सेवा बहुत अच्छा है"
-                with st.spinner(f"Testing `{chosen_model}` on local Ollama..."):
-                    t_res = local_ai_correct_text(
-                        sample_hi,
-                        target_lang="hin",
-                        model_name=chosen_model,
-                        correction_mode="grammar",
-                    )
-                st.session_state["ai_corr_quick_test_res"] = (sample_hi, t_res)
-
-        if loc_health.get("available") and chosen_model not in pulled_set:
-            st.warning(
-                f"`{chosen_model}` is not pulled in Ollama yet. Select a `✅ Installed` model above or run `ollama pull {chosen_model}`."
-            )
-
-        qt_pack = st.session_state.get("ai_corr_quick_test_res")
-        if qt_pack:
-            qt_before, qt_res = qt_pack
-            if qt_res.get("used_fallback"):
-                st.warning(
-                    f"⚠️ Quick Test used `offline_rules` fallback in `{qt_res['elapsed_seconds']}s` — "
-                    f"{qt_res.get('fallback_reason') or 'Ollama unavailable.'}"
-                )
-            else:
-                st.success(
-                    f"🟢 Quick Test verified **Local Ollama (`{qt_res['model']}`)** in **`{qt_res['elapsed_seconds']}s`**!"
-                )
-            st.markdown(qt_res["diff_html"], unsafe_allow_html=True)
+    # ---- 1. Unified DigitalOcean Serverless Inference Command Bar ----
+    from services.editorial_studio_ui import render_do_ai_command_bar
+    _do_corr_bar = render_do_ai_command_bar(key_prefix="ai_corr_do")
+    chosen_model = _do_corr_bar["selected_model"]
 
     # ---- 2. Source Selector (Active Job / Book Folder / Direct Text Sandbox) ----
     with st.container(border=True):

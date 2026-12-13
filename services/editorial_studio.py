@@ -260,6 +260,8 @@ def translate_single_segment(
     genre: str = "Fiction",
     chapter_style: str = "Narrative",
     glossary: Optional[Sequence[Dict[str, Any]]] = None,
+    preferred_model: str = "",
+    prefer_do_inference: bool = True,
     transport_fn: Optional[Callable[[str, str, float], str]] = None,
 ) -> Dict[str, Any]:
     """
@@ -298,6 +300,8 @@ def translate_single_segment(
                 system_prompt=sys_prompt,
                 user_prompt=prompt,
                 purpose="polish",
+                preferred_model=preferred_model,
+                prefer_do_inference=prefer_do_inference,
                 temperature=temp,
             )
             if not res.get("used_fallback") and res.get("text"):
@@ -682,3 +686,416 @@ def load_editorial_draft_snapshot(draft_path: Any) -> Optional[Dict[str, Any]]:
         return raw
     except Exception:
         return None
+
+
+# ------------------------------------------------------------------
+# Decision-Centric 6-Stage Pipeline, Chances-to-Improve & Benchmark Bridge
+# ------------------------------------------------------------------
+
+EDITORIAL_BENCHMARK_TARGETS: Dict[str, int] = {
+    "overall_score": 85,
+    "completeness": 90,
+    "factual_integrity": 100,
+    "word_readability": 85,
+    "human_naturalness": 80,
+    "structural_parity": 85,
+}
+
+
+def segments_to_benchmark_bundle(
+    segments: Sequence[Dict[str, Any]],
+    *,
+    target_lang: str = "hin",
+    book_title: str = "KLINGUA AI Book",
+) -> Dict[str, Any]:
+    """Converts ordered editorial segments into a canonical bundle for `run_book_deliverable_benchmark`."""
+    by_ch: Dict[int, List[Dict[str, Any]]] = {}
+    for seg in segments or []:
+        ch = int(seg.get("chapter", 1))
+        by_ch.setdefault(ch, []).append(seg)
+
+    pages: List[Dict[str, Any]] = []
+    for ch in sorted(by_ch.keys()):
+        ch_segs = by_ch[ch]
+        src = "\n\n".join(str(s.get("source") or "").strip() for s in ch_segs if str(s.get("source") or "").strip())
+        tgt = "\n\n".join(str(s.get("target") or "").strip() for s in ch_segs if str(s.get("target") or "").strip())
+        pages.append({
+            "page_number": ch,
+            "original_text": src,
+            "translated_text": tgt,
+            "approved": all(s.get("status") in ("edited", "approved") for s in ch_segs),
+        })
+
+    return {
+        "doc_stem": book_title,
+        "original_filename": book_title,
+        "target_lang": (target_lang or "hin").strip().lower(),
+        "source_lang": "eng",
+        "step_translation_checked": True,
+        "step_grammar_checked": True,
+        "step_aligned_to_input": True,
+        "step_human_polished": True,
+        "pages": pages,
+    }
+
+
+def find_improvement_opportunities(
+    segments: Sequence[Dict[str, Any]],
+    glossary: Sequence[Dict[str, Any]],
+    *,
+    target_lang: str = "hin",
+) -> List[Dict[str, Any]]:
+    """
+    Scans every editorial segment and returns a prioritized list of concrete
+    'Chances to Improve' so editors can upgrade weak/robotic passages in 1 click.
+    """
+    from services.book_quality_benchmark import analyze_page_word_readability
+    from services.originality_audit import detect_mt_patterns
+
+    opportunities: List[Dict[str, Any]] = []
+    norm_g = normalize_glossary_rows(glossary)
+    calque_by_sid: Dict[str, List[str]] = {}
+    for hit in detect_mt_patterns(segments):
+        sid = str(hit.get("segment_id") or "")
+        calque_by_sid.setdefault(sid, []).append(str(hit.get("pattern") or "MT pattern"))
+
+    for idx, seg in enumerate(segments or [], start=1):
+        sid = str(seg.get("id") or f"seg_{idx}")
+        ch = int(seg.get("chapter", 1))
+        src = str(seg.get("source") or "").strip()
+        tgt = str(seg.get("target") or "").strip()
+        preview = (tgt or src)[:90]
+
+        if src and not tgt:
+            opportunities.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "severity": "Critical",
+                "category": "Untranslated",
+                "reason": "Segment has no translation yet.",
+                "action_hint": "Translate this segment with DigitalOcean AI.",
+                "current_preview": preview,
+            })
+            continue
+
+        # Glossary check
+        g_errs = verify_glossary_on_segment(dict(seg), norm_g)
+        if g_errs:
+            opportunities.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "severity": "Major",
+                "category": "Glossary",
+                "reason": "; ".join(g_errs[:2]),
+                "action_hint": "Rewrite using the exact locked glossary term.",
+                "current_preview": preview,
+            })
+
+        # Word-by-word readability & factual check
+        rep = analyze_page_word_readability(src, tgt, target_lang=target_lang, page_number=ch)
+        if rep["missing_numbers"]:
+            opportunities.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "severity": "Critical",
+                "category": "Numbers",
+                "reason": f"Missing number(s) from input: {', '.join(rep['missing_numbers'][:5])}",
+                "action_hint": "Restore exact numbers from the input text.",
+                "current_preview": preview,
+            })
+        if rep["leaked_words"]:
+            opportunities.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "severity": "Major",
+                "category": "Leaked Source Words",
+                "reason": f"Untranslated words found: {', '.join(rep['leaked_words'][:5])}",
+                "action_hint": "Translate leaked source words into natural target language.",
+                "current_preview": preview,
+            })
+        if calque_by_sid.get(sid):
+            opportunities.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "severity": "Major",
+                "category": "Robotic / MT Calque",
+                "reason": f"Stiff phrasing: {', '.join(calque_by_sid[sid][:2])}",
+                "action_hint": "Rewrite into natural, idiomatic human prose.",
+                "current_preview": preview,
+            })
+        if rep["duplicate_words"]:
+            opportunities.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "severity": "Minor",
+                "category": "Readability",
+                "reason": f"Repeated consecutive word(s): {', '.join(rep['duplicate_words'][:3])}",
+                "action_hint": "Remove accidental word repetition.",
+                "current_preview": preview,
+            })
+
+    sev_rank = {"Critical": 0, "Major": 1, "Minor": 2}
+    opportunities.sort(key=lambda o: (sev_rank.get(o["severity"], 9), int(o["chapter"]), str(o["segment_id"])))
+    return opportunities
+
+
+def improve_segment_with_do_ai(
+    segment: Dict[str, Any],
+    *,
+    target_lang: str,
+    author_voice: str = "",
+    genre: str = "Fiction",
+    chapter_style: str = "Narrative",
+    glossary: Optional[Sequence[Dict[str, Any]]] = None,
+    improvement_goal: str = "Make this read like authentic, natural human-translated literature while preserving every fact and number.",
+    preferred_model: str = "",
+    editor_name: str = "DigitalOcean AI",
+    transport_fn: Optional[Callable[[str, str, float], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Refines a single segment using DigitalOcean Serverless Inference (with safe fallback),
+    guards numeric fidelity via EnhanceSafetyChecker, and returns Before/After diff HTML.
+    """
+    from services.enhance_safety_checker import EnhanceSafetyChecker
+    from services.local_ai_formatter import build_word_diff_html
+
+    seg = copy.deepcopy(segment)
+    before_txt = str(seg.get("target") or "").strip()
+    src_txt = str(seg.get("source") or "").strip()
+    temp = get_genre_temperature(genre)
+
+    g_lines = [
+        f"- {g['source_term']} => {g['target_term']}"
+        for g in normalize_glossary_rows(glossary or [])
+    ]
+    g_block = "\n".join(g_lines) if g_lines else "(none)"
+
+    sys_prompt = (
+        "You are a senior literary translator and human book editor. "
+        "Improve the draft translation so it reads like natural, publication-grade human prose "
+        "in the target language. Preserve every number, date, fact, and locked glossary term. "
+        "Return ONLY the improved translated paragraph with no commentary."
+    )
+    user_prompt = (
+        f"Target language: {target_lang}\n"
+        f"Author voice: {author_voice or 'Natural, engaging literary voice'}\n"
+        f"Chapter style: {chapter_style}\n"
+        f"Improvement focus: {improvement_goal}\n"
+        f"Binding glossary:\n{g_block}\n\n"
+        f"[SOURCE]:\n{src_txt}\n\n"
+        f"[CURRENT TRANSLATION]:\n{before_txt or '(not translated yet)'}"
+    )
+
+    candidate = ""
+    engine_used = "offline_fallback"
+    error_msg = ""
+
+    if transport_fn is not None:
+        try:
+            candidate = (transport_fn(sys_prompt, user_prompt, temp) or "").strip()
+            engine_used = f"do_inference:{preferred_model or 'mock'}"
+        except Exception as exc:
+            error_msg = f"AI error: {type(exc).__name__}"
+    else:
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            rts = get_runtime_secrets_service()
+            res = rts.call_active_ai_polisher(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                purpose="polish",
+                preferred_model=preferred_model,
+                prefer_do_inference=True,
+                temperature=temp,
+            )
+            if not res.get("used_fallback") and res.get("text"):
+                candidate = str(res["text"]).strip()
+                engine_used = f"{res.get('provider')}:{res.get('model')}"
+            else:
+                error_msg = str(res.get("fallback_reason") or "AI provider offline.")
+        except Exception as exc:
+            error_msg = f"AI dispatch error: {type(exc).__name__}"
+
+    changed = False
+    if candidate:
+        safety = EnhanceSafetyChecker.check_safety(
+            source_text=src_txt or before_txt,
+            current_text=before_txt or src_txt,
+            enhanced_text=candidate,
+            target_lang=target_lang,
+        )
+        num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
+        if not num_bad:
+            seg["target"] = candidate
+            seg["status"] = "translated" if not before_txt else "edited"
+            seg["edited"] = bool(before_txt and candidate != before_txt)
+            seg["editor"] = editor_name or engine_used
+            changed = candidate != before_txt
+            verify_glossary_on_segment(seg, glossary or [])
+        else:
+            error_msg = "Safety guard blocked rewrite due to number mismatch."
+
+    return {
+        "segment": seg,
+        "changed": changed,
+        "before": before_txt,
+        "after": str(seg.get("target") or ""),
+        "diff_html": build_word_diff_html(before_txt, str(seg.get("target") or "")),
+        "engine_used": engine_used,
+        "error": error_msg,
+    }
+
+
+def improve_flagged_segments_with_ai(
+    segments: Sequence[Dict[str, Any]],
+    *,
+    target_lang: str,
+    glossary: Sequence[Dict[str, Any]],
+    author_voice: str = "",
+    genre: str = "Fiction",
+    chapter_styles: Optional[Dict[int, str]] = None,
+    preferred_model: str = "",
+    max_segments: int = 25,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport_fn: Optional[Callable[[str, str, float], str]] = None,
+) -> Dict[str, Any]:
+    """Batch-improves all segments that have active 'Chances to Improve' opportunities."""
+    opps = find_improvement_opportunities(segments, glossary, target_lang=target_lang)
+    goal_by_sid: Dict[str, List[str]] = {}
+    for o in opps:
+        sid = str(o["segment_id"])
+        goal_by_sid.setdefault(sid, []).append(f"{o['category']}: {o['reason']} ({o['action_hint']})")
+
+    target_sids = list(goal_by_sid.keys())[:max_segments]
+    updated_list = [copy.deepcopy(s) for s in segments]
+    improved_count = 0
+    last_engine = ""
+    diffs: List[Dict[str, Any]] = []
+
+    sid_to_idx = {str(s.get("id")): i for i, s in enumerate(updated_list)}
+    total = len(target_sids)
+    for step_i, sid in enumerate(target_sids, start=1):
+        idx = sid_to_idx.get(sid)
+        if idx is None:
+            continue
+        seg = updated_list[idx]
+        ch = int(seg.get("chapter", 1))
+        if progress_cb is not None:
+            progress_cb(step_i, max(1, total), f"Improving {sid} (Chapter {ch}) with DigitalOcean AI...")
+        res = improve_segment_with_do_ai(
+            seg,
+            target_lang=target_lang,
+            author_voice=author_voice,
+            genre=genre,
+            chapter_style=(chapter_styles or {}).get(ch, "Narrative"),
+            glossary=glossary,
+            improvement_goal=" | ".join(goal_by_sid[sid][:3]),
+            preferred_model=preferred_model,
+            transport_fn=transport_fn,
+        )
+        updated_list[idx] = res["segment"]
+        if res["engine_used"]:
+            last_engine = res["engine_used"]
+        if res["changed"]:
+            improved_count += 1
+            diffs.append({
+                "segment_id": sid,
+                "chapter": ch,
+                "before": res["before"],
+                "after": res["after"],
+                "diff_html": res["diff_html"],
+            })
+
+    return {
+        "segments": updated_list,
+        "targeted_count": total,
+        "improved_count": improved_count,
+        "engine_used": last_engine or "offline_fallback",
+        "diffs": diffs,
+    }
+
+
+def compute_editorial_pipeline_state(
+    segments: Sequence[Dict[str, Any]],
+    glossary: Sequence[Dict[str, Any]],
+    chapter_reviews: Dict[int, Dict[str, Any]],
+    editor_name: str,
+    benchmark_report: Optional[Dict[str, Any]] = None,
+    *,
+    target_lang: str = "hin",
+) -> Dict[str, Any]:
+    """
+    Deterministic 6-stage state machine for AI Correction & Editorial Studio.
+    Always returns exact stage statuses, blockers, and the single Next Recommended Action.
+    """
+    total = len(segments or [])
+    translated = sum(1 for s in (segments or []) if str(s.get("target") or "").strip())
+    g_failed = sum(1 for s in (segments or []) if s.get("status") == "failed")
+    metrics = compute_review_metrics(segments or [], chapter_reviews or {}, editor_name or "")
+    bm_ran = isinstance(benchmark_report, dict) and bool(benchmark_report.get("total_pages"))
+    bm_passed = bool(bm_ran and benchmark_report.get("passed"))
+    bm_score = int(benchmark_report.get("overall_score", 0)) if bm_ran else 0
+
+    s1_done = total > 0
+    s2_done = s1_done and translated == total
+    s3_done = s2_done and g_failed == 0
+    s4_done = s3_done and metrics["can_export"]
+    s5_done = s4_done and bm_passed
+
+    if not s1_done:
+        rec_stage = "setup"
+        nxt_label = "Load your translated book (or upload a file) and set Voice, Genre & DigitalOcean AI Model."
+        nxt_btn = "Go to Stage 1: Book & Voice Setup →"
+    elif not s2_done:
+        rec_stage = "correct"
+        nxt_label = f"{total - translated} segment(s) still need translation or DigitalOcean AI literary correction."
+        nxt_btn = "Go to Stage 2: DigitalOcean AI Correction →"
+    elif not s3_done:
+        rec_stage = "glossary"
+        nxt_label = f"{g_failed} segment(s) failed locked glossary terms. Fix terminology drift before review."
+        nxt_btn = "Go to Stage 3: Glossary & Consistency →"
+    elif not s4_done:
+        rec_stage = "review"
+        nxt_label = metrics["block_reasons"][0] if metrics["block_reasons"] else "Complete human review and check 'I read this chapter aloud.'"
+        nxt_btn = "Go to Stage 4: Human Review & Improvements →"
+    elif not s5_done:
+        rec_stage = "benchmark"
+        nxt_label = (
+            f"Run the System Benchmark & DigitalOcean AI Critic (Target >= {EDITORIAL_BENCHMARK_TARGETS['overall_score']}/100)."
+            if not bm_ran
+            else f"Current benchmark is {bm_score}/100. Click Auto-Improve Flagged Segments to pass >= {EDITORIAL_BENCHMARK_TARGETS['overall_score']}/100."
+        )
+        nxt_btn = "Go to Stage 5: System Benchmark Gate →"
+    else:
+        rec_stage = "publish"
+        nxt_label = f"Certified Human-Grade ({bm_score}/100)! Preview in PDF/EPUB/DOCX/HTML and publish to Book Library."
+        nxt_btn = "Go to Stage 6: Universal Viewer & Publish →"
+
+    def _st(done: bool, key: str, warn: bool = False) -> str:
+        if done:
+            return "done"
+        if warn:
+            return "attention"
+        if rec_stage == key:
+            return "active"
+        return "locked"
+
+    stages = [
+        {"key": "setup", "label": "1. Book & DO AI Setup", "status": _st(s1_done, "setup"), "summary": f"{total} segments"},
+        {"key": "correct", "label": "2. DO AI Correction", "status": _st(s2_done, "correct"), "summary": f"{translated}/{total} ready"},
+        {"key": "glossary", "label": "3. Glossary & RAG", "status": _st(s3_done, "glossary", warn=(s2_done and g_failed > 0)), "summary": f"{len(glossary)} locked · {g_failed} failed"},
+        {"key": "review", "label": "4. Review & Improve", "status": _st(s4_done, "review"), "summary": f"{metrics['edit_percentage']}% edited"},
+        {"key": "benchmark", "label": "5. System Benchmark", "status": _st(s5_done, "benchmark", warn=(bm_ran and not bm_passed)), "summary": f"{bm_score}/100" if bm_ran else "Pending"},
+        {"key": "publish", "label": "6. Viewer & Publish", "status": "active" if s5_done else "locked", "summary": "Ready" if s5_done else "Gated"},
+    ]
+
+    return {
+        "stages": stages,
+        "recommended_stage": rec_stage,
+        "next_action_label": nxt_label,
+        "next_action_button": nxt_btn,
+        "can_publish": s5_done,
+        "metrics": metrics,
+        "benchmark_score": bm_score,
+        "benchmark_passed": bm_passed,
+    }
