@@ -153,5 +153,19 @@ def test_build_book_library_tree_classifies_source_converted_and_status(tmp_path
     assert tree["summary"]["proofread_files"] == 1
     node = tree["books"][0]
     assert node["status"] == "✅ Proofread & Ready"
+    assert node["pipeline_gate"]["allow_download"] is True
+    assert node["pipeline_gate"]["stage_index"] == 4
     assert node["sources"][0]["name"] == "source_gita.pdf"
     assert any(c["status"] == "✅ Proofread / Final" for c in node["converted"])
+
+    # Source-only book -> Download LOCKED, Next Action = Translate
+    tree_src_only = build_book_library_tree({"only_src": [src_f]})
+    g1 = tree_src_only["books"][0]["pipeline_gate"]
+    assert g1["allow_download"] is False
+    assert g1["next_action_type"] == "translate"
+
+    # Converted (not proofread) -> Download LOCKED, Next Action = Proofread & Finalize
+    tree_conv_only = build_book_library_tree({"only_conv": [src_f, conv_f]})
+    g3 = tree_conv_only["books"][0]["pipeline_gate"]
+    assert g3["allow_download"] is False
+    assert g3["next_action_type"] == "proofread"

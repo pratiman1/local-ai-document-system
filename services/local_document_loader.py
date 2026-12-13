@@ -778,13 +778,15 @@ def build_book_library_tree(
         else:
             book_status = "📄 Source Only"
 
-        tree_nodes.append({
+        book_node = {
             "book_name": book_name,
             "status": book_status,
             "sources": sources,
             "converted": converted,
             "total_files": len(sources) + len(converted),
-        })
+        }
+        book_node["pipeline_gate"] = compute_book_next_action(book_node)
+        tree_nodes.append(book_node)
 
     return {
         "books": tree_nodes,
@@ -794,4 +796,50 @@ def build_book_library_tree(
             "converted_files": tot_converted,
             "proofread_files": tot_proofread,
         },
+    }
+
+
+def compute_book_next_action(book_node: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Determines the guided pipeline step, Next Action button, and strict download gate
+    for a book in Book Library.
+    Download is strictly locked (`allow_download=False`) until proofreading/finalization is complete.
+    """
+    status = str(book_node.get("status") or "")
+    converted = book_node.get("converted") or []
+
+    if "Converting" in status:
+        return {
+            "stage_index": 2,
+            "stage_label": "Step 2/4: Converting in Progress",
+            "next_action_label": "🔄 Next Action: View Live Progress",
+            "next_action_type": "wait_converting",
+            "allow_download": False,
+            "guide_text": "Translation is running. Wait for conversion to finish before proofreading.",
+        }
+    if not converted or "Source Only" in status:
+        return {
+            "stage_index": 1,
+            "stage_label": "Step 1/4: Needs Translation",
+            "next_action_label": "➡️ Next Action: Translate This Book",
+            "next_action_type": "translate",
+            "allow_download": False,
+            "guide_text": "Source book is saved. Click Next Action to translate it first.",
+        }
+    if "Proofread" in status:
+        return {
+            "stage_index": 4,
+            "stage_label": "Step 4/4: Complete — Ready to Download",
+            "next_action_label": "",
+            "next_action_type": "ready",
+            "allow_download": True,
+            "guide_text": "All pipeline steps are complete. You can now prepare and download your final book.",
+        }
+    return {
+        "stage_index": 3,
+        "stage_label": "Step 3/4: Needs Proofreading & Finalize",
+        "next_action_label": "➡️ Next Action: Proofread & Finalize",
+        "next_action_type": "proofread",
+        "allow_download": False,
+        "guide_text": "Translation finished. Complete 1-click proofreading & formatting to unlock Download.",
     }

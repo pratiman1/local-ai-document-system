@@ -4300,6 +4300,9 @@ def _render_word_studio_tab(
         st.markdown("##### 📂 Proofreading Source — Active Job or Local Book Folder")
         sp1, sp2 = st.columns([1.4, 2.6])
         with sp1:
+            _pend_sm = st.session_state.pop("_pending_studio_source_mode", None)
+            if _pend_sm in ("conversion", "local_file"):
+                st.session_state["studio_source_mode"] = _pend_sm
             source_mode = st.radio(
                 "Choose what to proofread right now",
                 options=["conversion", "local_file"],
@@ -10151,10 +10154,48 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if _lib_view_mode == "tree":
                     for bnode in _tree_data["books"]:
                         bname = bnode["book_name"]
+                        gate = bnode.get("pipeline_gate") or {}
+                        allow_dl_book = bool(gate.get("allow_download", False))
                         with st.expander(
-                            f"📁 {bname}  —  {bnode['status']}  ({bnode['total_files']} file(s))",
+                            f"📁 {bname}  —  {bnode['status']}  ·  {gate.get('stage_label', '')}  ({bnode['total_files']} file(s))",
                             expanded=True,
                         ):
+                            # ---- Guided Pipeline Progress & Next Action Bar (Download locked until Step 4/4) ----
+                            st.progress(
+                                float(gate.get("stage_index", 1)) / 4.0,
+                                text=f"{gate.get('stage_label', '')} — {gate.get('guide_text', '')}",
+                            )
+                            if not allow_dl_book and gate.get("next_action_label"):
+                                na_c1, na_c2 = st.columns([2.6, 1.6])
+                                with na_c1:
+                                    st.info(f"🔒 **Download locked until pipeline completes.** {gate.get('guide_text', '')}")
+                                with na_c2:
+                                    if st.button(
+                                        gate["next_action_label"],
+                                        type="primary",
+                                        use_container_width=True,
+                                        key=f"lib_next_action_{bname}",
+                                    ):
+                                        act_t = gate.get("next_action_type")
+                                        if act_t in ("translate", "wait_converting"):
+                                            request_tab_navigation(st.session_state, "translate")
+                                            st.rerun()
+                                        elif act_t == "proofread" and bnode["converted"]:
+                                            try:
+                                                _pf_target = bnode["converted"][0]["path"]
+                                                _loaded_pf = load_local_file_into_editor_bundle(
+                                                    str(_pf_target),
+                                                    ctx=ctx_books,
+                                                    storage_manager=storage_manager,
+                                                )
+                                                st.session_state["studio_local_bundle"] = _loaded_pf
+                                                st.session_state["_pending_studio_source_mode"] = "local_file"
+                                                st.session_state.pop("word_active_page", None)
+                                                request_tab_navigation(st.session_state, "word")
+                                                st.rerun()
+                                            except Exception as _pf_exc:
+                                                st.error(f"Could not open in Proofreading Studio: {sanitize_error_message(_pf_exc)}")
+
                             # Branch 1: Source Documents
                             st.markdown("**├── 📥 Source Document(s)**")
                             if not bnode["sources"]:
@@ -10166,16 +10207,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         f"`{s_pref}` **{s_item['name']}** · `{s_item['format']}` · `{s_item['size_kb']} KB` · {s_item['status']}"
                                     )
 
-                            # Branch 2: Converted & Proofread Documents (with live actions)
+                            # Branch 2: Converted & Proofread Documents (Download ONLY unlocked when Proofread / Final)
                             st.markdown("**└── 📤 Converted & Proofread Document(s)**")
                             if not bnode["converted"]:
-                                st.caption("    └── *(No converted output yet)*")
+                                st.caption("    └── *(No converted output yet — click Next Action above to translate)*")
                             else:
                                 for c_idx, c_item in enumerate(bnode["converted"]):
                                     c_pref = "    └──" if c_idx == len(bnode["converted"]) - 1 else "    ├──"
                                     fpath = c_item["path"]
                                     rel_label = c_item["rel_label"]
                                     fpath_str = str(fpath)
+                                    _item_ready_dl = allow_dl_book and ("Proofread" in str(c_item.get("status") or ""))
                                     t1, t_fmt, t_prev, t_dl, t_tr = st.columns([2.2, 1.0, 0.8, 1.0, 0.75])
                                     with t1:
                                         st.markdown(
@@ -10183,21 +10225,25 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{c_item['status']} · Lang: `{c_item['language']}` · `{c_item['size_kb']} KB`"
                                         )
                                     with t_fmt:
-                                        dl_fmt = st.selectbox(
-                                            "Format",
-                                            options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
-                                            format_func=lambda fmt: {
-                                                "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
-                                                "pdf": "📄 PDF",
-                                                "docx": "📝 DOCX",
-                                                "xlsx": "📊 EXCEL",
-                                                "html": "🌐 HTML",
-                                                "txt": "📃 TXT",
-                                                "md": "🧾 MD",
-                                            }[fmt],
-                                            label_visibility="collapsed",
-                                            key=f"tree_fmt_{bname}_{rel_label}",
-                                        )
+                                        if _item_ready_dl:
+                                            dl_fmt = st.selectbox(
+                                                "Format",
+                                                options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
+                                                format_func=lambda fmt: {
+                                                    "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
+                                                    "pdf": "📄 PDF",
+                                                    "docx": "📝 DOCX",
+                                                    "xlsx": "📊 EXCEL",
+                                                    "html": "🌐 HTML",
+                                                    "txt": "📃 TXT",
+                                                    "md": "🧾 MD",
+                                                }[fmt],
+                                                label_visibility="collapsed",
+                                                key=f"tree_fmt_{bname}_{rel_label}",
+                                            )
+                                        else:
+                                            dl_fmt = "original"
+                                            st.caption("🔒 Proofread first")
                                     with t_prev:
                                         prev_token = f"{fpath_str}|{dl_fmt}"
                                         if st.button("👁️ View", key=f"tree_view_{bname}_{rel_label}"):
@@ -10205,37 +10251,40 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             st.session_state.pop("active_book_preview_override", None)
                                             st.rerun()
                                     with t_dl:
-                                        prep_token = f"{fpath_str}|{dl_fmt}"
-                                        if st.session_state.get("prepared_book_dl_token") == prep_token:
-                                            try:
-                                                if dl_fmt == "original":
-                                                    dl_bytes = fpath.read_bytes()
-                                                    dl_name = fpath.name
-                                                    dl_mime = _mime_for_path(fpath)
-                                                else:
-                                                    conv = convert_saved_book_file(
-                                                        fpath,
-                                                        dl_fmt,
-                                                        ctx=ctx_books,
-                                                        storage_manager=storage_manager,
+                                        if _item_ready_dl:
+                                            prep_token = f"{fpath_str}|{dl_fmt}"
+                                            if st.session_state.get("prepared_book_dl_token") == prep_token:
+                                                try:
+                                                    if dl_fmt == "original":
+                                                        dl_bytes = fpath.read_bytes()
+                                                        dl_name = fpath.name
+                                                        dl_mime = _mime_for_path(fpath)
+                                                    else:
+                                                        conv = convert_saved_book_file(
+                                                            fpath,
+                                                            dl_fmt,
+                                                            ctx=ctx_books,
+                                                            storage_manager=storage_manager,
+                                                        )
+                                                        dl_bytes = conv["bytes"]
+                                                        dl_name = conv["filename"]
+                                                        dl_mime = conv["mime"]
+                                                    st.download_button(
+                                                        label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
+                                                        data=dl_bytes,
+                                                        file_name=dl_name,
+                                                        mime=dl_mime,
+                                                        type="primary",
+                                                        key=f"tree_dl_{bname}_{rel_label}_{dl_fmt}",
                                                     )
-                                                    dl_bytes = conv["bytes"]
-                                                    dl_name = conv["filename"]
-                                                    dl_mime = conv["mime"]
-                                                st.download_button(
-                                                    label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
-                                                    data=dl_bytes,
-                                                    file_name=dl_name,
-                                                    mime=dl_mime,
-                                                    type="primary",
-                                                    key=f"tree_dl_{bname}_{rel_label}_{dl_fmt}",
-                                                )
-                                            except Exception as conv_exc:
-                                                st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
+                                                except Exception as conv_exc:
+                                                    st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
+                                            else:
+                                                if st.button("📦 Prepare", key=f"tree_prep_{bname}_{rel_label}"):
+                                                    st.session_state["prepared_book_dl_token"] = prep_token
+                                                    st.rerun()
                                         else:
-                                            if st.button("📦 Prepare", key=f"tree_prep_{bname}_{rel_label}"):
-                                                st.session_state["prepared_book_dl_token"] = prep_token
-                                                st.rerun()
+                                            st.caption("⏳ Pending")
                                     with t_tr:
                                         if st.button("🗑️", key=f"tree_trash_{bname}_{rel_label}", help="Move to 7-day Trash"):
                                             soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
