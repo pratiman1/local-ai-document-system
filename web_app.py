@@ -3792,6 +3792,13 @@ def _render_bg_tracker_body(
                 _disp_frac,
                 text=f"{_pbar_msg} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
             )
+            if status == "queued" and latest.get("queue_position"):
+                qpos = int(latest.get("queue_position") or 1)
+                st.info(
+                    f"⏳ **You are #{qpos} in the Server Queue (`{latest['original_filename']}`)** — "
+                    "Your conversion will start **automatically** the moment server resources free up. "
+                    "You can safely switch tabs or close your browser and come back."
+                )
             if status == "running" and float(latest.get("elapsed_seconds") or 0.0) >= 600.0 and done_pgs > 0:
                 st.warning(
                     f"⏳ This stage has been running for {format_duration(latest.get('elapsed_seconds', 0.0))}. "
@@ -7468,6 +7475,43 @@ def _render_admin_governance_tab(
         from services.admin_ai_budget_ui import render_admin_ai_cost_and_rbac_panel
         render_admin_ai_cost_and_rbac_panel(current_user=current_user, auth_db=auth_db)
 
+    # ---- Elastic Infrastructure Utilization & Multi-User Auto-Queue Scheduler ----
+    with st.expander("⚡ Elastic Infrastructure Utilization & Multi-User Auto-Queue", expanded=True):
+        from services.elastic_resource_scheduler import (
+            get_elastic_policy as _get_el_pol,
+            set_elastic_policy as _set_el_pol,
+        )
+        _q_sum = _get_bg_job_runner().get_queue_summary()
+        _el_alloc = _q_sum["allocation"]
+        _el_m = _el_alloc["metrics"]
+        _el_pol = _get_el_pol()
+
+        em1, em2, em3, em4, em5 = st.columns(5)
+        em1.metric("CPU Usage", f"{_el_m['cpu_usage_pct']}%", f"{_el_m['cpu_cores']} vCPU")
+        em2.metric("RAM Usage", f"{_el_m['ram_usage_pct']}%", f"{_el_m['available_ram_gb']:.1f} / {_el_m['total_ram_gb']:.1f} GB free")
+        em3.metric("Elastic Mode", _el_alloc["mode_badge"].split(" ", 1)[-1], f"Threads: {_el_alloc['torch_threads']} · Batch: {_el_alloc['indictrans_batch_size']}")
+        em4.metric("Running Jobs", f"{_q_sum['active_count']} / {_el_alloc['max_concurrent_jobs']}", f"Workers: {_el_alloc['parallel_workers']}")
+        em5.metric("FIFO Queue", str(_q_sum["queued_count"]), "Auto-Starts When Free")
+
+        ec1, ec2, ec3, ec4 = st.columns([1.2, 1.3, 1.3, 1.2])
+        with ec1:
+            _el_on = st.checkbox("Elastic Turbo ON", value=bool(_el_pol["elastic_enabled"]), key="admin_el_on")
+        with ec2:
+            _el_wm = st.slider("RAM Safety Watermark %", 55, 90, int(_el_pol["ram_watermark_pct"]), key="admin_el_wm")
+        with ec3:
+            _el_slots = st.number_input("Max Concurrent (0=Auto)", 0, 8, int(_el_pol["max_concurrent_override"]), key="admin_el_slots")
+        with ec4:
+            st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
+            if st.button("💾 Apply Elastic Policy", type="primary", use_container_width=True, key="admin_el_save"):
+                _set_el_pol(
+                    current_user,
+                    elastic_enabled=_el_on,
+                    ram_watermark_pct=float(_el_wm),
+                    max_concurrent_override=int(_el_slots),
+                )
+                st.success("Elastic scheduler policy updated immediately.")
+                st.rerun()
+
     # ---- 0. Optional Feature Module Controls (Master ON/OFF Switch — Zero Data Loss) ----
     with st.container(border=True):
         st.markdown("##### ⚖️ Optional Module Controls — NyayaFlow AI [ON / OFF]")
@@ -10103,12 +10147,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
+                _bg_btn_lbl = (
+                    "🚀 Start Conversion (Live Across All Tabs — Recommended)"
+                    if can_submit_job
+                    else "⏳ Queue Conversion (Auto-Starts When Server Frees Up)"
+                )
                 run_bg_clicked = st.button(
-                    "🚀 Start Conversion (Live Across All Tabs — Recommended)",
+                    _bg_btn_lbl,
                     type="primary",
                     key="step2_start_bg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
-                    help="Runs the full 5-stage workflow in the background with an auto-refreshing visual progress tracker pinned across all tabs.",
+                    disabled=(uploaded_file is None or not target_langs or not preflight_ok),
+                    help="Runs in Solo Full-Capacity Turbo mode when idle, or enters the FIFO Auto-Queue if another user is running.",
                 )
             with btn_col2:
                 run_clicked = st.button(
@@ -10324,6 +10373,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 or "qwen2.5:3b-instruct"
                             ),
                             model_mgr=model_mgr,
+                            queue_if_busy=True,
                         )
                         st.success(
                             f"🚀 Background job `{bg_job_id}` started! You can now switch to **📝 Proofreading Studio** "

@@ -58,6 +58,7 @@ class BackgroundJobRunner:
         self._controllers: Dict[Tuple[str, str], JobExecutionController] = {}
         self._coordinators: Dict[Tuple[str, str], Any] = {}
         self._order: List[Tuple[str, str]] = []
+        self._pending_queue: List[Dict[str, Any]] = []
         self._rehydrated_tenants: set[str] = set()
         self._page_store = PageQueueStore(base_dir=store_dir, max_cached_pages=page_cache_size)
         self._durable_store: Optional[DurableJobStore] = durable_store
@@ -206,6 +207,7 @@ class BackgroundJobRunner:
         enable_core_indic_refinement: bool = False,
         grammar_model_name: str = "qwen2.5:3b-instruct",
         model_mgr: Optional[Any] = None,
+        queue_if_busy: bool = False,
     ) -> str:
         """Launches `runner_fn` in a background daemon thread and returns `job_id` immediately."""
         clean_tenant = str(tenant_id or "").strip()
@@ -240,17 +242,128 @@ class BackgroundJobRunner:
         key = (clean_tenant, clean_job_id)
         reg = thread_registry if thread_registry is not None else get_default_thread_registry()
 
-        # Enforce server-wide single-active-job admission lock before spawning heavy ML work
+        # Compute Work-Conserving Elastic Resource Allocation for this job
+        from services.elastic_resource_scheduler import (
+            apply_torch_thread_budget,
+            compute_elastic_allocation,
+        )
+        with self._lock:
+            _act_cnt = sum(1 for j in self._jobs.values() if j.get("status") in ("running", "pausing", "resuming"))
+            _q_cnt = len(self._pending_queue)
+        _elastic_alloc = compute_elastic_allocation(
+            active_jobs_count=_act_cnt,
+            queued_jobs_count=_q_cnt,
+        )
+
+        # Enforce admission control — or smoothly enqueue in privacy-safe FIFO Auto-Queue when `queue_if_busy=True`
+        _was_enqueued = False
         if job_coordinator is not None:
-            job_coordinator.try_acquire_job_slot(
-                tenant_id=clean_tenant,
-                user_id=clean_user,
-                job_id=clean_job_id,
-                original_filename=original_filename,
-                source_lang=source_lang,
-                target_lang=targets[0] if targets else "hin",
-                book_context=book_context,
-            )
+            try:
+                job_coordinator.try_acquire_job_slot(
+                    tenant_id=clean_tenant,
+                    user_id=clean_user,
+                    job_id=clean_job_id,
+                    original_filename=original_filename,
+                    source_lang=source_lang,
+                    target_lang=targets[0] if targets else "hin",
+                    book_context=book_context,
+                )
+            except Exception as _adm_exc:
+                if queue_if_busy and type(_adm_exc).__name__ == "JobBusyError":
+                    _was_enqueued = True
+                else:
+                    raise
+
+        if _was_enqueued:
+            now_iso_q = _iso_now()
+            with self._lock:
+                q_pos = len(self._pending_queue) + 1
+                q_state: Dict[str, Any] = {
+                    "job_id": clean_job_id,
+                    "tenant_id": clean_tenant,
+                    "user_id": clean_user,
+                    "original_filename": original_filename,
+                    "source_lang": source_lang,
+                    "target_langs": targets,
+                    "book_context": book_context,
+                    "status": "queued",
+                    "queue_position": q_pos,
+                    "elastic_mode": _elastic_alloc["mode_badge"],
+                    "fraction": 0.0,
+                    "stage_num": 0,
+                    "message": (
+                        f"⏳ You are #{q_pos} in the server queue — your conversion will start "
+                        "automatically the moment resources free up."
+                    ),
+                    "current_lang": targets[0] if targets else "hin",
+                    "language_status": {t: "pending" for t in targets},
+                    "completed_pages": {},
+                    "completed_pages_by_lang": {},
+                    "page_states": {},
+                    "grammar_summary": {"pages_checked": 0, "total_corrections": 0, "reverted_pages": 0},
+                    "recent_events": [f"[{now_iso_q[11:19]}] ⏳ Queued at position #{q_pos} (auto-starts when free)"],
+                    "started_at": now_iso_q,
+                    "updated_at": now_iso_q,
+                    "finished_at": None,
+                    "elapsed_seconds": 0.0,
+                    "eta_seconds": None,
+                    "worker_count": _elastic_alloc["parallel_workers"],
+                    "is_paused": False,
+                    "is_cancelled": False,
+                    "skip_grammar": False,
+                    "translated_pages_count": 0,
+                    "total_pages": total_units,
+                    "error_message": None,
+                    "result_bundle": None,
+                    "_started_mono": time.monotonic(),
+                }
+                self._jobs[key] = q_state
+                if key not in self._order:
+                    self._order.append(key)
+                self._pending_queue.append({
+                    "key": key,
+                    "kwargs": {
+                        "tenant_id": clean_tenant,
+                        "user_id": clean_user,
+                        "job_id": clean_job_id,
+                        "original_filename": original_filename,
+                        "source_lang": source_lang,
+                        "target_langs": targets,
+                        "book_context": book_context,
+                        "runner_fn": runner_fn,
+                        "runner_kwargs": dict(runner_kwargs or {}),
+                        "thread_registry": reg,
+                        "auth_db": auth_db,
+                        "job_coordinator": job_coordinator,
+                        "module": module,
+                        "job_type": job_type,
+                        "client_request_id": "",
+                        "input_bytes": None,
+                        "total_units": total_units,
+                        "dominant_alignment": dominant_alignment,
+                        "enable_core_indic_refinement": enable_core_indic_refinement,
+                        "grammar_model_name": grammar_model_name,
+                        "model_mgr": model_mgr,
+                        "queue_if_busy": True,
+                    },
+                })
+                self._prune_if_needed()
+            return clean_job_id
+
+        # Apply elastic PyTorch thread budget & dynamic batch size before spawning worker
+        apply_torch_thread_budget(_elastic_alloc["torch_threads"])
+        if isinstance(runner_kwargs, dict):
+            _tr_obj = runner_kwargs.get("translator")
+            if _tr_obj is not None and hasattr(_tr_obj, "configure_decoding"):
+                try:
+                    _tr_obj.configure_decoding(batch_size=_elastic_alloc["indictrans_batch_size"])
+                except Exception:
+                    pass
+            if "max_workers" in runner_kwargs:
+                runner_kwargs["max_workers"] = max(
+                    int(runner_kwargs.get("max_workers") or 1),
+                    int(_elastic_alloc["parallel_workers"]),
+                )
 
         now_iso = _iso_now()
         now_mono = time.monotonic()
@@ -762,12 +875,57 @@ class BackgroundJobRunner:
                         )
                     except Exception:
                         pass
+                self._dispatch_next_queued_job()
 
         thread = threading.Thread(target=_worker, name=f"bg-conv-{clean_job_id[:8]}", daemon=True)
         with self._lock:
             self._threads[key] = thread
         thread.start()
         return clean_job_id
+
+    def _renumber_queue_locked(self) -> None:
+        for idx, item in enumerate(self._pending_queue, start=1):
+            rec = self._jobs.get(item["key"])
+            if rec is not None and rec.get("status") == "queued":
+                rec["queue_position"] = idx
+                rec["message"] = (
+                    f"⏳ You are #{idx} in the server queue — your conversion will start "
+                    "automatically the moment resources free up."
+                )
+                rec["updated_at"] = _iso_now()
+
+    def _dispatch_next_queued_job(self) -> Optional[str]:
+        """Event-driven FIFO dispatcher: promotes the next waiting job the instant a slot frees up."""
+        next_item: Optional[Dict[str, Any]] = None
+        with self._lock:
+            if not self._pending_queue:
+                return None
+            next_item = self._pending_queue.pop(0)
+            self._renumber_queue_locked()
+        if next_item is None:
+            return None
+        try:
+            return self.start_job(**next_item["kwargs"])
+        except Exception:
+            # If slot was momentarily contended, re-queue at the front cleanly
+            with self._lock:
+                self._pending_queue.insert(0, next_item)
+                self._renumber_queue_locked()
+            return None
+
+    def get_queue_summary(self) -> Dict[str, Any]:
+        """Privacy-safe live summary of active/queued jobs and elastic resource allocation."""
+        from services.elastic_resource_scheduler import compute_elastic_allocation
+
+        with self._lock:
+            active_n = sum(1 for j in self._jobs.values() if j.get("status") in ("running", "pausing", "resuming"))
+            queued_n = len(self._pending_queue)
+        alloc = compute_elastic_allocation(active_jobs_count=active_n, queued_jobs_count=queued_n)
+        return {
+            "active_count": active_n,
+            "queued_count": queued_n,
+            "allocation": alloc,
+        }
 
     def _public_snapshot(
         self,
@@ -890,7 +1048,29 @@ class BackgroundJobRunner:
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)
-            if ctrl is None or rec is None or not self._matches_user(rec, user_id):
+            if rec is None or not self._matches_user(rec, user_id):
+                return False
+            # Fast-path: cancel a job still waiting in the FIFO Auto-Queue
+            if rec.get("status") == "queued" and any(item["key"] == key for item in self._pending_queue):
+                self._pending_queue = [item for item in self._pending_queue if item["key"] != key]
+                self._renumber_queue_locked()
+                rec["status"] = "cancelled"
+                rec["is_cancelled"] = True
+                rec["queue_position"] = None
+                rec["finished_at"] = _iso_now()
+                rec["updated_at"] = rec["finished_at"]
+                rec["message"] = "Removed from server queue by user."
+                self._persist_manifest(rec)
+                self._mirror_durable_progress(
+                    key[1],
+                    status="STOPPED",
+                    current_stage_label=rec["message"],
+                    event_type="status",
+                    event_message="Removed from queue by user",
+                    event_payload={"status": "STOPPED"},
+                )
+                return True
+            if ctrl is None:
                 return False
             if rec.get("status") not in ("queued", "running", "pausing", "paused", "resuming"):
                 return False

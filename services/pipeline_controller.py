@@ -230,6 +230,13 @@ def compute_safe_worker_count(
         except Exception:
             avail_mb = None
 
+    if avail_mb is None:
+        try:
+            from services.elastic_resource_scheduler import probe_live_infra_metrics
+            avail_mb = float(probe_live_infra_metrics()["available_ram_gb"]) * 1024.0
+        except Exception:
+            avail_mb = None
+
     if avail_mb is not None:
         if avail_mb < 600.0:
             hard_cap = 1
@@ -237,12 +244,14 @@ def compute_safe_worker_count(
             hard_cap = 2
         elif avail_mb < 2800.0:
             hard_cap = 3
+        elif avail_mb >= 6000.0 and cores >= 4:
+            hard_cap = min(6, cores)
 
     if norm_stage == "ocr":
-        # Tesseract spawns child processes; keep slightly tighter cap
-        auto_default = max(1, min(2, cores, hard_cap))
+        # Scale OCR workers elastically with available cores & RAM headroom
+        auto_default = max(1, min(cores, hard_cap))
     elif norm_stage == "online_ai":
-        auto_default = max(1, min(3, hard_cap))
+        auto_default = max(1, min(6, hard_cap))
     else:
         auto_default = max(1, min(2, cores, hard_cap))
 
