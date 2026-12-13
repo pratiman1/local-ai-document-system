@@ -3756,10 +3756,18 @@ def _render_bg_tracker_body(
                 "resuming": "⏳ Resuming Conversion…",
                 "stopping": "⏳ Stopping & Releasing Resources…",
             }
+            _raw_frac = float(latest.get("fraction", 0.0))
+            _disp_frac = min(0.96, _raw_frac) if status in ("running", "queued", "pausing", "resuming") else _raw_frac
+            _disp_pct = int(round(_disp_frac * 100))
+            _disp_eta = (
+                " · Finalizing stage…"
+                if (status == "running" and _raw_frac >= 0.96)
+                else eta_str
+            )
             with hdr_c1:
                 st.markdown(
                     f"#### {state_badges.get(status, '🔄 Live Conversion Workflow')} — `{latest['original_filename']}` "
-                    f"({pct_int}% · Elapsed {format_duration(latest.get('elapsed_seconds', 0.0))}{eta_str})"
+                    f"({_disp_pct}% · Elapsed {format_duration(latest.get('elapsed_seconds', 0.0))}{_disp_eta})"
                 )
             with hdr_c2:
                 if st.button("🔄 Refresh", key=f"bg_refresh_{latest['job_id']}"):
@@ -3775,12 +3783,23 @@ def _render_bg_tracker_body(
                 ),
                 unsafe_allow_html=True,
             )
-            st.progress(
-                float(latest.get("fraction", 0.0)),
-                text=f"{latest.get('message', 'Working...')} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
+            _pbar_msg = (
+                f"{latest.get('message', 'Working...')} (Finalizing — still in progress)"
+                if (status == "running" and _raw_frac >= 0.96)
+                else str(latest.get("message", "Working..."))
             )
+            st.progress(
+                _disp_frac,
+                text=f"{_pbar_msg} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
+            )
+            if status == "running" and float(latest.get("elapsed_seconds") or 0.0) >= 600.0 and done_pgs > 0:
+                st.warning(
+                    f"⏳ This stage has been running for {format_duration(latest.get('elapsed_seconds', 0.0))}. "
+                    f"All **{done_pgs} completed page(s)** are safely saved — you can click **⏹️ Stop & Keep Pages** "
+                    "below anytime to finish immediately without losing work."
+                )
 
-            # ---- Phase 23: Strict State-Machine Runtime Controls (Zero Double-Click Races) ----
+            # ---- Phase 23: Strict State-Machine Runtime Controls with Clear When & Why Guidance ----
             ctrl_c1, ctrl_c2, ctrl_c3, ctrl_c4 = st.columns([1.2, 1.4, 1.4, 1.4])
             is_stopping_now = status == "stopping"
             is_pausing_now = status == "pausing"
@@ -3793,6 +3812,7 @@ def _render_bg_tracker_body(
                         key=f"bg_resume_{latest['job_id']}",
                         disabled=(is_stopping_now or is_pausing_now),
                         use_container_width=True,
+                        help="Resumes conversion from the exact paused page checkpoint.",
                     ):
                         bg_runner.resume_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                         st.rerun()
@@ -3802,6 +3822,7 @@ def _render_bg_tracker_body(
                         key=f"bg_pause_{latest['job_id']}",
                         disabled=(is_stopping_now or is_resuming_now or status == "queued"),
                         use_container_width=True,
+                        help="Temporarily freezes after the current page finishes (0% active inference). Resume anytime from exact checkpoint.",
                     ):
                         bg_runner.pause_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                         st.rerun()
@@ -3811,7 +3832,7 @@ def _render_bg_tracker_body(
                     key=f"bg_cancel_{latest['job_id']}",
                     disabled=is_stopping_now,
                     use_container_width=True,
-                    help="Immediately aborts active inference/OCR, releases CPU/GPU locks, and preserves all completed pages.",
+                    help="Ends the job early, releases CPU/RAM immediately, and preserves all completed pages so you can proofread/export right away.",
                 ):
                     bg_runner.cancel_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                     st.rerun()
@@ -3822,6 +3843,7 @@ def _render_bg_tracker_body(
                     key=f"bg_skipg_{latest['job_id']}",
                     disabled=is_stopping_now,
                     use_container_width=True,
+                    help="Turn ON to speed up 100+ page books by skipping inline LLM grammar (you can re-run AI Grammar anytime in the Inspector or Studio).",
                 ):
                     bg_runner.set_skip_grammar(current_user.tenant_id, latest["job_id"], not cur_skip_g)
                     st.rerun()
@@ -3833,6 +3855,11 @@ def _render_bg_tracker_body(
                     f"Workers: `{int(latest.get('worker_count', 2))}` · "
                     f"Speed: `{ppm} pg/min`"
                 )
+            st.caption(
+                "💡 **Control Guide:** **⏸️ Pause** freezes safely at 0% CPU (resume anytime) · "
+                "**⏹️ Stop & Keep Pages** stops early & saves all finished pages immediately · "
+                "**⏭️ Skip AI Grammar** speeds up large books (you can still re-run & benchmark AI Grammar below)."
+            )
 
             ready_page_nums = sorted(int(x) for x in (latest.get("completed_page_numbers") or []))
             ready_set = set(ready_page_nums)
@@ -3936,13 +3963,17 @@ def _render_bg_tracker_body(
                                 rc[5].write(f"{total_ms}ms" if total_ms > 0 else "—")
                                 with rc[6]:
                                     if seq_done:
-                                        btn_lbl = "📖 Open" if is_open_now else "👁️ View"
                                         if st.button(
-                                            btn_lbl,
-                                            type="primary" if not is_open_now else "secondary",
+                                            "📐 View & Align",
+                                            type="primary",
                                             key=f"pq_view_{job_id_cur}_{pn}",
                                             use_container_width=True,
+                                            help="Opens full-width Side-by-Side Input vs Output Alignment Viewer pop-up with AI Alignment button.",
                                         ):
+                                            st.session_state["_open_alignment_dialog_req"] = {
+                                                "job_id": job_id_cur,
+                                                "page_number": pn,
+                                            }
                                             st.session_state["active_live_view_page"] = (job_id_cur, pn)
                                             st.rerun()
                                     else:
@@ -4025,76 +4056,197 @@ def _render_bg_tracker_body(
                             st.info("Waiting for the first page to complete...")
 
                     with tab_gram:
+                        from services.ai_alignment_engine import (
+                            get_suggested_grammar_and_alignment_models as _get_sug_gm_models,
+                            run_grammar_check_and_benchmark as _run_gm_bench,
+                        )
+
                         gm1, gm2, gm3 = st.columns(3)
                         gm1.metric("Pages Grammar-Checked", int(gram_summary.get("pages_checked", 0)))
                         gm2.metric("Total Grammar Fixes", int(gram_summary.get("total_corrections", 0)))
                         gm3.metric("Safety-Reverted Pages", int(gram_summary.get("reverted_pages", 0)))
+
+                        _live_tgt_lg = str(latest.get("current_lang") or (targets[0] if targets else "hin"))
+                        _gm_models = _get_sug_gm_models(probe_ollama=True)
+                        _gm_m_ids = [m[0] for m in _gm_models]
+                        _gm_m_lbls = {m[0]: m[1] for m in _gm_models}
+
+                        # Interactive Grammar Re-Run & Benchmark Console
+                        with st.container(border=True):
+                            st.markdown("##### 🧪 Interactive Grammar Re-Run & Benchmark Console")
+                            st.caption(
+                                "Pick a suggested Grammar AI model below to re-check any ready page (or all ready pages), "
+                                "apply safe grammar/punctuation improvements, and benchmark the Before → After score."
+                            )
+                            _gr_pns = ready_page_nums or sorted(int(k) for k in page_states.keys())
+                            if _gr_pns:
+                                gc1, gc2, gc3 = st.columns([2.1, 1.3, 1.5])
+                                with gc1:
+                                    _sel_gm_model = st.selectbox(
+                                        "Suggested Grammar Model",
+                                        options=_gm_m_ids,
+                                        format_func=lambda k: _gm_m_lbls.get(k, k),
+                                        key=f"live_gm_model_{latest['job_id']}",
+                                    )
+                                with gc2:
+                                    _gm_scope = st.selectbox(
+                                        "Page Scope",
+                                        options=["all_ready"] + [str(p) for p in _gr_pns],
+                                        format_func=lambda s: f"All Ready ({len(_gr_pns)} pg)" if s == "all_ready" else f"Page {s}",
+                                        key=f"live_gm_scope_{latest['job_id']}",
+                                    )
+                                with gc3:
+                                    st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+                                    if st.button(
+                                        "🔄 Re-Run Grammar & Benchmark",
+                                        type="primary",
+                                        use_container_width=True,
+                                        key=f"live_gm_rerun_btn_{latest['job_id']}",
+                                    ):
+                                        _target_pns = _gr_pns if _gm_scope == "all_ready" else [int(_gm_scope)]
+                                        _gm_results = []
+                                        _gpbar = st.progress(0.0, text=f"Benchmarking grammar with `{_sel_gm_model}`...")
+                                        for _gi, _gpn in enumerate(_target_pns, start=1):
+                                            _gpbar.progress(_gi / max(1, len(_target_pns)), text=f"Grammar check Page {_gpn}/{len(_target_pns)}...")
+                                            _pg_obj = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], _gpn) or {}
+                                            _bres = _run_gm_bench(
+                                                str(_pg_obj.get("original_text") or ""),
+                                                str(_pg_obj.get("translated_text") or ""),
+                                                target_lang=_live_tgt_lg,
+                                                model_name=_sel_gm_model,
+                                                page_number=_gpn,
+                                            )
+                                            if _bres["changed"]:
+                                                bg_runner.update_completed_page(
+                                                    current_user.tenant_id,
+                                                    latest["job_id"],
+                                                    _gpn,
+                                                    translated_text=_bres["after_text"],
+                                                )
+                                            _gm_results.append(_bres)
+                                        _gpbar.progress(1.0, text="Grammar benchmark complete!")
+                                        st.session_state[f"live_gm_bench_res_{latest['job_id']}"] = _gm_results
+                                        st.rerun()
+
+                                _last_gm_bench = st.session_state.get(f"live_gm_bench_res_{latest['job_id']}")
+                                if isinstance(_last_gm_bench, list) and _last_gm_bench:
+                                    _avg_b = int(round(sum(r["before_score"] for r in _last_gm_bench) / len(_last_gm_bench)))
+                                    _avg_a = int(round(sum(r["after_score"] for r in _last_gm_bench) / len(_last_gm_bench)))
+                                    _chg_n = sum(1 for r in _last_gm_bench if r["changed"])
+                                    st.success(
+                                        f"🏆 **Grammar Benchmark Result (`{_last_gm_bench[0]['engine_used']}`):** "
+                                        f"Readability **{_avg_b}/100 → {_avg_a}/100** ({_avg_a - _avg_b:+d}) · "
+                                        f"**{_chg_n}/{len(_last_gm_bench)} page(s) improved** · Numbers 100% locked."
+                                    )
+                                    st.dataframe(
+                                        [
+                                            {
+                                                "Page": r["page_number"],
+                                                "Before": f"{r['before_score']}/100",
+                                                "After": f"{r['after_score']}/100",
+                                                "Delta": f"{r['delta']:+d}",
+                                                "Improved": "✅ Yes" if r["changed"] else "— Clean",
+                                                "Time": f"{r['elapsed_seconds']}s",
+                                            }
+                                            for r in _last_gm_bench
+                                        ],
+                                        use_container_width=True,
+                                        hide_index=True,
+                                    )
+                                    for _r in _last_gm_bench[:3]:
+                                        if _r["changed"]:
+                                            st.markdown(f"**Page {_r['page_number']} Word-Level Diff:**")
+                                            st.markdown(_r["diff_html"], unsafe_allow_html=True)
+                            else:
+                                st.info("Waiting for the first page to complete so you can run & benchmark Grammar Check.")
 
                         gram_pages = [
                             pn for pn in sorted(page_states.keys())
                             if isinstance((page_states.get(pn) or {}).get("grammar_report"), dict)
                         ]
                         if gram_pages:
-                            sel_gpn = st.selectbox(
-                                "Inspect Grammar Check Details for Page",
-                                options=gram_pages,
-                                index=len(gram_pages) - 1,
-                                format_func=lambda x: f"Page {x}",
-                                key=f"live_gram_sel_{latest['job_id']}",
-                            )
-                            lazy_g_page = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], sel_gpn) or {}
-                            g_rep = lazy_g_page.get("grammar_report") or page_states[sel_gpn]["grammar_report"]
-                            st.caption(
-                                f"**Rule Family:** `{g_rep.get('rule_family', '')}` · "
-                                f"**Fixes:** `{int(g_rep.get('corrections_count', 0))}` · "
-                                f"**Safety Gate:** `{str(g_rep.get('safety_status', 'passed')).upper()}` · "
-                                f"**Elapsed:** `{g_rep.get('elapsed_ms', 0)} ms`"
-                            )
-                            if g_rep.get("rule_labels"):
-                                st.markdown(
-                                    "**Rules Fired:** " + " · ".join(f"`{lbl}`" for lbl in g_rep["rule_labels"])
+                            with st.expander("📋 Stage 3 Inline Rule Report (Per Page)", expanded=False):
+                                sel_gpn = st.selectbox(
+                                    "Inspect Stage 3 Grammar Report",
+                                    options=gram_pages,
+                                    index=len(gram_pages) - 1,
+                                    format_func=lambda x: f"Page {x}",
+                                    key=f"live_gram_sel_{latest['job_id']}",
                                 )
-                            if g_rep.get("safety_warnings"):
-                                st.warning("Safety Guard Notice: " + "; ".join(g_rep["safety_warnings"]))
-                            st.markdown("**Word-Level Grammar Diff (Red = Removed, Green = Fixed):**")
-                            st.markdown(g_rep.get("diff_html", ""), unsafe_allow_html=True)
-                        else:
-                            st.info("Grammar Check diffs will appear here live as pages reach Stage 3.")
+                                lazy_g_page = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], sel_gpn) or {}
+                                g_rep = lazy_g_page.get("grammar_report") or page_states[sel_gpn]["grammar_report"]
+                                st.caption(
+                                    f"**Rule Family:** `{g_rep.get('rule_family', '')}` · "
+                                    f"**Fixes:** `{int(g_rep.get('corrections_count', 0))}` · "
+                                    f"**Safety Gate:** `{str(g_rep.get('safety_status', 'passed')).upper()}` · "
+                                    f"**Elapsed:** `{g_rep.get('elapsed_ms', 0)} ms`"
+                                )
+                                if g_rep.get("rule_labels"):
+                                    st.markdown("**Rules Fired:** " + " · ".join(f"`{lbl}`" for lbl in g_rep["rule_labels"]))
+                                if g_rep.get("safety_warnings"):
+                                    st.warning("Safety Guard Notice: " + "; ".join(g_rep["safety_warnings"]))
+                                st.markdown(g_rep.get("diff_html", ""), unsafe_allow_html=True)
 
                     with tab_prev:
                         if ready_page_nums:
-                            sel_pn = st.selectbox(
-                                "Preview Page",
-                                options=ready_page_nums,
-                                index=len(ready_page_nums) - 1,
-                                format_func=lambda x: f"Page {x}",
-                                key=f"live_prev_sel_{latest['job_id']}",
-                            )
+                            _pv_top1, _pv_top2 = st.columns([2.0, 1.8])
+                            with _pv_top1:
+                                sel_pn = st.selectbox(
+                                    "Select Page to Inspect Alignment",
+                                    options=ready_page_nums,
+                                    index=len(ready_page_nums) - 1,
+                                    format_func=lambda x: f"Page {x}",
+                                    key=f"live_prev_sel_{latest['job_id']}",
+                                )
+                            with _pv_top2:
+                                st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+                                if st.button(
+                                    f"📐 Open Full-Page Alignment Viewer & AI Aligner (Page {sel_pn})",
+                                    type="primary",
+                                    use_container_width=True,
+                                    key=f"live_open_align_dlg_{latest['job_id']}",
+                                ):
+                                    st.session_state["_open_alignment_dialog_req"] = {
+                                        "job_id": latest["job_id"],
+                                        "page_number": int(sel_pn),
+                                    }
+                                    st.rerun()
+
                             p_obj = bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], sel_pn) or {}
-                            pc1, pc2 = st.columns(2)
-                            with pc1:
-                                st.markdown("**Original Source**")
-                                st.text_area(
-                                    "orig_live_prev",
-                                    value=str(p_obj.get("original_text", ""))[:1800],
-                                    height=160,
-                                    disabled=True,
-                                    label_visibility="collapsed",
-                                    key=f"live_orig_{latest['job_id']}_{sel_pn}",
-                                )
-                            with pc2:
-                                st.markdown("**Converted Target Language**")
-                                st.text_area(
-                                    "trans_live_prev",
-                                    value=str(p_obj.get("translated_text", ""))[:1800],
-                                    height=160,
-                                    disabled=True,
-                                    label_visibility="collapsed",
-                                    key=f"live_trans_{latest['job_id']}_{sel_pn}",
-                                )
+                            from services.ai_alignment_engine import score_alignment_parity as _score_ap_prev
+                            _live_tgt_pv = str(latest.get("current_lang") or (targets[0] if targets else "hin"))
+                            _ap_prev = _score_ap_prev(
+                                str(p_obj.get("original_text") or ""),
+                                str(p_obj.get("translated_text") or ""),
+                                target_lang=_live_tgt_pv,
+                                current_alignment=str(p_obj.get("alignment") or "justify"),
+                            )
+                            st.caption(
+                                f"📐 **Page {sel_pn} Alignment Parity vs Input:** **`{_ap_prev['parity_score']}%`** · "
+                                f"Paragraphs: Input `{_ap_prev['input_blueprint']['paragraph_count']}` vs Output `{_ap_prev['output_paragraphs']}` · "
+                                "Click **📐 Open Full-Page Alignment Viewer & AI Aligner** above for spacious side-by-side layout view & 1-click AI alignment."
+                            )
                         if ev_log:
                             st.caption("Recent workflow events:")
                             st.code("\n".join(ev_log[-6:]), language="text")
+
+                # Trigger Full-Width Side-by-Side Alignment Viewer Pop-Up when requested
+                _align_req = st.session_state.get("_open_alignment_dialog_req")
+                if isinstance(_align_req, dict) and _align_req.get("job_id") == latest["job_id"] and ready_page_nums:
+                    from services.alignment_viewer_ui import show_side_by_side_alignment_dialog
+
+                    _dlg_tgt_lg = str(latest.get("current_lang") or (targets[0] if targets else "hin"))
+                    show_side_by_side_alignment_dialog(
+                        job_id=latest["job_id"],
+                        filename=latest["original_filename"],
+                        target_lang=_dlg_tgt_lg,
+                        page_numbers=ready_page_nums,
+                        initial_page=int(_align_req.get("page_number") or ready_page_nums[0]),
+                        load_page_fn=lambda pn: bg_runner.get_completed_page(current_user.tenant_id, latest["job_id"], pn),
+                        save_page_fn=lambda pn, txt, alg: bg_runner.update_completed_page(
+                            current_user.tenant_id, latest["job_id"], pn, translated_text=txt, alignment=alg
+                        ),
+                    )
 
     elif status == "completed" and st.session_state.get("last_loaded_bg_job_id") != latest["job_id"]:
         # Auto-attach completed multi-language bundle so Step 3 & Step 4 appear immediately

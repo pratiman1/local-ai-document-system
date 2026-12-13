@@ -980,6 +980,42 @@ class BackgroundJobRunner:
         disk_page = self._page_store.load_page(clean_tenant, clean_job, pn)
         return disk_page if disk_page is not None else mem_copy
 
+    def update_completed_page(
+        self,
+        tenant_id: str,
+        job_id: str,
+        page_number: int,
+        *,
+        translated_text: Optional[str] = None,
+        alignment: Optional[str] = None,
+        grammar_report: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Thread-safe update of a completed page's text, alignment, or grammar report (RAM + disk store)."""
+        clean_tenant = str(tenant_id or "").strip()
+        clean_job = str(job_id or "").strip()
+        pn = int(page_number)
+        if not clean_tenant or not clean_job:
+            return False
+        existing = self.get_completed_page(clean_tenant, clean_job, pn) or {"page_number": pn}
+        if translated_text is not None:
+            existing["translated_text"] = translated_text
+        if alignment is not None:
+            existing["alignment"] = alignment
+        if grammar_report is not None:
+            existing["grammar_report"] = dict(grammar_report)
+        with self._lock:
+            rec = self._jobs.get((clean_tenant, clean_job))
+            if rec is not None:
+                rec.setdefault("completed_pages", {})[pn] = dict(existing)
+                for _lg_map in (rec.get("completed_pages_by_lang") or {}).values():
+                    if isinstance(_lg_map, dict) and pn in _lg_map:
+                        _lg_map[pn].update(existing)
+        try:
+            self._page_store.save_page(clean_tenant, clean_job, pn, existing)
+        except Exception:
+            pass
+        return True
+
     def list_jobs(
         self,
         tenant_id: str,
