@@ -7464,7 +7464,7 @@ def _render_admin_governance_tab(
             get_elastic_policy as _get_el_pol,
             set_elastic_policy as _set_el_pol,
         )
-        _q_sum = _get_bg_job_runner().get_queue_summary()
+        _q_sum = _get_cached_background_job_runner().get_queue_summary()
         _el_alloc = _q_sum["allocation"]
         _el_m = _el_alloc["metrics"]
         _el_pol = _get_el_pol()
