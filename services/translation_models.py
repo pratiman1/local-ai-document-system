@@ -777,7 +777,17 @@ def download_model_to_disk(
     if spec["engine_type"] == "ollama":
         tag = str(spec.get("ollama_tag", "tiny-aya:3.35b"))
         runner = subprocess_runner if subprocess_runner is not None else subprocess.run
-        proc = runner(["ollama", "pull", tag], capture_output=True, text=True, timeout=600, check=False)
+        run_kw: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 600, "check": False}
+        if subprocess_runner is None:
+            ol_env = dict(os.environ)
+            if not (ol_env.get("HOME") or "").strip():
+                try:
+                    import pwd as _pwd
+                    ol_env["HOME"] = _pwd.getpwuid(os.getuid()).pw_dir
+                except Exception:
+                    ol_env["HOME"] = "/root" if (hasattr(os, "geteuid") and os.geteuid() == 0) else str(Path.home())
+            run_kw["env"] = ol_env
+        proc = runner(["ollama", "pull", tag], **run_kw)
         rc = getattr(proc, "returncode", 1)
         if rc != 0:
             err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:300]

@@ -163,6 +163,12 @@ def start_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict[s
     parsed = urllib.parse.urlparse(clean_host)
     bind_addr = f"{parsed.hostname or '127.0.0.1'}:{parsed.port or 11434}"
     env = dict(os.environ)
+    if not (env.get("HOME") or "").strip():
+        try:
+            import pwd as _pwd
+            env["HOME"] = _pwd.getpwuid(os.getuid()).pw_dir
+        except Exception:
+            env["HOME"] = "/root" if (hasattr(os, "geteuid") and os.geteuid() == 0) else "/tmp"
     env["OLLAMA_HOST"] = bind_addr
     _MANAGED_PROC = subprocess.Popen(
         [st["binary_path"], "serve"],

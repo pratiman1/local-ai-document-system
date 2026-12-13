@@ -101,7 +101,10 @@ def main(
                 )
                 exit_code = 1
                 continue
-            proc = runner(["ollama", "pull", clean_tag], capture_output=True, text=True, timeout=600, check=False)
+            ol_env = dict(os.environ)
+            if not (ol_env.get("HOME") or "").strip():
+                ol_env["HOME"] = "/root" if (hasattr(os, "geteuid") and os.geteuid() == 0) else str(Path.home())
+            proc = runner(["ollama", "pull", clean_tag], capture_output=True, text=True, timeout=600, check=False, env=ol_env) if subprocess_runner is None else runner(["ollama", "pull", clean_tag], capture_output=True, text=True, timeout=600, check=False)
             rc = getattr(proc, "returncode", 1)
             if rc == 0:
                 print(f"[OK] Pulled humanizer model '{clean_tag}' via Ollama.")
