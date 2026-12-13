@@ -728,6 +728,238 @@ def suggest_word_improvements_entire_book(
     }
 
 
+def correct_translation_entire_book(
+    bundle: Dict[str, Any],
+    *,
+    model_name: str = "qwen2.5:1.5b-instruct",
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Step 1: Verifies each page's translation against the original source text and corrects
+    mistranslations, untranslated words, or awkward literal phrasing (safety-checked).
+    """
+    pages = bundle.get("pages") or []
+    target_lang = str(bundle.get("target_lang") or "hin").strip().lower()
+    lang_name = _resolve_language_name(target_lang)
+    total = len(pages)
+    improved = 0
+    llm_pages = 0
+    fallback_pages = 0
+
+    sys_prompt = (
+        f"You are a senior bilingual translator reviewing a {lang_name} book translation against its source text. "
+        f"Fix any mistranslations, omissions, or untranslated source words so the {lang_name} text accurately "
+        "conveys the exact meaning of the original. Strictly preserve all numbers, dates, proper names, and headings. "
+        "Return ONLY the corrected target-language page text."
+    )
+    for idx, pg in enumerate(pages, start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Step 1/4: Checking translation fidelity on Page {p_num}/{total}...")
+            except Exception:
+                pass
+        orig = str(pg.get("original_text") or "").strip()
+        trans = str(pg.get("translated_text") or "").strip()
+        if not trans:
+            continue
+        user_p = f"Source:\n{orig}\n\nCurrent {lang_name} Translation:\n{trans}" if orig else trans
+        cand, _reason = _call_local_chat_completion_with_reason(
+            system_prompt=sys_prompt,
+            user_prompt=user_p,
+            model_name=model_name,
+            transport_fn=transport_fn,
+        )
+        if cand:
+            safety = EnhanceSafetyChecker.check_safety(
+                source_text=trans, current_text=trans, enhanced_text=cand, target_lang=target_lang
+            )
+            num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
+            if safety.get("is_valid") and not num_bad:
+                if cand.strip() != trans:
+                    pg["translated_text"] = cand.strip()
+                    improved += 1
+                llm_pages += 1
+                continue
+        fallback_pages += 1
+
+    bundle["step_translation_checked"] = True
+    return {
+        "total_pages": total,
+        "improved_pages": improved,
+        "llm_pages": llm_pages,
+        "fallback_pages": fallback_pages,
+    }
+
+
+def humanize_literary_entire_book(
+    bundle: Dict[str, Any],
+    *,
+    model_name: str = "qwen2.5:1.5b-instruct",
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Step 4: Transforms literal machine-translated prose into authentic, idiomatic human-grade
+    literary prose (natural SOV flow, varied sentence rhythm, better vocabulary, zero calques)
+    strictly verified by EnhanceSafetyChecker.
+    """
+    pages = bundle.get("pages") or []
+    target_lang = str(bundle.get("target_lang") or "hin").strip().lower()
+    lang_name = _resolve_language_name(target_lang)
+    total = len(pages)
+    polished = 0
+    llm_pages = 0
+    fallback_pages = 0
+
+    sys_prompt = (
+        f"You are an acclaimed {lang_name} literary book editor polishing a translated manuscript for print publication. "
+        f"Rewrite mechanical or literal phrasing into natural, idiomatic human {lang_name} prose with varied sentence "
+        "rhythm, richer natural vocabulary, and smooth paragraph transitions. Remove stiff translation calques. "
+        "STRICTLY preserve all facts, numbers, dates, names, and paragraph structure. "
+        "Do NOT add new facts or commentary. Return ONLY the polished page text."
+    )
+    for idx, pg in enumerate(pages, start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Step 4/4: Human-grade literary polish on Page {p_num}/{total}...")
+            except Exception:
+                pass
+        trans = str(pg.get("translated_text") or "").strip()
+        if not trans:
+            continue
+        cand, _reason = _call_local_chat_completion_with_reason(
+            system_prompt=sys_prompt,
+            user_prompt=trans,
+            model_name=model_name,
+            transport_fn=transport_fn,
+        )
+        if cand:
+            safety = EnhanceSafetyChecker.check_safety(
+                source_text=trans, current_text=trans, enhanced_text=cand, target_lang=target_lang
+            )
+            num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
+            if safety.get("is_valid") and not num_bad:
+                if cand.strip() != trans:
+                    pg["translated_text"] = cand.strip()
+                    pg["literary_polished"] = True
+                    polished += 1
+                llm_pages += 1
+                continue
+        # Clean deterministic fallback (punctuation + spacing)
+        cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans), target_lang=target_lang)
+        if cleaned != trans:
+            pg["translated_text"] = cleaned
+            polished += 1
+        fallback_pages += 1
+
+    bundle["step_human_polished"] = True
+    return {
+        "total_pages": total,
+        "polished_pages": polished,
+        "llm_pages": llm_pages,
+        "fallback_pages": fallback_pages,
+    }
+
+
+def compute_book_quality_scorecard(bundle: Dict[str, Any]) -> Dict[str, Any]:
+    """Computes live 5-step guided completion status & quality scores for Page Editing Studio."""
+    from services.publishing_pipeline import score_human_readability
+
+    pages = bundle.get("pages") or []
+    target_lang = str(bundle.get("target_lang") or "hin").strip().lower()
+    total = len(pages)
+    if total == 0:
+        return {
+            "total_pages": 0,
+            "human_readability": 0,
+            "approved_pages": 0,
+            "steps_done": {"translate": False, "grammar": False, "align": False, "humanize": False, "saved": False},
+            "next_step_key": "translate",
+            "next_step_label": "Upload & translate a book first.",
+        }
+
+    scores = [
+        score_human_readability(str(p.get("original_text") or ""), str(p.get("translated_text") or ""), target_lang=target_lang)["score"]
+        for p in pages
+    ]
+    avg_read = int(round(sum(scores) / float(max(1, len(scores)))))
+    approved = sum(1 for p in pages if p.get("approved"))
+
+    steps_done = {
+        "translate": bool(bundle.get("step_translation_checked")),
+        "grammar": bool(bundle.get("step_grammar_checked")),
+        "align": bool(bundle.get("step_aligned_to_input")),
+        "humanize": bool(bundle.get("step_human_polished")),
+        "saved": bool(bundle.get("proofreading_complete")),
+    }
+    if not steps_done["translate"]:
+        nxt_k, nxt_l = "translate", "Step 1: Run ✅ Correct Translation (or click 🚀 Run All 4 AI Steps)"
+    elif not steps_done["grammar"]:
+        nxt_k, nxt_l = "grammar", "Step 2: Run ✍️ 100% Grammar & Punctuation Check"
+    elif not steps_done["align"]:
+        nxt_k, nxt_l = "align", "Step 3: Run 📐 Match Input Book Alignment & Typography"
+    elif not steps_done["humanize"]:
+        nxt_k, nxt_l = "humanize", "Step 4: Run 🏆 Human-Grade Literary Polish"
+    elif not steps_done["saved"]:
+        nxt_k, nxt_l = "saved", "Step 5: Click 👁️ View Final Book, then ✅ Finish & Save to 📚 Book Library"
+    else:
+        nxt_k, nxt_l = "done", "🎉 All 5 steps complete! Your human-grade book is saved in 📚 Book Library."
+
+    return {
+        "total_pages": total,
+        "human_readability": avg_read,
+        "approved_pages": approved,
+        "steps_done": steps_done,
+        "next_step_key": nxt_k,
+        "next_step_label": nxt_l,
+    }
+
+
+def run_complete_book_ai_pipeline(
+    bundle: Dict[str, Any],
+    *,
+    model_name: str = "qwen2.5:1.5b-instruct",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> Dict[str, Any]:
+    """
+    1-Click Hero Pipeline: Runs all 4 AI enhancement stages sequentially across the entire book:
+      1. Correct Translation (fidelity vs source)
+      2. 100% Grammar & Punctuation Check
+      3. Input-Matched Alignment & Typography
+      4. Human-Grade Literary Polish + Auto-Approve All Pages
+    """
+    def _stage_cb(base_frac: float, span: float):
+        def _cb(c: int, t: int, msg: str) -> None:
+            if progress_cb is not None:
+                progress_cb(min(1.0, base_frac + (span * c / max(1, t))), msg)
+        return _cb
+
+    r1 = correct_translation_entire_book(bundle, model_name=model_name, progress_cb=_stage_cb(0.0, 0.25), transport_fn=transport_fn)
+    r2 = fix_grammar_entire_book(bundle, model_name=model_name, progress_cb=_stage_cb(0.25, 0.25), transport_fn=transport_fn)
+    bundle["step_grammar_checked"] = True
+    r3 = auto_format_and_align_entire_book(bundle, model_name=model_name, progress_cb=_stage_cb(0.50, 0.25), transport_fn=transport_fn)
+    bundle["step_aligned_to_input"] = True
+    r4 = humanize_literary_entire_book(bundle, model_name=model_name, progress_cb=_stage_cb(0.75, 0.25), transport_fn=transport_fn)
+
+    for pg in bundle.get("pages") or []:
+        pg["approved"] = True
+    if progress_cb is not None:
+        progress_cb(1.0, "All 4 AI enhancement stages complete!")
+
+    card = compute_book_quality_scorecard(bundle)
+    return {
+        "step1_translation": r1,
+        "step2_grammar": r2,
+        "step3_alignment": r3,
+        "step4_humanize": r4,
+        "scorecard": card,
+    }
+
+
 def local_ai_suggest_word_improvements(
     text: str,
     target_lang: str = "hin",

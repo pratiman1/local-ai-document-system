@@ -123,6 +123,21 @@ def test_auto_format_and_align_entire_book_all_pages() -> None:
     assert s_res["total_pages"] == 2
     assert s_res["suggestions_count"] >= 1
 
+    from services.local_ai_formatter import compute_book_quality_scorecard, run_complete_book_ai_pipeline
+
+    pipe_res = run_complete_book_ai_pipeline(
+        bundle,
+        transport_fn=lambda payload: payload["messages"][1]["content"].split("Current Hindi Translation:\n")[-1].strip(),
+    )
+    sc = pipe_res["scorecard"]
+    assert sc["steps_done"]["translate"] is True
+    assert sc["steps_done"]["grammar"] is True
+    assert sc["steps_done"]["align"] is True
+    assert sc["steps_done"]["humanize"] is True
+    assert sc["next_step_key"] == "saved"
+    assert sc["approved_pages"] == 2
+    assert sc["human_readability"] >= 70
+
 
 def test_handoff_never_mutates_ai_corr_widget_key_directly() -> None:
     """Guard against StreamlitAPIException: tab_word runs AFTER tab_ai_corr, so it must use _pending_ai_corr_mode."""

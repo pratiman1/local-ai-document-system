@@ -163,16 +163,20 @@ from services.local_ai_formatter import (
     SUGGESTED_LOCAL_MODELS,
     auto_format_and_align_entire_book,
     check_local_llm_health,
+    compute_book_quality_scorecard,
+    correct_translation_entire_book,
     fix_grammar_entire_book,
     fix_indic_punctuation_and_spacing,
     format_bullet_lists,
     get_local_llm_timeout,
+    humanize_literary_entire_book,
     join_broken_lines,
     local_ai_answer_with_rag,
     local_ai_auto_format_page,
     local_ai_correct_text,
     local_ai_fix_grammar,
     local_ai_suggest_word_improvements,
+    run_complete_book_ai_pipeline,
     suggest_word_improvements_entire_book,
 )
 from services.local_document_loader import (
@@ -4613,7 +4617,7 @@ def _render_word_studio_tab(
         _nlvl, _nmsg = _top_notice
         getattr(st, _nlvl if _nlvl in ("success", "warning", "error", "info") else "info")(_nmsg)
 
-    # ---- Entire-Book Automated AI Proofreading & Formatting Assistant + Full-Book Document Viewer ----
+    # ---- Guided 5-Step AI Book Enhancement Studio + Full-Book Document Viewer ----
     with st.container(border=True):
         from services.runtime_secrets import get_runtime_secrets_service as _get_rts_top
         _rts_top_sum = _get_rts_top().get_active_ai_subsystem_summary()
@@ -4621,34 +4625,124 @@ def _render_word_studio_tab(
         _bk_lang_top = str(active_bundle.get("target_lang") or "hin")
         _bk_pg_cnt = len(active_bundle.get("pages") or [])
         _lk_top = active_lang or _bk_lang_top
+        _scard = compute_book_quality_scorecard(active_bundle)
+        _sd = _scard["steps_done"]
+        _steps_done_n = sum(1 for v in _sd.values() if v)
+        _chosen_ai_m = st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct"
 
-        st.markdown(f"##### 🤖 AI Proofreading & Formatting Assistant — Entire Book (`{_bk_title_top}` · {_bk_pg_cnt} Pages)")
-        st.caption(
-            f"Active AI Engine: **{_rts_top_sum['status_label']}** · Runs automatically across **all {_bk_pg_cnt} page(s)** with a live progress bar."
+        def _sync_bundle_state() -> None:
+            for _apg in active_bundle.get("pages", []):
+                _apn = int(_apg.get("page_number", 0))
+                if _apn > 0:
+                    st.session_state[f"_pending_sync_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
+            if editing_local_file:
+                st.session_state["studio_local_bundle"] = active_bundle
+            elif multi_bundle and active_lang:
+                multi_bundle["languages"][active_lang] = active_bundle
+                st.session_state["multi_bundle"] = multi_bundle
+            st.session_state["processed_bundle"] = active_bundle
+
+        st.markdown(f"##### ✨ Guided AI Book Enhancement Studio — `{_bk_title_top}` ({_bk_pg_cnt} Pages)")
+        # 5-Step Visual Journey Rail
+        _dot = lambda ok, is_nxt: "✅" if ok else ("🔵" if is_nxt else "⚪")
+        st.markdown(
+            f"{_dot(_sd['translate'], _scard['next_step_key'] == 'translate')} **1. Correct Translation** &nbsp;→&nbsp; "
+            f"{_dot(_sd['grammar'], _scard['next_step_key'] == 'grammar')} **2. 100% Grammar** &nbsp;→&nbsp; "
+            f"{_dot(_sd['align'], _scard['next_step_key'] == 'align')} **3. Input Alignment** &nbsp;→&nbsp; "
+            f"{_dot(_sd['humanize'], _scard['next_step_key'] == 'humanize')} **4. Human-Grade Polish** &nbsp;→&nbsp; "
+            f"{_dot(_sd['saved'], _scard['next_step_key'] == 'saved')} **5. Save to Library**"
         )
-        ba1, ba2, ba3, ba4 = st.columns(4)
+        # Live Quality Scorecard
+        qm1, qm2, qm3, qm4 = st.columns(4)
+        qm1.metric("Human Readability", f"{_scard['human_readability']} / 100")
+        qm2.metric("Pipeline Steps", f"{_steps_done_n} / 5")
+        qm3.metric("Approved Pages", f"{_scard['approved_pages']} / {_bk_pg_cnt}")
+        qm4.metric("Active AI Engine", _rts_top_sum["active_provider"].replace("_", " ").title())
+
+        # Highlighted Next Step + 1-Click Hero Pipeline Button
+        hc1, hc2 = st.columns([2.5, 1.8])
+        with hc1:
+            st.info(f"**👉 Next Recommended Step:** {_scard['next_step_label']}")
+        with hc2:
+            if st.button(
+                f"🚀 Run Complete AI Pipeline (All 4 Steps · {_bk_pg_cnt} Pages)",
+                type="primary",
+                use_container_width=True,
+                key=f"book_ai_run_all4_{_lk_top}",
+                help="Automatically runs: 1. Correct Translation → 2. 100% Grammar → 3. Input Alignment → 4. Human-Grade Literary Polish.",
+            ):
+                _t0 = time.monotonic()
+                _pbar = st.progress(0.0, text="Starting complete 4-stage AI book enhancement...")
+                _all_res = run_complete_book_ai_pipeline(
+                    active_bundle,
+                    model_name=_chosen_ai_m,
+                    progress_cb=lambda frac, msg: _pbar.progress(min(1.0, float(frac)), text=msg),
+                )
+                _pbar.progress(1.0, text="All 4 AI enhancement stages complete!")
+                _sync_bundle_state()
+                st.session_state["studio_book_ai_result"] = {
+                    "action": "🚀 Complete 4-Stage AI Enhancement Pipeline",
+                    "book": _bk_title_top,
+                    "pages": _bk_pg_cnt,
+                    "detail": (
+                        f"Translation Checked ({_all_res['step1_translation']['improved_pages']} updated) · "
+                        f"Grammar Fixed ({_all_res['step2_grammar']['changed_pages']} updated) · "
+                        f"Input Aligned ({_all_res['step3_alignment']['alignment_applied']}) · "
+                        f"Human Polished ({_all_res['step4_humanize']['polished_pages']} updated) · "
+                        f"Human Readability: {_all_res['scorecard']['human_readability']}/100!"
+                    ),
+                    "elapsed": round(time.monotonic() - _t0, 2),
+                    "suggestions": [],
+                }
+                st.rerun()
+
+        # Individual Step Buttons (Iterate on any step until satisfied)
+        st.caption("Or run / re-run any individual enhancement step across the entire book:")
+        ba0, ba1, ba2, ba3, ba4, ba5 = st.columns(6)
+        with ba0:
+            if st.button(
+                "1. ✅ Fix Translation",
+                type="primary" if _scard["next_step_key"] == "translate" else "secondary",
+                use_container_width=True,
+                key=f"book_ai_trn_{_lk_top}",
+            ):
+                _t0 = time.monotonic()
+                _pbar = st.progress(0.0, text="Checking translation accuracy...")
+                _tres = correct_translation_entire_book(
+                    active_bundle,
+                    model_name=_chosen_ai_m,
+                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
+                )
+                _pbar.progress(1.0, text="Translation check complete!")
+                _sync_bundle_state()
+                st.session_state["studio_book_ai_result"] = {
+                    "action": "1. ✅ Correct Translation (Entire Book)",
+                    "book": _bk_title_top,
+                    "pages": _tres["total_pages"],
+                    "detail": f"Verified all {_tres['total_pages']} page(s) against source · Refined {_tres['improved_pages']} page(s).",
+                    "elapsed": round(time.monotonic() - _t0, 2),
+                    "suggestions": [],
+                }
+                st.rerun()
         with ba1:
-            if st.button(f"🪄 Fix Grammar (All {_bk_pg_cnt} Pages)", use_container_width=True, key=f"book_ai_gram_{_lk_top}"):
+            if st.button(
+                "2. ✍️ 100% Grammar",
+                type="primary" if _scard["next_step_key"] == "grammar" else "secondary",
+                use_container_width=True,
+                key=f"book_ai_gram_{_lk_top}",
+            ):
                 _t0 = time.monotonic()
                 _pbar = st.progress(0.0, text=f"Fixing grammar across {_bk_pg_cnt} page(s)...")
                 _gres = fix_grammar_entire_book(
                     active_bundle,
-                    model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                    model_name=_chosen_ai_m,
                     progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
                 )
-                _pbar.progress(1.0, text="Grammar fix complete!")
-                for _apg in active_bundle.get("pages", []):
-                    _apn = int(_apg.get("page_number", 0))
-                    if _apn > 0:
-                        st.session_state[f"_pending_sync_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
+                active_bundle["step_grammar_checked"] = True
+                _pbar.progress(1.0, text="Grammar check complete!")
+                _sync_bundle_state()
                 st.session_state["studio_book_ai_result"] = {
-                    "action": "🪄 Fix Grammar (Entire Book)",
+                    "action": "2. ✍️ 100% Grammar Check (Entire Book)",
                     "book": _bk_title_top,
                     "pages": _gres["total_pages"],
                     "detail": f"Updated {_gres['changed_pages']} of {_gres['total_pages']} page(s) · AI: {_gres['llm_pages']} pg, Offline Rules: {_gres['fallback_pages']} pg.",
@@ -4656,75 +4750,89 @@ def _render_word_studio_tab(
                     "suggestions": [],
                 }
                 st.rerun()
-            st.caption("Fixes grammar, spelling & punctuation across the entire book.")
         with ba2:
-            if st.button(f"📐 Auto-Format (All {_bk_pg_cnt} Pages)", use_container_width=True, key=f"book_ai_fmt_{_lk_top}"):
+            if st.button(
+                "3. 📐 Match Alignment",
+                type="primary" if _scard["next_step_key"] == "align" else "secondary",
+                use_container_width=True,
+                key=f"book_ai_fmt_{_lk_top}",
+            ):
                 _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text=f"Auto-formatting & aligning {_bk_pg_cnt} page(s)...")
+                _pbar = st.progress(0.0, text=f"Aligning & formatting {_bk_pg_cnt} page(s)...")
                 _fres = auto_format_and_align_entire_book(
                     active_bundle,
-                    model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                    model_name=_chosen_ai_m,
                     progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
                 )
-                _pbar.progress(1.0, text="Formatting & alignment complete!")
+                active_bundle["step_aligned_to_input"] = True
                 for _apg in active_bundle.get("pages", []):
                     _apg["approved"] = True
-                    _apn = int(_apg.get("page_number", 0))
-                    if _apn > 0:
-                        st.session_state[f"_pending_sync_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
+                _pbar.progress(1.0, text="Alignment complete!")
+                _sync_bundle_state()
                 st.session_state["studio_book_ai_result"] = {
-                    "action": "📐 Auto-Format & Align (Entire Book)",
+                    "action": "3. 📐 Input-Matched Alignment & Typography",
                     "book": _bk_title_top,
                     "pages": _fres["total_pages"],
-                    "detail": f"Aligned ({_fres['alignment_applied']}), formatted & approved all {_fres['total_pages']} page(s) · AI: {_fres['llm_formatted_pages']} pg, Offline Rules: {_fres['fallback_formatted_pages']} pg.",
+                    "detail": f"Aligned ({_fres['alignment_applied']}), formatted & approved all {_fres['total_pages']} page(s).",
                     "elapsed": round(time.monotonic() - _t0, 2),
                     "suggestions": [],
                 }
                 st.rerun()
-            st.caption("Aligns, formats paragraphs & approves every page at once.")
         with ba3:
-            if st.button(f"💡 Suggest Words (All {_bk_pg_cnt} Pages)", use_container_width=True, key=f"book_ai_sug_{_lk_top}"):
+            if st.button(
+                "4. 🏆 Human Polish",
+                type="primary" if _scard["next_step_key"] == "humanize" else "secondary",
+                use_container_width=True,
+                key=f"book_ai_human_{_lk_top}",
+            ):
+                _t0 = time.monotonic()
+                _pbar = st.progress(0.0, text="Human-grade literary polish across entire book...")
+                _hres = humanize_literary_entire_book(
+                    active_bundle,
+                    model_name=_chosen_ai_m,
+                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
+                )
+                _pbar.progress(1.0, text="Human-grade polish complete!")
+                _sync_bundle_state()
+                st.session_state["studio_book_ai_result"] = {
+                    "action": "4. 🏆 Human-Grade Literary Polish",
+                    "book": _bk_title_top,
+                    "pages": _hres["total_pages"],
+                    "detail": f"Polished {_hres['polished_pages']} of {_hres['total_pages']} page(s) into natural human prose (AI: {_hres['llm_pages']} pg).",
+                    "elapsed": round(time.monotonic() - _t0, 2),
+                    "suggestions": [],
+                }
+                st.rerun()
+        with ba4:
+            if st.button("💡 Better Words", use_container_width=True, key=f"book_ai_sug_{_lk_top}"):
                 _t0 = time.monotonic()
                 _pbar = st.progress(0.0, text=f"Scanning word choices across {_bk_pg_cnt} page(s)...")
                 _sres = suggest_word_improvements_entire_book(
                     active_bundle,
-                    model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
+                    model_name=_chosen_ai_m,
                     progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
                 )
                 _pbar.progress(1.0, text="Word scan complete!")
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
+                _sync_bundle_state()
                 st.session_state["studio_book_ai_result"] = {
-                    "action": "💡 Suggest Better Words (Entire Book)",
+                    "action": "💡 Better Word Suggestions (Entire Book)",
                     "book": _bk_title_top,
                     "pages": _sres["total_pages"],
-                    "detail": f"Scanned {_sres['total_pages']} page(s) — found {_sres['suggestions_count']} word-choice suggestion(s).",
+                    "detail": f"Scanned {_sres['total_pages']} page(s) — found {_sres['suggestions_count']} better word choice(s).",
                     "elapsed": round(time.monotonic() - _t0, 2),
                     "suggestions": _sres["suggestions"][:30],
                 }
                 st.rerun()
-            st.caption("Scans all pages and lists better word choices across the book.")
-        with ba4:
+        with ba5:
             _viewer_open_now = bool(st.session_state.get("studio_full_book_viewer_open", False))
             if st.button(
-                "✖️ Close Book Viewer" if _viewer_open_now else f"👁️ View Final Book ({_bk_pg_cnt} Pages)",
-                type="secondary" if _viewer_open_now else "primary",
+                "✖️ Close Viewer" if _viewer_open_now else "👁️ View Final Book",
+                type="primary" if (_scard["next_step_key"] == "saved" and not _viewer_open_now) else "secondary",
                 use_container_width=True,
                 key=f"book_ai_view_btn_{_lk_top}",
             ):
                 st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
                 st.rerun()
-            st.caption("Opens the final output document viewer for the entire book.")
 
         # Inline Book-Level Effect Summary
         _bk_ai_res = st.session_state.get("studio_book_ai_result")
