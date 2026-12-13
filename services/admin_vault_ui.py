@@ -26,6 +26,7 @@ from services.admin_vault import (
 )
 from services.ollama_manager import (
     get_ollama_status,
+    pull_ollama_model,
     restart_ollama,
     start_ollama,
     stop_ollama,
@@ -332,7 +333,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 ol_models = [cur_ol_m] + ol_models
             ol_mod_sel = st.selectbox("Default Local Polishing Model", options=ol_models, index=ol_models.index(cur_ol_m), key="vault_ol_mod_sel")
 
-        ob1, ob2, ob3, ob4 = st.columns(4)
+        ob1, ob2, ob3, ob4, ob5 = st.columns(5)
         with ob1:
             if st.button("▶️ Start Ollama", use_container_width=True, key="vault_ol_start"):
                 res_o = start_ollama(current_user, host_url=ol_host_in)
@@ -349,6 +350,12 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
                 st.rerun()
         with ob4:
+            if st.button(f"⬇️ Pull `{ol_mod_sel}`", use_container_width=True, key="vault_ol_pull"):
+                with st.spinner(f"Pulling `{ol_mod_sel}` into Local Ollama..."):
+                    p_res = pull_ollama_model(current_user, ol_mod_sel, host_url=ol_host_in)
+                st.session_state["admin_vault_notice"] = ("success" if p_res["ok"] else "error", p_res["message"])
+                st.rerun()
+        with ob5:
             if st.button("💾 Save Ollama", type="primary", use_container_width=True, key="vault_ol_save"):
                 rts.save_credential(current_user, key_name="ollama_host_url", value=ol_host_in.strip(), is_enabled=True)
                 rts.save_credential(current_user, key_name="ollama_default_model", value=ol_mod_sel, is_enabled=True)

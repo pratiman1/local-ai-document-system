@@ -225,3 +225,32 @@ def restart_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict
     stop_ollama(actor, host_url=host_url)
     time.sleep(0.4)
     return start_ollama(actor, host_url=host_url)
+
+
+def pull_ollama_model(actor: Any, model_tag: str, host_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+    """Pulls an official Ollama model tag (e.g. `qwen2.5:1.5b-instruct`) with safe $HOME & ANSI-cleaned output (Admin-only)."""
+    import re as _re
+    assert_vault_admin(actor)
+    tag = (model_tag or "").strip()
+    if not tag or any(c in tag for c in (";", "&", "|", "`", "$", " ", "\n", "\r")):
+        return {"ok": False, "message": f"Invalid Ollama model tag: '{tag}'."}
+    binary = shutil.which("ollama")
+    if not binary:
+        return {"ok": False, "message": "Ollama binary is not installed on this server."}
+    env = dict(os.environ)
+    if not (env.get("HOME") or "").strip():
+        try:
+            import pwd as _pwd
+            env["HOME"] = _pwd.getpwuid(os.getuid()).pw_dir
+        except Exception:
+            env["HOME"] = "/root" if (hasattr(os, "geteuid") and os.geteuid() == 0) else "/tmp"
+    parsed = urllib.parse.urlparse(normalize_ollama_host(host_url))
+    env["OLLAMA_HOST"] = f"{parsed.hostname or '127.0.0.1'}:{parsed.port or 11434}"
+    proc = subprocess.run([binary, "pull", tag], capture_output=True, text=True, timeout=600, check=False, env=env)
+    if proc.returncode == 0:
+        return {"ok": True, "message": f"✅ Pulled Ollama model `{tag}` successfully!"}
+    raw = (proc.stderr or proc.stdout or f"exit {proc.returncode}")
+    clean = _re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip() and not ln.strip().startswith("pulling manifest")]
+    detail = (lines[-1] if lines else clean.strip()[-200:])[:260]
+    return {"ok": False, "message": f"Failed to pull `{tag}`: {detail}"}

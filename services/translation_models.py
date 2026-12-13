@@ -790,7 +790,15 @@ def download_model_to_disk(
         proc = runner(["ollama", "pull", tag], **run_kw)
         rc = getattr(proc, "returncode", 1)
         if rc != 0:
-            err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:300]
+            raw_err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}")
+            clean_err = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw_err)
+            err_lines = [ln.strip() for ln in clean_err.splitlines() if ln.strip() and not ln.strip().startswith("pulling manifest")]
+            err = (err_lines[-1] if err_lines else clean_err.strip()[-240:])[:300]
+            if "file does not exist" in err.lower() or "manifest" in err.lower():
+                err = (
+                    f"{err} — Note: '{tag}' is not on the public Ollama registry. "
+                    "Use an official model like `qwen2.5:1.5b-instruct` or `qwen2.5:3b-instruct` in Card 3 (Local Ollama)."
+                )
             raise RuntimeError(f"Ollama pull failed for '{tag}': {err}")
         downloaded_path = f"ollama://{tag}"
     else:
