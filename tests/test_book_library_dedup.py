@@ -184,3 +184,19 @@ def test_build_book_library_tree_classifies_source_converted_and_status(tmp_path
     g3 = tree_conv_only["books"][0]["pipeline_gate"]
     assert g3["allow_download"] is False
     assert g3["next_action_type"] == "proofread"
+
+
+def test_studio_viewers_enforce_single_door_book_library_downloads() -> None:
+    """
+    Regression guard: Page Editing Studio Final Viewer and Editorial Studio Stage 6
+    must NOT expose direct download buttons bypassing Book Library, and the duplicate
+    3-Step Book Finishing Guide must stay removed.
+    """
+    web_src = Path("web_app.py").read_text(encoding="utf-8")
+    assert "studio_final_viewer_dl_" not in web_src
+    assert "3-Step Book Finishing Guide:" not in web_src
+    assert "studio_stage5_publish_btn_" in web_src
+
+    ed_src = Path("services/editorial_studio_ui.py").read_text(encoding="utf-8")
+    assert "ed_pub_dl_" not in ed_src
+    assert "ed_save_to_book_lib_btn" in ed_src

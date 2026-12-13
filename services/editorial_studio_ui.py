@@ -1214,14 +1214,9 @@ def render_editorial_book_studio(
 
         with vf2:
             st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
-            st.download_button(
-                f"⬇️ Download {sel_fmt.upper().replace('_', ' ')}",
-                data=cart["bytes"],
-                file_name=cart["filename"],
-                mime=cart["mime"],
-                type="primary",
-                use_container_width=True,
-                key=f"ed_pub_dl_{sel_fmt}",
+            st.info(
+                f"📖 **Inspect-Only Preview** (`{cart['filename']}`) — "
+                "Publish to **📚 Book Library** below to download."
             )
 
         if cart.get("validation") and not cart["validation"].get("valid"):

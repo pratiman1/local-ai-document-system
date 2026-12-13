@@ -4681,142 +4681,18 @@ def _render_word_studio_tab(
 
                 with lc2:
                     st.metric(
-                        "Proofreading Progress",
+                        "Languages Proofread",
                         f"{completed_count} / {len(avail_langs)} Language(s)",
-                        "Ready to Save & Publish" if completed_count == len(avail_langs) else "Review & Mark Complete",
+                        "✅ Published to Library" if is_cur_done else "Complete Steps 1–5 Below",
                     )
                 with lc3:
-                    if not is_cur_done:
-                        if st.button(
-                            f"✅ Mark {lang_label(active_lang)} Proofreading Complete",
-                            type="primary",
-                            key=f"mark_proof_done_{active_lang}",
-                        ):
-                            mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
-                            st.session_state["multi_bundle"] = multi_bundle
-                            st.success(f"Marked {lang_label(active_lang)} proofreading complete! Go to Translate & Publish to export.")
+                    if is_cur_done:
+                        st.success(f"✅ {lang_label(active_lang)} Published")
+                        if st.button("📚 Open Book Library →", type="primary", use_container_width=True, key=f"word_top_goto_lib_{active_lang}"):
+                            request_tab_navigation(st.session_state, "books")
                             st.rerun()
                     else:
-                        st.success(f"✅ {lang_label(active_lang)} Proofreading Complete")
-                        if st.button("🔄 Reopen for Editing", key=f"reopen_proof_{active_lang}"):
-                            mark_language_proofreading_complete(multi_bundle, active_lang, complete=False)
-                            st.session_state["multi_bundle"] = multi_bundle
-                            st.rerun()
-
-    if active_bundle and active_bundle.get("pages"):
-        _total_pg_s = len(active_bundle.get("pages") or [])
-        _appr_pg_s = sum(1 for _p in (active_bundle.get("pages") or []) if _p.get("approved"))
-        with st.container(border=True):
-            st.markdown(
-                f"**3-Step Book Finishing Guide:** "
-                f"`1. Auto-Align & Format Entire Book` → "
-                f"`2. Spot-Check Pages ({_appr_pg_s}/{_total_pg_s} approved)` → "
-                f"`3. Finish & Save Final Book to 📚 Book Library`"
-            )
-            st.caption(
-                "**What each button does:** `Auto-Align & Format Entire Book` uses your active AI model to fix line breaks, paragraphs, "
-                "alignment, and typography across ALL pages at once. `Finish & Save to Book Library` marks proofreading done and moves your "
-                "clean final copy directly into **📚 Book Library** (replacing older drafts)."
-            )
-            g_c0, g_c1, g_c2, g_c3 = st.columns([1.8, 0.95, 1.85, 1.65])
-            with g_c0:
-                if st.button(
-                    f"🤖 Auto-Align & Format Entire Book ({_total_pg_s} Pages)",
-                    type="primary",
-                    use_container_width=True,
-                    key=f"auto_fmt_book_btn_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
-                ):
-                    af_prog = st.progress(0.0, text=f"Auto-formatting all {_total_pg_s} pages...")
-                    af_res = auto_format_and_align_entire_book(
-                        active_bundle,
-                        model_name=st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct",
-                        progress_cb=lambda c, t, m: af_prog.progress(min(1.0, c / max(1, t)), text=m),
-                    )
-                    af_prog.progress(1.0, text="Done!")
-                    _lk = active_lang or active_bundle.get("target_lang", "tgt")
-                    for _apg in active_bundle.get("pages", []):
-                        _apg["approved"] = True
-                        _apn = int(_apg.get("page_number", 0))
-                        if _apn > 0:
-                            st.session_state[f"_pending_sync_{_lk}_{_apn}"] = _apg.get("translated_text", "")
-                    if editing_local_file:
-                        st.session_state["studio_local_bundle"] = active_bundle
-                    elif multi_bundle and active_lang:
-                        multi_bundle["languages"][active_lang] = active_bundle
-                        st.session_state["multi_bundle"] = multi_bundle
-                    st.session_state["processed_bundle"] = active_bundle
-                    st.session_state["studio_action_notice"] = (
-                        "success",
-                        f"🤖 1-Click Proofread & Formatted all {af_res['total_pages']} page(s) and approved all pages "
-                        f"(Alignment: `{af_res['alignment_applied']}` · AI: `{af_res['llm_formatted_pages']}` pg, "
-                        f"Offline Rules: `{af_res['fallback_formatted_pages']}` pg). Click **✅ Finish & Save to Book Library** next!",
-                    )
-                    st.rerun()
-            with g_c1:
-                _move_fmt = st.selectbox(
-                    "Library Format",
-                    options=["pdf", "docx", "txt", "md"],
-                    format_func=lambda f: {"pdf": "📄 PDF", "docx": "📝 DOCX", "txt": "📃 TXT", "md": "🧾 MD"}[f],
-                    key=f"quick_move_fmt_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
-                    label_visibility="collapsed",
-                )
-            with g_c2:
-                if st.button(
-                    "✅ Finish & Save to Book Library",
-                    use_container_width=True,
-                    key=f"complete_and_move_lib_{active_bundle.get('job_id', 'cur')}_{active_lang or 's'}",
-                ):
-                    try:
-                        if multi_bundle and active_lang:
-                            mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
-                            st.session_state["multi_bundle"] = multi_bundle
-                        active_bundle["proofreading_complete"] = True
-                        if not active_bundle.get("source_book_id") and st.session_state.get("active_source_book_id"):
-                            active_bundle["source_book_id"] = st.session_state["active_source_book_id"]
-                        ctx_mv = auth_db.mint_verified_context_for_session(session_token)
-                        mv_res = save_editor_bundle_to_book_folder(
-                            active_bundle,
-                            book_context=active_bundle.get("book_context") or active_bundle.get("doc_stem") or "my_book",
-                            export_format=_move_fmt,
-                            ctx=ctx_mv,
-                            storage_manager=storage_manager,
-                            replace_latest=True,
-                        )
-                        rep_n = len(mv_res.get("replaced_duplicates") or [])
-                        rep_note = f" Replaced {rep_n} older duplicate(s)." if rep_n else ""
-                        st.session_state["studio_action_notice"] = (
-                            "success",
-                            f"✅ Proofreading finished! Saved `{mv_res['filename']}` into **📚 Book Library** (`books/{mv_res['book_context']}/`).{rep_note}",
-                        )
-                        st.rerun()
-                    except Exception as mv_exc:
-                        st.error(f"Could not save book to Book Library: {sanitize_error_message(mv_exc)}")
-            with g_c3:
-                if st.button(
-                    "➡️ Send to ✍️ Editorial Studio",
-                    use_container_width=True,
-                    key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
-                ):
-                    from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
-                    chs_h = build_chapters_from_bundle(active_bundle)
-                    st.session_state["segments"] = segment_chapters_to_records(chs_h)
-                    st.session_state["editorial_book_title"] = str(
-                        active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
-                    )
-                    st.session_state["editorial_chapter_reviews"] = {}
-                    st.session_state["ed_active_stage"] = "editor"
-                    # Safe pending-sync key: consumed BEFORE st.radio(key="ai_corr_workspace_mode") on next rerun
-                    st.session_state["_pending_ai_corr_mode"] = "editorial"
-                    st.session_state["ed_status_notice"] = (
-                        "success",
-                        f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
-                    )
-                    request_tab_navigation(
-                        st.session_state,
-                        "ai_corr",
-                        notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio** ({len(st.session_state['segments'])} segments).",
-                    )
-                    st.rerun()
+                        st.info("Follow the unified **5-Stage Studio** below → Publish to **📚 Book Library** to download.")
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -4828,7 +4704,7 @@ def _render_word_studio_tab(
             st.rerun()
         return
 
-    # Show 1-click status notice cleanly right below the 3-step bar too
+    # Show 1-click status notice cleanly above the unified 5-Stage Studio
     _top_notice = st.session_state.pop("studio_action_notice", None)
     if _top_notice:
         _nlvl, _nmsg = _top_notice
@@ -5322,20 +5198,13 @@ def _render_word_studio_tab(
                     _art_mime = _cached_art["mime"]
                     _art_kb = round(len(_art_bytes) / 1024.0, 1)
 
-                    _vh1, _vh2 = st.columns([3.0, 1.4])
+                    _vh1, _vh2 = st.columns([3.0, 1.6])
                     with _vh1:
                         st.markdown(
-                            f"#### 📖 Final {_chosen_view_fmt.upper()} Output Viewer — `{_art_fname}` ({_art_kb} KB)"
+                            f"#### 📖 Final {_chosen_view_fmt.upper()} Preview (Inspect-Only) — `{_art_fname}` ({_art_kb} KB)"
                         )
                     with _vh2:
-                        st.download_button(
-                            f"⬇️ Download {_chosen_view_fmt.upper()}",
-                            data=_art_bytes,
-                            file_name=_art_fname,
-                            mime=_art_mime,
-                            use_container_width=True,
-                            key=f"studio_final_viewer_dl_{_lk_top}_{_chosen_view_fmt}",
-                        )
+                        st.info("📚 All downloads happen exclusively from **Book Library** below.")
 
                     _pv_page_key = f"studio_final_viewer_pg_{_lk_top}_{_chosen_view_fmt}"
                     _cur_vpg = int(st.session_state.get(_pv_page_key, 1))
@@ -5408,12 +5277,95 @@ def _render_word_studio_tab(
                             key=f"sfv_txt_{_lk_top}_{_chosen_view_fmt}",
                         )
 
-    # Keep page-by-page manual editor collapsed by default until user explicitly turns it ON
-    _open_page_editor = st.toggle(
-        f"✏️ Open Manual Page-by-Page Editor (Optional — pick a specific page of `{active_bundle.get('original_filename', 'Book')}` to edit)",
-        value=False,
-        key=f"studio_manual_page_toggle_{active_bundle.get('job_id', 'cur')}",
-    )
+                # ---- Stage 5: Harmonized Publish to 📚 Book Library (Single Download Door) ----
+                st.divider()
+                st.markdown("##### 5. 📚 Complete Proofreading & Publish to Book Library (All Downloads Happen Here)")
+                _pub_c1, _pub_c2, _pub_c3 = st.columns([1.8, 1.8, 1.3])
+                with _pub_c1:
+                    _pub_fmts = st.multiselect(
+                        "Formats to Publish to Book Library",
+                        options=["pdf", "docx", "html", "xlsx", "txt", "md"],
+                        default=["pdf", "docx"],
+                        format_func=lambda f: {"pdf": "📄 PDF", "docx": "📝 DOCX", "html": "🌐 HTML", "xlsx": "📊 XLSX", "txt": "📃 TXT", "md": "📑 MD"}[f],
+                        key=f"studio_stage5_pub_fmts_{_lk_top}",
+                    )
+                with _pub_c2:
+                    st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+                    if st.button(
+                        "✅ Complete Proofreading & Publish to 📚 Book Library",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=(not _pub_fmts),
+                        key=f"studio_stage5_publish_btn_{_lk_top}",
+                    ):
+                        try:
+                            if multi_bundle and active_lang:
+                                mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
+                                st.session_state["multi_bundle"] = multi_bundle
+                            active_bundle["proofreading_complete"] = True
+                            if not active_bundle.get("source_book_id") and st.session_state.get("active_source_book_id"):
+                                active_bundle["source_book_id"] = st.session_state["active_source_book_id"]
+                            ctx_mv = auth_db.mint_verified_context_for_session(session_token)
+                            _saved_names = []
+                            for _pf in _pub_fmts:
+                                mv_res = save_editor_bundle_to_book_folder(
+                                    active_bundle,
+                                    book_context=active_bundle.get("book_context") or active_bundle.get("doc_stem") or "my_book",
+                                    export_format=_pf,
+                                    ctx=ctx_mv,
+                                    storage_manager=storage_manager,
+                                    replace_latest=True,
+                                )
+                                _saved_names.append(mv_res["filename"])
+                            _sync_bundle_state()
+                            st.session_state["studio_action_notice"] = (
+                                "success",
+                                f"🎉 Proofreading complete! Published **{', '.join(_saved_names)}** into **📚 Book Library**. "
+                                "Click **📚 Open Book Library to Download →** to download your certified final copy.",
+                            )
+                            st.rerun()
+                        except Exception as mv_exc:
+                            st.error(f"Could not publish to Book Library: {sanitize_error_message(mv_exc)}")
+                with _pub_c3:
+                    st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+                    if st.button(
+                        "📚 Open Book Library →",
+                        type="secondary" if not active_bundle.get("proofreading_complete") else "primary",
+                        use_container_width=True,
+                        key=f"studio_stage5_goto_lib_{_lk_top}",
+                    ):
+                        request_tab_navigation(st.session_state, "books")
+                        st.rerun()
+
+    # Optional Secondary Tools (Cleanly Tucked Below Unified 5-Stage Sequence)
+    _opt_c1, _opt_c2 = st.columns([2.6, 1.4])
+    with _opt_c1:
+        _open_page_editor = st.toggle(
+            f"✏️ Open Manual Page-by-Page Editor (Optional — pick a specific page of `{active_bundle.get('original_filename', 'Book')}` to edit)",
+            value=False,
+            key=f"studio_manual_page_toggle_{active_bundle.get('job_id', 'cur')}",
+        )
+    with _opt_c2:
+        if st.button(
+            "✍️ Hand Off to Editorial Studio →",
+            use_container_width=True,
+            key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
+        ):
+            from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+            chs_h = build_chapters_from_bundle(active_bundle)
+            st.session_state["segments"] = segment_chapters_to_records(chs_h)
+            st.session_state["editorial_book_title"] = str(
+                active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
+            )
+            st.session_state["editorial_chapter_reviews"] = {}
+            st.session_state["ed_active_stage"] = "setup"
+            st.session_state["_pending_ai_corr_mode"] = "editorial"
+            request_tab_navigation(
+                st.session_state,
+                "ai_corr",
+                notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio** ({len(st.session_state['segments'])} segments).",
+            )
+            st.rerun()
     if not _open_page_editor:
         st.caption(
             "1-Click Entire-Book mode is active above. Turn on the toggle only if you want to edit a specific page manually."

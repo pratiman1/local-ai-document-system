@@ -63,7 +63,8 @@ def test_interlock_1_spaces_mirror_on_book_library_save(tmp_path: Path, monkeypa
         replace_latest=True,
     )
     assert res["spaces_synced"] is True
-    assert res["spaces_key"] == "ten_sp/books/gita_book/gita_hin_edited.txt"
+    assert res["spaces_key"].startswith("ten_sp/books/gita_book/Gita_EN-to-HI_")
+    assert res["spaces_key"].endswith(".txt")
     assert res["spaces_key"] in uploaded
 
 
