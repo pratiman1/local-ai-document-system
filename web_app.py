@@ -9775,6 +9775,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _lineage_s1 = _get_lineage_s1()
             _lib_sources = _lineage_s1.list_source_books(current_user.tenant_id, limit=100)
 
+            _pend_s1_mode = st.session_state.pop("_pending_step1_book_mode", None)
+            if _pend_s1_mode in ("upload", "library"):
+                st.session_state["step1_book_input_mode"] = _pend_s1_mode
+
             _step1_mode = st.radio(
                 "Choose Book Source",
                 options=["upload", "library"],
@@ -11522,50 +11526,212 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.error(f"Could not load Book Library: {sanitize_error_message(exc)}")
 
     if active_main_tab == "history":
-        st.subheader("Your Recent Jobs")
-        jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=30)
-        if not jobs:
+        st.subheader("🕘 My History — Job Recovery, Source Metadata & Remediation Center")
+        st.caption(
+            "Inspect every conversion job with full Source Book metadata, exact failure-point diagnostics, "
+            "remediation plans, and 1-click retrieval from where failure occurred."
+        )
+        from services.book_lineage_store import get_book_lineage_store as _get_hist_lin
+        from services.history_recovery import enrich_history_jobs as _enrich_hist
+
+        raw_jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=40)
+        if not raw_jobs:
             st.info("No translation jobs recorded yet. Start your first conversion in Translate & Convert.")
             if st.button("📖 Go to Step 1: Translate & Convert →", type="primary", key="history_empty_go_translate"):
                 request_tab_navigation(st.session_state, "translate")
                 st.rerun()
         else:
-            for job in jobs:
+            _h_sources = _get_hist_lin().list_source_books(current_user.tenant_id, limit=150)
+            _h_bg_jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
+            _h_dur_jobs = []
+            if bg_runner.durable_store is not None:
+                try:
+                    _h_dur_jobs = bg_runner.durable_store.list_jobs_for_user(
+                        user_id=current_user.user_id,
+                        tenant_id=current_user.tenant_id,
+                        limit=60,
+                    )
+                except Exception:
+                    _h_dur_jobs = []
+
+            enriched_jobs = _enrich_hist(
+                raw_jobs,
+                source_books=_h_sources,
+                durable_jobs=_h_dur_jobs,
+                bg_jobs=_h_bg_jobs,
+                models_root=PROJECT_ROOT / "models",
+            )
+
+            # ---- Executive Summary KPIs & Quick Filter ----
+            _tot_j = len(enriched_jobs)
+            _done_j = sum(1 for j in enriched_jobs if str(j.get("status", "")).lower() == "completed")
+            _rec_j = sum(1 for j in enriched_jobs if j["diagnosis"]["needs_recovery"])
+            _act_j = sum(1 for j in enriched_jobs if str(j.get("status", "")).lower() in ("running", "queued"))
+
+            hk1, hk2, hk3, hk4 = st.columns(4)
+            hk1.metric("Total Jobs", str(_tot_j))
+            hk2.metric("✅ Completed", str(_done_j))
+            hk3.metric("❌ Needs Recovery", str(_rec_j))
+            hk4.metric("⏳ Active / Queued", str(_act_j))
+
+            _h_filter = st.radio(
+                "Filter History",
+                options=["all", "recovery", "completed", "active"],
+                format_func=lambda f: {
+                    "all": f"All Jobs ({_tot_j})",
+                    "recovery": f"❌ Failed / Interrupted ({_rec_j})",
+                    "completed": f"✅ Completed ({_done_j})",
+                    "active": f"⏳ Active / Queued ({_act_j})",
+                }[f],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="history_filter_mode",
+            )
+            visible_jobs = [
+                j for j in enriched_jobs
+                if _h_filter == "all"
+                or (_h_filter == "recovery" and j["diagnosis"]["needs_recovery"])
+                or (_h_filter == "completed" and str(j.get("status", "")).lower() == "completed")
+                or (_h_filter == "active" and str(j.get("status", "")).lower() in ("running", "queued"))
+            ]
+
+            for job in visible_jobs:
+                jid = str(job["id"])
+                st_low = str(job.get("status") or "").lower()
+                diag = job["diagnosis"]
+                sb = job.get("source_book")
+                st_badge = {
+                    "completed": "✅ COMPLETED",
+                    "failed": "❌ FAILED",
+                    "interrupted": "⚠️ INTERRUPTED",
+                    "cancelled": "⏹️ STOPPED",
+                    "stopped": "⏹️ STOPPED",
+                    "running": "🔄 RUNNING",
+                    "queued": "⏳ QUEUED",
+                }.get(st_low, st_low.upper())
+
                 with st.container(border=True):
-                    col1, col2 = st.columns([3, 1])
-                    with col1:
+                    hc1, hc2 = st.columns([3.0, 1.4])
+                    with hc1:
                         st.markdown(
-                            f"**{job['original_filename']}** · `{job['source_lang']}` → `{job['target_lang']}` "
-                            f"· **{job['status'].upper()}** ({job['page_count']} pages, {job['mode']})"
+                            f"**{st_badge}** · **{job['original_filename']}** · "
+                            f"`{str(job.get('source_lang', '')).upper()}` → `{str(job.get('target_lang', '')).upper()}` "
+                            f"({int(job.get('page_count') or 0)} pg · `{job.get('mode', 'offline')}`)"
                         )
-                        st.caption(f"Job `{job['id']}` · Created `{job['created_at']}`")
-                        if job.get("error_message"):
-                            st.error(job["error_message"])
-                    with col2:
-                        exp_path_str = job.get("export_path")
-                        if job["status"] == "completed" and exp_path_str and Path(exp_path_str).is_file():
-                            try:
-                                ctx_dl = auth_db.mint_verified_context_for_session(session_token, job_id=job["id"])
-                                verified_path = storage_manager.verify_path_ownership(exp_path_str, context=ctx_dl)
-                                vpath_str = str(verified_path)
-                                if st.session_state.get("prepared_hist_dl_job") == job["id"]:
-                                    st.download_button(
-                                        label=f"⬇️ {verified_path.suffix.lstrip('.').upper()}",
-                                        data=verified_path.read_bytes(),
-                                        file_name=job.get("export_filename") or verified_path.name,
-                                        mime=_mime_for_path(verified_path),
-                                        type="primary",
-                                        key=f"dl_{job['id']}",
+                        st.caption(f"Job `{jid}` · Created `{str(job.get('created_at', ''))[:19]}`")
+
+                        # Source Book Metadata Strip
+                        if isinstance(sb, dict):
+                            _meta_parts = [
+                                f"📖 **Source:** `{sb.get('title') or sb.get('original_filename')}`",
+                                f"Author: `{sb.get('author') or 'Unknown'}`",
+                                f"Format: `{sb.get('doc_type') or 'FILE'}`",
+                                f"`{int(sb.get('page_count') or 0)}` pg",
+                                f"`{int(sb.get('word_count') or 0):,}` words",
+                                f"`{int(sb.get('image_count') or 0)}` img",
+                            ]
+                            if sb.get("isbn"):
+                                _meta_parts.append(f"ISBN: `{sb['isbn']}`")
+                            st.caption(" · ".join(_meta_parts))
+                        elif job.get("source_available"):
+                            st.caption("📦 Original source file is preserved in Durable Job Storage for instant retrieval.")
+
+                    with hc2:
+                        if st_low == "completed":
+                            if st.button(
+                                "📚 Open in Book Library →",
+                                type="primary",
+                                use_container_width=True,
+                                key=f"hist_goto_lib_{jid}",
+                                help="All certified final downloads live in Book Library.",
+                            ):
+                                request_tab_navigation(st.session_state, "books")
+                                st.rerun()
+                            if st.button(
+                                "📝 Proofreading Studio",
+                                use_container_width=True,
+                                key=f"hist_goto_studio_{jid}",
+                            ):
+                                request_tab_navigation(st.session_state, "word")
+                                st.rerun()
+
+                    # ---- Failure Diagnostics, Remediation Plan & 1-Click Retrieval CTAs ----
+                    if diag["needs_recovery"]:
+                        _pres_n = int(diag["preserved_pages_count"])
+                        _res_pg = int(diag["resume_from_page"])
+                        st.error(
+                            f"**{diag['headline']}** (`{diag['failed_stage']}` · "
+                            f"**{_pres_n} page(s) preserved**, resume point: **Page {_res_pg}**)\n\n"
+                            f"{diag['why_it_failed']}"
+                        )
+                        st.markdown("**🩺 Suggested Remediation Plan:**")
+                        for _step_i, _step_txt in enumerate(diag["remediation_steps"], start=1):
+                            st.markdown(f"{_step_i}. {_step_txt}")
+
+                        cta1, cta2, cta3 = st.columns([1.9, 1.6, 1.3])
+                        with cta1:
+                            if diag["primary_cta_action"] == "open_admin" and is_admin:
+                                if st.button(
+                                    diag["primary_cta_label"],
+                                    type="primary",
+                                    use_container_width=True,
+                                    key=f"hist_cta_admin_only_{jid}",
+                                ):
+                                    request_tab_navigation(st.session_state, "gov")
+                                    st.rerun()
+                            else:
+                                if st.button(
+                                    diag["primary_cta_label"] or "🔄 Retrieve & Resume →",
+                                    type="primary",
+                                    use_container_width=True,
+                                    key=f"hist_cta_retrieve_{jid}",
+                                ):
+                                    if diag.get("recommended_model_id"):
+                                        st.session_state["_pending_translation_model_id"] = diag["recommended_model_id"]
+                                    if isinstance(sb, dict) and sb.get("id"):
+                                        st.session_state["_pending_step1_book_mode"] = "library"
+                                        st.session_state["active_source_book_id"] = sb["id"]
+                                    st.session_state["_preflight_modal_open"] = True
+                                    st.session_state["_preflight_dismissed_sig"] = ""
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "translate",
+                                        notice=(
+                                            f"🔄 Retrieved `{job['original_filename']}` for recovery from **Page {_res_pg}**"
+                                            + (f" using **{diag['recommended_model_label']}**" if diag.get("recommended_model_label") else "")
+                                            + "."
+                                        ),
                                     )
-                                else:
-                                    if st.button(
-                                        f"📦 Prepare {verified_path.suffix.lstrip('.').upper()}",
-                                        key=f"prep_dl_{job['id']}",
-                                    ):
-                                        st.session_state["prepared_hist_dl_job"] = job["id"]
-                                        st.rerun()
-                            except Exception:
-                                st.caption("Unavailable")
+                                    st.rerun()
+                        with cta2:
+                            if _pres_n > 0:
+                                if st.button(
+                                    f"📝 Open {_pres_n} Preserved Page(s) in Studio →",
+                                    use_container_width=True,
+                                    key=f"hist_cta_partial_{jid}",
+                                ):
+                                    _part_b = bg_runner.get_partial_editor_bundle(
+                                        current_user.tenant_id, jid, user_id=current_user.user_id
+                                    )
+                                    if _part_b:
+                                        st.session_state["processed_bundle"] = _part_b
+                                        st.session_state.pop("studio_local_bundle", None)
+                                        st.session_state["_pending_studio_source_mode"] = "conversion"
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "word",
+                                        notice=f"📝 Opened {_pres_n} preserved page(s) of `{job['original_filename']}` in Page Editing Studio.",
+                                    )
+                                    st.rerun()
+                        with cta3:
+                            if is_admin and diag.get("needs_admin_vault"):
+                                if st.button(
+                                    "🛡️ Admin Vault / Health",
+                                    use_container_width=True,
+                                    key=f"hist_cta_gov_{jid}",
+                                ):
+                                    request_tab_navigation(st.session_state, "gov")
+                                    st.rerun()
 
 
 if __name__ == "__main__":
