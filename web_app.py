@@ -4698,7 +4698,7 @@ def _render_word_studio_tab(
 
         # Individual Step Buttons (Iterate on any step until satisfied)
         st.caption("Or run / re-run any individual enhancement step across the entire book:")
-        ba0, ba1, ba2, ba3, ba4, ba5 = st.columns(6)
+        ba0, ba1, ba2, ba3, ba4 = st.columns(5)
         with ba0:
             if st.button(
                 "1. ✅ Fix Translation",
@@ -4823,17 +4823,6 @@ def _render_word_studio_tab(
                     "suggestions": _sres["suggestions"][:30],
                 }
                 st.rerun()
-        with ba5:
-            _viewer_open_now = bool(st.session_state.get("studio_full_book_viewer_open", False))
-            if st.button(
-                "✖️ Close Viewer" if _viewer_open_now else "👁️ View Final Book",
-                type="primary" if (_scard["next_step_key"] == "saved" and not _viewer_open_now) else "secondary",
-                use_container_width=True,
-                key=f"book_ai_view_btn_{_lk_top}",
-            ):
-                st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
-                st.rerun()
-
         # Inline Book-Level Effect Summary
         _bk_ai_res = st.session_state.get("studio_book_ai_result")
         if isinstance(_bk_ai_res, dict):
@@ -4855,30 +4844,173 @@ def _render_word_studio_tab(
                     hide_index=True,
                 )
 
-        # ---- Full-Book Final Output Document Viewer ----
-        if st.session_state.get("studio_full_book_viewer_open", False):
-            st.divider()
-            st.markdown(f"#### 📖 Final Output Document Viewer — `{_bk_title_top}` (All {_bk_pg_cnt} Pages)")
-            _all_pages_sorted = sorted(active_bundle.get("pages") or [], key=lambda p: int(p.get("page_number", 0)))
-            _v_html_parts: List[str] = []
-            for _vp in _all_pages_sorted:
-                _vpn = int(_vp.get("page_number", 0))
-                _valign = str(_vp.get("alignment") or ("right" if _bk_lang_top in ("urd", "ara") else "justify"))
-                _vdir = "rtl" if _bk_lang_top in ("urd", "ara") else "ltr"
-                _vtxt = html_lib.escape(str(_vp.get("translated_text") or "")).replace("\n", "<br/>")
-                _v_html_parts.append(
-                    f"<div style='background:#ffffff;color:#111827;padding:24px 28px;margin-bottom:16px;"
-                    f"border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,0.06);"
-                    f"text-align:{_valign};direction:{_vdir};line-height:1.7;font-family:Noto Serif,Georgia,serif;'>"
-                    f"<div style='font-size:12px;color:#64748b;margin-bottom:10px;border-bottom:1px solid #e2e8f0;padding-bottom:4px;'>"
-                    f"Page {_vpn} of {_bk_pg_cnt}</div>{_vtxt}</div>"
-                )
-            st.markdown(
-                "<div style='max-height:560px;overflow-y:auto;padding:12px;background:#f1f5f9;border-radius:10px;'>"
-                + "".join(_v_html_parts)
-                + "</div>",
-                unsafe_allow_html=True,
+        # ---- Gated Final Output Format Selector & Viewer (ONLY visible after all 4 sequences complete) ----
+        _all_4_sequences_done = bool(
+            _sd.get("translate")
+            and _sd.get("grammar")
+            and _sd.get("align")
+            and _sd.get("humanize")
+        )
+        if not _all_4_sequences_done:
+            st.session_state["studio_full_book_viewer_open"] = False
+            st.caption(
+                "🔒 **Final Output Viewer is locked** until all 4 sequences above are completed "
+                "(1. Correct Translation → 2. 100% Grammar → 3. Input Alignment → 4. Human-Grade Polish)."
             )
+        else:
+            st.divider()
+            st.markdown("##### 👁️ Final Output Preview — Choose Format to Inspect Before Saving / Downloading")
+            _fmt_labels = {
+                "pdf": "📄 PDF Viewer (Rendered Pages)",
+                "docx": "📝 Word Document (.docx)",
+                "html": "🌐 Interactive HTML Book (.html)",
+                "xlsx": "📊 Excel Bilingual Sheet (.xlsx)",
+                "txt": "📃 Plain Text (.txt)",
+                "md": "📑 Markdown (.md)",
+            }
+            _vf_col1, _vf_col2 = st.columns([2.2, 1.3])
+            with _vf_col1:
+                _chosen_view_fmt = st.selectbox(
+                    "Which format would you like to view the final output in?",
+                    options=list(_fmt_labels.keys()),
+                    format_func=lambda f: _fmt_labels.get(f, f.upper()),
+                    key=f"studio_final_view_fmt_{_lk_top}",
+                )
+            with _vf_col2:
+                st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                _viewer_open_now = bool(st.session_state.get("studio_full_book_viewer_open", False))
+                if st.button(
+                    "✖️ Close Final Viewer" if _viewer_open_now else f"👁️ View Final {_chosen_view_fmt.upper()}",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"book_ai_view_btn_{_lk_top}",
+                ):
+                    st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
+                    st.rerun()
+
+            if st.session_state.get("studio_full_book_viewer_open", False):
+                _all_pages_sorted = sorted(
+                    active_bundle.get("pages") or [],
+                    key=lambda p: int(p.get("page_number", 0)),
+                )
+                _bk_stem = str(active_bundle.get("doc_stem") or _bk_title_top or "book")
+                _fp_hash = hashlib.sha1(
+                    "".join(
+                        f"{p.get('page_number')}:{p.get('translated_text', '')[:120]}:{len(str(p.get('translated_text', '')))}"
+                        for p in _all_pages_sorted
+                    ).encode("utf-8", errors="replace")
+                ).hexdigest()[:12]
+                _cache_key = f"{_bk_stem}|{_bk_lang_top}|{_chosen_view_fmt}|{_fp_hash}"
+                _cached_art = st.session_state.get("_studio_final_viewer_art")
+                if not isinstance(_cached_art, dict) or _cached_art.get("cache_key") != _cache_key:
+                    with st.spinner(f"Rendering final {_chosen_view_fmt.upper()} preview for `{_bk_title_top}`..."):
+                        _rendered_art = render_structured_document(
+                            _all_pages_sorted,
+                            output_format=_chosen_view_fmt,
+                            target_lang=_bk_lang_top,
+                            doc_stem=_bk_stem,
+                            book_title=_bk_title_top,
+                            source_pdf_path=str(active_bundle.get("input_pdf_path") or "") or None,
+                        )
+                        _cached_art = {
+                            "cache_key": _cache_key,
+                            "bytes": _rendered_art["bytes"],
+                            "filename": _rendered_art["filename"],
+                            "mime": _rendered_art["mime"],
+                            "format": _chosen_view_fmt,
+                        }
+                        st.session_state["_studio_final_viewer_art"] = _cached_art
+
+                _art_bytes = _cached_art["bytes"]
+                _art_fname = _cached_art["filename"]
+                _art_mime = _cached_art["mime"]
+                _art_kb = round(len(_art_bytes) / 1024.0, 1)
+
+                _vh1, _vh2 = st.columns([3.0, 1.4])
+                with _vh1:
+                    st.markdown(
+                        f"#### 📖 Final {_chosen_view_fmt.upper()} Output Viewer — `{_art_fname}` ({_art_kb} KB)"
+                    )
+                with _vh2:
+                    st.download_button(
+                        f"⬇️ Download {_chosen_view_fmt.upper()}",
+                        data=_art_bytes,
+                        file_name=_art_fname,
+                        mime=_art_mime,
+                        use_container_width=True,
+                        key=f"studio_final_viewer_dl_{_lk_top}_{_chosen_view_fmt}",
+                    )
+
+                _pv_page_key = f"studio_final_viewer_pg_{_lk_top}_{_chosen_view_fmt}"
+                _cur_vpg = int(st.session_state.get(_pv_page_key, 1))
+                _preview = extract_structured_preview(
+                    _art_bytes,
+                    _art_fname,
+                    page_number=_cur_vpg,
+                    dpi=130,
+                )
+                _total_vpg = max(1, int(_preview.get("page_count", 1)))
+                if _total_vpg > 1:
+                    _vp1, _vp2, _vp3 = st.columns([1, 2, 1])
+                    with _vp1:
+                        if st.button("◀ Prev Page", disabled=_cur_vpg <= 1, use_container_width=True, key=f"sfv_prev_{_lk_top}_{_chosen_view_fmt}"):
+                            st.session_state[_pv_page_key] = max(1, _cur_vpg - 1)
+                            st.rerun()
+                    with _vp2:
+                        st.markdown(
+                            f"<div style='text-align:center;padding-top:6px;font-weight:600;'>"
+                            f"Page {_preview.get('page_number', _cur_vpg)} of {_total_vpg}</div>",
+                            unsafe_allow_html=True,
+                        )
+                    with _vp3:
+                        if st.button("Next Page ▶", disabled=_cur_vpg >= _total_vpg, use_container_width=True, key=f"sfv_next_{_lk_top}_{_chosen_view_fmt}"):
+                            st.session_state[_pv_page_key] = min(_total_vpg, _cur_vpg + 1)
+                            st.rerun()
+
+                _pkind = _preview.get("kind", "text")
+                if _pkind == "pdf" and _preview.get("png_bytes"):
+                    st.image(
+                        _preview["png_bytes"],
+                        caption=f"{_art_fname} — Page {_preview.get('page_number', 1)} of {_total_vpg}",
+                        use_container_width=True,
+                    )
+                elif _pkind == "html":
+                    import streamlit.components.v1 as _st_fv_components
+                    _st_fv_components.html(_preview.get("html", ""), height=560, scrolling=True)
+                elif _pkind == "docx":
+                    _docx_paras = _preview.get("page_paragraphs") or []
+                    _vdir = "rtl" if _bk_lang_top in ("urd", "ara") else "ltr"
+                    _docx_html = "".join(
+                        f"<p style='margin:0 0 12px 0;text-indent:1.5em;'>{html_lib.escape(p)}</p>"
+                        for p in _docx_paras
+                    )
+                    st.caption(
+                        f"DOCX Preview · {len(_preview.get('paragraphs') or [])} paragraph(s) · "
+                        f"{int(_preview.get('image_count', 0))} embedded image(s)"
+                    )
+                    st.markdown(
+                        f"<div style='background:#ffffff;color:#111827;padding:28px 34px;border:1px solid #cbd5e1;"
+                        f"border-radius:8px;max-height:560px;overflow-y:auto;direction:{_vdir};"
+                        f"text-align:justify;line-height:1.75;font-family:Noto Serif,Georgia,serif;'>"
+                        f"{_docx_html or '<em>(Empty document)</em>'}</div>",
+                        unsafe_allow_html=True,
+                    )
+                elif _pkind == "xlsx":
+                    _xrows = _preview.get("rows") or []
+                    if _xrows:
+                        st.dataframe(_xrows, use_container_width=True)
+                    else:
+                        st.info("No rows found in Excel sheet.")
+                elif _pkind == "markdown":
+                    st.markdown(_preview.get("text_preview", ""))
+                else:
+                    st.text_area(
+                        "Final Plain Text Output",
+                        value=_preview.get("text_preview", ""),
+                        height=480,
+                        disabled=True,
+                        key=f"sfv_txt_{_lk_top}_{_chosen_view_fmt}",
+                    )
 
     # Keep page-by-page manual editor collapsed by default until user explicitly turns it ON
     _open_page_editor = st.toggle(
