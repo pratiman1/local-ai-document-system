@@ -7011,13 +7011,18 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
 
     # ---- Phase 15: One-Time Initial Administrator Setup (only when 0 users exist) ----
     if not auth_db.has_any_users():
-        _setup_logo = PROJECT_ROOT / "assets" / "klingua_ai_logo_web.png"
-        if _setup_logo.is_file():
-            _sc1, _sc2 = st.columns([0.14, 0.86], vertical_alignment="center")
+        _setup_icon = PROJECT_ROOT / "assets" / "klingua_app_icon.png"
+        _setup_primary = PROJECT_ROOT / "assets" / "klingua_primary_logo.png"
+        if _setup_icon.is_file():
+            _sc1, _sc2 = st.columns([0.11, 0.89], vertical_alignment="center")
             with _sc1:
-                st.image(str(_setup_logo), width=76)
+                st.image(str(_setup_icon), width=76)
             with _sc2:
                 st.title("KLINGUA AI — Initial Administrator Setup")
+                st.caption("AI Multilingual Translation & Intelligence · Official Asset Package v1.0")
+        elif _setup_primary.is_file():
+            st.image(str(_setup_primary), width=260)
+            st.subheader("Initial Administrator Setup")
         else:
             st.title("🚀 KLINGUA AI — Initial Administrator Setup")
         st.info(
@@ -7051,14 +7056,18 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.error(sanitize_error_message(err))
         return
 
-    _auth_logo = PROJECT_ROOT / "assets" / "klingua_ai_logo_web.png"
-    if _auth_logo.is_file():
-        _ac1, _ac2 = st.columns([0.14, 0.86], vertical_alignment="center")
+    _auth_dark_logo = PROJECT_ROOT / "assets" / "klingua_dark_logo.png"
+    _auth_primary_logo = PROJECT_ROOT / "assets" / "klingua_primary_logo.png"
+    if _auth_dark_logo.is_file():
+        _ac1, _ac2 = st.columns([0.28, 0.72], vertical_alignment="center")
         with _ac1:
-            st.image(str(_auth_logo), width=84)
+            st.image(str(_auth_dark_logo), width=220)
         with _ac2:
-            st.title("KLINGUA AI — Sign In")
-            st.caption("Translate. Refine. Reconstruct. · Sign in to access your isolated workspace, translation pipeline, and document history.")
+            st.title("Sign In")
+            st.caption("AI Multilingual Translation & Intelligence · Sign in to access your isolated workspace, translation pipeline, and document history.")
+    elif _auth_primary_logo.is_file():
+        st.image(str(_auth_primary_logo), width=280)
+        st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
     else:
         st.title("🔐 KLINGUA AI — Sign In")
         st.caption("Sign in to access your isolated workspace, translation pipeline, and document history.")
@@ -9080,11 +9089,24 @@ def _render_app_core(settings: WebServerSettings) -> None:
     effective_allow_online_ai = bool(gov_settings.get("allow_online_ai", True))
     effective_pii_redaction = bool(gov_settings.get("enable_pii_redaction", True))
 
-    _klingua_icon = PROJECT_ROOT / "assets" / "klingua_ai_icon.png"
+    _klingua_favicon = PROJECT_ROOT / "assets" / "klingua_favicon.png"
+    _klingua_icon = _klingua_favicon if _klingua_favicon.is_file() else (PROJECT_ROOT / "assets" / "klingua_app_icon.png")
     st.set_page_config(
         page_title="KLINGUA AI",
         page_icon=str(_klingua_icon) if _klingua_icon.is_file() else "📄",
         layout="wide",
+    )
+    st.markdown(
+        """<style>
+        :root {
+            --klingua-navy: #0F172A;
+            --klingua-blue: #2563EB;
+            --klingua-cyan: #06B6D4;
+            --klingua-emerald: #10B981;
+            --klingua-white: #FFFFFF;
+        }
+        </style>""",
+        unsafe_allow_html=True,
     )
 
     # Inject singleton browser-side auto-reconnect watchdog (polls /_stcore/health)
@@ -9177,13 +9199,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     is_admin = (current_user.role or "").strip().lower() == "admin"
 
-    _klingua_logo = PROJECT_ROOT / "assets" / "klingua_ai_logo_web.png"
-    if _klingua_logo.is_file():
-        _hdr_logo, _hdr_title = st.columns([0.09, 0.91], vertical_alignment="center")
+    _klingua_primary = PROJECT_ROOT / "assets" / "klingua_primary_logo.png"
+    _klingua_stacked = PROJECT_ROOT / "assets" / "klingua_stacked_logo.png"
+    _klingua_badge = PROJECT_ROOT / "assets" / "klingua_circular_badge.png"
+    _klingua_app_icon = PROJECT_ROOT / "assets" / "klingua_app_icon.png"
+    if _klingua_primary.is_file():
+        _hdr_logo, _hdr_meta = st.columns([0.34, 0.66], vertical_alignment="center")
         with _hdr_logo:
-            st.image(str(_klingua_logo), width=74)
-        with _hdr_title:
-            st.title("KLINGUA AI")
+            st.image(str(_klingua_primary), width=290)
+        with _hdr_meta:
             st.caption(
                 "**Translate. Refine. Reconstruct.** · Sequential Page-Wise Pipeline: "
                 "**Parse/OCR → Language Conversion → Grammar Check → Formatting & Alignment → Editing Suggestions → Proofread → Publish** "
@@ -9202,12 +9226,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
     )
     _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
 
-    # Sidebar: KLINGUA AI brand, Account info, Sign Out, Languages, Mode, and Session-Only API Key
+    # Sidebar: KLINGUA AI brand (Stacked Logo + Circular Badge), Account info, Sign Out, Languages, Mode
     with st.sidebar:
-        if _klingua_logo.is_file():
-            st.image(str(_klingua_logo), width=110)
-        st.subheader(f"👤 {current_user.full_name}")
-        st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
+        if _klingua_stacked.is_file():
+            st.image(str(_klingua_stacked), width=150)
+        elif _klingua_app_icon.is_file():
+            st.image(str(_klingua_app_icon), width=88)
+        if _klingua_badge.is_file():
+            _ub1, _ub2 = st.columns([0.24, 0.76], vertical_alignment="center")
+            with _ub1:
+                st.image(str(_klingua_badge), width=42)
+            with _ub2:
+                st.markdown(f"**{current_user.full_name}**")
+                st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
+        else:
+            st.subheader(f"👤 {current_user.full_name}")
+            st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         if st.button("Sign Out", key="sidebar_sign_out_btn"):
             auth_db.revoke_session(session_token)
             st.session_state["_clear_session_cookie_once"] = True
