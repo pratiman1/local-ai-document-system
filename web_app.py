@@ -8199,9 +8199,10 @@ def _render_admin_governance_tab(
             st.write("")
             if st.button("✅ Apply Selected Model", type="primary", use_container_width=True, key="gov_apply_model_btn"):
                 st.session_state["gov_applied_translation_model"] = _pick_apply
+                st.session_state["_pending_selected_translation_model_id"] = _pick_apply
                 st.session_state["gov_model_action_notice"] = (
                     "success",
-                    f"✅ Model `{_pick_apply}` applied successfully as the active default translation model!",
+                    f"✅ Model `{_pick_apply}` applied as the active default translation model (synced to sidebar & Book Translation)!",
                 )
                 st.rerun()
         with ap3:
@@ -8292,6 +8293,24 @@ def _render_admin_governance_tab(
             "Tokens stay strictly in session RAM and are never written to disk or logs."
         )
 
+        # Consume pending DO key clear or demand-trigger preset BEFORE widgets render (zero StreamlitAPIException)
+        if st.session_state.pop("_pending_clear_do_keys", False):
+            for _dk in (
+                "do_session_api_token",
+                "do_session_spaces_key",
+                "do_session_spaces_secret",
+                "gov_do_api_token_input",
+                "gov_do_spaces_key_input",
+                "gov_do_spaces_secret_input",
+            ):
+                st.session_state.pop(_dk, None)
+        _pend_do_act = st.session_state.pop("_pending_do_action", None)
+        if _pend_do_act in DO_ALLOWED_ACTIONS:
+            st.session_state["gov_do_action_select"] = _pend_do_act
+        _pend_do_sz = st.session_state.pop("_pending_do_size", None)
+        if _pend_do_sz in DO_DROPLET_PRESETS:
+            st.session_state["gov_do_size_select"] = _pend_do_sz
+
         # Demand-driven auto-advisor based on live host metrics
         _os_m = get_os_performance_metrics(storage_path=PROJECT_ROOT / "storage")
         _do_demand = evaluate_cloud_demand_triggers(
@@ -8301,11 +8320,23 @@ def _render_admin_governance_tab(
             disk_free_gb=float(_os_m.get("disk_free_gb", 100.0)),
         )
         if _do_demand["needs_action"]:
-            for _trig in _do_demand["triggers"]:
-                st.warning(
-                    f"⚡ **Demand Trigger ({_trig['metric']}):** {_trig['reason']} "
-                    f"→ Recommended action: `{_trig['recommended_action']}` (`{_trig['recommended_size']}`)"
-                )
+            for _t_idx, _trig in enumerate(_do_demand["triggers"]):
+                _tc1, _tc2 = st.columns([3.8, 1.2])
+                with _tc1:
+                    st.warning(
+                        f"⚡ **Demand Trigger ({_trig['metric']}):** {_trig['reason']} "
+                        f"→ Recommended: `{_trig['recommended_action']}` (`{_trig['recommended_size']}`)"
+                    )
+                with _tc2:
+                    if st.button(
+                        "⚡ Load Action",
+                        key=f"gov_do_load_trig_{_t_idx}_{_trig['recommended_action']}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["_pending_do_action"] = _trig["recommended_action"]
+                        if _trig["recommended_size"] in DO_DROPLET_PRESETS:
+                            st.session_state["_pending_do_size"] = _trig["recommended_size"]
+                        st.rerun()
         else:
             st.info(
                 f"🟢 **Host Healthy** — Recommended DO Baseline: `{_do_demand['advisor_tier']}` "
@@ -8342,9 +8373,7 @@ def _render_admin_governance_tab(
         with _dc4:
             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
             if st.button("🧹 Clear Keys", key="gov_do_clear_keys_btn", use_container_width=True):
-                st.session_state.pop("do_session_api_token", None)
-                st.session_state.pop("do_session_spaces_key", None)
-                st.session_state.pop("do_session_spaces_secret", None)
+                st.session_state["_pending_clear_do_keys"] = True
                 st.rerun()
 
         _da1, _da2, _da3 = st.columns([1.6, 1.2, 1.4])
@@ -8431,6 +8460,7 @@ def _render_admin_governance_tab(
                         auth_db=auth_db,
                     )
                     st.session_state["gov_do_last_result"] = _do_res
+                    st.rerun()
                 except Exception as _do_exc:
                     st.error(f"❌ DigitalOcean action blocked/failed: {sanitize_error_message(_do_exc)}")
         with _db2:
@@ -9002,7 +9032,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
         catalog_by_id = {m["model_id"]: m for m in model_catalog}
         model_ids = [m["model_id"] for m in model_catalog]
         rec_mid = rec_info.get("recommended_model_id", model_ids[0])
-        default_m_idx = model_ids.index(rec_mid) if rec_mid in model_ids else 0
+        _pend_sel_mid = st.session_state.pop("_pending_selected_translation_model_id", None)
+        if _pend_sel_mid in model_ids:
+            st.session_state["selected_translation_model_id"] = _pend_sel_mid
+        _gov_def_mid = st.session_state.get("gov_applied_translation_model")
+        _eff_def_mid = _gov_def_mid if _gov_def_mid in model_ids else rec_mid
+        default_m_idx = model_ids.index(_eff_def_mid) if _eff_def_mid in model_ids else 0
 
         st.info(f"💡 **Recommended:** `{rec_mid}` — {rec_info.get('recommendation_reason', '')}")
         selected_translation_model_id = st.selectbox(
@@ -9876,11 +9911,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 else:
                     try:
                         ctx_bg = auth_db.mint_verified_context_for_session(session_token)
+                        _bg_q_mode = str(st.session_state.get("translation_quality_mode", "balanced_1b"))
+                        _bg_tone = str(st.session_state.get("humanizer_tone_profile", "natural_book"))
                         warm_trans_bg = _resolve_selected_translator(
                             selected_translation_model_id,
                             api_key=api_key_bg,
                             custom_model_name=model_name,
                             speed_mode=speed_mode,
+                            quality_mode=_bg_q_mode,
                         )
                         raw_bg_bytes = uploaded_file.getvalue()
                         req_sig = (
@@ -9919,6 +9957,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "preferred_output_format": preferred_output_format,
                                 "literary_polish_mode": literary_polish_mode,
                                 "translate_images": bool(translate_images),
+                                "quality_mode": _bg_q_mode,
+                                "tone_profile": _bg_tone,
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
