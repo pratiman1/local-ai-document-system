@@ -9814,6 +9814,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         current_user=current_user,
                         models_root=PROJECT_ROOT / "models",
                         model_mgr=model_mgr,
+                        scanned_meta=scanned_book_meta,
                         can_submit_job=can_submit_job,
                         active_jobs_count=0 if can_submit_job else 1,
                         probe_ollama=True,
@@ -10089,6 +10090,20 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             job_type="document_translation",
                             client_request_id=client_req_id,
                             input_bytes=raw_bg_bytes,
+                            dominant_alignment=str(
+                                st.session_state.get("_preflight_dominant_alignment")
+                                or (scanned_book_meta or {}).get("dominant_alignment")
+                                or "justify"
+                            ),
+                            enable_core_indic_refinement=bool(
+                                st.session_state.get("_preflight_enable_core_indic_refinement", True)
+                            ),
+                            grammar_model_name=str(
+                                st.session_state.get("_preflight_grammar_model_name")
+                                or st.session_state.get("studio_local_llm_model")
+                                or "qwen2.5:3b-instruct"
+                            ),
+                            model_mgr=model_mgr,
                         )
                         st.success(
                             f"🚀 Background job `{bg_job_id}` started! You can now switch to **📝 Proofreading Studio** "

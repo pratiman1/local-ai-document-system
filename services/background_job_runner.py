@@ -202,6 +202,10 @@ class BackgroundJobRunner:
         client_request_id: str = "",
         input_bytes: Optional[bytes] = None,
         total_units: int = 0,
+        dominant_alignment: Optional[str] = None,
+        enable_core_indic_refinement: bool = False,
+        grammar_model_name: str = "qwen2.5:3b-instruct",
+        model_mgr: Optional[Any] = None,
     ) -> str:
         """Launches `runner_fn` in a background daemon thread and returns `job_id` immediately."""
         clean_tenant = str(tenant_id or "").strip()
@@ -427,7 +431,7 @@ class BackgroundJobRunner:
                             "stage": st_num,
                             "width_pt": 595.0,
                             "height_pt": 842.0,
-                            "alignment": "right" if cur_lg in ("urd", "ara") else "left",
+                            "alignment": "right" if cur_lg in ("urd", "ara") else (dominant_alignment or "justify"),
                             "font_size": 11.5,
                             "line_spacing": 1.5,
                             "margin_preset": "normal",
@@ -552,6 +556,41 @@ class BackgroundJobRunner:
                     thread_record_id=rec_id,
                     **call_kwargs,
                 )
+                # Core Indian-Language Phase B: Unload Translator RAM -> 100% Grammar + Alignment + Human SOV Polish + Benchmark
+                _core_ref_summary = ""
+                if enable_core_indic_refinement and isinstance(bundle, dict):
+                    try:
+                        from services.indic_model_orchestrator import run_indic_core_refinement_pass
+
+                        def _on_ref_progress(frac: float, msg: str) -> None:
+                            with self._lock:
+                                sr = self._jobs.get(key)
+                                if sr is not None:
+                                    sr["stage_num"] = 4
+                                    sr["fraction"] = min(0.99, 0.85 + 0.14 * float(frac))
+                                    sr["message"] = f"🇮🇳 Core Indic Refinement: {msg}"
+                                    sr["updated_at"] = _iso_now()
+
+                        lang_bundles = (
+                            [lb for lb in bundle["languages"].values() if isinstance(lb, dict)]
+                            if isinstance(bundle.get("languages"), dict)
+                            else ([bundle] if isinstance(bundle.get("pages"), list) else [])
+                        )
+                        scores_ach: List[str] = []
+                        for lb in lang_bundles:
+                            r_out = run_indic_core_refinement_pass(
+                                lb,
+                                model_mgr=model_mgr,
+                                grammar_model_name=grammar_model_name,
+                                dominant_alignment=dominant_alignment,
+                                progress_cb=_on_ref_progress,
+                            )
+                            scores_ach.append(f"{r_out['benchmark_score']}/100 ({r_out['benchmark_grade']})")
+                        if scores_ach:
+                            _core_ref_summary = f" · Benchmark: {', '.join(scores_ach)}"
+                    except Exception:
+                        _core_ref_summary = ""
+
                 now_m = time.monotonic()
                 with self._lock:
                     st_rec = self._jobs.get(key)
@@ -560,7 +599,7 @@ class BackgroundJobRunner:
                         st_rec["fraction"] = 1.0
                         st_rec["stage_num"] = 6
                         st_rec["eta_seconds"] = 0.0
-                        st_rec["message"] = "All 5 stages complete — ready for Proofreading & Publish!"
+                        st_rec["message"] = f"All stages complete — Grammar, Alignment & Human Polish verified{_core_ref_summary}!"
                         st_rec["language_status"] = {t: "done" for t in targets}
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]

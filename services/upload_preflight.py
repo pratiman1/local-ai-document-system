@@ -89,6 +89,7 @@ def build_upload_preflight_plan(
     current_user: Optional[Any] = None,
     models_root: Optional[Path] = None,
     model_mgr: Optional[Any] = None,
+    scanned_meta: Optional[Dict[str, Any]] = None,
     can_submit_job: bool = True,
     active_jobs_count: int = 0,
     probe_ollama: bool = True,
@@ -320,7 +321,18 @@ def build_upload_preflight_plan(
         },
     ]
 
-    # 6. Blocking issues check
+    # 6. Blocking issues check & Metadata-Driven Indian-Language Core Plan
+    from services.indic_model_orchestrator import plan_indian_language_core_models
+
+    indic_core_plan = plan_indian_language_core_models(
+        scanned_meta,
+        source_lang=source_lang,
+        target_langs=tgt_list or [primary_tgt],
+        models_root=m_root,
+        probe_ollama=probe_ollama,
+        active_model_id=active_mid,
+    )
+
     blocking_issues: List[str] = []
     if not tgt_list:
         blocking_issues.append("Select at least one target language different from the source language.")
@@ -354,6 +366,7 @@ def build_upload_preflight_plan(
         "budget_check": budget_chk,
         "subsystems": subsystems,
         "is_admin": is_admin,
+        "indic_core_plan": indic_core_plan,
         "config_ready": len(blocking_issues) == 0,
         "blocking_issues": blocking_issues,
         "disk_models_count": sum(1 for r in get_model_disk_checklist(models_root=m_root, probe_ollama=False) if r.get("on_disk")),

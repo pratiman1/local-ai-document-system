@@ -56,6 +56,29 @@ def show_upload_preflight_dialog(
         for stp in plan.get("pipeline_steps") or []:
             st.markdown(f"**Step {stp['step']} — {stp['title']}:** {stp['detail']}")
 
+    # ---- Section 1B: Metadata-Driven Offline Indian-Language Core Engine ----
+    _icp = plan.get("indic_core_plan") or {}
+    if _icp.get("is_indian_language_job"):
+        with st.container(border=True):
+            st.markdown("##### 🇮🇳 Offline Indian-Language Core Engine (Auto-Configured from Metadata)")
+            ic1, ic2, ic3, ic4 = st.columns(4)
+            ic1.metric("Content Domain", str(_icp.get("content_domain", "general")).replace("_", " ").title())
+            ic2.metric("Source Script", str(_icp.get("indic_script_profile", "Latin")))
+            ic3.metric("Input Alignment", str(_icp.get("dominant_alignment", "justify")).title())
+            ic4.metric("VPS RAM Profile", "Full Literary" if _icp.get("recommended_ram_tier") == "full_literary" else "VPS Light")
+            st.caption(
+                f"🧠 **2-Phase Sequential RAM Handoff:** {_icp.get('memory_handoff_plan', '')}  \n"
+                f"✍️ **Offline Grammar & Human-Prose Model:** {_icp.get('grammar_engine_label', '')}"
+            )
+            _enable_core_ref = st.checkbox(
+                "Run Full Core Indian-Language Pipeline Automatically (Translation → 100% Indic Grammar → Input Alignment → Human-Like SOV Polish → Benchmark)",
+                value=bool(st.session_state.get("_preflight_enable_core_indic_refinement", True)),
+                key="pf_dialog_core_indic_chk",
+            )
+            st.session_state["_preflight_enable_core_indic_refinement"] = _enable_core_ref
+            st.session_state["_preflight_grammar_model_name"] = str(_icp.get("grammar_model_name") or "qwen2.5:3b-instruct")
+            st.session_state["_preflight_dominant_alignment"] = str(_icp.get("dominant_alignment") or "justify")
+
     # ---- Section 2: Auto-Configured Models & Fallback Chain ----
     with st.container(border=True):
         st.markdown("##### 🤖 2. Auto-Configured Models & Automatic Fallback Chain")

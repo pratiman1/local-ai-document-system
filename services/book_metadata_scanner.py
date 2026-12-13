@@ -63,6 +63,63 @@ def _find_isbn(sample_text: str) -> str:
     return raw if len(raw) in (10, 13) else ""
 
 
+def _detect_script_profile(sample_text: str, lang_code: str) -> str:
+    txt = (sample_text or "")[:3000]
+    ranges = [
+        ("Devanagari", 0x0900, 0x097F),
+        ("Bengali", 0x0980, 0x09FF),
+        ("Gurmukhi", 0x0A00, 0x0A7F),
+        ("Gujarati", 0x0A80, 0x0AFF),
+        ("Oriya", 0x0B00, 0x0B7F),
+        ("Tamil", 0x0B80, 0x0BFF),
+        ("Telugu", 0x0C00, 0x0C7F),
+        ("Kannada", 0x0C80, 0x0CFF),
+        ("Malayalam", 0x0D00, 0x0D7F),
+        ("Perso-Arabic/Urdu", 0x0600, 0x06FF),
+    ]
+    best_name, best_cnt = "Latin", 0
+    for name, lo, hi in ranges:
+        cnt = sum(1 for ch in txt if lo <= ord(ch) <= hi)
+        if cnt > best_cnt:
+            best_name, best_cnt = name, cnt
+    if best_cnt >= 10:
+        return best_name
+    if lang_code in ("urd", "ara"):
+        return "Perso-Arabic/Urdu"
+    if lang_code in ("hin", "mar", "nep", "san"):
+        return "Devanagari"
+    return "Latin"
+
+
+def _classify_content_domain(sample_text: str, doc_type: str, page_count: int) -> str:
+    low = (sample_text or "")[:4000].lower()
+    legal_hits = sum(
+        1 for kw in ("petitioner", "respondent", "affidavit", "section ", "fir ", "court", "hon'ble", "judgment", "plaintiff", "defendant", "vakalatnama")
+        if kw in low
+    )
+    if legal_hits >= 2:
+        return "legal_official"
+    tech_hits = sum(
+        1 for kw in ("theorem", "equation", "algorithm", "figure ", "table ", "abstract", "methodology", "references", "coefficient", "dataset")
+        if kw in low
+    )
+    if tech_hits >= 2:
+        return "academic_technical"
+    if doc_type in ("EPUB", "Digital PDF", "Scanned PDF", "DOCX") and page_count >= 5:
+        return "literary_book"
+    if "chapter " in low or "prologue" in low or "preface" in low:
+        return "literary_book"
+    return "general"
+
+
+def _infer_dominant_alignment(lang_code: str, domain: str, doc_type: str) -> str:
+    if (lang_code or "").lower() in ("urd", "ara"):
+        return "right"
+    if domain in ("literary_book", "legal_official") or doc_type == "EPUB":
+        return "justify"
+    return "left"
+
+
 def scan_uploaded_book_metadata(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     """
     Scans uploaded book bytes before saving to Book Library.
@@ -193,6 +250,10 @@ def scan_uploaded_book_metadata(file_bytes: bytes, filename: str) -> Dict[str, A
         isbn = _find_isbn(combined_sample[:5000])
     detected_lang = _detect_lang_code(combined_sample)
     text_fp = compute_text_fingerprint(combined_sample)
+    script_profile = _detect_script_profile(combined_sample, detected_lang)
+    content_domain = _classify_content_domain(combined_sample, doc_type, int(page_count))
+    dominant_alignment = _infer_dominant_alignment(detected_lang, content_domain, doc_type)
+    ram_tier = "vps_light" if int(page_count) >= 60 else "full_literary"
 
     return {
         "original_filename": clean_name,
@@ -208,5 +269,9 @@ def scan_uploaded_book_metadata(file_bytes: bytes, filename: str) -> Dict[str, A
         "page_count": int(page_count),
         "word_count": int(word_count),
         "image_count": int(image_count),
+        "indic_script_profile": script_profile,
+        "content_domain": content_domain,
+        "dominant_alignment": dominant_alignment,
+        "recommended_ram_tier": ram_tier,
         "extra_metadata": extra_meta,
     }
