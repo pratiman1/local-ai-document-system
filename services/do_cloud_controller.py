@@ -306,8 +306,22 @@ def execute_do_cloud_action(
             f"Safety Guard: Live billable action '{action}' requires explicit Admin confirmation (`confirm_billable=True`)."
         )
 
-    if (not dry_run) and act_spec["requires_token"] and not (do_api_token or "").strip():
-        raise ValueError(f"Session DO_API_TOKEN is required to run live action '{action}'.")
+    # Phase 1: Dynamically resolve DO/Spaces credentials from encrypted RuntimeSecretsService vault when omitted
+    eff_do_token = (do_api_token or "").strip()
+    eff_sp_key = (do_spaces_key or "").strip()
+    eff_sp_sec = (do_spaces_secret or "").strip()
+    if not (eff_do_token and eff_sp_key and eff_sp_sec):
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            vault_creds = get_runtime_secrets_service().get_do_cloud_credentials()
+            eff_do_token = eff_do_token or vault_creds.get("do_api_token", "")
+            eff_sp_key = eff_sp_key or vault_creds.get("do_spaces_key", "")
+            eff_sp_sec = eff_sp_sec or vault_creds.get("do_spaces_secret", "")
+        except Exception:
+            pass
+
+    if (not dry_run) and act_spec["requires_token"] and not eff_do_token:
+        raise ValueError(f"DO_API_TOKEN (in Admin Vault or session) is required to run live action '{action}'.")
 
     argv = build_do_orchestrator_command(
         action,
@@ -326,14 +340,14 @@ def execute_do_cloud_action(
     )
 
     child_env = dict(os.environ)
-    if (do_api_token or "").strip():
-        child_env["DO_API_TOKEN"] = do_api_token.strip()
-    if (do_spaces_key or "").strip():
-        child_env["DO_SPACES_KEY"] = do_spaces_key.strip()
-    if (do_spaces_secret or "").strip():
-        child_env["DO_SPACES_SECRET"] = do_spaces_secret.strip()
+    if eff_do_token:
+        child_env["DO_API_TOKEN"] = eff_do_token
+    if eff_sp_key:
+        child_env["DO_SPACES_KEY"] = eff_sp_key
+    if eff_sp_sec:
+        child_env["DO_SPACES_SECRET"] = eff_sp_sec
 
-    secrets_to_scrub = [do_api_token, do_spaces_key, do_spaces_secret]
+    secrets_to_scrub = [eff_do_token, eff_sp_key, eff_sp_sec]
     runner = subprocess_runner if subprocess_runner is not None else subprocess.run
 
     t0 = time.perf_counter()

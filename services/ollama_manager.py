@@ -97,15 +97,50 @@ def _read_host_ram_gb() -> Tuple[Optional[float], Optional[float]]:
     return None, None
 
 
+def _read_host_gpu_info(
+    subprocess_runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Queries `nvidia-smi` (shell=False, 2s timeout) for GPU name and VRAM telemetry."""
+    if subprocess_runner is None and shutil.which("nvidia-smi") is None:
+        return {"gpu_available": False, "gpu_name": "", "gpu_vram_total_gb": None, "gpu_vram_free_gb": None}
+    runner = subprocess_runner if subprocess_runner is not None else subprocess.run
+    try:
+        proc = runner(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            shell=False,
+        )
+        if getattr(proc, "returncode", 1) == 0:
+            first_line = (getattr(proc, "stdout", "") or "").strip().splitlines()[0]
+            parts = [p.strip() for p in first_line.split(",")]
+            if len(parts) >= 3:
+                tot_mb = float(parts[1])
+                free_mb = float(parts[2])
+                return {
+                    "gpu_available": True,
+                    "gpu_name": parts[0],
+                    "gpu_vram_total_gb": round(tot_mb / 1024.0, 2),
+                    "gpu_vram_free_gb": round(free_mb / 1024.0, 2),
+                }
+    except Exception:
+        pass
+    return {"gpu_available": False, "gpu_name": "", "gpu_vram_total_gb": None, "gpu_vram_free_gb": None}
+
+
 def get_ollama_status(
     host_url: str = "http://127.0.0.1:11434",
     *,
     timeout: float = 1.5,
+    gpu_runner: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Probes local loopback Ollama daemon, installed models, binary presence & RAM readiness."""
+    """Probes local loopback Ollama daemon, installed models, binary presence, RAM & GPU VRAM readiness."""
     clean_host = normalize_ollama_host(host_url)
     binary = shutil.which("ollama")
     total_gb, avail_gb = _read_host_ram_gb()
+    gpu_info = _read_host_gpu_info(subprocess_runner=gpu_runner)
     running = False
     models: List[str] = []
     latency_ms: Optional[int] = None
@@ -142,6 +177,10 @@ def get_ollama_status(
         "latency_ms": latency_ms,
         "ram_total_gb": total_gb,
         "ram_available_gb": avail_gb,
+        "gpu_available": gpu_info["gpu_available"],
+        "gpu_name": gpu_info["gpu_name"],
+        "gpu_vram_total_gb": gpu_info["gpu_vram_total_gb"],
+        "gpu_vram_free_gb": gpu_info["gpu_vram_free_gb"],
         "readiness_label": readiness,
     }
 

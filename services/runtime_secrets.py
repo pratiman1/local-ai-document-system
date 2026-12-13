@@ -275,18 +275,33 @@ class RuntimeSecretsService:
                     "latency_ms": latency_ms,
                     "message": f"Connected to DigitalOcean Serverless Inference ({len(models)} model(s), {latency_ms} ms).",
                 }
-            status_lbl = "invalid" if code in (401, 403) else "offline"
-            msg = f"HTTP {code} from {cfg['base_url']}/models"
+            bal = detect_do_balance_or_quota_error(code, body)
+            if bal["is_balance_issue"]:
+                status_lbl = bal["status"]
+                msg = bal["alert_message"]
+            else:
+                status_lbl = "invalid" if code in (401, 403) else "offline"
+                msg = f"HTTP {code} from {cfg['base_url']}/models"
             self._vault.record_test_result(actor, key_name="do_model_access_key", status=status_lbl, latency_ms=latency_ms, error_message=msg)
             self.invalidate_cache()
-            return {"ok": False, "status": status_lbl, "models": [], "latency_ms": latency_ms, "message": msg}
+            return {"ok": False, "status": status_lbl, "models": [], "latency_ms": latency_ms, "message": msg, "balance_alert": bal if bal["is_balance_issue"] else None}
         except urllib.error.HTTPError as he:
             latency_ms = int(round((time.monotonic() - t0) * 1000))
-            status_lbl = "invalid" if he.code in (401, 403) else "offline"
-            msg = f"HTTP {he.code}: Invalid or rejected access key."
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            bal = detect_do_balance_or_quota_error(he.code, err_body, dict(he.headers or {}))
+            if bal["is_balance_issue"]:
+                status_lbl = bal["status"]
+                msg = bal["alert_message"]
+            else:
+                status_lbl = "invalid" if he.code in (401, 403) else "offline"
+                msg = f"HTTP {he.code}: Invalid or rejected access key."
             self._vault.record_test_result(actor, key_name="do_model_access_key", status=status_lbl, latency_ms=latency_ms, error_message=msg)
             self.invalidate_cache()
-            return {"ok": False, "status": status_lbl, "models": [], "latency_ms": latency_ms, "message": msg}
+            return {"ok": False, "status": status_lbl, "models": [], "latency_ms": latency_ms, "message": msg, "balance_alert": bal if bal["is_balance_issue"] else None}
         except Exception as exc:
             latency_ms = int(round((time.monotonic() - t0) * 1000))
             msg = self._vault.redact_secrets(f"Connection failed: {type(exc).__name__}")
@@ -794,6 +809,197 @@ class RuntimeSecretsService:
             url, headers, payload, timeout=timeout, transport_fn=transport_fn
         )
         return content
+
+
+    def get_do_cloud_credentials(self) -> Dict[str, str]:
+        """Resolves DigitalOcean PAT and Spaces credentials dynamically from the encrypted vault."""
+        pat, _ = self.resolve("do_personal_access_token", require_enabled=True)
+        sp_key, _ = self.resolve("do_spaces_access_key", require_enabled=True)
+        sp_sec, _ = self.resolve("do_spaces_secret_key", require_enabled=True)
+        sp_bucket, _ = self.resolve("do_spaces_bucket", require_enabled=False)
+        sp_region, _ = self.resolve("do_spaces_region", require_enabled=False)
+        return {
+            "do_api_token": pat,
+            "do_spaces_key": sp_key,
+            "do_spaces_secret": sp_sec,
+            "do_spaces_bucket": sp_bucket or "localai-doc-backups",
+            "do_spaces_region": sp_region or "blr1",
+        }
+
+    def call_do_embeddings(
+        self,
+        texts: Sequence[str],
+        *,
+        model: Optional[str] = None,
+        timeout: float = 20.0,
+        transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], Tuple[int, str, Dict[str, str]]]] = None,
+    ) -> Dict[str, Any]:
+        """Calls DigitalOcean Serverless Inference `/v1/embeddings` with dynamic vault auth & 402/429 detection."""
+        clean_texts = [str(t or "").strip() for t in texts if str(t or "").strip()]
+        if not clean_texts:
+            return {"ok": True, "vectors": [], "model": model or "", "balance_alert": None}
+
+        cfg = self.get_do_inference_config()
+        if not cfg["configured"]:
+            return {"ok": False, "vectors": [], "error": "DigitalOcean Inference not configured.", "balance_alert": None}
+
+        emb_model = (model or "text-embedding-3-small").strip()
+        url = f"{cfg['base_url']}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {cfg['api_key']}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        payload = {"model": emb_model, "input": clean_texts}
+        try:
+            if transport_fn is not None:
+                code, body, resp_headers = transport_fn(url, headers, payload)
+            else:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=float(timeout), context=get_secure_ssl_context()) as resp:
+                    code = int(getattr(resp, "status", 200))
+                    body = resp.read().decode("utf-8", errors="replace")
+                    resp_headers = dict(resp.headers or {})
+            bal = detect_do_balance_or_quota_error(code, body, resp_headers)
+            if bal["is_balance_issue"]:
+                return {"ok": False, "vectors": [], "error": bal["alert_message"], "balance_alert": bal}
+            if not (200 <= code < 300):
+                return {"ok": False, "vectors": [], "error": f"HTTP {code} from {url}", "balance_alert": None}
+            data = json.loads(body) if body.strip() else {}
+            rows = sorted(data.get("data") or [], key=lambda r: int(r.get("index", 0)))
+            vectors = [list(r.get("embedding") or []) for r in rows]
+            return {"ok": len(vectors) == len(clean_texts), "vectors": vectors, "model": emb_model, "balance_alert": None}
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            bal = detect_do_balance_or_quota_error(he.code, err_body, dict(he.headers or {}))
+            return {
+                "ok": False,
+                "vectors": [],
+                "error": bal["alert_message"] if bal["is_balance_issue"] else f"HTTP {he.code}",
+                "balance_alert": bal if bal["is_balance_issue"] else None,
+            }
+        except Exception as exc:
+            return {"ok": False, "vectors": [], "error": self._vault.redact_secrets(str(exc)), "balance_alert": None}
+
+    def call_do_vlm_ocr(
+        self,
+        image_b64: str,
+        *,
+        prompt: str = "Extract all text accurately in its original script, preserving paragraphs, headings, and tables.",
+        mime_type: str = "image/png",
+        model: Optional[str] = None,
+        timeout: float = 45.0,
+        transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], Tuple[int, str, Dict[str, str]]]] = None,
+    ) -> Dict[str, Any]:
+        """Calls DigitalOcean Serverless Inference multimodal `/v1/chat/completions` for scanned vernacular OCR."""
+        cfg = self.get_do_inference_config()
+        if not cfg["configured"]:
+            return {"ok": False, "text": "", "error": "DigitalOcean Inference not configured.", "balance_alert": None}
+
+        vlm_model = (model or cfg["polish_model"]).strip()
+        url = f"{cfg['base_url']}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {cfg['api_key']}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        payload = {
+            "model": vlm_model,
+            "temperature": 0.0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
+                    ],
+                }
+            ],
+        }
+        try:
+            if transport_fn is not None:
+                code, body, resp_headers = transport_fn(url, headers, payload)
+            else:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=float(timeout), context=get_secure_ssl_context()) as resp:
+                    code = int(getattr(resp, "status", 200))
+                    body = resp.read().decode("utf-8", errors="replace")
+                    resp_headers = dict(resp.headers or {})
+            bal = detect_do_balance_or_quota_error(code, body, resp_headers)
+            if bal["is_balance_issue"]:
+                return {"ok": False, "text": "", "error": bal["alert_message"], "balance_alert": bal}
+            if not (200 <= code < 300):
+                return {"ok": False, "text": "", "error": f"HTTP {code} from {url}", "balance_alert": None}
+            data = json.loads(body) if body.strip() else {}
+            choices = data.get("choices") or []
+            txt = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            return {"ok": bool(txt), "text": txt, "model": vlm_model, "balance_alert": None}
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            bal = detect_do_balance_or_quota_error(he.code, err_body, dict(he.headers or {}))
+            return {
+                "ok": False,
+                "text": "",
+                "error": bal["alert_message"] if bal["is_balance_issue"] else f"HTTP {he.code}",
+                "balance_alert": bal if bal["is_balance_issue"] else None,
+            }
+        except Exception as exc:
+            return {"ok": False, "text": "", "error": self._vault.redact_secrets(str(exc)), "balance_alert": None}
+
+
+def detect_do_balance_or_quota_error(
+    status_code: int,
+    body: str = "",
+    headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Detects DigitalOcean Serverless Inference prepaid balance exhaustion (HTTP 402)
+    or quota/rate-limit exhaustion (HTTP 429 / quota headers) and returns a clear Admin alert.
+    """
+    low_body = (body or "").lower()
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    retry_raw = hdrs.get("retry-after", "").strip()
+    retry_after = int(retry_raw) if retry_raw.isdigit() else None
+
+    if status_code == 402 or any(tok in low_body for tok in ("insufficient_quota", "payment required", "out of credits", "balance exhausted", "billing limit")):
+        return {
+            "is_balance_issue": True,
+            "status": "balance_exhausted",
+            "alert_message": (
+                "DigitalOcean Serverless Inference prepaid balance or quota is exhausted (HTTP 402/Quota). "
+                "Top up your DigitalOcean billing balance or fail over to Local Ollama."
+            ),
+            "retry_after_s": retry_after,
+        }
+    if status_code == 429 or hdrs.get("x-ratelimit-remaining") == "0":
+        return {
+            "is_balance_issue": True,
+            "status": "rate_limited",
+            "alert_message": (
+                "DigitalOcean Serverless Inference rate/quota limit reached (HTTP 429). "
+                + (f"Retry after {retry_after}s or fail over to Local Ollama." if retry_after else "Failing over to next provider.")
+            ),
+            "retry_after_s": retry_after,
+        }
+    return {"is_balance_issue": False, "status": "ok", "alert_message": "", "retry_after_s": None}
 
 
 _DEFAULT_RUNTIME_SECRETS: Optional[RuntimeSecretsService] = None

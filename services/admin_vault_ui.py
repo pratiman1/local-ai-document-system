@@ -56,6 +56,10 @@ def _status_badge(rec: Dict[str, Any]) -> str:
         return "⏸️ Configured (Disabled)"
     if st_code == "connected":
         return f"🟢 Connected{lat_str}"
+    if st_code == "balance_exhausted":
+        return "💳 Balance Exhausted (402)"
+    if st_code == "rate_limited":
+        return "⏳ Quota / Rate Limited (429)"
     if st_code == "invalid":
         return "🔴 Invalid Key"
     if st_code == "offline":
@@ -312,7 +316,12 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 if ol_status.get("ram_total_gb") is not None
                 else ""
             )
-            st.markdown(f"##### 🤖 Card 3 — Local Ubuntu Ollama Subsystem · {ol_badge}{ram_str}")
+            gpu_str = (
+                f" · GPU: `{ol_status['gpu_name']}` (`{ol_status['gpu_vram_free_gb']}/{ol_status['gpu_vram_total_gb']} GB VRAM`)"
+                if ol_status.get("gpu_available")
+                else " · GPU: `CPU-Only`"
+            )
+            st.markdown(f"##### 🤖 Card 3 — Local Ubuntu Ollama Subsystem · {ol_badge}{ram_str}{gpu_str}")
             st.caption("Keep OFF on 4 GB CPU VPS when using DigitalOcean Serverless Inference; start only for 100% offline local polishing.")
         with o2:
             def _on_toggle_ol() -> None:

@@ -107,10 +107,24 @@ def is_local_llm_enabled() -> bool:
 
 
 def get_configured_local_llm_url() -> Optional[str]:
-    """Returns the validated admin-configured loopback URL if enabled, else None."""
+    """
+    Returns the validated admin-configured loopback URL if enabled, else None.
+    Phase 1: Dynamically checks `RuntimeSecretsService` (`ollama_host_url`) first so
+    Admin updates take effect immediately without restarting the server.
+    """
     if not is_local_llm_enabled():
         return None
-    raw = os.environ.get("LOCALAI_LOCAL_LLM_URL", DEFAULT_LOCAL_LLM_URL).strip() or DEFAULT_LOCAL_LLM_URL
+    raw = ""
+    try:
+        from services.runtime_secrets import get_runtime_secrets_service
+        vault_url, _ = get_runtime_secrets_service().resolve("ollama_host_url", require_enabled=False)
+        if vault_url:
+            clean_v = vault_url.strip().rstrip("/")
+            raw = clean_v if clean_v.endswith("/v1") else f"{clean_v}/v1"
+    except Exception:
+        raw = ""
+    if not raw:
+        raw = os.environ.get("LOCALAI_LOCAL_LLM_URL", DEFAULT_LOCAL_LLM_URL).strip() or DEFAULT_LOCAL_LLM_URL
     return validate_local_llm_url(raw)
 
 
