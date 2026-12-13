@@ -1,0 +1,137 @@
+"""
+tests/test_upload_preflight.py
+------------------------------
+100% offline unit tests for the Upload Preflight & Pipeline Approval Pop-Up
+engine (`services/upload_preflight.py`).
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import pytest
+
+from services.upload_preflight import (
+    _select_primary_and_fallback,
+    auto_configure_preflight_environment,
+    build_upload_preflight_plan,
+    execute_preflight_subsystem_action,
+)
+
+
+class _Actor:
+    def __init__(self, username: str, role: str) -> None:
+        self.id = 1
+        self.username = username
+        self.role = role
+
+
+def _sample_profile(*, scanned_pages: int = 0, digital_pages: int = 5):
+    return {
+        "file_format": "pdf",
+        "page_count": scanned_pages + digital_pages,
+        "digital_pages": digital_pages,
+        "scanned_pages": scanned_pages,
+        "image_count": 3,
+        "table_count": 2,
+        "estimated_time_per_language": {"expected_seconds": 12.0},
+    }
+
+
+def test_preflight_steps_adapt_to_digital_vs_scanned_documents(tmp_path):
+    user = _Actor("alice", "user")
+
+    digital_plan = build_upload_preflight_plan(
+        doc_profile=_sample_profile(scanned_pages=0, digital_pages=6),
+        filename="history_book.pdf",
+        source_lang="eng",
+        target_langs=["hin"],
+        current_user=user,
+        models_root=tmp_path / "models",
+        probe_ollama=False,
+    )
+    assert digital_plan["needs_ocr"] is False
+    assert len(digital_plan["pipeline_steps"]) == 6
+    assert "Native" in digital_plan["pipeline_steps"][1]["detail"] or "digital" in digital_plan["pipeline_steps"][1]["detail"].lower()
+
+    scanned_plan = build_upload_preflight_plan(
+        doc_profile=_sample_profile(scanned_pages=4, digital_pages=0),
+        filename="scanned_fir.pdf",
+        source_lang="eng",
+        target_langs=["hin"],
+        current_user=user,
+        models_root=tmp_path / "models",
+        probe_ollama=False,
+    )
+    assert scanned_plan["needs_ocr"] is True
+    assert "OCR" in scanned_plan["pipeline_steps"][1]["title"]
+
+
+def test_select_primary_and_fallback_picks_distinct_ready_models():
+    catalog = [
+        {"model_id": "sarvam_translate", "label": "Sarvam Translate", "ready": True},
+        {"model_id": "indictrans2", "label": "IndicTrans2", "ready": True},
+        {"model_id": "vak_translate", "label": "Vak Translate", "ready": False},
+    ]
+    sel = _select_primary_and_fallback(catalog)
+    assert sel["primary"]["model_id"] == "indictrans2"
+    assert sel["fallback"]["model_id"] == "sarvam_translate"
+    assert len(sel["ready_models"]) == 2
+
+
+def test_preflight_blocks_same_language_and_busy_vps_slot(tmp_path):
+    user = _Actor("bob", "user")
+    plan = build_upload_preflight_plan(
+        doc_profile=_sample_profile(),
+        filename="book.pdf",
+        source_lang="hin",
+        target_langs=["hin"],
+        current_user=user,
+        models_root=tmp_path / "models",
+        can_submit_job=False,
+        active_jobs_count=1,
+        probe_ollama=False,
+    )
+    assert plan["config_ready"] is False
+    assert any("target language" in b.lower() for b in plan["blocking_issues"])
+    assert any("already running" in b.lower() for b in plan["blocking_issues"])
+
+
+def test_rbac_blocks_non_admin_from_starting_or_stopping_ollama():
+    user = _Actor("alice", "user")
+    with pytest.raises(PermissionError, match="403 Forbidden"):
+        execute_preflight_subsystem_action("start_ollama", actor=user)
+    with pytest.raises(PermissionError, match="403 Forbidden"):
+        execute_preflight_subsystem_action("stop_ollama", actor=user)
+
+    # Unloading RAM slot is safe for any authenticated user
+    res = execute_preflight_subsystem_action("unload_ram", actor=user)
+    assert res["ok"] is True
+
+
+def test_auto_configure_runs_safely_offline(tmp_path):
+    user = _Actor("alice", "user")
+    plan = build_upload_preflight_plan(
+        doc_profile=_sample_profile(),
+        filename="book.pdf",
+        source_lang="eng",
+        target_langs=["hin"],
+        current_user=user,
+        models_root=tmp_path / "models",
+        probe_ollama=False,
+    )
+    res = auto_configure_preflight_environment(plan, actor=user)
+    assert res["ok"] is True
+    assert len(res["actions"]) >= 1
+
+
+def test_upload_preflight_modules_are_headless():
+    for rel in ("services/upload_preflight.py", "services/upload_preflight_ui.py"):
+        tree = ast.parse(Path(rel).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(("PySide6", "ui."))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith(("PySide6", "ui."))

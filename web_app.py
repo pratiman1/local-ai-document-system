@@ -9709,6 +9709,69 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         f"Output root: `books/{sanitize_stem(book_context_input or default_book_name)}/<lang>/`"
                     )
 
+                # ---- Upload Preflight & Pipeline Approval Pop-Up (@st.dialog) ----
+                _upload_pf_sig = f"{uploaded_file.name}|{uploaded_file.size}|{source_lang}|{','.join(target_langs or [])}"
+                _pf_col1, _pf_col2 = st.columns([2.3, 1.5])
+                with _pf_col1:
+                    if st.session_state.get("_preflight_approved_sig") == _upload_pf_sig:
+                        _pf_pm = st.session_state.get("_preflight_selected_primary_model") or selected_translation_model_id
+                        _pf_fb = st.session_state.get("_preflight_selected_fallback_model") or "auto"
+                        st.success(
+                            f"✅ **Preflight Approved:** Primary `{_pf_pm}` · Fallback `{_pf_fb}` — ready to convert."
+                        )
+                    else:
+                        st.info(
+                            "📋 **Preflight Plan Ready:** Review the pipeline steps, auto-configured models/fallback, "
+                            "and live subsystem status in the pop-up before starting."
+                        )
+                with _pf_col2:
+                    if st.button(
+                        "📋 Open Preflight & Model Plan Pop-Up",
+                        type="secondary",
+                        use_container_width=True,
+                        key="step1_open_preflight_dialog_btn",
+                    ):
+                        st.session_state["_preflight_modal_open"] = True
+                        st.session_state["_preflight_dismissed_sig"] = ""
+                        st.rerun()
+
+                _should_open_pf = (
+                    bool(st.session_state.get("_preflight_modal_open"))
+                    or (
+                        st.session_state.get("_preflight_approved_sig") != _upload_pf_sig
+                        and st.session_state.get("_preflight_dismissed_sig") != _upload_pf_sig
+                        and not st.session_state.get("_preflight_trigger_launch")
+                    )
+                )
+                if _should_open_pf:
+                    from services.upload_preflight import build_upload_preflight_plan as _build_pf_plan
+                    from services.upload_preflight_ui import show_upload_preflight_dialog as _show_pf_dialog
+
+                    _pf_plan = _build_pf_plan(
+                        doc_profile=doc_profile,
+                        filename=uploaded_file.name,
+                        source_lang=source_lang,
+                        target_langs=target_langs or [],
+                        mode_choice=mode_choice,
+                        preferred_model_id=selected_translation_model_id,
+                        allow_online_ai=effective_allow_online_ai,
+                        api_key=st.session_state.get("online_api_key", ""),
+                        current_user=current_user,
+                        models_root=PROJECT_ROOT / "models",
+                        model_mgr=model_mgr,
+                        can_submit_job=can_submit_job,
+                        active_jobs_count=0 if can_submit_job else 1,
+                        probe_ollama=True,
+                        probe_bridge=False,
+                    )
+                    _show_pf_dialog(
+                        plan=_pf_plan,
+                        upload_sig=_upload_pf_sig,
+                        current_user=current_user,
+                        code_to_label=code_to_label,
+                        model_mgr=model_mgr,
+                    )
+
             auto_check_deps = st.checkbox(
                 "Auto-verify & install missing Python dependencies before starting",
                 value=True,
@@ -9810,7 +9873,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
                 )
 
-            if run_bg_clicked and uploaded_file is not None and target_langs:
+            _preflight_launch_now = bool(st.session_state.pop("_preflight_trigger_launch", False))
+            if _preflight_launch_now and st.session_state.get("_preflight_selected_primary_model"):
+                selected_translation_model_id = str(st.session_state["_preflight_selected_primary_model"])
+
+            if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
                 bg_ready = True
                 if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) and not api_key_bg.strip():
