@@ -100,7 +100,7 @@ def render_send_to_nyayaflow_widget(
             )
         with c3:
             st.write("")
-            if st.button("⚖️ Send to NyayaFlow AI", type="primary", key="nf_handoff_send_btn", use_container_width=True):
+            if st.button("⚖️ Send to NyayaFlow AI", type="primary", key="nf_handoff_send_btn", width="stretch"):
                 target_mid = chosen_mid
                 if not target_mid:
                     doc_nm = str(multi_bundle.get("original_filename") or "Converted Legal Document")
@@ -190,7 +190,7 @@ def render_nyayaflow_workspace(
             st.info(f"**Persona:** {LEGAL_ROLE_LABELS[active_role]}")
     with hdr3:
         st.write("")
-        if st.button("🌱 Load 2 Demo Indian Cases", key="nf_seed_demo_btn", use_container_width=True):
+        if st.button("🌱 Load 2 Demo Indian Cases", key="nf_seed_demo_btn", width="stretch"):
             seeded = seed_indian_demo_matters(db, rag, tenant_id=tenant_id, actor_user_id=user_id)
             if seeded:
                 st.session_state["nf_active_matter_id"] = seeded[0]
@@ -376,7 +376,7 @@ def render_nyayaflow_workspace(
                         }
                         for r in reminders
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -395,7 +395,7 @@ def render_nyayaflow_workspace(
                         }
                         for m in matters
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
             else:
@@ -439,7 +439,7 @@ def render_nyayaflow_workspace(
                     }
                     for s in lib_hits
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -529,7 +529,7 @@ def render_nyayaflow_workspace(
                             }
                             for it in ev_audit["items"]
                         ],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
@@ -567,7 +567,7 @@ def render_nyayaflow_workspace(
                 if chron:
                     st.dataframe(
                         [{"Date": e["event_date"] or "—", "Event": e["title"], "Page": f"p.{e['source_page']}", "Type": e["event_type"]} for e in chron],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
                 else:
@@ -638,7 +638,7 @@ def render_nyayaflow_workspace(
                         }
                         for p in intel["precedents"]
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -655,7 +655,7 @@ def render_nyayaflow_workspace(
                     tmpl = st.selectbox("Select Indian Court Template (14 Templates)", options=list(LEGAL_DRAFT_TEMPLATES), key="nf_draft_tmpl_sel")
                 with dc2:
                     st.write("")
-                    if st.button("⚡ Generate Grounded Draft", type="primary", key="nf_gen_draft_btn", disabled=not has_permission(active_role, "draft_pleadings"), use_container_width=True):
+                    if st.button("⚡ Generate Grounded Draft", type="primary", key="nf_gen_draft_btn", disabled=not has_permission(active_role, "draft_pleadings"), width="stretch"):
                         intel_d = run_case_intelligence_analysis(active_matter, evidence_audit=ev_audit)
                         rag_ctx = rag.search_case_history(tenant_id=tenant_id, matter_id=mid, query=f"{tmpl} {active_matter['fact_summary'][:200]}", top_k=4)["hits"]
                         gen = generate_court_draft(
@@ -703,7 +703,7 @@ def render_nyayaflow_workspace(
 
                     ab1, ab2, ab3, ab4 = st.columns(4)
                     with ab1:
-                        if st.button("💾 Save Revision", key=f"nf_save_drf_{sel_did}", disabled=not has_permission(active_role, "draft_pleadings"), use_container_width=True):
+                        if st.button("💾 Save Revision", key=f"nf_save_drf_{sel_did}", disabled=not has_permission(active_role, "draft_pleadings"), width="stretch"):
                             db.update_draft_content(tenant_id, sel_did, edited_md)
                             st.success("Saved draft revision.")
                             st.rerun()
@@ -713,7 +713,7 @@ def render_nyayaflow_workspace(
                             type="primary",
                             key=f"nf_app_drf_{sel_did}",
                             disabled=(is_approved or not has_permission(active_role, "approve_drafts")),
-                            use_container_width=True,
+                            width="stretch",
                         ):
                             db.approve_draft(tenant_id, sel_did, approved_by=f"{username} ({LEGAL_ROLE_LABELS[active_role]})")
                             db.log_audit(tenant_id, "approve_draft", matter_id=mid, actor_user_id=user_id, actor_role=active_role, details=sel_did)
@@ -726,7 +726,7 @@ def render_nyayaflow_workspace(
                             data=pdf_bytes,
                             file_name=f"{sel_did}_court_ready.pdf",
                             mime="application/pdf",
-                            use_container_width=True,
+                            width="stretch",
                         )
                     with ab4:
                         docx_bytes = export_draft_to_court_docx({**cur_draft, "content_markdown": edited_md})
@@ -735,7 +735,7 @@ def render_nyayaflow_workspace(
                             data=docx_bytes,
                             file_name=f"{sel_did}_court_ready.docx",
                             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            use_container_width=True,
+                            width="stretch",
                         )
 
     # ==================== 7. STAGE 5: HEARING LOOP & 1-CLICK HIGHER-COURT ESCALATION ====================
@@ -812,7 +812,7 @@ def render_nyayaflow_workspace(
                     st.markdown("##### 📜 Continuous Input-Output Loop History")
                     st.dataframe(
                         [{"Iter": f"#{l['iteration_num']}", "Input": l["input_summary"], "Intelligence": l["intelligence_summary"], "Output": l["output_summary"]} for l in loops],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
@@ -841,7 +841,7 @@ def render_nyayaflow_workspace(
     if "team_rbac" in tab_map:
         with tab_map["team_rbac"]:
             st.markdown("##### 👥 Indian Legal Team Personas & RBAC Matrix")
-            st.dataframe(get_role_matrix_rows(), use_container_width=True, hide_index=True)
+            st.dataframe(get_role_matrix_rows(), width="stretch", hide_index=True)
             with st.form("nf_assign_role_form"):
                 rc_a, rc_b, rc_c = st.columns(3)
                 with rc_a:
@@ -857,4 +857,4 @@ def render_nyayaflow_workspace(
                         st.rerun()
             assigned_roles = db.list_user_legal_roles(tenant_id)
             if assigned_roles:
-                st.dataframe(assigned_roles, use_container_width=True, hide_index=True)
+                st.dataframe(assigned_roles, width="stretch", hide_index=True)

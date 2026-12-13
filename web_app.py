@@ -158,6 +158,11 @@ from services.workflow_navigator import (
     consume_pending_tab_navigation,
     request_tab_navigation,
 )
+from web.session_persistence import (
+    build_signoff_report_from_lang_bundle,
+    issue_f5_resume_token,
+    verify_f5_resume_token,
+)
 from services.do_cloud_controller import (
     DEFAULT_ORCHESTRATOR_SCRIPT,
     DO_ALLOWED_ACTIONS,
@@ -9089,10 +9094,33 @@ def _render_app_core(settings: WebServerSettings) -> None:
     session_token, _restored_from_cookie = extract_resumable_session_token(
         st.session_state, _req_cookies
     )
+    # Priority 2: HMAC-signed F5 query-param fallback when cookies are absent (e.g. HTTP/reverse proxy)
+    if not session_token:
+        try:
+            _qp_sid = st.query_params.get("sid")
+            if _qp_sid:
+                _sid_str = _qp_sid[0] if isinstance(_qp_sid, list) else str(_qp_sid)
+                _restored_st = verify_f5_resume_token(_sid_str)
+                if _restored_st:
+                    session_token = _restored_st
+                    st.session_state["auth_session_token"] = _restored_st
+        except Exception:
+            pass
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
     from services.ai_usage_ledger import set_current_ai_actor as _set_ai_actor
     _set_ai_actor(current_user)
+    if current_user is not None and session_token:
+        try:
+            if not st.query_params.get("sid"):
+                st.query_params["sid"] = issue_f5_resume_token(session_token)
+        except Exception:
+            pass
     if current_user is None:
+        try:
+            if st.query_params.get("sid"):
+                del st.query_params["sid"]
+        except Exception:
+            pass
         if session_token:
             st.session_state.pop("auth_session_token", None)
             st.session_state.pop("_synced_cookie_token", None)
@@ -9169,6 +9197,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if st.button("Sign Out", key="sidebar_sign_out_btn"):
             auth_db.revoke_session(session_token)
             st.session_state["_clear_session_cookie_once"] = True
+            try:
+                if st.query_params.get("sid"):
+                    del st.query_params["sid"]
+            except Exception:
+                pass
             for key in (
                 "auth_session_token",
                 "_synced_cookie_token",
@@ -10726,6 +10759,25 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     q_c2.metric("⚠️ Pages Flagged (<80)", str(first_pq.get("flagged_pages", 0)), "Review in Studio")
                     q_c3.metric("🧹 OCR & Dup Repairs", str(int(first_pq.get("ocr_repairs", 0)) + int(first_pq.get("duplicate_lines_removed", 0)) + int(first_pq.get("headers_removed", 0))), "Pre-translation")
                     q_c4.metric("📖 Book Bible Terms", str(first_pq.get("book_bible_terms", 0)), "Locked entities")
+
+                # Priority 2: 1-Click Exportable Quality, Alignment & Human Sign-Off Report (.html)
+                if avail_langs:
+                    _sr_lg = avail_langs[0]
+                    _sr_bundle = multi_bundle["languages"].get(_sr_lg) or {}
+                    _sr_rep = build_signoff_report_from_lang_bundle(
+                        _sr_bundle,
+                        book_title=str(multi_bundle.get("original_filename") or "Translated Book"),
+                        source_lang=str(multi_bundle.get("source_lang") or "eng"),
+                        target_lang=_sr_lg,
+                        tone_profile=str(st.session_state.get("humanizer_tone_profile", "natural_book")),
+                    )
+                    st.download_button(
+                        label=f"📋 Download Quality & Human Sign-Off Report ({_sr_lg.upper()}, {_sr_rep['average_fluency_score']}/100)",
+                        data=_sr_rep["html_report"].encode("utf-8"),
+                        file_name=f"{sanitize_stem(multi_bundle.get('doc_stem', 'book'))}_{_sr_lg}_signoff_report.html",
+                        mime="text/html",
+                        key=f"step3_dl_signoff_report_{_sr_lg}",
+                    )
 
                 pcols = st.columns(max(1, len(avail_langs)))
                 for col, lg in zip(pcols, avail_langs):

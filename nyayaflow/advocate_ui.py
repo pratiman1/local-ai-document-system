@@ -169,7 +169,7 @@ def render_solo_advocate_daily_driver(
                 file_name=f"Daily_Board_{queues['reference_date']}.pdf",
                 mime="application/pdf",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="nf_adv_daily_board_dl",
             )
 
@@ -182,7 +182,7 @@ def render_solo_advocate_daily_driver(
                 with dc1:
                     st.write(f"**{d.get('case_number', d['case_id'])}** — {d['defect_text']} (Due: `{d.get('due_date') or 'ASAP'}`)")
                 with dc2:
-                    if st.button("✅ Mark Cured", key=f"nf_cure_{d['defect_id']}", use_container_width=True):
+                    if st.button("✅ Mark Cured", key=f"nf_cure_{d['defect_id']}", width="stretch"):
                         mark_defect_cured(adv_db, tenant_id=tenant_id, defect_id=d["defect_id"])
                         st.rerun()
         else:
@@ -203,7 +203,7 @@ def render_solo_advocate_daily_driver(
                         }
                         for c in q_list
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -356,7 +356,7 @@ def render_solo_advocate_daily_driver(
             if trackers:
                 st.dataframe(
                     [{"Kind": t["kind"].upper(), "Applied": t["applied_date"], "Wait Days": t["wait_days"], "Fee": f"₹{t['fee_amount']:.0f}", "Status": t["status"]} for t in trackers],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -448,7 +448,7 @@ def render_solo_advocate_daily_driver(
                     }
                     for w in w_list
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         wc1, wc2 = st.columns(2)
@@ -527,7 +527,7 @@ def render_solo_advocate_daily_driver(
             if invs:
                 st.dataframe(
                     [{"Invoice #": i["invoice_number"], "Client": i["client_name"], "Fee": f"₹{i['professional_fee']:,.0f}", "Disb": f"₹{i['disbursements_total']:,.0f}", "TDS": f"₹{i['tds_amount']:,.0f}", "Net": f"₹{i['net_payable']:,.0f}"} for i in invs],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 

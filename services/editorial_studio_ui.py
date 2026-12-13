@@ -265,7 +265,7 @@ def render_do_ai_command_bar(
             st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
             if st.button(
                 "⚡ Verify DO AI",
-                use_container_width=True,
+                width="stretch",
                 disabled=not can_run_do_ai,
                 key=f"{key_prefix}_verify_btn",
             ):
@@ -464,7 +464,7 @@ def render_editorial_book_studio(
             if st.button(
                 pipe_state["next_action_button"],
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="ed_decision_next_btn",
             ):
                 _go_to_stage(pipe_state["recommended_stage"])
@@ -478,7 +478,7 @@ def render_editorial_book_studio(
                 if st.button(
                     f"{ico} {stg['label']}",
                     type="primary" if is_cur else "secondary",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"ed_rail_{stg['key']}",
                 ):
                     _go_to_stage(stg["key"])
@@ -499,7 +499,7 @@ def render_editorial_book_studio(
                     if st.button(
                         f"📥 Sync Current Translated Book ({len(active_bundle['pages'])} Pages)",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         key="ed_sync_active_btn",
                     ):
                         chapters = build_chapters_from_bundle(active_bundle)
@@ -519,7 +519,7 @@ def render_editorial_book_studio(
                     type=["pdf", "docx", "epub", "txt", "md"],
                     key="ed_book_uploader",
                 )
-                if up_book is not None and st.button("Load Uploaded File", use_container_width=True, key="ed_load_up_btn"):
+                if up_book is not None and st.button("Load Uploaded File", width="stretch", key="ed_load_up_btn"):
                     try:
                         chapters, orig_css = _extract_uploaded_book_chapters(up_book)
                         st.session_state["segments"] = segment_chapters_to_records(chapters)
@@ -596,7 +596,7 @@ def render_editorial_book_studio(
             if st.button(
                 f"✨ Polish Chapter {sel_ch} with DO AI ({len(ch_segs)} segs)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=not can_run_do_ai,
                 key=f"ed_do_polish_ch_{sel_ch}",
             ):
@@ -645,7 +645,7 @@ def render_editorial_book_studio(
             st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
             if st.button(
                 f"🚀 Translate / Polish Entire Book ({len(segments)} segs)",
-                use_container_width=True,
+                width="stretch",
                 disabled=not can_run_do_ai,
                 key="ed_do_polish_all_btn",
             ):
@@ -689,7 +689,7 @@ def render_editorial_book_studio(
                 h1, h2, h3 = st.columns([2.2, 1.0, 1.0])
                 h1.markdown(f"**`{sid}`** — {_status_badge_md(seg.get('status', 'pending'))}")
                 with h2:
-                    if st.button("✨ Polish with DO AI", key=f"ed_one_do_{sid}", disabled=not can_run_do_ai, use_container_width=True):
+                    if st.button("✨ Polish with DO AI", key=f"ed_one_do_{sid}", disabled=not can_run_do_ai, width="stretch"):
                         ir = improve_segment_with_do_ai(
                             seg,
                             target_lang=default_target_lang,
@@ -706,7 +706,7 @@ def render_editorial_book_studio(
                         _persist_draft()
                         st.rerun()
                 with h3:
-                    if st.button("✅ Approve", key=f"ed_app_{sid}", use_container_width=True):
+                    if st.button("✅ Approve", key=f"ed_app_{sid}", width="stretch"):
                         seg["status"] = "approved"
                         seg["editor"] = st.session_state["editorial_editor_name"] or "Editor"
                         _persist_draft()
@@ -750,7 +750,7 @@ def render_editorial_book_studio(
         edited_df = st.data_editor(
             seed_rows,
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             key="ed_glossary_editor_v2",
             column_config={
                 "source_term": st.column_config.TextColumn("Source Term"),
@@ -761,7 +761,7 @@ def render_editorial_book_studio(
 
         g1, g2, g3 = st.columns([1.4, 1.5, 1.5])
         with g1:
-            if st.button("💾 Save & Verify Glossary", type="primary", use_container_width=True, key="ed_save_gl_v2"):
+            if st.button("💾 Save & Verify Glossary", type="primary", width="stretch", key="ed_save_gl_v2"):
                 rows = edited_df.to_dict("records") if hasattr(edited_df, "to_dict") else list(edited_df)
                 locked = normalize_glossary_rows(rows)
                 st.session_state["editorial_glossary"] = locked
@@ -791,7 +791,7 @@ def render_editorial_book_studio(
 
         with g2:
             if _rag_engine is not None and _tenant_ctx is not None:
-                if st.button("📥 Pull Glossary from Offline Book RAG", use_container_width=True, key="ed_pull_rag_gl_v2"):
+                if st.button("📥 Pull Glossary from Offline Book RAG", width="stretch", key="ed_pull_rag_gl_v2"):
                     try:
                         rag_terms = _rag_engine.list_glossary_entries(
                             tenant_id=str(_tenant_ctx.tenant_id),
@@ -811,7 +811,7 @@ def render_editorial_book_studio(
             if failed_segs and st.button(
                 f"⚡ Auto-Fix {len(failed_segs)} Glossary Drift(s) with DO AI",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=not can_run_do_ai,
                 key="ed_fix_gl_do_btn",
             ):
@@ -864,7 +864,7 @@ def render_editorial_book_studio(
                 if opps and st.button(
                     f"🚀 Auto-Improve All with DO AI ({len(opps)})",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not can_run_do_ai,
                     key="ed_auto_improve_all_opps",
                 ):
@@ -900,7 +900,7 @@ def render_editorial_book_studio(
                         }
                         for o in opps[:30]
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
             else:
@@ -963,7 +963,7 @@ def render_editorial_book_studio(
             if st.button(
                 "🔬 Run System Benchmark Audit",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="ed_run_benchmark_btn",
             ):
                 pbar = st.progress(0.0, text="Benchmarking Input vs Output across all chapters & words...")
@@ -987,7 +987,7 @@ def render_editorial_book_studio(
                 if st.button(
                     "⚡ Auto-Improve Flagged & Re-Benchmark",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=not can_run_do_ai,
                     key="ed_bm_autofix_btn",
                 ):
@@ -1060,7 +1060,7 @@ def render_editorial_book_studio(
                     }
                     for name, tgt, act in bench_rows
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -1087,7 +1087,7 @@ def render_editorial_book_studio(
             q3.metric("Naturalness", f"{nat['naturalness_score']}/100")
             q4.metric("Originality", f"{nat['originality']['originality_score']}/100")
             if qa["issues"]:
-                st.dataframe(qa["issues"], use_container_width=True, hide_index=True)
+                st.dataframe(qa["issues"], width="stretch", hide_index=True)
 
         st.divider()
         if st.button("➡️ Next Stage: 6. Universal Output Viewer & Publish", type="primary", key="ed_s5_next"):
@@ -1232,7 +1232,7 @@ def render_editorial_book_studio(
         if tot_pg > 1:
             p1, p2, p3 = st.columns([1, 2, 1])
             with p1:
-                if st.button("◀ Prev", disabled=cur_pg <= 1, use_container_width=True, key=f"ed_pv_prev_{sel_fmt}"):
+                if st.button("◀ Prev", disabled=cur_pg <= 1, width="stretch", key=f"ed_pv_prev_{sel_fmt}"):
                     st.session_state[pg_key] = max(1, cur_pg - 1)
                     st.rerun()
             with p2:
@@ -1242,18 +1242,18 @@ def render_editorial_book_studio(
                     unsafe_allow_html=True,
                 )
             with p3:
-                if st.button("Next ▶", disabled=cur_pg >= tot_pg, use_container_width=True, key=f"ed_pv_next_{sel_fmt}"):
+                if st.button("Next ▶", disabled=cur_pg >= tot_pg, width="stretch", key=f"ed_pv_next_{sel_fmt}"):
                     st.session_state[pg_key] = min(tot_pg, cur_pg + 1)
                     st.rerun()
 
         pkind = preview.get("kind", "text")
         if pkind == "pdf" and preview.get("png_bytes"):
-            st.image(preview["png_bytes"], caption=f"{cart['filename']} — Page {preview.get('page_number', 1)}/{tot_pg}", use_container_width=True)
+            st.image(preview["png_bytes"], caption=f"{cart['filename']} — Page {preview.get('page_number', 1)}/{tot_pg}", width="stretch")
         elif pkind == "html":
             import streamlit.components.v1 as _st_ed_html
             _st_ed_html.html(preview.get("html", ""), height=540, scrolling=True)
         elif pkind == "xlsx":
-            st.dataframe(preview.get("rows") or [], use_container_width=True)
+            st.dataframe(preview.get("rows") or [], width="stretch")
         else:
             body_txt = preview.get("text_preview", "")
             vdir = "rtl" if default_target_lang in ("urd", "ara") else "ltr"
@@ -1273,7 +1273,7 @@ def render_editorial_book_studio(
                 if st.button(
                     "💾 Publish Certified Book to 📚 Book Library (EPUB 3 + PDF)",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     key="ed_save_to_book_lib_btn",
                 ):
                     try:
@@ -1317,7 +1317,7 @@ def render_editorial_book_studio(
                     except Exception as sv_exc:
                         st.error(f"Could not save to Book Library: {sanitize_error_message(sv_exc)}")
             with pub2:
-                if st.button("📚 Open Book Library →", use_container_width=True, key="ed_goto_library_btn"):
+                if st.button("📚 Open Book Library →", width="stretch", key="ed_goto_library_btn"):
                     from services.ui_navigation import request_tab_navigation
                     request_tab_navigation(st.session_state, "books")
                     st.rerun()

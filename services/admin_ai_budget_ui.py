@@ -137,7 +137,7 @@ def render_admin_ai_cost_and_rbac_panel(
                 value=bool(pol["require_user_cost_consent"]),
                 key="admin_ai_req_consent",
             )
-            if st.button("💾 Save Global AI Policy", type="primary", use_container_width=True, key="admin_ai_save_global"):
+            if st.button("💾 Save Global AI Policy", type="primary", width="stretch", key="admin_ai_save_global"):
                 ledger.set_global_policy(
                     current_user,
                     default_user_monthly_budget_usd=g_u_def,
@@ -187,7 +187,7 @@ def render_admin_ai_cost_and_rbac_panel(
                 value=bool(u_bud["require_cost_consent"]),
                 key=f"admin_ai_ucons_{sel_u}",
             )
-            if st.button(f"💾 Save RBAC Budget for `{sel_u}`", type="primary", use_container_width=True, key="admin_ai_save_user_bud"):
+            if st.button(f"💾 Save RBAC Budget for `{sel_u}`", type="primary", width="stretch", key="admin_ai_save_user_bud"):
                 ledger.set_user_budget(
                     current_user,
                     username=sel_u,
@@ -224,7 +224,7 @@ def render_admin_ai_cost_and_rbac_panel(
                     }
                     for r in summary["per_user"]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -244,7 +244,7 @@ def render_admin_ai_cost_and_rbac_panel(
                     }
                     for r in summary["per_model"]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -276,7 +276,7 @@ def render_admin_ai_cost_and_rbac_panel(
                     }
                     for r in logs
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:

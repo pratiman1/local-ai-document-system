@@ -106,7 +106,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
             )
         with pc2:
             st.write("")
-            if st.button("💾 Save Priority Order", type="primary", use_container_width=True, key="vault_save_prio_btn"):
+            if st.button("💾 Save Priority Order", type="primary", width="stretch", key="vault_save_prio_btn"):
                 rts.set_provider_priority(current_user, selected_prio or list(DEFAULT_PROVIDER_PRIORITY))
                 st.session_state["admin_vault_notice"] = ("success", "Updated AI Provider Priority Order immediately (zero restart).")
                 st.rerun()
@@ -184,7 +184,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
 
         b1, b2, b3 = st.columns(3)
         with b1:
-            if st.button("💾 Save DO Inference", type="primary", use_container_width=True, key="vault_save_do_btn"):
+            if st.button("💾 Save DO Inference", type="primary", width="stretch", key="vault_save_do_btn"):
                 if do_key_in.strip():
                     rts.save_credential(current_user, key_name="do_model_access_key", value=do_key_in.strip(), is_enabled=True)
                 elif do_key_rec.get("is_configured") and not do_key_rec.get("is_enabled"):
@@ -195,7 +195,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 st.session_state["admin_vault_notice"] = ("success", "Saved & enabled DigitalOcean Serverless Inference settings (encrypted at rest).")
                 st.rerun()
         with b2:
-            if st.button("🧪 Test Connection & Fetch Models", use_container_width=True, key="vault_test_do_btn"):
+            if st.button("🧪 Test Connection & Fetch Models", width="stretch", key="vault_test_do_btn"):
                 # Auto-save any newly pasted key/URL before testing so 1-click Paste -> Test works seamlessly
                 if do_key_in.strip():
                     rts.save_credential(current_user, key_name="do_model_access_key", value=do_key_in.strip(), is_enabled=True)
@@ -209,7 +209,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 )
                 st.rerun()
         with b3:
-            if st.button("🗑️ Clear Key", use_container_width=True, key="vault_clear_do_btn"):
+            if st.button("🗑️ Clear Key", width="stretch", key="vault_clear_do_btn"):
                 rts.clear_credential(current_user, key_name="do_model_access_key")
                 st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Model Access Key. AI subsystem updated immediately.")
                 st.rerun()
@@ -270,7 +270,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
 
         sb1, sb2, sb3 = st.columns(3)
         with sb1:
-            if st.button("💾 Save Spaces Config", type="primary", use_container_width=True, key="vault_save_sp_btn"):
+            if st.button("💾 Save Spaces Config", type="primary", width="stretch", key="vault_save_sp_btn"):
                 if sp_ak_in.strip():
                     rts.save_credential(current_user, key_name="do_spaces_access_key", value=sp_ak_in.strip(), is_enabled=True)
                 if sp_sk_in.strip():
@@ -280,7 +280,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 st.session_state["admin_vault_notice"] = ("success", "Saved & enabled DigitalOcean Spaces credentials.")
                 st.rerun()
         with sb2:
-            if st.button("🧪 Test Bucket Connection", use_container_width=True, key="vault_test_sp_btn"):
+            if st.button("🧪 Test Bucket Connection", width="stretch", key="vault_test_sp_btn"):
                 if sp_ak_in.strip():
                     rts.save_credential(current_user, key_name="do_spaces_access_key", value=sp_ak_in.strip(), is_enabled=True)
                 if sp_sk_in.strip():
@@ -293,7 +293,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 st.session_state["admin_vault_notice"] = ("success" if sres["ok"] else "error", sres["message"])
                 st.rerun()
         with sb3:
-            if st.button("🗑️ Clear Spaces Keys", use_container_width=True, key="vault_clear_sp_btn"):
+            if st.button("🗑️ Clear Spaces Keys", width="stretch", key="vault_clear_sp_btn"):
                 rts.clear_credential(current_user, key_name="do_spaces_access_key")
                 rts.clear_credential(current_user, key_name="do_spaces_secret_key")
                 st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Spaces keys. Storage reverted to local disk.")
@@ -344,28 +344,28 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
 
         ob1, ob2, ob3, ob4, ob5 = st.columns(5)
         with ob1:
-            if st.button("▶️ Start Ollama", use_container_width=True, key="vault_ol_start"):
+            if st.button("▶️ Start Ollama", width="stretch", key="vault_ol_start"):
                 res_o = start_ollama(current_user, host_url=ol_host_in)
                 st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
                 st.rerun()
         with ob2:
-            if st.button("⏹️ Stop Ollama", use_container_width=True, key="vault_ol_stop"):
+            if st.button("⏹️ Stop Ollama", width="stretch", key="vault_ol_stop"):
                 res_o = stop_ollama(current_user, host_url=ol_host_in)
                 st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
                 st.rerun()
         with ob3:
-            if st.button("🔄 Restart Ollama", use_container_width=True, key="vault_ol_restart"):
+            if st.button("🔄 Restart Ollama", width="stretch", key="vault_ol_restart"):
                 res_o = restart_ollama(current_user, host_url=ol_host_in)
                 st.session_state["admin_vault_notice"] = ("success" if res_o["ok"] else "warning", res_o["message"])
                 st.rerun()
         with ob4:
-            if st.button(f"⬇️ Pull `{ol_mod_sel}`", use_container_width=True, key="vault_ol_pull"):
+            if st.button(f"⬇️ Pull `{ol_mod_sel}`", width="stretch", key="vault_ol_pull"):
                 with st.spinner(f"Pulling `{ol_mod_sel}` into Local Ollama..."):
                     p_res = pull_ollama_model(current_user, ol_mod_sel, host_url=ol_host_in)
                 st.session_state["admin_vault_notice"] = ("success" if p_res["ok"] else "error", p_res["message"])
                 st.rerun()
         with ob5:
-            if st.button("💾 Save Ollama", type="primary", use_container_width=True, key="vault_ol_save"):
+            if st.button("💾 Save Ollama", type="primary", width="stretch", key="vault_ol_save"):
                 rts.save_credential(current_user, key_name="ollama_host_url", value=ol_host_in.strip(), is_enabled=True)
                 rts.save_credential(current_user, key_name="ollama_default_model", value=ol_mod_sel, is_enabled=True)
                 st.session_state["admin_vault_notice"] = ("success", "Saved Local Ollama settings.")
@@ -396,13 +396,13 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
         )
         pb1, pb2 = st.columns(2)
         with pb1:
-            if st.button("💾 Save DO PAT", use_container_width=True, key="vault_save_pat_btn"):
+            if st.button("💾 Save DO PAT", width="stretch", key="vault_save_pat_btn"):
                 if pat_in.strip():
                     rts.save_credential(current_user, key_name="do_personal_access_token", value=pat_in.strip(), is_enabled=True)
                     st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Personal Access Token.")
                     st.rerun()
         with pb2:
-            if st.button("🗑️ Clear DO PAT", use_container_width=True, key="vault_clear_pat_btn"):
+            if st.button("🗑️ Clear DO PAT", width="stretch", key="vault_clear_pat_btn"):
                 rts.clear_credential(current_user, key_name="do_personal_access_token")
                 st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Personal Access Token.")
                 st.rerun()
@@ -437,7 +437,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
 
         eb1, eb2 = st.columns(2)
         with eb1:
-            if st.button("💾 Save External & HF Keys", type="primary", use_container_width=True, key="vault_save_ext_btn"):
+            if st.button("💾 Save External & HF Keys", type="primary", width="stretch", key="vault_save_ext_btn"):
                 if gem_in.strip():
                     rts.save_credential(current_user, key_name="gemini_api_key", value=gem_in.strip(), is_enabled=True)
                 if oai_in.strip():
@@ -451,7 +451,7 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
                 st.session_state["admin_vault_notice"] = ("success", "Saved external AI & Hugging Face keys (encrypted at rest).")
                 st.rerun()
         with eb2:
-            if st.button("🗑️ Clear All External & HF Keys", use_container_width=True, key="vault_clear_ext_btn"):
+            if st.button("🗑️ Clear All External & HF Keys", width="stretch", key="vault_clear_ext_btn"):
                 for k_ext in ("gemini_api_key", "openai_api_key", "bhashini_api_key", "huggingface_token"):
                     rts.clear_credential(current_user, key_name=k_ext)
                 st.session_state["admin_vault_notice"] = ("warning", "Cleared all external AI & Hugging Face keys.")
@@ -461,6 +461,6 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
     with st.expander("📋 Vault Audit Trail (Metadata Only — Zero Secrets Logged)", expanded=False):
         audit_rows = rts.list_audit(current_user, limit=30)
         if audit_rows:
-            st.dataframe(audit_rows, use_container_width=True, hide_index=True)
+            st.dataframe(audit_rows, width="stretch", hide_index=True)
         else:
             st.caption("No vault changes recorded yet.")

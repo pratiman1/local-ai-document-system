@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily 02:00 UTC Backup Timer for Local AI Document System
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

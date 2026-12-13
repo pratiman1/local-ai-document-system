@@ -94,7 +94,7 @@ def show_side_by_side_alignment_dialog(
     # ---- Top Navigation & Alignment Parity Scorecard ----
     n1, n2, n3, n4 = st.columns([1.0, 1.5, 1.0, 1.8])
     with n1:
-        if st.button("◀ Prev Page", disabled=(cur_idx <= 0), use_container_width=True, key=f"adlg_prev_{job_id}"):
+        if st.button("◀ Prev Page", disabled=(cur_idx <= 0), width="stretch", key=f"adlg_prev_{job_id}"):
             st.session_state[pg_state_key] = sorted_pns[cur_idx - 1]
             st.rerun()
     with n2:
@@ -104,7 +104,7 @@ def show_side_by_side_alignment_dialog(
             unsafe_allow_html=True,
         )
     with n3:
-        if st.button("Next Page ▶", disabled=(cur_idx >= len(sorted_pns) - 1), use_container_width=True, key=f"adlg_next_{job_id}"):
+        if st.button("Next Page ▶", disabled=(cur_idx >= len(sorted_pns) - 1), width="stretch", key=f"adlg_next_{job_id}"):
             st.session_state[pg_state_key] = sorted_pns[cur_idx + 1]
             st.rerun()
     with n4:
@@ -143,7 +143,7 @@ def show_side_by_side_alignment_dialog(
             if st.button(
                 "🤖 AI Match Input Alignment",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key=f"adlg_ai_align_{job_id}_{cur_pn}",
                 help="Uses the selected AI Alignment model to mirror Input Page paragraphs, headings, lists & alignment 1-to-1.",
             ):
@@ -197,6 +197,6 @@ def show_side_by_side_alignment_dialog(
         )
 
     st.divider()
-    if st.button("✖️ Close Alignment Viewer", use_container_width=True, key=f"adlg_close_{job_id}"):
+    if st.button("✖️ Close Alignment Viewer", width="stretch", key=f"adlg_close_{job_id}"):
         st.session_state.pop("_open_alignment_dialog_req", None)
         st.rerun()

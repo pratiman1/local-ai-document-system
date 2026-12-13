@@ -136,7 +136,7 @@ def show_upload_preflight_dialog(
             st.markdown(f"**📚 Multi-Book Batch Loaded ({num_books} Books · {total_batch_pages} Total Pages):**")
             st.dataframe(
                 [{"#": i, "Book File": b["filename"], "Format": str(b.get("format", "PDF")).upper(), "Pages": b.get("pages", 1)} for i, b in enumerate(books_list, start=1)],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -159,7 +159,7 @@ def show_upload_preflight_dialog(
         with cap_h1:
             st.markdown(f"##### 📊 2. Live Effect of Settings & Server Capacity Advisor — {live_cap['load_badge']}")
         with cap_h2:
-            if st.button("⚡ Apply Optimum Recommended Settings", use_container_width=True, key="pf_dlg_apply_opt_btn"):
+            if st.button("⚡ Apply Optimum Recommended Settings", width="stretch", key="pf_dlg_apply_opt_btn"):
                 st.session_state["_pf_apply_optimum_preset"] = {
                     "quality_mode": live_cap["recommended_quality_mode"],
                     "workers": live_cap["optimum_workers"],
@@ -246,7 +246,7 @@ def show_upload_preflight_dialog(
         with sc_hdr1:
             st.markdown("##### 🩺 5. Live System & Model Status (What Is Running / What to Start or Stop)")
         with sc_hdr2:
-            if st.button("🔧 Auto-Configure Required Systems", use_container_width=True, key="pf_dialog_auto_cfg_btn"):
+            if st.button("🔧 Auto-Configure Required Systems", width="stretch", key="pf_dialog_auto_cfg_btn"):
                 res_cfg = auto_configure_preflight_environment(plan, actor=current_user, model_mgr=model_mgr)
                 st.session_state["_pf_dialog_notice"] = ("success", " · ".join(res_cfg["actions"]))
                 st.rerun()
@@ -267,17 +267,17 @@ def show_upload_preflight_dialog(
                 act = sub.get("action", "none")
                 admin_only = bool(sub.get("admin_only_action"))
                 if act == "unload_ram":
-                    if st.button("🧹 Free RAM", key=f"pf_act_{sub['id']}", use_container_width=True):
+                    if st.button("🧹 Free RAM", key=f"pf_act_{sub['id']}", width="stretch"):
                         r = execute_preflight_subsystem_action("unload_ram", actor=current_user, model_mgr=model_mgr)
                         st.session_state["_pf_dialog_notice"] = ("success" if r["ok"] else "warning", r["message"])
                         st.rerun()
                 elif act == "start_ollama" and is_admin:
-                    if st.button("▶️ Start Ollama", key=f"pf_act_{sub['id']}", use_container_width=True):
+                    if st.button("▶️ Start Ollama", key=f"pf_act_{sub['id']}", width="stretch"):
                         r = execute_preflight_subsystem_action("start_ollama", actor=current_user)
                         st.session_state["_pf_dialog_notice"] = ("success" if r["ok"] else "error", r["message"])
                         st.rerun()
                 elif act == "stop_ollama" and is_admin:
-                    if st.button("⏹️ Stop Ollama", key=f"pf_act_{sub['id']}", use_container_width=True):
+                    if st.button("⏹️ Stop Ollama", key=f"pf_act_{sub['id']}", width="stretch"):
                         r = execute_preflight_subsystem_action("stop_ollama", actor=current_user)
                         st.session_state["_pf_dialog_notice"] = ("success" if r["ok"] else "error", r["message"])
                         st.rerun()
@@ -304,7 +304,7 @@ def show_upload_preflight_dialog(
         if st.button(
             f"🚀 Accept & Launch Pipeline ({num_books} Book(s) × {len(chosen_target_langs)} Lang(s))",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=(bool(blocking) or not accept_plan),
             key="pf_dialog_launch_btn",
         ):
@@ -322,7 +322,7 @@ def show_upload_preflight_dialog(
             st.session_state["_preflight_trigger_launch"] = True
             st.rerun()
     with f2:
-        if st.button("✖️ Close / Adjust Settings", use_container_width=True, key="pf_dialog_cancel_btn"):
+        if st.button("✖️ Close / Adjust Settings", width="stretch", key="pf_dialog_cancel_btn"):
             st.session_state["_preflight_dismissed_sig"] = upload_sig
             st.session_state["_preflight_modal_open"] = False
             st.rerun()

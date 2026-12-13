@@ -63,7 +63,7 @@ def render_interactive_case_library(
             key="nf_lib_view_mode",
         )
     with top3:
-        if st.button("➕ Quick New Case", type="primary", use_container_width=True, key="nf_lib_new_btn"):
+        if st.button("➕ Quick New Case", type="primary", width="stretch", key="nf_lib_new_btn"):
             st.session_state["nf_lib_show_new_form"] = not st.session_state.get("nf_lib_show_new_form", False)
 
     if st.session_state.get("nf_lib_show_new_form"):
@@ -150,7 +150,7 @@ def render_interactive_case_library(
                 }
                 for e in entries
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     else:
@@ -174,11 +174,11 @@ def render_interactive_case_library(
                     )
                     st.caption(f"Stage: **{e['active_stage_label']}** · Vault Docs: `{e['evidence_count']}`")
                 with c3:
-                    if st.button("🧭 Open Guided Case", type="primary", use_container_width=True, key=f"nf_open_{mid}"):
+                    if st.button("🧭 Open Guided Case", type="primary", width="stretch", key=f"nf_open_{mid}"):
                         if on_open_case:
                             on_open_case(mid, e["active_stage_index"])
                         st.rerun()
-                    if st.button("🔍 Audit & Quick-Fix", use_container_width=True, key=f"nf_audit_{mid}"):
+                    if st.button("🔍 Audit & Quick-Fix", width="stretch", key=f"nf_audit_{mid}"):
                         cur_aud = st.session_state.get("nf_audit_drawer_mid")
                         st.session_state["nf_audit_drawer_mid"] = None if cur_aud == mid else mid
                         st.rerun()
@@ -219,7 +219,7 @@ def render_interactive_case_library(
                                             st.rerun()
                                 with uc2:
                                     if converted_bundle is not None:
-                                        if st.button("📥 Pull Translator Doc", key=f"nf_gap_tr_{mid}_{sk}", use_container_width=True):
+                                        if st.button("📥 Pull Translator Doc", key=f"nf_gap_tr_{mid}_{sk}", width="stretch"):
                                             try:
                                                 contract = build_contract_from_bundle(converted_bundle, tenant_id=tenant_id)
                                                 ingest_translator_contract(
@@ -316,7 +316,7 @@ def render_guided_case_workspace(
                 text=f"{comp['completeness_pct']}% Ready · {comp['missing_mandatory_count']} Gap(s)",
             )
         with cb3:
-            if st.button("← Case Library", use_container_width=True, key="nf_guided_back"):
+            if st.button("← Case Library", width="stretch", key="nf_guided_back"):
                 if on_back_to_library:
                     on_back_to_library()
                 st.rerun()
@@ -329,7 +329,7 @@ def render_guided_case_workspace(
             st.markdown(f"**🧭 Next Best Action — {nba['headline']}**")
             st.write(nba["instruction"])
         with nb2:
-            if st.button(nba["cta_label"], type="primary", use_container_width=True, key="nf_guided_nba_cta"):
+            if st.button(nba["cta_label"], type="primary", width="stretch", key="nf_guided_nba_cta"):
                 st.session_state["nf_guided_stage_idx"] = int(nba["stage_index"])
                 st.rerun()
 
@@ -343,7 +343,7 @@ def render_guided_case_workspace(
             if st.button(
                 f"{st_info['dot']} {st_info['short_label']}",
                 type="primary" if is_sel else "secondary",
-                use_container_width=True,
+                width="stretch",
                 key=f"nf_rail_{matter_id}_{idx}",
             ):
                 st.session_state["nf_guided_stage_idx"] = idx
@@ -384,7 +384,7 @@ def render_guided_case_workspace(
                         st.rerun()
                 elif slot["source_type"] == "translator_import":
                     if converted_bundle is not None:
-                        if st.button("📥 Pull from Document Translator", type="primary", use_container_width=True, key=f"nf_st_pull_{matter_id}_{cur_stage_idx}_{sk}"):
+                        if st.button("📥 Pull from Document Translator", type="primary", width="stretch", key=f"nf_st_pull_{matter_id}_{cur_stage_idx}_{sk}"):
                             try:
                                 contract = build_contract_from_bundle(converted_bundle, tenant_id=tenant_id)
                                 res = ingest_translator_contract(
