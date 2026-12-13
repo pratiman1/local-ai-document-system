@@ -1633,7 +1633,10 @@ def list_saved_book_files(ctx: TenantJobContext, storage_manager: StorageManager
     grouped: Dict[str, List[Path]] = {}
     for folder in sorted(books_base.iterdir()):
         if folder.is_dir():
-            files = sorted(f for f in folder.rglob("*") if f.is_file())
+            files = sorted(
+                f for f in folder.rglob("*")
+                if f.is_file() and not any(part.startswith(".") for part in f.relative_to(folder).parts)
+            )
             if files:
                 grouped[folder.name] = files
     return grouped
@@ -3705,14 +3708,14 @@ def _render_bg_tracker_body(
                                     mime=art_tup[2],
                                     key=f"durable_dl_{ujid}",
                                     type="primary",
-                                    use_container_width=True,
+                                    width="stretch",
                                 )
                         else:
-                            if st.button("📦 Prepare Download", key=f"durable_prep_{ujid}", use_container_width=True):
+                            if st.button("📦 Prepare Download", key=f"durable_prep_{ujid}", width="stretch"):
                                 st.session_state[prep_key] = True
                                 st.rerun()
                 with uc3:
-                    if st.button("✓ Mark Viewed", key=f"durable_seen_{ujid}", use_container_width=True):
+                    if st.button("✓ Mark Viewed", key=f"durable_seen_{ujid}", width="stretch"):
                         bg_runner.mark_job_viewed(
                             user_id=current_user.user_id,
                             tenant_id=current_user.tenant_id,
@@ -3818,7 +3821,7 @@ def _render_bg_tracker_body(
                         type="primary",
                         key=f"bg_resume_{latest['job_id']}",
                         disabled=(is_stopping_now or is_pausing_now),
-                        use_container_width=True,
+                        width="stretch",
                         help="Resumes conversion from the exact paused page checkpoint.",
                     ):
                         bg_runner.resume_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
@@ -3828,7 +3831,7 @@ def _render_bg_tracker_body(
                         "⏳ Resuming…" if is_resuming_now else "⏸️ Pause",
                         key=f"bg_pause_{latest['job_id']}",
                         disabled=(is_stopping_now or is_resuming_now or status == "queued"),
-                        use_container_width=True,
+                        width="stretch",
                         help="Temporarily freezes after the current page finishes (0% active inference). Resume anytime from exact checkpoint.",
                     ):
                         bg_runner.pause_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
@@ -3838,7 +3841,7 @@ def _render_bg_tracker_body(
                     "⏳ Stopping…" if is_stopping_now else "⏹️ Stop & Keep Pages",
                     key=f"bg_cancel_{latest['job_id']}",
                     disabled=is_stopping_now,
-                    use_container_width=True,
+                    width="stretch",
                     help="Ends the job early, releases CPU/RAM immediately, and preserves all completed pages so you can proofread/export right away.",
                 ):
                     bg_runner.cancel_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
@@ -3849,7 +3852,7 @@ def _render_bg_tracker_body(
                     "⏭️ Skip AI Grammar: ON" if cur_skip_g else "⏭️ Skip AI Grammar: OFF",
                     key=f"bg_skipg_{latest['job_id']}",
                     disabled=is_stopping_now,
-                    use_container_width=True,
+                    width="stretch",
                     help="Turn ON to speed up 100+ page books by skipping inline LLM grammar (you can re-run AI Grammar anytime in the Inspector or Studio).",
                 ):
                     bg_runner.set_skip_grammar(current_user.tenant_id, latest["job_id"], not cur_skip_g)
@@ -3928,7 +3931,7 @@ def _render_bg_tracker_body(
                             st.session_state[win_key] = safe_win
 
                             with fc2:
-                                if st.button("◀ Prev", key=f"pq_prev_{job_id_cur}", disabled=(safe_win <= 0), use_container_width=True):
+                                if st.button("◀ Prev", key=f"pq_prev_{job_id_cur}", disabled=(safe_win <= 0), width="stretch"):
                                     st.session_state[win_key] = max(0, safe_win - 1)
                                     st.rerun()
                             with fc3:
@@ -3937,7 +3940,7 @@ def _render_bg_tracker_body(
                                 else:
                                     st.caption("No matching pages")
                             with fc4:
-                                if st.button("Next ▶", key=f"pq_next_{job_id_cur}", disabled=(safe_win >= total_wins - 1), use_container_width=True):
+                                if st.button("Next ▶", key=f"pq_next_{job_id_cur}", disabled=(safe_win >= total_wins - 1), width="stretch"):
                                     st.session_state[win_key] = min(total_wins - 1, safe_win + 1)
                                     st.rerun()
 
@@ -3974,7 +3977,7 @@ def _render_bg_tracker_body(
                                             "📐 View & Align",
                                             type="primary",
                                             key=f"pq_view_{job_id_cur}_{pn}",
-                                            use_container_width=True,
+                                            width="stretch",
                                             help="Opens full-width Side-by-Side Input vs Output Alignment Viewer pop-up with AI Alignment button.",
                                         ):
                                             st.session_state["_open_alignment_dialog_req"] = {
@@ -3988,7 +3991,7 @@ def _render_bg_tracker_body(
                                             "⏳ Wait",
                                             disabled=True,
                                             key=f"pq_wait_{job_id_cur}_{pn}",
-                                            use_container_width=True,
+                                            width="stretch",
                                         )
 
                             # Memory-managed Single-Page Viewer Drawer (loads ONLY 1 page via bounded LRU!)
@@ -4006,7 +4009,7 @@ def _render_bg_tracker_body(
                                             "◀ Prev Ready",
                                             disabled=(ready_idx <= 0),
                                             key=f"pq_drawer_prev_{job_id_cur}_{view_pn}",
-                                            use_container_width=True,
+                                            width="stretch",
                                         ):
                                             st.session_state["active_live_view_page"] = (job_id_cur, ready_page_nums[ready_idx - 1])
                                             st.rerun()
@@ -4015,7 +4018,7 @@ def _render_bg_tracker_body(
                                             "Next Ready ▶",
                                             disabled=(ready_idx < 0 or ready_idx >= len(ready_page_nums) - 1),
                                             key=f"pq_drawer_next_{job_id_cur}_{view_pn}",
-                                            use_container_width=True,
+                                            width="stretch",
                                         ):
                                             st.session_state["active_live_view_page"] = (job_id_cur, ready_page_nums[ready_idx + 1])
                                             st.rerun()
@@ -4023,7 +4026,7 @@ def _render_bg_tracker_body(
                                         if st.button(
                                             "✖ Close",
                                             key=f"pq_drawer_close_{job_id_cur}_{view_pn}",
-                                            use_container_width=True,
+                                            width="stretch",
                                         ):
                                             st.session_state.pop("active_live_view_page", None)
                                             st.rerun()
@@ -4107,7 +4110,7 @@ def _render_bg_tracker_body(
                                     if st.button(
                                         "🔄 Re-Run Grammar & Benchmark",
                                         type="primary",
-                                        use_container_width=True,
+                                        width="stretch",
                                         key=f"live_gm_rerun_btn_{latest['job_id']}",
                                     ):
                                         _target_pns = _gr_pns if _gm_scope == "all_ready" else [int(_gm_scope)]
@@ -4157,7 +4160,7 @@ def _render_bg_tracker_body(
                                             }
                                             for r in _last_gm_bench
                                         ],
-                                        use_container_width=True,
+                                        width="stretch",
                                         hide_index=True,
                                     )
                                     for _r in _last_gm_bench[:3]:
@@ -4210,7 +4213,7 @@ def _render_bg_tracker_body(
                                 if st.button(
                                     f"📐 Open Full-Page Alignment Viewer & AI Aligner (Page {sel_pn})",
                                     type="primary",
-                                    use_container_width=True,
+                                    width="stretch",
                                     key=f"live_open_align_dlg_{latest['job_id']}",
                                 ):
                                     st.session_state["_open_alignment_dialog_req"] = {
@@ -4410,7 +4413,7 @@ def _render_bg_tracker_body(
                     if st.button(
                         f"🔄 Switch to {_best_alt['label']} & Retry →",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"bg_cta_switch_retry_{latest['job_id']}",
                     ):
                         st.session_state["_pending_translation_model_id"] = _best_alt["model_id"]
@@ -4423,7 +4426,7 @@ def _render_bg_tracker_body(
                     if st.button(
                         "📖 Review Settings & Retry →",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"bg_cta_retry_{latest['job_id']}",
                     ):
                         st.session_state["dismissed_bg_err_id"] = latest["job_id"]
@@ -4433,14 +4436,14 @@ def _render_bg_tracker_body(
                 if _is_adm_err:
                     if st.button(
                         "📦 Open Admin Model Checklist",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"bg_cta_admin_models_{latest['job_id']}",
                     ):
                         st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                         request_tab_navigation(st.session_state, "gov")
                         st.rerun()
             with cta3:
-                if st.button("✖️ Dismiss", use_container_width=True, key=f"bg_dismiss_{latest['job_id']}"):
+                if st.button("✖️ Dismiss", width="stretch", key=f"bg_dismiss_{latest['job_id']}"):
                     st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                     st.rerun()
 
@@ -4688,7 +4691,7 @@ def _render_word_studio_tab(
                 with lc3:
                     if is_cur_done:
                         st.success(f"✅ {lang_label(active_lang)} Published")
-                        if st.button("📚 Open Book Library →", type="primary", use_container_width=True, key=f"word_top_goto_lib_{active_lang}"):
+                        if st.button("📚 Open Book Library →", type="primary", width="stretch", key=f"word_top_goto_lib_{active_lang}"):
                             request_tab_navigation(st.session_state, "books")
                             st.rerun()
                     else:
@@ -4760,7 +4763,7 @@ def _render_word_studio_tab(
             if st.button(
                 f"🚀 Run Complete AI Pipeline (All 4 Steps · {_bk_pg_cnt} Pages)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key=f"book_ai_run_all4_{_lk_top}",
                 help="Automatically runs: 1. Correct Translation → 2. 100% Grammar → 3. Input Alignment → 4. Human-Grade Literary Polish.",
             ):
@@ -4803,7 +4806,7 @@ def _render_word_studio_tab(
             if st.button(
                 "1. ✅ Fix Translation",
                 type="primary" if _scard["next_step_key"] == "translate" else "secondary",
-                use_container_width=True,
+                width="stretch",
                 key=f"book_ai_trn_{_lk_top}",
             ):
                 _t0 = time.monotonic()
@@ -4828,7 +4831,7 @@ def _render_word_studio_tab(
             if st.button(
                 "2. ✍️ 100% Grammar",
                 type="primary" if _scard["next_step_key"] == "grammar" else "secondary",
-                use_container_width=True,
+                width="stretch",
                 key=f"book_ai_gram_{_lk_top}",
             ):
                 _t0 = time.monotonic()
@@ -4854,7 +4857,7 @@ def _render_word_studio_tab(
             if st.button(
                 "3. 📐 Match Alignment",
                 type="primary" if _scard["next_step_key"] == "align" else "secondary",
-                use_container_width=True,
+                width="stretch",
                 key=f"book_ai_fmt_{_lk_top}",
             ):
                 _t0 = time.monotonic()
@@ -4882,7 +4885,7 @@ def _render_word_studio_tab(
             if st.button(
                 "4. 🏆 Human Polish",
                 type="primary" if _scard["next_step_key"] == "humanize" else "secondary",
-                use_container_width=True,
+                width="stretch",
                 key=f"book_ai_human_{_lk_top}",
             ):
                 _t0 = time.monotonic()
@@ -4904,7 +4907,7 @@ def _render_word_studio_tab(
                 }
                 st.rerun()
         with ba4:
-            if st.button("💡 Better Words", use_container_width=True, key=f"book_ai_sug_{_lk_top}"):
+            if st.button("💡 Better Words", width="stretch", key=f"book_ai_sug_{_lk_top}"):
                 _t0 = time.monotonic()
                 _pbar = st.progress(0.0, text=f"Scanning word choices across {_bk_pg_cnt} page(s)...")
                 _sres = suggest_word_improvements_entire_book(
@@ -4940,7 +4943,7 @@ def _render_word_studio_tab(
                         }
                         for s in _bk_ai_res["suggestions"]
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -4978,7 +4981,7 @@ def _render_word_studio_tab(
                 if st.button(
                     "🔄 Re-Run Benchmark Audit" if isinstance(_bm_rep, dict) else "🔬 Run Final Benchmark Audit",
                     type="secondary" if isinstance(_bm_rep, dict) else "primary",
-                    use_container_width=True,
+                    width="stretch",
                     key=f"studio_bm_run_btn_{_lk_top}",
                 ):
                     _t0 = time.monotonic()
@@ -4998,7 +5001,7 @@ def _render_word_studio_tab(
                     if st.button(
                         f"⚡ Auto-Fix {len(_flagged_pgs)} Flagged Page(s)",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"studio_bm_autofix_{_lk_top}",
                         help="Runs targeted Translation + Grammar + Alignment + Human Polish only on pages below benchmark, then re-audits.",
                     ):
@@ -5111,7 +5114,7 @@ def _render_word_studio_tab(
                             }
                             for r in (_bm_rep.get("page_reports") or [])
                         ],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
@@ -5151,7 +5154,7 @@ def _render_word_studio_tab(
                     if st.button(
                         "✖️ Close Final Viewer" if _viewer_open_now else f"👁️ View Final {_chosen_view_fmt.upper()}",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"book_ai_view_btn_{_lk_top}",
                     ):
                         st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
@@ -5218,7 +5221,7 @@ def _render_word_studio_tab(
                     if _total_vpg > 1:
                         _vp1, _vp2, _vp3 = st.columns([1, 2, 1])
                         with _vp1:
-                            if st.button("◀ Prev Page", disabled=_cur_vpg <= 1, use_container_width=True, key=f"sfv_prev_{_lk_top}_{_chosen_view_fmt}"):
+                            if st.button("◀ Prev Page", disabled=_cur_vpg <= 1, width="stretch", key=f"sfv_prev_{_lk_top}_{_chosen_view_fmt}"):
                                 st.session_state[_pv_page_key] = max(1, _cur_vpg - 1)
                                 st.rerun()
                         with _vp2:
@@ -5228,7 +5231,7 @@ def _render_word_studio_tab(
                                 unsafe_allow_html=True,
                             )
                         with _vp3:
-                            if st.button("Next Page ▶", disabled=_cur_vpg >= _total_vpg, use_container_width=True, key=f"sfv_next_{_lk_top}_{_chosen_view_fmt}"):
+                            if st.button("Next Page ▶", disabled=_cur_vpg >= _total_vpg, width="stretch", key=f"sfv_next_{_lk_top}_{_chosen_view_fmt}"):
                                 st.session_state[_pv_page_key] = min(_total_vpg, _cur_vpg + 1)
                                 st.rerun()
 
@@ -5237,7 +5240,7 @@ def _render_word_studio_tab(
                         st.image(
                             _preview["png_bytes"],
                             caption=f"{_art_fname} — Page {_preview.get('page_number', 1)} of {_total_vpg}",
-                            use_container_width=True,
+                            width="stretch",
                         )
                     elif _pkind == "html":
                         import streamlit.components.v1 as _st_fv_components
@@ -5263,7 +5266,7 @@ def _render_word_studio_tab(
                     elif _pkind == "xlsx":
                         _xrows = _preview.get("rows") or []
                         if _xrows:
-                            st.dataframe(_xrows, use_container_width=True)
+                            st.dataframe(_xrows, width="stretch")
                         else:
                             st.info("No rows found in Excel sheet.")
                     elif _pkind == "markdown":
@@ -5294,7 +5297,7 @@ def _render_word_studio_tab(
                     if st.button(
                         "✅ Complete Proofreading & Publish to 📚 Book Library",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         disabled=(not _pub_fmts),
                         key=f"studio_stage5_publish_btn_{_lk_top}",
                     ):
@@ -5331,7 +5334,7 @@ def _render_word_studio_tab(
                     if st.button(
                         "📚 Open Book Library →",
                         type="secondary" if not active_bundle.get("proofreading_complete") else "primary",
-                        use_container_width=True,
+                        width="stretch",
                         key=f"studio_stage5_goto_lib_{_lk_top}",
                     ):
                         request_tab_navigation(st.session_state, "books")
@@ -5348,7 +5351,7 @@ def _render_word_studio_tab(
     with _opt_c2:
         if st.button(
             "✍️ Hand Off to Editorial Studio →",
-            use_container_width=True,
+            width="stretch",
             key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
         ):
             from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
@@ -6023,7 +6026,7 @@ def _render_word_studio_tab(
 
         la1, la2, la3 = st.columns(3)
         with la1:
-            if st.button(f"🪄 Fix Grammar — Page {cur_p_num}", use_container_width=True, key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
+            if st.button(f"🪄 Fix Grammar — Page {cur_p_num}", width="stretch", key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
                 _t0 = time.monotonic()
                 with st.spinner(f"Fixing grammar on '{_book_disp_name}' — Page {cur_p_num}..."):
                     res_g = local_ai_fix_grammar(
@@ -6063,7 +6066,7 @@ def _render_word_studio_tab(
                 st.rerun()
             st.caption(f"Fixes grammar, spelling & punctuation on **Page {cur_p_num}** of `{_book_disp_name}`.")
         with la2:
-            if st.button(f"📐 Auto-Format Page {cur_p_num}", use_container_width=True, key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
+            if st.button(f"📐 Auto-Format Page {cur_p_num}", width="stretch", key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
                 _t0 = time.monotonic()
                 with st.spinner(f"Auto-formatting '{_book_disp_name}' — Page {cur_p_num}..."):
                     res_f = local_ai_auto_format_page(
@@ -6103,7 +6106,7 @@ def _render_word_studio_tab(
                 st.rerun()
             st.caption(f"Joins broken lines, cleans spacing & structures paragraphs on **Page {cur_p_num}**.")
         with la3:
-            if st.button(f"💡 Suggest Better Words — Page {cur_p_num}", use_container_width=True, key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
+            if st.button(f"💡 Suggest Better Words — Page {cur_p_num}", width="stretch", key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
                 _t0 = time.monotonic()
                 with st.spinner(f"Analyzing word choices on '{_book_disp_name}' — Page {cur_p_num}..."):
                     res_s = local_ai_suggest_word_improvements(
@@ -6159,7 +6162,7 @@ def _render_word_studio_tab(
                     if _last_ai_res.get("used_fallback") and _last_ai_res.get("fallback_reason"):
                         st.caption(f"Fallback reason: {_last_ai_res['fallback_reason']}")
                 with rc2:
-                    if st.button("✖️ Clear", key=f"clr_loc_ai_res_{lang_key}_{cur_p_num}", use_container_width=True):
+                    if st.button("✖️ Clear", key=f"clr_loc_ai_res_{lang_key}_{cur_p_num}", width="stretch"):
                         st.session_state.pop("studio_local_ai_last_result", None)
                         st.rerun()
                 if _last_ai_res.get("changed") and _last_ai_res.get("before") and _last_ai_res.get("after"):
@@ -6178,7 +6181,7 @@ def _render_word_studio_tab(
                             }
                             for s in _last_ai_res["suggestions"]
                         ],
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
@@ -6469,7 +6472,7 @@ def _render_ai_correction_tab(
                 type="primary",
                 disabled=(not (input_text_to_correct or "").strip()),
                 key="ai_corr_run_single_btn",
-                use_container_width=True,
+                width="stretch",
             )
 
         if run_single and (input_text_to_correct or "").strip():
@@ -6607,7 +6610,7 @@ def _render_ai_correction_tab(
             ac1, ac2 = st.columns([1.4, 1.2])
             if pending["source_mode"] != "sandbox" and active_bundle is not None and pending.get("page_number") is not None:
                 with ac1:
-                    if st.button("✅ Apply Correction to Page", type="primary", key="ai_corr_apply_btn", use_container_width=True):
+                    if st.button("✅ Apply Correction to Page", type="primary", key="ai_corr_apply_btn", width="stretch"):
                         pn_apply = int(pending["page_number"])
                         apply_page_editor_changes(active_bundle, pn_apply, translated_text=p_res["text"])
                         st.session_state[f"_pending_sync_word_edit_{pending['target_lang']}_{pn_apply}"] = p_res["text"]
@@ -6621,7 +6624,7 @@ def _render_ai_correction_tab(
                         st.success(f"Applied AI correction to Page {pn_apply}! Synced with Page Editing Studio.")
                         st.rerun()
             with ac2:
-                if st.button("❌ Discard", key="ai_corr_discard_btn", use_container_width=True):
+                if st.button("❌ Discard", key="ai_corr_discard_btn", width="stretch"):
                     st.session_state.pop("ai_corr_pending_result", None)
                     st.rerun()
 
@@ -6710,7 +6713,7 @@ def _render_ai_correction_tab(
                 )
             with ing2:
                 st.write("")
-                if st.button("📥 Ingest Selected Book", type="primary", key="rag_ingest_one_btn", use_container_width=True):
+                if st.button("📥 Ingest Selected Book", type="primary", key="rag_ingest_one_btn", width="stretch"):
                     try:
                         loaded_b = load_local_file_into_editor_bundle(
                             picked_lib_file["path"],
@@ -6732,7 +6735,7 @@ def _render_ai_correction_tab(
                         st.error(f"Could not ingest book: {sanitize_error_message(exc)}")
             with ing3:
                 st.write("")
-                if st.button(f"📚 Ingest ALL ({len(lib_files)})", key="rag_ingest_all_btn", use_container_width=True):
+                if st.button(f"📚 Ingest ALL ({len(lib_files)})", key="rag_ingest_all_btn", width="stretch"):
                     prog_ing = st.progress(0.0, text="Ingesting Book Library into Offline RAG...")
                     ok_cnt, total_chunks_ing = 0, 0
                     for idx_f, lf in enumerate(lib_files, start=1):
@@ -6888,10 +6891,10 @@ def _render_ai_correction_tab(
                         mime=rb_sv["mime"],
                         type="primary",
                         key=f"dl_rag_rebuilt_{rb_sv['filename']}",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 with dl_c2:
-                    if st.button("📝 Open Rebuilt Book in Page Editing Studio", key="open_rag_rebuilt_studio", use_container_width=True):
+                    if st.button("📝 Open Rebuilt Book in Page Editing Studio", key="open_rag_rebuilt_studio", width="stretch"):
                         st.session_state["studio_local_bundle"] = last_rb["bundle"]
                         st.session_state["processed_bundle"] = last_rb["bundle"]
                         st.session_state.pop("word_active_page", None)
@@ -7454,7 +7457,7 @@ def _render_admin_governance_tab(
             _el_slots = st.number_input("Max Concurrent (0=Auto)", 0, 8, int(_el_pol["max_concurrent_override"]), key="admin_el_slots")
         with ec4:
             st.markdown("<div style='height:24px;'></div>", unsafe_allow_html=True)
-            if st.button("💾 Apply Elastic Policy", type="primary", use_container_width=True, key="admin_el_save"):
+            if st.button("💾 Apply Elastic Policy", type="primary", width="stretch", key="admin_el_save"):
                 _set_el_pol(
                     current_user,
                     elastic_enabled=_el_on,
@@ -7482,12 +7485,12 @@ def _render_admin_governance_tab(
             )
         with mc2:
             if nf_on_now:
-                if st.button("🔴 Switch NyayaFlow AI OFF", use_container_width=True, key="admin_nf_toggle_off"):
+                if st.button("🔴 Switch NyayaFlow AI OFF", width="stretch", key="admin_nf_toggle_off"):
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, False)
                     st.warning("NyayaFlow AI module switched OFF. All case data is safely preserved.")
                     st.rerun()
             else:
-                if st.button("🟢 Switch NyayaFlow AI ON", type="primary", use_container_width=True, key="admin_nf_toggle_on"):
+                if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, True)
                     st.success("NyayaFlow AI module switched ON!")
                     st.rerun()
@@ -7500,14 +7503,14 @@ def _render_admin_governance_tab(
                 ov_val = st.selectbox("Override", options=["inherit", "on", "off"], key="admin_nf_ov_val")
             with ov3:
                 st.write("")
-                if st.button("Apply Override", key="admin_nf_ov_apply", use_container_width=True):
+                if st.button("Apply Override", key="admin_nf_ov_apply", width="stretch"):
                     val_opt = None if ov_val == "inherit" else (ov_val == "on")
                     set_tenant_module_override(auth_db, current_user, ov_tid, NYAYAFLOW_MODULE_KEY, val_opt)
                     st.success(f"Applied override `{ov_val}` for `{ov_tid}`.")
                     st.rerun()
             cur_ovs = auth_db.list_tenant_module_overrides(NYAYAFLOW_MODULE_KEY)
             if cur_ovs:
-                st.dataframe(cur_ovs, use_container_width=True, hide_index=True)
+                st.dataframe(cur_ovs, width="stretch", hide_index=True)
 
     # ---- 1. System Settings Form ----
     with st.container(border=True):
@@ -7693,12 +7696,12 @@ def _render_admin_governance_tab(
             if not events:
                 st.info("No governance audit events recorded yet.")
             else:
-                st.dataframe(events, use_container_width=True, hide_index=True)
+                st.dataframe(events, width="stretch", hide_index=True)
             c_g1, c_g2 = st.columns([2.2, 1.2])
             with c_g1:
                 confirm_clear_gov = st.checkbox("Confirm clearing Governance Audit Log", key="gov_confirm_clear_audit")
             with c_g2:
-                if st.button("🗑️ Clear Governance Log", disabled=not confirm_clear_gov, use_container_width=True, key="gov_btn_clear_audit"):
+                if st.button("🗑️ Clear Governance Log", disabled=not confirm_clear_gov, width="stretch", key="gov_btn_clear_audit"):
                     n_del = auth_db.clear_audit_events(current_user)
                     st.success(f"Cleared {n_del} old audit record(s) (accountability marker preserved).")
                     st.rerun()
@@ -7710,12 +7713,12 @@ def _render_admin_governance_tab(
             if not v_events:
                 st.info("No Credential Vault events recorded yet.")
             else:
-                st.dataframe(v_events, use_container_width=True, hide_index=True)
+                st.dataframe(v_events, width="stretch", hide_index=True)
             c_v1, c_v2 = st.columns([2.2, 1.2])
             with c_v1:
                 confirm_clear_v = st.checkbox("Confirm clearing Vault Audit Log", key="gov_confirm_clear_vault")
             with c_v2:
-                if st.button("🗑️ Clear Vault Log", disabled=not confirm_clear_v, use_container_width=True, key="gov_btn_clear_vault"):
+                if st.button("🗑️ Clear Vault Log", disabled=not confirm_clear_v, width="stretch", key="gov_btn_clear_vault"):
                     n_v = _rts_log.vault.clear_audit_log(current_user)
                     st.success(f"Cleared {n_v} vault audit record(s).")
                     st.rerun()
@@ -7751,7 +7754,7 @@ def _render_admin_governance_tab(
             with c_s1:
                 confirm_clear_srv = st.checkbox("Confirm truncating logs/streamlit.log in-place", key="gov_confirm_clear_srv")
             with c_s2:
-                if st.button("🗑️ Clear Server Log", disabled=not confirm_clear_srv, use_container_width=True, key="gov_btn_clear_srv"):
+                if st.button("🗑️ Clear Server Log", disabled=not confirm_clear_srv, width="stretch", key="gov_btn_clear_srv"):
                     t_res = truncate_server_log(current_user)
                     st.success(t_res["message"])
                     st.rerun()
@@ -7766,12 +7769,12 @@ def _render_admin_governance_tab(
                 if not j_events:
                     st.info("No background job events recorded yet.")
                 else:
-                    st.dataframe(j_events, use_container_width=True, hide_index=True)
+                    st.dataframe(j_events, width="stretch", hide_index=True)
                 c_j1, c_j2 = st.columns([2.2, 1.2])
                 with c_j1:
                     confirm_clear_j = st.checkbox("Confirm pruning finished Background Job Events", key="gov_confirm_clear_jobs")
                 with c_j2:
-                    if st.button("🗑️ Prune Finished Job Events", disabled=not confirm_clear_j, use_container_width=True, key="gov_btn_clear_jobs"):
+                    if st.button("🗑️ Prune Finished Job Events", disabled=not confirm_clear_j, width="stretch", key="gov_btn_clear_jobs"):
                         n_j = _d_store.prune_completed_job_events()
                         st.success(f"Pruned {n_j} finished job event(s). Active jobs remain untouched.")
                         st.rerun()
@@ -7850,7 +7853,7 @@ def _render_admin_governance_tab(
 
         hb1, hb2 = st.columns([1.8, 1.4])
         with hb1:
-            if st.button("🚀 Run Selected Self-Heal Checks Now", type="primary", key="gov_run_self_heal", use_container_width=True):
+            if st.button("🚀 Run Selected Self-Heal Checks Now", type="primary", key="gov_run_self_heal", width="stretch"):
                 with st.spinner("Running selected self-healing checks across the application..."):
                     fresh = healer.run_targeted_self_heal(
                         db_path=settings_local.auth_db_path,
@@ -7878,7 +7881,7 @@ def _render_admin_governance_tab(
                 )
                 st.rerun()
         with hb2:
-            if st.button("🔓 Force-Clear Stuck Job Locks", key="gov_clear_job_locks", use_container_width=True):
+            if st.button("🔓 Force-Clear Stuck Job Locks", key="gov_clear_job_locks", width="stretch"):
                 fresh_lk = healer.run_targeted_self_heal(
                     db_path=settings_local.auth_db_path,
                     check_directories=False,
@@ -7905,7 +7908,7 @@ def _render_admin_governance_tab(
         st.markdown("**2. Quick 1-Click Targeted Actions:**")
         qa1, qa2, qa3, qa4 = st.columns(4)
         with qa1:
-            if st.button("🧹 Clean Temp & Dirs", key="gov_quick_dirs", use_container_width=True):
+            if st.button("🧹 Clean Temp & Dirs", key="gov_quick_dirs", width="stretch"):
                 r_d = healer.run_targeted_self_heal(
                     check_directories=True, check_sqlite=False, check_configs=False,
                     check_dependencies=False, probe_ollama=False, check_models_and_abi=False,
@@ -7915,7 +7918,7 @@ def _render_admin_governance_tab(
                 st.session_state["gov_self_heal_notice"] = ("success", r_d["actions_taken"][0]["detail"])
                 st.rerun()
         with qa2:
-            if st.button("🗄️ Heal SQLite DB", key="gov_quick_sql", use_container_width=True):
+            if st.button("🗄️ Heal SQLite DB", key="gov_quick_sql", width="stretch"):
                 r_s = healer.run_targeted_self_heal(
                     db_path=settings_local.auth_db_path,
                     check_directories=False, check_sqlite=True, check_configs=False,
@@ -7926,7 +7929,7 @@ def _render_admin_governance_tab(
                 st.session_state["gov_self_heal_notice"] = ("success", r_s["actions_taken"][0]["detail"])
                 st.rerun()
         with qa3:
-            if st.button("🤖 Probe Local Ollama", key="gov_quick_ollama", use_container_width=True):
+            if st.button("🤖 Probe Local Ollama", key="gov_quick_ollama", width="stretch"):
                 r_o = healer.run_targeted_self_heal(
                     check_directories=False, check_sqlite=False, check_configs=False,
                     check_dependencies=False, probe_ollama=True, check_models_and_abi=False,
@@ -7936,7 +7939,7 @@ def _render_admin_governance_tab(
                 st.session_state["gov_self_heal_notice"] = ("success", r_o["actions_taken"][0]["detail"])
                 st.rerun()
         with qa4:
-            if st.button("🧠 Unload Active ML Model", key="gov_quick_unload_ml", use_container_width=True):
+            if st.button("🧠 Unload Active ML Model", key="gov_quick_unload_ml", width="stretch"):
                 prev_m = model_mgr_heal.active_model_id
                 model_mgr_heal.unload_active_model()
                 st.session_state["gov_self_heal_notice"] = (
@@ -7977,7 +7980,7 @@ def _render_admin_governance_tab(
                     }
                     for a in actions_log
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -7996,7 +7999,7 @@ def _render_admin_governance_tab(
         ]
         if dep_rows:
             with st.expander(f"📋 Detailed Dependency & Tool Registry ({len(dep_rows)} items)", expanded=False):
-                st.dataframe(dep_rows, use_container_width=True, hide_index=True)
+                st.dataframe(dep_rows, width="stretch", hide_index=True)
 
         # ---- Selective Allowlisted Python Package Installer ----
         missing_pip = [
@@ -8019,7 +8022,7 @@ def _render_admin_governance_tab(
                     f"📦 Install Selected ({len(chosen_install_pkgs)})",
                     key="gov_auto_install_deps",
                     disabled=len(chosen_install_pkgs) == 0,
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     with st.spinner(f"Installing {', '.join(chosen_install_pkgs)}..."):
                         inst_res = healer.auto_install_missing(
@@ -8092,7 +8095,7 @@ def _render_admin_governance_tab(
                 "🚀 Auto-Heal Yanfu + Bridge",
                 type="primary",
                 key="gov_auto_heal_yanfu",
-                use_container_width=True,
+                width="stretch",
                 help="Creates isolated venv_yanfu/, installs yanfu in background, and starts the internal 127.0.0.1:8099 bridge.",
             ):
                 bg_res = healer.start_yanfu_auto_heal_background(
@@ -8115,7 +8118,7 @@ def _render_admin_governance_tab(
                 "🔌 Start Bridge (8099)",
                 key="gov_start_bridge_8099",
                 disabled=_bridge_up,
-                use_container_width=True,
+                width="stretch",
             ):
                 with st.spinner("Starting internal IndicTrans2 bridge on 127.0.0.1:8099..."):
                     br_res = start_bridge_background()
@@ -8130,7 +8133,7 @@ def _render_admin_governance_tab(
                 "⏹️ Stop Bridge",
                 key="gov_stop_bridge_8099",
                 disabled=(not _bridge_up),
-                use_container_width=True,
+                width="stretch",
             ):
                 with st.spinner("Stopping internal IndicTrans2 bridge..."):
                     st_res = stop_bridge_background()
@@ -8138,7 +8141,7 @@ def _render_admin_governance_tab(
                 st.session_state["gov_self_heal_notice"] = ("success", st_res.get("detail", "Bridge stopped."))
                 st.rerun()
         with yb4:
-            if st.button("🩺 Test Bridge (Server-Side)", key="gov_probe_yanfu_bridge", use_container_width=True):
+            if st.button("🩺 Test Bridge (Server-Side)", key="gov_probe_yanfu_bridge", width="stretch"):
                 with st.spinner("Probing internal server loopback /health & Yanfu binary..."):
                     fresh_y = healer.run_targeted_self_heal(
                         db_path=settings_local.auth_db_path,
@@ -8213,12 +8216,12 @@ def _render_admin_governance_tab(
                 }
                 for r in _mesh_rows_ui
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
         mc1, mc2 = st.columns([1.4, 2.6])
         with mc1:
-            if st.button("🔄 Reset All Circuit Breakers", key="gov_reset_mesh_breakers", use_container_width=True):
+            if st.button("🔄 Reset All Circuit Breakers", key="gov_reset_mesh_breakers", width="stretch"):
                 _mesh_client_ui.reset_all_breakers()
                 st.session_state["gov_self_heal_notice"] = (
                     "success",
@@ -8263,13 +8266,13 @@ def _render_admin_governance_tab(
                 }
                 for r in _lib_rows
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
         lu1, lu2 = st.columns([1.4, 2.6])
         with lu1:
-            if st.button("🔍 Check for Online Library Updates", key="gov_check_lib_updates", use_container_width=True):
+            if st.button("🔍 Check for Online Library Updates", key="gov_check_lib_updates", width="stretch"):
                 with st.spinner("Checking PyPI for newer library versions..."):
                     _lib_rows = healer.check_library_versions(check_pypi_outdated=True)
                 st.session_state["gov_lib_version_rows"] = _lib_rows
@@ -8311,7 +8314,7 @@ def _render_admin_governance_tab(
                 type="primary",
                 key="gov_run_lib_upgrade",
                 disabled=len(chosen_upg_pkgs) == 0,
-                use_container_width=True,
+                width="stretch",
             ):
                 with st.spinner(f"Downloading & upgrading {', '.join(chosen_upg_pkgs)}..."):
                     upg_res = healer.upgrade_allowlisted_packages(
@@ -8360,7 +8363,7 @@ def _render_admin_governance_tab(
                 _mlvl, _mmsg = _m_notice
                 getattr(st, _mlvl if _mlvl in ("success", "warning", "error", "info") else "info")(_mmsg)
             with _mn_c2:
-                if st.button("✖️", key="gov_clr_model_notice", use_container_width=True):
+                if st.button("✖️", key="gov_clr_model_notice", width="stretch"):
                     st.session_state.pop("gov_model_action_notice", None)
                     st.rerun()
 
@@ -8377,7 +8380,7 @@ def _render_admin_governance_tab(
                 }
                 for r in model_rows
             ],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -8398,7 +8401,7 @@ def _render_admin_governance_tab(
             )
         with ap2:
             st.write("")
-            if st.button("✅ Apply Selected Model", type="primary", use_container_width=True, key="gov_apply_model_btn"):
+            if st.button("✅ Apply Selected Model", type="primary", width="stretch", key="gov_apply_model_btn"):
                 st.session_state["gov_applied_translation_model"] = _pick_apply
                 st.session_state["_pending_selected_translation_model_id"] = _pick_apply
                 st.session_state["gov_model_action_notice"] = (
@@ -8408,7 +8411,7 @@ def _render_admin_governance_tab(
                 st.rerun()
         with ap3:
             st.write("")
-            if st.button("🧠 Unload RAM", use_container_width=True, key="gov_unload_model_btn", disabled=(not _active_ram_id)):
+            if st.button("🧠 Unload RAM", width="stretch", key="gov_unload_model_btn", disabled=(not _active_ram_id)):
                 _prev = model_mgr_admin.active_model_id
                 model_mgr_admin.unload_active_model()
                 st.session_state["gov_model_action_notice"] = (
@@ -8484,7 +8487,7 @@ def _render_admin_governance_tab(
         _last_dl_log = st.session_state.get("gov_last_dl_log")
         if _last_dl_log:
             st.markdown("**Last Model Download Result:**")
-            st.dataframe(_last_dl_log, use_container_width=True, hide_index=True)
+            st.dataframe(_last_dl_log, width="stretch", hide_index=True)
 
         st.divider()
         st.markdown("##### ☁️ DigitalOcean Cloud Orchestrator & Deployment Automation (Ubuntu OS)")
@@ -8532,7 +8535,7 @@ def _render_admin_governance_tab(
                     if st.button(
                         "⚡ Load Action",
                         key=f"gov_do_load_trig_{_t_idx}_{_trig['recommended_action']}",
-                        use_container_width=True,
+                        width="stretch",
                     ):
                         st.session_state["_pending_do_action"] = _trig["recommended_action"]
                         if _trig["recommended_size"] in DO_DROPLET_PRESETS:
@@ -8573,7 +8576,7 @@ def _render_admin_governance_tab(
             st.session_state["do_session_spaces_secret"] = _sp_sec
         with _dc4:
             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-            if st.button("🧹 Clear Keys", key="gov_do_clear_keys_btn", use_container_width=True):
+            if st.button("🧹 Clear Keys", key="gov_do_clear_keys_btn", width="stretch"):
                 st.session_state["_pending_clear_do_keys"] = True
                 st.rerun()
 
@@ -8638,7 +8641,7 @@ def _render_admin_governance_tab(
                 f"☁️ Run `{_do_action}` ({'Dry-Run' if _do_dry_run else 'LIVE'})",
                 type="primary",
                 key="gov_do_run_action_btn",
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     _do_res = execute_do_cloud_action(
@@ -8672,7 +8675,7 @@ def _render_admin_governance_tab(
                     file_name="do_cloud_orchestrator.sh",
                     mime="text/x-shellscript",
                     key="gov_do_download_script_btn",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
         _last_do_res = st.session_state.get("gov_do_last_result")
@@ -8773,7 +8776,7 @@ def _render_predownload_viewer_and_hitl(
     # Navigation & Zoom bar
     nav1, nav2, nav3, nav4, nav5 = st.columns([0.8, 1.3, 0.8, 1.3, 1.5])
     with nav1:
-        if st.button("◀ Prev", key=f"{key_prefix}_prev", disabled=(cur_pg <= 1), use_container_width=True):
+        if st.button("◀ Prev", key=f"{key_prefix}_prev", disabled=(cur_pg <= 1), width="stretch"):
             st.session_state[page_state_key] = max(1, cur_pg - 1)
             st.rerun()
     with nav2:
@@ -8790,7 +8793,7 @@ def _render_predownload_viewer_and_hitl(
             st.session_state[page_state_key] = int(chosen_pg)
             st.rerun()
     with nav3:
-        if st.button("Next ▶", key=f"{key_prefix}_next", disabled=(cur_pg >= total_pgs), use_container_width=True):
+        if st.button("Next ▶", key=f"{key_prefix}_next", disabled=(cur_pg >= total_pgs), width="stretch"):
             st.session_state[page_state_key] = min(total_pgs, cur_pg + 1)
             st.rerun()
     with nav4:
@@ -8827,16 +8830,16 @@ def _render_predownload_viewer_and_hitl(
                 with sc1:
                     st.caption(f"Original — Page {cur_pg}")
                     if orig_view.get("png_bytes"):
-                        st.image(orig_view["png_bytes"], use_container_width=True)
+                        st.image(orig_view["png_bytes"], width="stretch")
                 with sc2:
                     st.caption(f"Final Output — Page {cur_pg} / {total_pgs}")
-                    st.image(preview["png_bytes"], use_container_width=True)
+                    st.image(preview["png_bytes"], width="stretch")
             except Exception:
-                st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", use_container_width=True)
+                st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", width="stretch")
         else:
-            st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", use_container_width=True)
+            st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", width="stretch")
     elif kind == "image" and preview.get("png_bytes"):
-        st.image(preview["png_bytes"], caption=filename, use_container_width=True)
+        st.image(preview["png_bytes"], caption=filename, width="stretch")
     elif kind == "xlsx":
         headers = preview.get("headers") or []
         rows = preview.get("rows") or []
@@ -8849,7 +8852,7 @@ def _render_predownload_viewer_and_hitl(
                 }
                 for r in rows[:60]
             ]
-            st.dataframe(table_rows, use_container_width=True)
+            st.dataframe(table_rows, width="stretch")
         else:
             st.info("Spreadsheet has no previewable rows.")
     elif kind == "html":
@@ -8897,13 +8900,13 @@ def _render_predownload_viewer_and_hitl(
         run_hitl = st.button(
             "✨ Apply Prompt & Preview Diff",
             type="secondary",
-            use_container_width=True,
+            width="stretch",
             disabled=(not (hitl_prompt or "").strip()),
             key=f"{key_prefix}_hitl_run",
         )
     with hcol3:
         if hist_obj.can_undo:
-            if st.button("⏪ Undo Version", use_container_width=True, key=f"{key_prefix}_hitl_undo"):
+            if st.button("⏪ Undo Version", width="stretch", key=f"{key_prefix}_hitl_undo"):
                 prev_pages = hist_obj.undo()
                 if prev_pages is not None:
                     rebuilt_undo = rebuild_validated_output(
@@ -8961,7 +8964,7 @@ def _render_predownload_viewer_and_hitl(
 
         ac1, ac2 = st.columns(2)
         with ac1:
-            if st.button("✅ Accept & Rebuild Final Output", type="primary", use_container_width=True, key=f"{key_prefix}_hitl_accept"):
+            if st.button("✅ Accept & Rebuild Final Output", type="primary", width="stretch", key=f"{key_prefix}_hitl_accept"):
                 try:
                     new_pages = hres["proposed_pages"]
                     hist_obj.push(new_pages, label=f"Prompt: {pending['prompt'][:40]}")
@@ -8981,7 +8984,7 @@ def _render_predownload_viewer_and_hitl(
                 except Exception as reb_exc:
                     st.error(f"Rebuild failed: {sanitize_error_message(reb_exc)}")
         with ac2:
-            if st.button("↩️ Discard & Try Another Prompt", use_container_width=True, key=f"{key_prefix}_hitl_discard"):
+            if st.button("↩️ Discard & Try Another Prompt", width="stretch", key=f"{key_prefix}_hitl_discard"):
                 st.session_state.pop(pending_state_key, None)
                 st.rerun()
 
@@ -8996,12 +8999,12 @@ def _render_predownload_viewer_and_hitl(
             file_name=filename,
             mime=mime,
             type="primary",
-            use_container_width=True,
+            width="stretch",
             key=f"{key_prefix}_dl_validated_{filename}_{hist_obj.count}",
         )
     with dl2:
         if save_validated_cb is not None:
-            if st.button("💾 Save Validated Copy to Book Library", use_container_width=True, key=f"{key_prefix}_save_val"):
+            if st.button("💾 Save Validated Copy to Book Library", width="stretch", key=f"{key_prefix}_save_val"):
                 try:
                     saved_rel = save_validated_cb(file_bytes, filename)
                     st.success(f"Saved validated copy to `{saved_rel}`")
@@ -9322,7 +9325,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if st.button(
             "📖 Run Human-Quality Book AI Test",
             key="book_human_quality_test_btn",
-            use_container_width=True,
+            width="stretch",
             help="Translates a multi-paragraph literary book excerpt (idioms, dialogue, dates) through Pass 1 + Pass 2 Humanizer and grades fluency (0-100).",
         ):
             if not target_langs or source_lang == primary_tgt_preview:
@@ -9587,7 +9590,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if st.button(
                     _lbl,
                     key=f"guided_step_btn_{_s_item['tab_key']}",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=_is_cur,
                     help=_s_item["hint"],
                 ):
@@ -9600,7 +9603,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     f"Next: Step {_nxt['step']} →",
                     type="primary",
                     key="guided_next_step_btn",
-                    use_container_width=True,
+                    width="stretch",
                     help=_nxt["hint"],
                 ):
                     request_tab_navigation(st.session_state, _nxt["tab_key"])
@@ -9963,7 +9966,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     if st.button(
                         "⚙️ Open Pipeline Settings & Capacity Pop-Up",
                         type="primary" if st.session_state.get("_preflight_approved_sig") != _upload_pf_sig else "secondary",
-                        use_container_width=True,
+                        width="stretch",
                         key="step1_open_preflight_dialog_btn",
                     ):
                         st.session_state["_preflight_modal_open"] = True
@@ -10550,7 +10553,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 mime=eart["mime"],
                                 type="primary",
                                 key=f"instant_exact_dl_{elg}_{eart['filename']}",
-                                use_container_width=True,
+                                width="stretch",
                             )
                             diag_txt = ""
                             if int(eart.get("translated_images_count", 0)) > 0:
@@ -10758,7 +10761,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         with nh1:
                             if st.button(
                                 "📝 Open in Page Editing Studio →",
-                                use_container_width=True,
+                                width="stretch",
                                 key="step3_ready_open_word_btn",
                             ):
                                 request_tab_navigation(st.session_state, "word")
@@ -10766,7 +10769,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         with nh2:
                             if st.button(
                                 "➡️ Send Book to ✍️ Editorial Studio (Glossary, Human Review & EPUB 3)",
-                                use_container_width=True,
+                                width="stretch",
                                 key="step3_handoff_to_editorial_btn",
                             ):
                                 from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
@@ -11033,7 +11036,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             if st.button(
                                 f"🧹 Merge / Remove {dup_scan['duplicate_count']} Duplicate(s)",
                                 type="primary",
-                                use_container_width=True,
+                                width="stretch",
                                 key="book_lib_dedup_btn",
                             ):
                                 dedup_res = deduplicate_book_library(
@@ -11058,7 +11061,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     }
                                     for g in dup_scan["duplicate_groups"]
                                 ],
-                                use_container_width=True,
+                                width="stretch",
                                 hide_index=True,
                             )
 
@@ -11117,7 +11120,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     if st.button(
                                         gate["next_action_label"],
                                         type="primary",
-                                        use_container_width=True,
+                                        width="stretch",
                                         key=f"lib_next_action_{bname}",
                                     ):
                                         act_t = gate.get("next_action_type")
@@ -11187,7 +11190,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             )
                                         else:
                                             dl_fmt = "original"
-                                            st.caption("🔒 Proofread first")
+                                            st.caption("📝 Needs Proofreading & Benchmark")
                                     with t_prev:
                                         prev_token = f"{fpath_str}|{dl_fmt}"
                                         if st.button("👁️ View", key=f"tree_view_{bname}_{rel_label}"):
@@ -11196,13 +11199,26 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             st.rerun()
                                     with t_dl:
                                         if _item_ready_dl:
+                                            _f_size_b = fpath.stat().st_size if fpath.is_file() else 0
+                                            _prep_cache_dir = fpath.parent / ".prepared_exports"
+                                            _prep_cache_file = _prep_cache_dir / f"{fpath.stem}.{dl_fmt}"
+                                            _has_disk_prep = (
+                                                dl_fmt != "original"
+                                                and _prep_cache_file.is_file()
+                                                and _prep_cache_file.stat().st_mtime >= fpath.stat().st_mtime
+                                            )
+                                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 25 * 1024 * 1024)
                                             prep_token = f"{fpath_str}|{dl_fmt}"
-                                            if st.session_state.get("prepared_book_dl_token") == prep_token:
+                                            if _instant_orig or _has_disk_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
                                                 try:
                                                     if dl_fmt == "original":
                                                         dl_bytes = fpath.read_bytes()
                                                         dl_name = fpath.name
                                                         dl_mime = _mime_for_path(fpath)
+                                                    elif _has_disk_prep:
+                                                        dl_bytes = _prep_cache_file.read_bytes()
+                                                        dl_name = _prep_cache_file.name
+                                                        dl_mime = _mime_for_path(_prep_cache_file)
                                                     else:
                                                         conv = convert_saved_book_file(
                                                             fpath,
@@ -11213,22 +11229,55 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                                         dl_bytes = conv["bytes"]
                                                         dl_name = conv["filename"]
                                                         dl_mime = conv["mime"]
+                                                        try:
+                                                            _prep_cache_dir.mkdir(parents=True, exist_ok=True)
+                                                            atomic_write_bytes(_prep_cache_file, dl_bytes)
+                                                        except Exception:
+                                                            pass
                                                     st.download_button(
                                                         label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
                                                         data=dl_bytes,
                                                         file_name=dl_name,
                                                         mime=dl_mime,
                                                         type="primary",
+                                                        width="stretch",
                                                         key=f"tree_dl_{bname}_{rel_label}_{dl_fmt}",
                                                     )
                                                 except Exception as conv_exc:
                                                     st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
                                             else:
-                                                if st.button("📦 Prepare", key=f"tree_prep_{bname}_{rel_label}"):
+                                                if st.button(
+                                                    f"📦 Prepare {dl_fmt.upper() if dl_fmt != 'original' else ''}".strip(),
+                                                    width="stretch",
+                                                    key=f"tree_prep_{bname}_{rel_label}_{dl_fmt}",
+                                                ):
                                                     st.session_state["prepared_book_dl_token"] = prep_token
                                                     st.rerun()
                                         else:
-                                            st.caption("⏳ Pending")
+                                            if st.button(
+                                                "📝 Proofread Now →",
+                                                type="primary",
+                                                width="stretch",
+                                                key=f"tree_next_proof_{bname}_{rel_label}",
+                                                help="Opens this exact file in Page Editing Studio to complete Grammar, Alignment, Human Polish & Benchmark so Download unlocks.",
+                                            ):
+                                                try:
+                                                    _ld_row = load_local_file_into_editor_bundle(
+                                                        str(fpath),
+                                                        ctx=ctx_books,
+                                                        storage_manager=storage_manager,
+                                                    )
+                                                    st.session_state["studio_local_bundle"] = _ld_row
+                                                    st.session_state["_pending_studio_source_mode"] = "local_file"
+                                                    st.session_state.pop("word_active_page", None)
+                                                    request_tab_navigation(
+                                                        st.session_state,
+                                                        "word",
+                                                        notice=f"📝 Loaded `{fpath.name}` into **Page Editing Studio** — complete Steps 1–5 to unlock Download!",
+                                                    )
+                                                    st.rerun()
+                                                except Exception as _row_exc:
+                                                    st.error(f"Could not open file in Studio: {sanitize_error_message(_row_exc)}")
                                     with t_tr:
                                         if st.button("🗑️", key=f"tree_trash_{bname}_{rel_label}", help="Move to 7-day Trash"):
                                             soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
@@ -11269,13 +11318,26 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     st.session_state.pop("active_book_preview_override", None)
                                     st.rerun()
                             with c2:
+                                _f_sz_flat = fpath.stat().st_size if fpath.is_file() else 0
+                                _flat_prep_dir = fpath.parent / ".prepared_exports"
+                                _flat_prep_file = _flat_prep_dir / f"{fpath.stem}.{dl_fmt}"
+                                _has_flat_prep = (
+                                    dl_fmt != "original"
+                                    and _flat_prep_file.is_file()
+                                    and _flat_prep_file.stat().st_mtime >= fpath.stat().st_mtime
+                                )
+                                _instant_flat = (dl_fmt == "original" and _f_sz_flat <= 25 * 1024 * 1024)
                                 prep_token = f"{fpath_str}|{dl_fmt}"
-                                if st.session_state.get("prepared_book_dl_token") == prep_token:
+                                if _instant_flat or _has_flat_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
                                     try:
                                         if dl_fmt == "original":
                                             dl_bytes = fpath.read_bytes()
                                             dl_name = fpath.name
                                             dl_mime = _mime_for_path(fpath)
+                                        elif _has_flat_prep:
+                                            dl_bytes = _flat_prep_file.read_bytes()
+                                            dl_name = _flat_prep_file.name
+                                            dl_mime = _mime_for_path(_flat_prep_file)
                                         else:
                                             conv = convert_saved_book_file(
                                                 fpath,
@@ -11286,6 +11348,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             dl_bytes = conv["bytes"]
                                             dl_name = conv["filename"]
                                             dl_mime = conv["mime"]
+                                            try:
+                                                _flat_prep_dir.mkdir(parents=True, exist_ok=True)
+                                                atomic_write_bytes(_flat_prep_file, dl_bytes)
+                                            except Exception:
+                                                pass
                                         st.download_button(
                                             label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
                                             data=dl_bytes,
@@ -11297,7 +11364,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     except Exception as conv_exc:
                                         st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
                                 else:
-                                    if st.button("📦 Prepare", key=f"prep_book_{book_name}_{rel_label}"):
+                                    if st.button(f"📦 Prepare {dl_fmt.upper()}", key=f"prep_book_{book_name}_{rel_label}_{dl_fmt}"):
                                         st.session_state["prepared_book_dl_token"] = prep_token
                                         st.rerun()
                             with c3:

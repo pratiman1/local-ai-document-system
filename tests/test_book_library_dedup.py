@@ -200,3 +200,17 @@ def test_studio_viewers_enforce_single_door_book_library_downloads() -> None:
     ed_src = Path("services/editorial_studio_ui.py").read_text(encoding="utf-8")
     assert "ed_pub_dl_" not in ed_src
     assert "ed_save_to_book_lib_btn" in ed_src
+
+
+def test_book_library_has_per_row_proofread_cta_and_persistent_prepared_downloads() -> None:
+    """
+    Regression guard: Book Library Tree View must show an actionable per-row
+    `📝 Proofread Now →` button (instead of dead `⏳ Pending` text) and persist
+    prepared cross-format exports on disk (`.prepared_exports`) so refresh never
+    resets the Download button back to Prepare.
+    """
+    web_src = Path("web_app.py").read_text(encoding="utf-8")
+    assert "tree_next_proof_" in web_src
+    assert 'st.caption("⏳ Pending")' not in web_src
+    assert ".prepared_exports" in web_src
+    assert "_instant_orig" in web_src

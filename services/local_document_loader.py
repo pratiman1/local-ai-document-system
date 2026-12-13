@@ -66,6 +66,8 @@ def list_tenant_editable_files(
             for fpath in sorted(books_root.rglob("*")):
                 if not fpath.is_file():
                     continue
+                if any(part.startswith(".") for part in fpath.relative_to(books_root).parts):
+                    continue
                 if fpath.suffix.lower() not in EDITABLE_LOCAL_EXTENSIONS:
                     continue
                 verified = storage_manager.verify_path_ownership(fpath, context=ctx, require_job=False)
