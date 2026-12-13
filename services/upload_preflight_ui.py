@@ -1,33 +1,56 @@
 """
 services/upload_preflight_ui.py
 -------------------------------
-Native Streamlit `@st.dialog` Upload Preflight & Pipeline Approval Pop-Up for KLINGUA AI.
+Native Streamlit `@st.dialog` Upload Preflight, Interactive Pipeline Settings,
+Live Effect Demonstrator & Server Capacity Advisor Pop-Up for KLINGUA AI.
 
-Displays automatically when a user uploads a document (or picks a Source Book from
-Book Library) so they see:
-  1. Exact tailored steps the system will execute.
-  2. Auto-configured Primary Translation Model, Automatic Fallback Model, and AI Polish Engine.
-  3. Live subsystem running/stopped status with clear Start/Stop/Free-RAM advice & RBAC controls.
-  4. Explicit user acceptance gate ("Accept Plan & Move Ahead with Pipeline") that immediately
-     launches the durable background conversion job.
+Displays automatically when a user uploads one or more books (or picks Source Book(s)
+from Book Library) so they can:
+  1. Configure Pipeline Settings directly inside the pop-up (Multi-Language selection,
+     Multi-Book batch overview, Quality/Tone, Output Format, Parallel Workers, Core Indic Refinement).
+  2. See the LIVE Effect of those settings (Books × Languages = Deliverables, Est. Runtime,
+     Peak RAM, Sequential Queue strategy) compared against real Server Capacity & Optimum Load.
+  3. Apply 1-click Optimum Recommended Settings tuned to the server's hardware.
+  4. Review auto-configured Primary & Fallback models + live subsystem Start/Stop/Free-RAM controls.
+  5. Accept & Move Ahead to launch the hardened pipeline flawlessly.
 
 100% pure-Python — zero PySide6 and zero `ui/` imports.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import streamlit as st
 
 from services.ai_usage_ledger import format_usd
 from services.upload_preflight import (
     auto_configure_preflight_environment,
+    compute_system_capacity_recommendation,
     execute_preflight_subsystem_action,
 )
 
+_QUALITY_OPTIONS = {
+    "balanced_1b": "Balanced Human-Like (Recommended)",
+    "max_literary": "Maximum Literary Quality (Slower · Deep SOV)",
+    "fast_draft": "Fast Draft (Low CPU / Large 100+ Page Books)",
+}
+_TONE_OPTIONS = [
+    "Natural Book / Literary",
+    "Formal / Academic",
+    "Legal / Court Official",
+    "Simple / Conversational",
+]
+_OUTPUT_FMT_OPTIONS = {
+    "same_as_input": "Same Format as Input (100% Exact Fidelity)",
+    "pdf": "Precision PDF (HarfBuzz + Noto Fonts)",
+    "docx": "Word Document (.docx)",
+    "html": "Interactive HTML5 Book (.html)",
+    "xlsx": "Bilingual Excel Sheet (.xlsx)",
+}
 
-@st.dialog("🚀 Translation Preflight & Pipeline Plan", width="large")
+
+@st.dialog("🚀 Translation Preflight, Pipeline Settings & Capacity Plan", width="large")
 def show_upload_preflight_dialog(
     *,
     plan: Dict[str, Any],
@@ -35,53 +58,144 @@ def show_upload_preflight_dialog(
     current_user: Optional[Any] = None,
     code_to_label: Optional[Dict[str, str]] = None,
     model_mgr: Optional[Any] = None,
+    batch_books: Optional[Sequence[Dict[str, Any]]] = None,
+    available_lang_codes: Optional[Sequence[str]] = None,
 ) -> None:
-    """Modal pop-up presenting the full preflight blueprint, model chain, subsystem status & accept gate."""
+    """Interactive modal pop-up for Pipeline Settings, Capacity Advisor, Model Chain & Launch."""
     lbl = lambda c: (code_to_label or {}).get(c, str(c).upper())
-    src_lbl = lbl(plan["source_lang"])
-    tgt_lbl = ", ".join(lbl(t) for t in (plan.get("target_langs") or [])) or "Select Target Language"
+    src_lang = str(plan.get("source_lang") or "eng")
+    src_lbl = lbl(src_lang)
 
-    # ---- Header Summary ----
-    h1, h2, h3, h4 = st.columns(4)
-    h1.metric("Document", plan["format"], f"{plan['total_pages']} page(s)")
-    h2.metric("Extraction Mode", "Hybrid OCR" if plan["needs_ocr"] else "Native Digital", f"{plan['scanned_pages']} scanned")
-    h3.metric("Language Route", f"{src_lbl} →", tgt_lbl)
-    h4.metric("Est. Duration", f"~{max(1, int(round(plan['estimated_seconds'])))}s", f"{plan.get('disk_models_count', 0)} model(s) on disk")
+    books_list = list(batch_books or [{"filename": plan["filename"], "pages": plan["total_pages"], "format": plan["format"]}])
+    num_books = max(1, len(books_list))
+    total_batch_pages = sum(max(1, int(b.get("pages") or 1)) for b in books_list)
 
-    st.caption(f"📄 File: `{plan['filename']}`")
+    # Apply 1-click Optimum Recommended Settings if queued
+    opt_apply = st.session_state.pop("_pf_apply_optimum_preset", None)
+    if isinstance(opt_apply, dict):
+        st.session_state["pf_dlg_quality_mode"] = opt_apply["quality_mode"]
+        st.session_state["pf_dlg_workers"] = opt_apply["workers"]
+        st.session_state["pf_dialog_core_indic_chk"] = True
 
-    # ---- Section 1: Exact Pipeline Steps ----
+    # ---- Section 1: Interactive Pipeline Settings (Live Effect) ----
     with st.container(border=True):
-        st.markdown("##### 📋 1. Exact Steps the System Will Execute")
+        st.markdown("##### ⚙️ 1. Pipeline Settings (Change Any Setting to See Live Load & Output Effect)")
+
+        lang_pool = [c for c in (available_lang_codes or list((code_to_label or {}).keys()) or ["hin", "mar", "ben", "tam", "tel", "guj", "kan", "mal", "pan", "urd", "eng"]) if c != src_lang]
+        default_tgts = [t for t in (plan.get("target_langs") or ["hin"]) if t in lang_pool] or (lang_pool[:1] if lang_pool else ["hin"])
+
+        ps1, ps2 = st.columns([2.2, 1.8])
+        with ps1:
+            chosen_target_langs = st.multiselect(
+                f"Target Languages (Source: {src_lbl} — select 1 or more)",
+                options=lang_pool,
+                default=default_tgts,
+                format_func=lbl,
+                key="pf_dlg_target_langs",
+            )
+        with ps2:
+            chosen_output_fmt = st.selectbox(
+                "Final Deliverable Format",
+                options=list(_OUTPUT_FMT_OPTIONS.keys()),
+                format_func=lambda k: _OUTPUT_FMT_OPTIONS[k],
+                key="pf_dlg_output_fmt",
+            )
+
+        ps3, ps4, ps5 = st.columns([1.6, 1.5, 1.1])
+        with ps3:
+            chosen_quality = st.selectbox(
+                "Human-Quality Mode",
+                options=list(_QUALITY_OPTIONS.keys()),
+                format_func=lambda k: _QUALITY_OPTIONS[k],
+                key="pf_dlg_quality_mode",
+            )
+        with ps4:
+            chosen_tone = st.selectbox(
+                "Tone / Register",
+                options=_TONE_OPTIONS,
+                key="pf_dlg_tone",
+            )
+        with ps5:
+            chosen_workers = st.slider(
+                "Parallel Workers",
+                min_value=1,
+                max_value=4,
+                value=int(st.session_state.get("pf_dlg_workers", 2)),
+                key="pf_dlg_workers",
+                help="Parallelizes OCR & Grammar while keeping PyTorch ML serialized (1 slot) for VPS safety.",
+            )
+
+        _enable_core_ref = st.checkbox(
+            "🇮🇳 Run Full Offline Indian-Language Core Pipeline Automatically (Translation → 100% Indic Grammar → Input Alignment → Human-Like SOV Polish → Benchmark)",
+            value=bool(st.session_state.get("_preflight_enable_core_indic_refinement", True)),
+            key="pf_dialog_core_indic_chk",
+        )
+        st.session_state["_preflight_enable_core_indic_refinement"] = _enable_core_ref
+
+        if num_books > 1:
+            st.markdown(f"**📚 Multi-Book Batch Loaded ({num_books} Books · {total_batch_pages} Total Pages):**")
+            st.dataframe(
+                [{"#": i, "Book File": b["filename"], "Format": str(b.get("format", "PDF")).upper(), "Pages": b.get("pages", 1)} for i, b in enumerate(books_list, start=1)],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    # ---- Section 2: Live Effect Demonstration & Server Capacity Recommendation ----
+    live_cap = compute_system_capacity_recommendation(
+        num_books=num_books,
+        total_pages=total_batch_pages,
+        num_languages=max(1, len(chosen_target_langs)),
+        quality_mode=chosen_quality,
+        max_workers=chosen_workers,
+        enable_core_refinement=_enable_core_ref,
+        output_format=_OUTPUT_FMT_OPTIONS.get(chosen_output_fmt, chosen_output_fmt),
+        host_capacity=(plan.get("capacity_report") or {}).get("host_capacity"),
+    )
+    eff = live_cap["effects"]
+    hcap = live_cap["host_capacity"]
+
+    with st.container(border=True):
+        cap_h1, cap_h2 = st.columns([2.3, 1.5])
+        with cap_h1:
+            st.markdown(f"##### 📊 2. Live Effect of Settings & Server Capacity Advisor — {live_cap['load_badge']}")
+        with cap_h2:
+            if st.button("⚡ Apply Optimum Recommended Settings", use_container_width=True, key="pf_dlg_apply_opt_btn"):
+                st.session_state["_pf_apply_optimum_preset"] = {
+                    "quality_mode": live_cap["recommended_quality_mode"],
+                    "workers": live_cap["optimum_workers"],
+                }
+                st.rerun()
+
+        cm1, cm2, cm3, cm4 = st.columns(4)
+        cm1.metric("Workload Matrix", f"{num_books} × {len(chosen_target_langs)}", f"{live_cap['conversion_units']} output(s)")
+        cm2.metric("Total Page-Passes", str(live_cap["total_page_passes"]), f"Optimum <= {live_cap['optimum_pages_per_batch']}")
+        cm3.metric("Est. Runtime", eff["estimated_runtime_label"], f"Peak RAM ~{eff['estimated_peak_ram_gb']} GB")
+        cm4.metric("Server Capacity", f"{hcap['total_ram_gb']:.1f} GB RAM", f"{hcap['cpu_cores']} vCPU · {hcap['swap_gb']:.1f}G Swap")
+
+        st.progress(min(1.0, float(live_cap["load_pct"]) / 100.0))
+        st.caption(
+            f"**🎯 Live Effect Preview:** {eff['workload_formula']} · **Strategy:** {eff['execution_strategy']}  \n"
+            f"**📦 Output Effect:** {eff['output_effect']}"
+        )
+        for rec_line in live_cap["recommendations"]:
+            st.markdown(f"- {rec_line}")
+
+    # ---- Section 3: Exact Steps & Metadata-Driven Indian-Language Core Engine ----
+    _icp = plan.get("indic_core_plan") or {}
+    with st.expander("📋 3. Exact 6-Step Pipeline Blueprint & Document Metadata Intelligence", expanded=False):
+        if _icp.get("is_indian_language_job"):
+            ic1, ic2, ic3, ic4 = st.columns(4)
+            ic1.metric("Domain", str(_icp.get("content_domain", "general")).replace("_", " ").title())
+            ic2.metric("Source Script", str(_icp.get("indic_script_profile", "Latin")))
+            ic3.metric("Input Alignment", str(_icp.get("dominant_alignment", "justify")).title())
+            ic4.metric("Grammar Model", str(_icp.get("grammar_model_name", "qwen2.5:3b-instruct")))
+            st.caption(f"🧠 **2-Phase RAM Handoff:** {_icp.get('memory_handoff_plan', '')}")
         for stp in plan.get("pipeline_steps") or []:
             st.markdown(f"**Step {stp['step']} — {stp['title']}:** {stp['detail']}")
 
-    # ---- Section 1B: Metadata-Driven Offline Indian-Language Core Engine ----
-    _icp = plan.get("indic_core_plan") or {}
-    if _icp.get("is_indian_language_job"):
-        with st.container(border=True):
-            st.markdown("##### 🇮🇳 Offline Indian-Language Core Engine (Auto-Configured from Metadata)")
-            ic1, ic2, ic3, ic4 = st.columns(4)
-            ic1.metric("Content Domain", str(_icp.get("content_domain", "general")).replace("_", " ").title())
-            ic2.metric("Source Script", str(_icp.get("indic_script_profile", "Latin")))
-            ic3.metric("Input Alignment", str(_icp.get("dominant_alignment", "justify")).title())
-            ic4.metric("VPS RAM Profile", "Full Literary" if _icp.get("recommended_ram_tier") == "full_literary" else "VPS Light")
-            st.caption(
-                f"🧠 **2-Phase Sequential RAM Handoff:** {_icp.get('memory_handoff_plan', '')}  \n"
-                f"✍️ **Offline Grammar & Human-Prose Model:** {_icp.get('grammar_engine_label', '')}"
-            )
-            _enable_core_ref = st.checkbox(
-                "Run Full Core Indian-Language Pipeline Automatically (Translation → 100% Indic Grammar → Input Alignment → Human-Like SOV Polish → Benchmark)",
-                value=bool(st.session_state.get("_preflight_enable_core_indic_refinement", True)),
-                key="pf_dialog_core_indic_chk",
-            )
-            st.session_state["_preflight_enable_core_indic_refinement"] = _enable_core_ref
-            st.session_state["_preflight_grammar_model_name"] = str(_icp.get("grammar_model_name") or "qwen2.5:3b-instruct")
-            st.session_state["_preflight_dominant_alignment"] = str(_icp.get("dominant_alignment") or "justify")
-
-    # ---- Section 2: Auto-Configured Models & Fallback Chain ----
+    # ---- Section 4: Auto-Configured Models & Fallback Chain ----
     with st.container(border=True):
-        st.markdown("##### 🤖 2. Auto-Configured Models & Automatic Fallback Chain")
+        st.markdown("##### 🤖 4. Auto-Configured Models & Automatic Fallback Chain")
         ready_models: List[Dict[str, Any]] = list(plan.get("ready_models") or [])
         prim_m = plan.get("primary_model")
         fall_m = plan.get("fallback_model")
@@ -109,29 +223,28 @@ def show_upload_preflight_dialog(
             if alt_ready:
                 st.success(f"🛡️ {alt_ready[0]['label']}")
             else:
-                st.caption("Single downloaded model active (no secondary fallback needed).")
+                st.caption("Single downloaded model active.")
         with m3:
-            st.markdown("**AI Literary Polish & Benchmark**")
-            st.info(plan.get("polish_engine_label", "Offline Rules"))
+            st.markdown("**Grammar & Human Polish**")
+            st.info(plan.get("polish_engine_label", "Offline Indic Rules"))
 
-        # Show DigitalOcean AI cost awareness if DO AI is configured
         if plan.get("do_configured"):
             bchk = plan.get("budget_check") or {}
             cest = plan.get("cost_estimate") or {}
             if bchk.get("allowed"):
                 st.caption(
-                    f"💰 **DigitalOcean AI Cost Transparency:** Est. post-translation polish `{format_usd(cest.get('estimated_cost_usd', 0.0))}` "
+                    f"💰 **DigitalOcean AI Cost:** Est. polish `{format_usd(cest.get('estimated_cost_usd', 0.0))}` "
                     f"(≈ ₹{float(cest.get('estimated_cost_inr', 0.0)):.2f}) · "
-                    f"Your remaining monthly budget: **{format_usd(bchk.get('remaining_usd', 0.0))}** / **{format_usd(bchk.get('user_monthly_budget_usd', 0.0))}**"
+                    f"Remaining monthly budget: **{format_usd(bchk.get('remaining_usd', 0.0))}**"
                 )
             else:
-                st.warning(f"🔒 **Admin Budget/RBAC Notice:** {bchk.get('reason')} — Translation will run 100% locally with zero cloud charges.")
+                st.warning(f"🔒 **Admin Budget/RBAC:** {bchk.get('reason')} — Runs 100% locally with zero cloud cost.")
 
-    # ---- Section 3: Live Subsystem Health — What Is Running / What to Start or Stop ----
+    # ---- Section 5: Live Subsystem Health — What Is Running / What to Start or Stop ----
     with st.container(border=True):
         sc_hdr1, sc_hdr2 = st.columns([2.4, 1.4])
         with sc_hdr1:
-            st.markdown("##### 🩺 3. Live System & Model Status (What Is Running / What to Start or Stop)")
+            st.markdown("##### 🩺 5. Live System & Model Status (What Is Running / What to Start or Stop)")
         with sc_hdr2:
             if st.button("🔧 Auto-Configure Required Systems", use_container_width=True, key="pf_dialog_auto_cfg_btn"):
                 res_cfg = auto_configure_preflight_environment(plan, actor=current_user, model_mgr=model_mgr)
@@ -171,15 +284,17 @@ def show_upload_preflight_dialog(
                 elif act != "none" and admin_only and not is_admin:
                     st.caption("🔒 Admin only")
 
-    # ---- Blocking Issues (if any) ----
+    # ---- Blocking Issues ----
     blocking = list(plan.get("blocking_issues") or [])
+    if not chosen_target_langs:
+        blocking = ["Select at least 1 target language above."] + blocking
     if blocking:
         st.error("⚠️ **Action Required Before Starting Pipeline:**\n" + "\n".join(f"- {b}" for b in blocking))
 
-    # ---- Section 4: Explicit Acceptance & Move Ahead Gate ----
+    # ---- Section 6: Accept Plan & Move Ahead ----
     st.divider()
     accept_plan = st.checkbox(
-        "I have reviewed the pipeline steps, configured models/fallback, and live system status — proceed with conversion.",
+        f"I reviewed the pipeline settings ({num_books} book(s) × {len(chosen_target_langs)} language(s)), capacity advisor, and models — proceed.",
         value=True if not blocking else False,
         key="pf_dialog_accept_chk",
     )
@@ -187,15 +302,22 @@ def show_upload_preflight_dialog(
     f1, f2 = st.columns([2.2, 1.2])
     with f1:
         if st.button(
-            "🚀 Accept Plan & Move Ahead with Pipeline",
+            f"🚀 Accept & Launch Pipeline ({num_books} Book(s) × {len(chosen_target_langs)} Lang(s))",
             type="primary",
             use_container_width=True,
             disabled=(bool(blocking) or not accept_plan),
             key="pf_dialog_launch_btn",
         ):
             st.session_state["_preflight_approved_sig"] = upload_sig
+            st.session_state["_preflight_target_langs"] = list(chosen_target_langs)
             st.session_state["_preflight_selected_primary_model"] = chosen_primary
             st.session_state["_preflight_selected_fallback_model"] = chosen_fallback
+            st.session_state["_preflight_quality_mode"] = chosen_quality
+            st.session_state["_preflight_tone_profile"] = chosen_tone
+            st.session_state["_preflight_max_workers"] = int(chosen_workers)
+            st.session_state["_preflight_output_format"] = chosen_output_fmt
+            st.session_state["_preflight_grammar_model_name"] = str(_icp.get("grammar_model_name") or "qwen2.5:3b-instruct")
+            st.session_state["_preflight_dominant_alignment"] = str(_icp.get("dominant_alignment") or "justify")
             st.session_state["_preflight_modal_open"] = False
             st.session_state["_preflight_trigger_launch"] = True
             st.rerun()

@@ -24,6 +24,7 @@ this module computes a complete, deterministic Preflight Plan:
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -41,6 +42,202 @@ from services.translation_models import (
     get_model_disk_checklist,
     list_available_translation_models,
 )
+
+
+def detect_host_capacity() -> Dict[str, Any]:
+    """
+    100% stdlib host hardware capacity probe (CPU cores, RAM, Swap) for VPS-safe load sizing.
+    Reads `/proc/meminfo` on Ubuntu/Linux and degrades cleanly on macOS/other OS.
+    """
+    cpu_cores = max(1, int(os.cpu_count() or 2))
+    total_ram_gb = 4.0
+    avail_ram_gb = 2.0
+    swap_gb = 0.0
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            kv: Dict[str, int] = {}
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split(":")
+                if len(parts) == 2:
+                    num = parts[1].strip().split()[0]
+                    if num.isdigit():
+                        kv[parts[0].strip()] = int(num)
+            if "MemTotal" in kv:
+                total_ram_gb = round(kv["MemTotal"] / (1024.0 * 1024.0), 2)
+            if "MemAvailable" in kv:
+                avail_ram_gb = round(kv["MemAvailable"] / (1024.0 * 1024.0), 2)
+            elif "MemFree" in kv:
+                avail_ram_gb = round(kv["MemFree"] / (1024.0 * 1024.0), 2)
+            if "SwapTotal" in kv:
+                swap_gb = round(kv["SwapTotal"] / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
+    else:
+        try:
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            phys_pg = os.sysconf("SC_PHYS_PAGES")
+            if page_sz > 0 and phys_pg > 0:
+                total_ram_gb = round((page_sz * phys_pg) / (1024.0 ** 3), 2)
+                avail_ram_gb = round(total_ram_gb * 0.55, 2)
+        except Exception:
+            pass
+
+    if total_ram_gb <= 6.5:
+        tier_key = "vps_4gb"
+        tier_label = f"CPU VPS ({total_ram_gb:.1f} GB RAM · {swap_gb:.1f} GB Swap · {cpu_cores} vCPU)"
+    elif total_ram_gb <= 18.0:
+        tier_key = "mid_16gb"
+        tier_label = f"Balanced Server ({total_ram_gb:.1f} GB RAM · {cpu_cores} vCPU)"
+    else:
+        tier_key = "studio_32gb"
+        tier_label = f"High-Capacity Studio ({total_ram_gb:.1f} GB RAM · {cpu_cores} vCPU)"
+
+    return {
+        "cpu_cores": cpu_cores,
+        "total_ram_gb": total_ram_gb,
+        "available_ram_gb": avail_ram_gb,
+        "swap_gb": swap_gb,
+        "tier_key": tier_key,
+        "tier_label": tier_label,
+    }
+
+
+def compute_system_capacity_recommendation(
+    *,
+    num_books: int = 1,
+    total_pages: int = 1,
+    num_languages: int = 1,
+    quality_mode: str = "balanced_1b",
+    max_workers: int = 2,
+    enable_core_refinement: bool = True,
+    output_format: str = "same_as_input",
+    host_capacity: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates the exact load (`num_books × num_languages`, total page passes, quality mode,
+    parallel workers) against real server capacity and returns:
+      - Maximum safe load vs Optimum recommended load
+      - Live demonstration of the effect of current settings (RAM peak, runtime, outputs)
+      - Actionable recommendations & 1-click optimum preset values.
+    """
+    cap = host_capacity if isinstance(host_capacity, dict) else detect_host_capacity()
+    tier = cap["tier_key"]
+    cores = int(cap["cpu_cores"])
+    ram_gb = float(cap["total_ram_gb"])
+
+    books_n = max(1, int(num_books))
+    pages_n = max(1, int(total_pages))
+    langs_n = max(1, int(num_languages))
+    workers_n = max(1, min(4, int(max_workers)))
+
+    if tier == "vps_4gb":
+        opt_langs = 2
+        opt_pages = 40
+        max_safe_pages = 120
+        opt_workers = min(2, cores)
+        max_concurrent_books = 1
+    elif tier == "mid_16gb":
+        opt_langs = 4
+        opt_pages = 120
+        max_safe_pages = 300
+        opt_workers = min(3, cores)
+        max_concurrent_books = 1
+    else:
+        opt_langs = 6
+        opt_pages = 300
+        max_safe_pages = 800
+        opt_workers = min(4, cores)
+        max_concurrent_books = 2
+
+    conversion_units = books_n * langs_n
+    total_page_passes = pages_n * langs_n
+
+    # Estimate runtime & peak RAM based on settings
+    sec_per_page = 3.5 if quality_mode == "fast_draft" else (5.5 if quality_mode == "balanced_1b" else 8.0)
+    if enable_core_refinement:
+        sec_per_page += 2.0
+    worker_speedup = 1.0 + 0.25 * max(0, workers_n - 1)
+    est_sec = round((total_page_passes * sec_per_page) / worker_speedup, 1)
+    if est_sec < 60:
+        est_lbl = f"~{int(round(est_sec))} sec"
+    else:
+        est_lbl = f"~{est_sec / 60.0:.1f} min"
+
+    # Sequential 2-phase RAM handoff caps peak RAM safely
+    est_peak_ram_gb = round(min(ram_gb + float(cap.get("swap_gb", 0.0)), 2.2 + (0.25 * workers_n) + (0.4 if quality_mode == "max_literary" else 0.0)), 2)
+
+    # Compute load % relative to optimum capacity
+    page_load_pct = (total_page_passes / float(max(1, opt_pages))) * 100.0
+    lang_load_pct = (langs_n / float(max(1, opt_langs))) * 100.0
+    load_pct = int(round(max(page_load_pct * 0.7 + lang_load_pct * 0.3, (books_n / 3.0) * 55.0)))
+
+    if total_page_passes <= opt_pages and langs_n <= opt_langs and books_n <= 2:
+        load_level = "optimal"
+        load_badge = f"🟢 Optimal Load ({min(100, load_pct)}% of sweet spot)"
+    elif total_page_passes <= max_safe_pages:
+        load_level = "heavy"
+        load_badge = f"🟡 Heavy Load ({load_pct}% — Sequential Queue Keeps VPS Safe)"
+    else:
+        load_level = "overloaded"
+        load_badge = f"🔴 Above Optimum Capacity ({load_pct}% — Recommend Reducing Batch)"
+
+    rec_quality = "fast_draft" if (tier == "vps_4gb" and total_page_passes > 80) else "balanced_1b"
+    recommendations: List[str] = [
+        f"**Server Capacity ({cap['tier_label']}):** Optimum load is up to **{opt_pages} total page-passes** "
+        f"({opt_langs} language(s) at a time, **{max_concurrent_books} book processed sequentially** at a time, **{opt_workers} worker threads**).",
+    ]
+    if books_n > 1:
+        recommendations.append(
+            f"**Multi-Book Batch ({books_n} books queued):** System will process books **1-by-1 sequentially** and unload RAM between books so peak memory stays ~{est_peak_ram_gb} GB."
+        )
+    if langs_n > opt_langs:
+        recommendations.append(
+            f"**Multi-Language Advisory:** You selected **{langs_n} languages** (optimum for this server is **1–{opt_langs}** per run). "
+            f"All {langs_n} languages will still run safely in sequence, taking {est_lbl}."
+        )
+    if workers_n > opt_workers:
+        recommendations.append(
+            f"**Worker Tuning:** Lower parallel workers from `{workers_n}` → `{opt_workers}` to avoid CPU contention on {cores} vCPU."
+        )
+    if tier == "vps_4gb" and total_page_passes > max_safe_pages:
+        recommendations.append(
+            f"**Large Workload Tip:** `{total_page_passes}` page-passes exceeds single-batch sweet spot ({max_safe_pages}). "
+            "Use **Optimum Preset** (`balanced_1b` / `2 workers`) or split into 2 smaller batches for fastest turnaround."
+        )
+
+    effects = {
+        "workload_formula": f"{books_n} Book(s) × {langs_n} Language(s) = {conversion_units} Deliverable(s) ({total_page_passes} total page-passes)",
+        "estimated_runtime_label": est_lbl,
+        "estimated_runtime_seconds": est_sec,
+        "estimated_peak_ram_gb": est_peak_ram_gb,
+        "execution_strategy": "Sequential 1-Book-at-a-Time Queue + 2-Phase RAM Handoff" if books_n > 1 else "Single-Book 2-Phase RAM Handoff",
+        "output_effect": (
+            f"Generates {conversion_units} exact-fidelity `{output_format}` copy(s) + editable studio drafts"
+            + (" + 100% Indic Grammar, Input Alignment & Human SOV Polish" if enable_core_refinement else "")
+        ),
+    }
+
+    return {
+        "host_capacity": cap,
+        "num_books": books_n,
+        "total_pages": pages_n,
+        "num_languages": langs_n,
+        "conversion_units": conversion_units,
+        "total_page_passes": total_page_passes,
+        "optimum_languages_per_run": opt_langs,
+        "optimum_pages_per_batch": opt_pages,
+        "max_safe_pages_per_batch": max_safe_pages,
+        "optimum_workers": opt_workers,
+        "max_concurrent_books": max_concurrent_books,
+        "recommended_quality_mode": rec_quality,
+        "load_level": load_level,
+        "load_badge": load_badge,
+        "load_pct": load_pct,
+        "recommendations": recommendations,
+        "effects": effects,
+    }
 
 
 def _select_primary_and_fallback(
@@ -92,6 +289,11 @@ def build_upload_preflight_plan(
     scanned_meta: Optional[Dict[str, Any]] = None,
     can_submit_job: bool = True,
     active_jobs_count: int = 0,
+    num_books: int = 1,
+    total_batch_pages: Optional[int] = None,
+    quality_mode: str = "balanced_1b",
+    max_workers: int = 2,
+    output_format: str = "same_as_input",
     probe_ollama: bool = True,
     probe_bridge: bool = False,
 ) -> Dict[str, Any]:
@@ -344,6 +546,16 @@ def build_upload_preflight_plan(
     if not can_submit_job:
         blocking_issues.append("A background conversion job is already running on this VPS slot.")
 
+    capacity_report = compute_system_capacity_recommendation(
+        num_books=num_books,
+        total_pages=total_batch_pages if total_batch_pages is not None else total_pages,
+        num_languages=max(1, len(tgt_list or [primary_tgt])),
+        quality_mode=quality_mode,
+        max_workers=max_workers,
+        enable_core_refinement=True,
+        output_format=output_format,
+    )
+
     return {
         "filename": filename,
         "format": fmt,
@@ -367,6 +579,7 @@ def build_upload_preflight_plan(
         "subsystems": subsystems,
         "is_admin": is_admin,
         "indic_core_plan": indic_core_plan,
+        "capacity_report": capacity_report,
         "config_ready": len(blocking_issues) == 0,
         "blocking_issues": blocking_issues,
         "disk_models_count": sum(1 for r in get_model_disk_checklist(models_root=m_root, probe_ollama=False) if r.get("on_disk")),

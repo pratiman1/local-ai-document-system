@@ -9610,6 +9610,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     return self._payload
 
             uploaded_file = None
+            uploaded_files_batch: List[Any] = []
             active_source_book: Optional[Dict[str, Any]] = None
             scanned_book_meta: Optional[Dict[str, Any]] = None
             col_up, col_ctx = st.columns([2, 1])
@@ -9645,10 +9646,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             st.error(f"Could not load library source book: {sanitize_error_message(_ls_exc)}")
             else:
                 with col_up:
-                    uploaded_file = st.file_uploader(
-                        f"Upload PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (max {settings.max_upload_mb} MB)",
+                    _up_multi = st.file_uploader(
+                        f"Upload 1 or More Books — PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (max {settings.max_upload_mb} MB each)",
                         type=list(UNIVERSAL_UPLOAD_TYPES),
+                        accept_multiple_files=True,
                     )
+                    uploaded_files_batch = list(_up_multi or [])
+                    uploaded_file = uploaded_files_batch[0] if uploaded_files_batch else None
                 if uploaded_file is not None:
                     _raw_up_b = uploaded_file.getvalue()
                     _scan_key = (uploaded_file.name, len(_raw_up_b))
@@ -9764,25 +9768,50 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         f"Output root: `books/{sanitize_stem(book_context_input or default_book_name)}/<lang>/`"
                     )
 
-                # ---- Upload Preflight & Pipeline Approval Pop-Up (@st.dialog) ----
-                _upload_pf_sig = f"{uploaded_file.name}|{uploaded_file.size}|{source_lang}|{','.join(target_langs or [])}"
+                # ---- Upload Preflight, Pipeline Settings & Capacity Advisor Pop-Up (@st.dialog) ----
+                _batch_for_pf = uploaded_files_batch if uploaded_files_batch else ([uploaded_file] if uploaded_file is not None else [])
+                _batch_books_meta: List[Dict[str, Any]] = []
+                for _bf_idx, _bf in enumerate(_batch_for_pf):
+                    if _bf_idx == 0:
+                        _batch_books_meta.append({
+                            "filename": _bf.name,
+                            "format": doc_profile["file_format"],
+                            "pages": int(doc_profile.get("page_count") or 1),
+                        })
+                    else:
+                        try:
+                            _bm_extra = _scan_book_meta(_bf.getvalue(), _bf.name)
+                            _batch_books_meta.append({
+                                "filename": _bf.name,
+                                "format": _bm_extra.get("doc_type") or Path(_bf.name).suffix.lstrip("."),
+                                "pages": max(1, int(_bm_extra.get("page_count") or 1)),
+                            })
+                        except Exception:
+                            _batch_books_meta.append({"filename": _bf.name, "format": Path(_bf.name).suffix.lstrip("."), "pages": 1})
+                _total_batch_pgs = sum(int(b.get("pages") or 1) for b in _batch_books_meta)
+                _upload_pf_sig = (
+                    "|".join(f"{b['filename']}:{b['pages']}" for b in _batch_books_meta)
+                    + f"|{source_lang}|{','.join(target_langs or [])}"
+                )
                 _pf_col1, _pf_col2 = st.columns([2.3, 1.5])
                 with _pf_col1:
                     if st.session_state.get("_preflight_approved_sig") == _upload_pf_sig:
                         _pf_pm = st.session_state.get("_preflight_selected_primary_model") or selected_translation_model_id
                         _pf_fb = st.session_state.get("_preflight_selected_fallback_model") or "auto"
+                        _pf_tgts = st.session_state.get("_preflight_target_langs") or target_langs
                         st.success(
-                            f"✅ **Preflight Approved:** Primary `{_pf_pm}` · Fallback `{_pf_fb}` — ready to convert."
+                            f"✅ **Preflight Approved:** {len(_batch_books_meta)} book(s) × {len(_pf_tgts or [])} lang(s) · "
+                            f"Primary `{_pf_pm}` · Fallback `{_pf_fb}`."
                         )
                     else:
                         st.info(
-                            "📋 **Preflight Plan Ready:** Review the pipeline steps, auto-configured models/fallback, "
-                            "and live subsystem status in the pop-up before starting."
+                            f"📋 **Preflight & Pipeline Settings Ready ({len(_batch_books_meta)} book(s) · {_total_batch_pgs} pg):** "
+                            "Configure languages, quality, capacity load, and models in the pop-up before starting."
                         )
                 with _pf_col2:
                     if st.button(
-                        "📋 Open Preflight & Model Plan Pop-Up",
-                        type="secondary",
+                        "⚙️ Open Pipeline Settings & Capacity Pop-Up",
+                        type="primary" if st.session_state.get("_preflight_approved_sig") != _upload_pf_sig else "secondary",
                         use_container_width=True,
                         key="step1_open_preflight_dialog_btn",
                     ):
@@ -9817,6 +9846,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         scanned_meta=scanned_book_meta,
                         can_submit_job=can_submit_job,
                         active_jobs_count=0 if can_submit_job else 1,
+                        num_books=len(_batch_books_meta),
+                        total_batch_pages=_total_batch_pgs,
                         probe_ollama=True,
                         probe_bridge=False,
                     )
@@ -9826,6 +9857,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         current_user=current_user,
                         code_to_label=code_to_label,
                         model_mgr=model_mgr,
+                        batch_books=_batch_books_meta,
+                        available_lang_codes=lang_codes,
                     )
 
             auto_check_deps = st.checkbox(
@@ -9930,8 +9963,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 )
 
             _preflight_launch_now = bool(st.session_state.pop("_preflight_trigger_launch", False))
-            if _preflight_launch_now and st.session_state.get("_preflight_selected_primary_model"):
-                selected_translation_model_id = str(st.session_state["_preflight_selected_primary_model"])
+            if _preflight_launch_now:
+                if st.session_state.get("_preflight_selected_primary_model"):
+                    selected_translation_model_id = str(st.session_state["_preflight_selected_primary_model"])
+                if st.session_state.get("_preflight_target_langs"):
+                    target_langs = list(st.session_state["_preflight_target_langs"])
+                if st.session_state.get("_preflight_max_workers"):
+                    selected_max_workers = int(st.session_state["_preflight_max_workers"])
+                if st.session_state.get("_preflight_output_format"):
+                    preferred_output_format = str(st.session_state["_preflight_output_format"])
 
             if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
@@ -10049,15 +10089,40 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             f"{','.join(target_langs)}|{mode_choice}|{int(time.time() // 10)}"
                         )
                         client_req_id = hashlib.sha256(req_sig.encode("utf-8")).hexdigest()[:24]
+                        _extra_books_payload = [
+                            (bf.name, bf.getvalue(), sanitize_stem(Path(bf.name).stem))
+                            for bf in (uploaded_files_batch[1:] if len(uploaded_files_batch) > 1 else [])
+                        ]
+
+                        def _run_sequential_batch_books(**kw):
+                            first_res = run_multilang_processing_stages(**kw)
+                            if not _extra_books_payload:
+                                return first_res
+                            all_results = [first_res]
+                            for ex_name, ex_bytes, ex_ctx in _extra_books_payload:
+                                ex_kw = dict(kw)
+                                ex_kw["file_bytes"] = ex_bytes
+                                ex_kw["original_filename"] = ex_name
+                                ex_kw["book_context"] = ex_ctx
+                                all_results.append(run_multilang_processing_stages(**ex_kw))
+                            if isinstance(first_res, dict):
+                                first_res["batch_books_completed"] = len(all_results)
+                            return first_res
+
+                        _job_display_name = (
+                            f"{uploaded_file.name} (+{len(_extra_books_payload)} more book(s))"
+                            if _extra_books_payload
+                            else uploaded_file.name
+                        )
                         bg_job_id = bg_runner.start_job(
                             tenant_id=current_user.tenant_id,
                             user_id=current_user.user_id,
                             job_id=ctx_bg.job_id,
-                            original_filename=uploaded_file.name,
+                            original_filename=_job_display_name,
                             source_lang=source_lang,
                             target_langs=target_langs,
                             book_context=book_context_input or default_book_name,
-                            runner_fn=run_multilang_processing_stages,
+                            runner_fn=_run_sequential_batch_books if _extra_books_payload else run_multilang_processing_stages,
                             runner_kwargs={
                                 "file_bytes": raw_bg_bytes,
                                 "original_filename": uploaded_file.name,

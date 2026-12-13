@@ -144,6 +144,51 @@ def test_empty_or_metadata_only_indictrans_dir_is_not_marked_downloaded(tmp_path
     assert "en-indic" in res_good["installed_directions"]
 
 
+def test_capacity_advisor_computes_optimal_heavy_and_overloaded_batches():
+    from services.upload_preflight import (
+        compute_system_capacity_recommendation,
+        detect_host_capacity,
+    )
+
+    live_cap = detect_host_capacity()
+    assert live_cap["cpu_cores"] >= 1
+    assert live_cap["total_ram_gb"] > 0
+
+    vps_4gb = {
+        "cpu_cores": 2,
+        "total_ram_gb": 4.0,
+        "available_ram_gb": 2.2,
+        "swap_gb": 4.0,
+        "tier_key": "vps_4gb",
+        "tier_label": "CPU VPS (4.0 GB RAM · 4.0 GB Swap · 2 vCPU)",
+    }
+
+    # Optimal single book x 1 language
+    opt = compute_system_capacity_recommendation(
+        num_books=1, total_pages=20, num_languages=1, max_workers=2, host_capacity=vps_4gb
+    )
+    assert opt["load_level"] == "optimal"
+    assert opt["conversion_units"] == 1
+    assert opt["optimum_workers"] == 2
+
+    # Heavy multi-book x multi-language batch
+    heavy = compute_system_capacity_recommendation(
+        num_books=3, total_pages=30, num_languages=3, max_workers=4, host_capacity=vps_4gb
+    )
+    assert heavy["load_level"] == "heavy"
+    assert heavy["conversion_units"] == 9
+    assert heavy["total_page_passes"] == 90
+    assert "Sequential" in heavy["effects"]["execution_strategy"]
+    assert any("Worker Tuning" in r for r in heavy["recommendations"])
+
+    # Overloaded massive batch on 4 GB VPS
+    over = compute_system_capacity_recommendation(
+        num_books=4, total_pages=120, num_languages=4, max_workers=4, host_capacity=vps_4gb
+    )
+    assert over["load_level"] == "overloaded"
+    assert over["recommended_quality_mode"] == "fast_draft"
+
+
 def test_upload_preflight_modules_are_headless():
     for rel in ("services/upload_preflight.py", "services/upload_preflight_ui.py"):
         tree = ast.parse(Path(rel).read_text(encoding="utf-8"))
