@@ -364,6 +364,47 @@ class RuntimeSecretsService:
             ),
         }
 
+    def fetch_live_do_models(self, *, timeout: float = 8.0) -> List[str]:
+        """Fetches live model IDs from DigitalOcean Serverless Inference `GET /v1/models`."""
+        cfg = self.get_do_inference_config()
+        if not cfg["configured"]:
+            return []
+        url = f"{cfg['base_url']}/models"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {cfg['api_key']}",
+                "Accept": "application/json",
+                "User-Agent": "KLINGUA-AI/1.0",
+            },
+            method="GET",
+        )
+        try:
+            ctx = get_secure_ssl_context() if url.startswith("https://") else None
+            with urllib.request.urlopen(req, timeout=max(2.0, float(timeout)), context=ctx) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            models = [
+                str(m.get("id") or m.get("name") or "").strip()
+                for m in (payload.get("data") or payload.get("models") or [])
+                if isinstance(m, dict) and (m.get("id") or m.get("name"))
+            ]
+            return [m for m in models if m]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _pick_best_do_model(models: Sequence[str]) -> str:
+        if not models:
+            return ""
+        # Prefer strong multilingual instruction/chat models if present
+        preferred_subs = ("llama3.3", "llama-3.3", "qwen", "gpt", "claude", "mistral", "llama3", "llama")
+        for sub in preferred_subs:
+            for m in models:
+                low = m.lower()
+                if sub in low and "embed" not in low and "whisper" not in low and "tts" not in low:
+                    return m
+        return str(models[0])
+
     def get_available_do_models(self) -> List[str]:
         """Returns cached DigitalOcean Serverless Inference model IDs from Admin Vault metadata."""
         models: List[str] = []
@@ -447,6 +488,28 @@ class RuntimeSecretsService:
                         err_body = he.read().decode("utf-8", errors="replace").strip()[:220]
                     except Exception:
                         pass
+                    # Self-heal HTTP 404 model-not-found by discovering live /v1/models and retrying once
+                    if he.code == 404 and transport_fn is None:
+                        live_models = self.fetch_live_do_models(timeout=min(10.0, float(timeout)))
+                        alt_model = self._pick_best_do_model([m for m in live_models if m != model])
+                        if alt_model:
+                            try:
+                                retry_payload = dict(payload, model=alt_model)
+                                content = self._post_openai_chat(
+                                    url, headers, retry_payload, timeout=timeout, transport_fn=transport_fn
+                                )
+                                if content:
+                                    return {
+                                        "text": content,
+                                        "provider": "do_inference",
+                                        "model": alt_model,
+                                        "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                                        "used_fallback": False,
+                                        "human_review_recommended": False,
+                                        "fallback_reason": "",
+                                    }
+                            except Exception:
+                                pass
                     detail = f"DO Inference HTTP {he.code} (model={model})" + (f": {err_body}" if err_body else "")
                     reasons.append(self._vault.redact_secrets(detail))
                 except Exception as exc:

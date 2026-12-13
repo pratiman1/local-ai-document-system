@@ -157,8 +157,17 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
     """
     rts = get_runtime_secrets_service()
     rts_sum = rts.get_active_ai_subsystem_summary()
-    do_models = rts.get_available_do_models()
     do_cfg = rts.get_do_inference_config()
+    do_models = list(st.session_state.get("_ed_live_do_models") or [])
+    if not do_models:
+        do_models = rts.get_available_do_models()
+    # If DO key is configured but /v1/models wasn't cached yet, fetch live models once per session
+    if do_cfg.get("configured") and not do_cfg.get("available_models") and not st.session_state.get("_ed_live_do_models_fetched"):
+        st.session_state["_ed_live_do_models_fetched"] = True
+        live_m = rts.fetch_live_do_models(timeout=6.0)
+        if live_m:
+            st.session_state["_ed_live_do_models"] = live_m
+            do_models = live_m
 
     if not do_models:
         do_models = [do_cfg.get("polish_model") or "llama3.3-70b-instruct"]
