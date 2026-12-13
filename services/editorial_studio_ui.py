@@ -150,11 +150,27 @@ def _go_to_stage(stage_key: str) -> None:
     st.rerun()
 
 
-def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
+def render_do_ai_command_bar(
+    key_prefix: str = "ed_do",
+    *,
+    current_user: Optional[Any] = None,
+    estimated_chars: int = 2400,
+    book_title: str = "",
+) -> Dict[str, Any]:
     """
-    Shared DigitalOcean Serverless Inference Command Bar used across AI Correction & Editorial Studio.
-    Returns `{active_provider, selected_model, do_configured, status_label}`.
+    Shared DigitalOcean Serverless Inference Command Bar with:
+      - Live model discovery & selector
+      - Live user monthly AI budget & spend meter (strictly Admin RBAC enforced)
+      - Pre-execution cost estimate (USD & INR) + explicit User Cost Consent checkbox
+    Returns `{active_provider, selected_model, do_configured, status_label, can_run_do_ai, cost_consent_accepted, budget_check}`.
     """
+    from services.ai_usage_ledger import (
+        estimate_ai_call_cost,
+        format_usd,
+        get_ai_usage_ledger,
+        get_current_ai_actor,
+    )
+
     rts = get_runtime_secrets_service()
     rts_sum = rts.get_active_ai_subsystem_summary()
     do_cfg = rts.get_do_inference_config()
@@ -171,6 +187,11 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
 
     if not do_models:
         do_models = [do_cfg.get("polish_model") or "llama3.3-70b-instruct"]
+
+    actor = current_user if current_user is not None else get_current_ai_actor()
+    uname = str(getattr(actor, "username", "") or "user").strip()
+    urole = str(getattr(actor, "role", "user") or "user").strip().lower()
+    ledger = get_ai_usage_ledger()
 
     with st.container(border=True):
         c1, c2, c3 = st.columns([2.1, 1.9, 1.2])
@@ -192,9 +213,62 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
                 help="Models auto-fetched from your DigitalOcean Serverless Inference `/v1/models` endpoint.",
             )
             st.session_state["editorial_do_model"] = chosen_model
+
+        # Compute pre-execution cost estimate + live user budget & RBAC check
+        est = estimate_ai_call_cost(
+            model=chosen_model,
+            provider="do_inference" if do_cfg.get("configured") else rts_sum["active_provider"],
+            input_chars=max(400, int(estimated_chars)),
+        )
+        bchk = ledger.check_user_budget_and_policy(
+            username=uname,
+            role=urole,
+            estimated_cost_usd=est["estimated_cost_usd"],
+            provider="do_inference" if do_cfg.get("configured") else "ollama",
+        )
+
+        # Show User Budget Meter & Pre-Execution Cost Consent Gate
+        consent_accepted = True
+        if do_cfg.get("configured"):
+            bm1, bm2 = st.columns([2.1, 2.5])
+            with bm1:
+                st.caption(
+                    f"💰 **Your Monthly DO AI Budget (`{uname}`):** "
+                    f"Used **{format_usd(bchk['user_month_spend_usd'])}** / **{format_usd(bchk['user_monthly_budget_usd'])}** "
+                    f"(Remaining: **{format_usd(bchk['remaining_usd'])}** · Today: **{format_usd(bchk['user_today_spend_usd'])}**)"
+                )
+                st.progress(min(1.0, float(bchk["pct_used"]) / 100.0))
+            with bm2:
+                if not bchk["allowed"]:
+                    st.error(f"🔒 **Admin Control Active:** {bchk['reason']}")
+                    consent_accepted = False
+                else:
+                    st.caption(
+                        f"📊 **Estimated Run Cost (`{chosen_model}`):** "
+                        f"`~{est['estimated_total_tokens']:,} tokens` · "
+                        f"**{format_usd(est['estimated_cost_usd'])} USD** (≈ ₹{est['estimated_cost_inr']:.2f}) · "
+                        f"Rate: `${est['unit_in_per_1m_usd']:.2f} / 1M tokens`"
+                    )
+                    if bchk["require_cost_consent"]:
+                        consent_accepted = st.checkbox(
+                            f"I understand and accept the DigitalOcean AI usage cost ({format_usd(est['estimated_cost_usd'])} est. · logged to my monthly budget).",
+                            value=bool(st.session_state.get("do_ai_cost_consent_accepted", False)),
+                            key=f"{key_prefix}_cost_consent_chk",
+                        )
+                        st.session_state["do_ai_cost_consent_accepted"] = consent_accepted
+                        if not consent_accepted:
+                            st.warning("⚠️ Check the cost acceptance box above to unlock DigitalOcean AI actions.")
+
+        can_run_do_ai = bool(bchk["allowed"] and (consent_accepted or not do_cfg.get("configured")))
+
         with c3:
             st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
-            if st.button("⚡ Verify DO AI", use_container_width=True, key=f"{key_prefix}_verify_btn"):
+            if st.button(
+                "⚡ Verify DO AI",
+                use_container_width=True,
+                disabled=not can_run_do_ai,
+                key=f"{key_prefix}_verify_btn",
+            ):
                 from services.local_ai_formatter import build_word_diff_html
 
                 sample_src = "In 1947, India began a new chapter of hope and courage."
@@ -209,6 +283,10 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
                     purpose="polish",
                     preferred_model=chosen_model,
                     prefer_do_inference=True,
+                    actor=actor,
+                    action_label="Verify DO AI",
+                    book_title=book_title or "Quick Verify",
+                    consent_accepted=consent_accepted,
                 )
                 elapsed = round(time.monotonic() - t0, 2)
                 st.session_state[f"{key_prefix}_verify_res"] = {
@@ -221,8 +299,11 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
         if isinstance(vpack, dict):
             vr = vpack["res"]
             if not vr.get("used_fallback") and vr.get("text"):
+                tok_n = int(vr.get("input_tokens", 0)) + int(vr.get("output_tokens", 0))
+                cost_s = format_usd(float(vr.get("cost_usd", 0.0)))
                 st.success(
-                    f"🟢 Verified **{vr.get('provider')}** (`{vr.get('model')}`) in **`{vpack['elapsed']}s`**!"
+                    f"🟢 Verified **{vr.get('provider')}** (`{vr.get('model')}`) in **`{vpack['elapsed']}s`** "
+                    f"· Logged: **`{tok_n} tokens` · `{cost_s}`**"
                 )
                 st.markdown(vpack["diff_html"], unsafe_allow_html=True)
             else:
@@ -235,6 +316,9 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
         "selected_model": chosen_model,
         "do_configured": bool(do_cfg.get("configured")),
         "status_label": rts_sum["status_label"],
+        "can_run_do_ai": can_run_do_ai,
+        "cost_consent_accepted": consent_accepted,
+        "budget_check": bchk,
     }
 
 
@@ -332,9 +416,16 @@ def render_editorial_book_studio(
             except Exception:
                 pass
 
-    # Shared DigitalOcean AI Command Bar
-    do_bar = render_do_ai_command_bar(key_prefix="ed_studio_do")
+    # Shared DigitalOcean AI Command Bar (with live user budget & pre-run cost consent)
+    _est_book_chars = sum(len(str(s.get("source") or "")) + len(str(s.get("target") or "")) for s in (st.session_state.get("segments") or []))
+    do_bar = render_do_ai_command_bar(
+        key_prefix="ed_studio_do",
+        current_user=current_user,
+        estimated_chars=max(1200, _est_book_chars),
+        book_title=st.session_state["editorial_book_title"],
+    )
     chosen_do_model = do_bar["selected_model"]
+    can_run_do_ai = bool(do_bar["can_run_do_ai"])
 
     segments: List[Dict[str, Any]] = st.session_state["segments"]
     glossary: List[Dict[str, str]] = st.session_state["editorial_glossary"]
@@ -506,6 +597,7 @@ def render_editorial_book_studio(
                 f"✨ Polish Chapter {sel_ch} with DO AI ({len(ch_segs)} segs)",
                 type="primary",
                 use_container_width=True,
+                disabled=not can_run_do_ai,
                 key=f"ed_do_polish_ch_{sel_ch}",
             ):
                 pbar = st.progress(0.0, text=f"Polishing Chapter {sel_ch} with {chosen_do_model}...")
@@ -554,6 +646,7 @@ def render_editorial_book_studio(
             if st.button(
                 f"🚀 Translate / Polish Entire Book ({len(segments)} segs)",
                 use_container_width=True,
+                disabled=not can_run_do_ai,
                 key="ed_do_polish_all_btn",
             ):
                 pbar = st.progress(0.0, text=f"Running DigitalOcean AI across all {len(segments)} segments...")
@@ -596,7 +689,7 @@ def render_editorial_book_studio(
                 h1, h2, h3 = st.columns([2.2, 1.0, 1.0])
                 h1.markdown(f"**`{sid}`** — {_status_badge_md(seg.get('status', 'pending'))}")
                 with h2:
-                    if st.button("✨ Polish with DO AI", key=f"ed_one_do_{sid}", use_container_width=True):
+                    if st.button("✨ Polish with DO AI", key=f"ed_one_do_{sid}", disabled=not can_run_do_ai, use_container_width=True):
                         ir = improve_segment_with_do_ai(
                             seg,
                             target_lang=default_target_lang,
@@ -719,6 +812,7 @@ def render_editorial_book_studio(
                 f"⚡ Auto-Fix {len(failed_segs)} Glossary Drift(s) with DO AI",
                 type="primary",
                 use_container_width=True,
+                disabled=not can_run_do_ai,
                 key="ed_fix_gl_do_btn",
             ):
                 pbar = st.progress(0.0, text="Fixing glossary mismatches with DigitalOcean AI...")
@@ -771,6 +865,7 @@ def render_editorial_book_studio(
                     f"🚀 Auto-Improve All with DO AI ({len(opps)})",
                     type="primary",
                     use_container_width=True,
+                    disabled=not can_run_do_ai,
                     key="ed_auto_improve_all_opps",
                 ):
                     pbar = st.progress(0.0, text="Improving flagged segments with DigitalOcean AI...")
@@ -893,6 +988,7 @@ def render_editorial_book_studio(
                     "⚡ Auto-Improve Flagged & Re-Benchmark",
                     type="primary",
                     use_container_width=True,
+                    disabled=not can_run_do_ai,
                     key="ed_bm_autofix_btn",
                 ):
                     pbar = st.progress(0.0, text="Auto-improving flagged segments with DigitalOcean AI...")

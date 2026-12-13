@@ -6145,7 +6145,7 @@ def _render_ai_correction_tab(
 
     # ---- 1. Unified DigitalOcean Serverless Inference Command Bar ----
     from services.editorial_studio_ui import render_do_ai_command_bar
-    _do_corr_bar = render_do_ai_command_bar(key_prefix="ai_corr_do")
+    _do_corr_bar = render_do_ai_command_bar(key_prefix="ai_corr_do", current_user=current_user)
     chosen_model = _do_corr_bar["selected_model"]
 
     # ---- 2. Source Selector (Active Job / Book Folder / Direct Text Sandbox) ----
@@ -7249,6 +7249,11 @@ def _render_admin_governance_tab(
     with st.expander("🔑 Cloud & AI Access Keys Vault (DigitalOcean Inference, Spaces, Local Ollama & Failover)", expanded=True):
         from services.admin_vault_ui import render_admin_access_keys_vault
         render_admin_access_keys_vault(current_user)
+
+    # ---- AI Cost Analytics (Daily & Monthly) & RBAC Per-User Monthly Budgets ----
+    with st.expander("💰 AI Cost Analytics (Today & Month) & RBAC Per-User Monthly Budgets", expanded=True):
+        from services.admin_ai_budget_ui import render_admin_ai_cost_and_rbac_panel
+        render_admin_ai_cost_and_rbac_panel(current_user=current_user, auth_db=auth_db)
 
     # ---- 0. Optional Feature Module Controls (Master ON/OFF Switch — Zero Data Loss) ----
     with st.container(border=True):
@@ -8670,6 +8675,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
         st.session_state, _req_cookies
     )
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
+    from services.ai_usage_ledger import set_current_ai_actor as _set_ai_actor
+    _set_ai_actor(current_user)
     if current_user is None:
         if session_token:
             st.session_state.pop("auth_session_token", None)

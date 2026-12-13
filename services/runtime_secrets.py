@@ -434,17 +434,77 @@ class RuntimeSecretsService:
         prefer_do_inference: bool = False,
         temperature: float = 0.25,
         timeout: float = 45.0,
+        actor: Optional[Any] = None,
+        action_label: str = "AI Polish",
+        book_title: str = "",
+        consent_accepted: bool = True,
+        usage_ledger: Optional[Any] = None,
         transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
     ) -> Dict[str, Any]:
         """
         Executes a chat completion across the Admin-configured Provider Priority Chain
-        with zero restart lag. Falls back cleanly to Human Review if all providers are off.
+        with zero restart lag, strict RBAC monthly budget enforcement, and automatic
+        token/cost logging to `AIUsageLedger`.
         """
+        from services.ai_usage_ledger import (
+            compute_cost_usd,
+            estimate_ai_call_cost,
+            estimate_tokens,
+            get_ai_usage_ledger,
+            get_current_ai_actor,
+        )
+
+        eff_actor = actor if actor is not None else get_current_ai_actor()
+        ledger = usage_ledger if usage_ledger is not None else get_ai_usage_ledger()
+        actor_uname = str(getattr(eff_actor, "username", "") or "").strip() if eff_actor is not None else ""
+        actor_role = str(getattr(eff_actor, "role", "user") or "user").strip().lower() if eff_actor is not None else "user"
+        actor_uid = int(getattr(eff_actor, "id", 0) or 0) if eff_actor is not None else 0
+
+        def _check_budget(prov_name: str, model_name: str) -> Tuple[bool, str]:
+            if not actor_uname:
+                return True, ""
+            est = estimate_ai_call_cost(
+                model=model_name,
+                provider=prov_name,
+                input_chars=len(system_prompt or "") + len(user_prompt or ""),
+            )
+            chk = ledger.check_user_budget_and_policy(
+                username=actor_uname,
+                role=actor_role,
+                estimated_cost_usd=est["estimated_cost_usd"],
+                provider=prov_name,
+            )
+            return bool(chk["allowed"]), str(chk.get("reason") or "")
+
+        def _log_usage(prov_name: str, model_name: str, in_tok: int, out_tok: int, lat_ms: int) -> float:
+            cost_v, _, _ = compute_cost_usd(
+                model=model_name, provider=prov_name, input_tokens=in_tok, output_tokens=out_tok
+            )
+            if actor_uname:
+                try:
+                    ledger.record_ai_usage(
+                        username=actor_uname,
+                        user_role=actor_role,
+                        user_id=actor_uid,
+                        provider=prov_name,
+                        model=model_name,
+                        action_label=action_label,
+                        book_title=book_title,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        consent_accepted=consent_accepted,
+                        latency_ms=lat_ms,
+                    )
+                except Exception:
+                    pass
+            return cost_v
+
         priority = list(self.get_provider_priority())
         if prefer_do_inference and "do_inference" in priority:
             priority.remove("do_inference")
             priority.insert(0, "do_inference")
         reasons: List[str] = []
+        budget_blocked = False
 
         for prov in priority:
             if prov == "human_only":
@@ -456,6 +516,11 @@ class RuntimeSecretsService:
                     reasons.append("DO Inference not configured/enabled")
                     continue
                 model = preferred_model or (cfg["legal_model"] if purpose == "legal" else cfg["polish_model"])
+                ok_b, b_reason = _check_budget("do_inference", model)
+                if not ok_b:
+                    budget_blocked = True
+                    reasons.append(b_reason)
+                    continue
                 url = f"{cfg['base_url']}/chat/completions"
                 headers = {
                     "Authorization": f"Bearer {cfg['api_key']}",
@@ -471,14 +536,24 @@ class RuntimeSecretsService:
                 }
                 t0 = time.monotonic()
                 try:
-                    content = self._post_openai_chat(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+                    content, in_t, out_t = self._post_openai_chat_with_usage(
+                        url, headers, payload, timeout=timeout, transport_fn=transport_fn
+                    )
                     if content:
+                        lat = int(round((time.monotonic() - t0) * 1000))
+                        in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
+                        out_t = out_t or estimate_tokens(content)
+                        cost_v = _log_usage("do_inference", model, in_t, out_t, lat)
                         return {
                             "text": content,
                             "provider": "do_inference",
                             "model": model,
-                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "latency_ms": lat,
+                            "input_tokens": in_t,
+                            "output_tokens": out_t,
+                            "cost_usd": cost_v,
                             "used_fallback": False,
+                            "budget_blocked": False,
                             "human_review_recommended": False,
                             "fallback_reason": "",
                         }
@@ -495,16 +570,24 @@ class RuntimeSecretsService:
                         if alt_model:
                             try:
                                 retry_payload = dict(payload, model=alt_model)
-                                content = self._post_openai_chat(
+                                content, in_t, out_t = self._post_openai_chat_with_usage(
                                     url, headers, retry_payload, timeout=timeout, transport_fn=transport_fn
                                 )
                                 if content:
+                                    lat = int(round((time.monotonic() - t0) * 1000))
+                                    in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
+                                    out_t = out_t or estimate_tokens(content)
+                                    cost_v = _log_usage("do_inference", alt_model, in_t, out_t, lat)
                                     return {
                                         "text": content,
                                         "provider": "do_inference",
                                         "model": alt_model,
-                                        "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                                        "latency_ms": lat,
+                                        "input_tokens": in_t,
+                                        "output_tokens": out_t,
+                                        "cost_usd": cost_v,
                                         "used_fallback": False,
+                                        "budget_blocked": False,
                                         "human_review_recommended": False,
                                         "fallback_reason": "",
                                     }
@@ -538,14 +621,24 @@ class RuntimeSecretsService:
                 }
                 t0 = time.monotonic()
                 try:
-                    content = self._post_openai_chat(url, {"Content-Type": "application/json"}, payload, timeout=timeout, transport_fn=transport_fn)
+                    content, in_t, out_t = self._post_openai_chat_with_usage(
+                        url, {"Content-Type": "application/json"}, payload, timeout=timeout, transport_fn=transport_fn
+                    )
                     if content:
+                        lat = int(round((time.monotonic() - t0) * 1000))
+                        in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
+                        out_t = out_t or estimate_tokens(content)
+                        _log_usage("ollama", model, in_t, out_t, lat)
                         return {
                             "text": content,
                             "provider": "ollama",
                             "model": model,
-                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "latency_ms": lat,
+                            "input_tokens": in_t,
+                            "output_tokens": out_t,
+                            "cost_usd": 0.0,
                             "used_fallback": False,
+                            "budget_blocked": False,
                             "human_review_recommended": False,
                             "fallback_reason": "",
                         }
@@ -557,6 +650,11 @@ class RuntimeSecretsService:
                 if not api_key:
                     continue
                 model = preferred_model or "gpt-4o-mini"
+                ok_b, b_reason = _check_budget("openai", model)
+                if not ok_b:
+                    budget_blocked = True
+                    reasons.append(b_reason)
+                    continue
                 url = "https://api.openai.com/v1/chat/completions"
                 headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                 payload = {
@@ -569,14 +667,24 @@ class RuntimeSecretsService:
                 }
                 t0 = time.monotonic()
                 try:
-                    content = self._post_openai_chat(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+                    content, in_t, out_t = self._post_openai_chat_with_usage(
+                        url, headers, payload, timeout=timeout, transport_fn=transport_fn
+                    )
                     if content:
+                        lat = int(round((time.monotonic() - t0) * 1000))
+                        in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
+                        out_t = out_t or estimate_tokens(content)
+                        cost_v = _log_usage("openai", model, in_t, out_t, lat)
                         return {
                             "text": content,
                             "provider": "openai",
                             "model": model,
-                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "latency_ms": lat,
+                            "input_tokens": in_t,
+                            "output_tokens": out_t,
+                            "cost_usd": cost_v,
                             "used_fallback": False,
+                            "budget_blocked": False,
                             "human_review_recommended": False,
                             "fallback_reason": "",
                         }
@@ -588,7 +696,12 @@ class RuntimeSecretsService:
                 if not api_key:
                     continue
                 model = preferred_model or "gemini-2.0-flash"
-                url = f"https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+                ok_b, b_reason = _check_budget("gemini", model)
+                if not ok_b:
+                    budget_blocked = True
+                    reasons.append(b_reason)
+                    continue
+                url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
                 headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                 payload = {
                     "model": model,
@@ -600,14 +713,24 @@ class RuntimeSecretsService:
                 }
                 t0 = time.monotonic()
                 try:
-                    content = self._post_openai_chat(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+                    content, in_t, out_t = self._post_openai_chat_with_usage(
+                        url, headers, payload, timeout=timeout, transport_fn=transport_fn
+                    )
                     if content:
+                        lat = int(round((time.monotonic() - t0) * 1000))
+                        in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
+                        out_t = out_t or estimate_tokens(content)
+                        cost_v = _log_usage("gemini", model, in_t, out_t, lat)
                         return {
                             "text": content,
                             "provider": "gemini",
                             "model": model,
-                            "latency_ms": int(round((time.monotonic() - t0) * 1000)),
+                            "latency_ms": lat,
+                            "input_tokens": in_t,
+                            "output_tokens": out_t,
+                            "cost_usd": cost_v,
                             "used_fallback": False,
+                            "budget_blocked": False,
                             "human_review_recommended": False,
                             "fallback_reason": "",
                         }
@@ -619,22 +742,26 @@ class RuntimeSecretsService:
             "provider": "human_only",
             "model": "offline_rules",
             "latency_ms": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
             "used_fallback": True,
+            "budget_blocked": budget_blocked,
             "human_review_recommended": True,
             "fallback_reason": "; ".join(reasons) if reasons else "No AI provider configured or enabled — Human Review recommended.",
         }
 
     @staticmethod
-    def _post_openai_chat(
+    def _post_openai_chat_with_usage(
         url: str,
         headers: Dict[str, str],
         payload: Dict[str, Any],
         *,
         timeout: float = 45.0,
         transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
-    ) -> str:
+    ) -> Tuple[str, int, int]:
         if transport_fn is not None:
-            return (transport_fn(url, headers, payload) or "").strip()
+            return ((transport_fn(url, headers, payload) or "").strip(), 0, 0)
         raw = json.dumps(payload).encode("utf-8")
         req_headers = {
             "Accept": "application/json",
@@ -645,11 +772,28 @@ class RuntimeSecretsService:
         ctx = get_secure_ssl_context() if url.startswith("https://") else None
         with urllib.request.urlopen(req, timeout=max(3.0, float(timeout)), context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        usage = data.get("usage") if isinstance(data, dict) else {}
+        in_tok = int((usage or {}).get("prompt_tokens") or 0)
+        out_tok = int((usage or {}).get("completion_tokens") or 0)
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
             msg = choices[0].get("message") or {}
-            return str(msg.get("content") or "").strip()
-        return ""
+            return (str(msg.get("content") or "").strip(), in_tok, out_tok)
+        return ("", in_tok, out_tok)
+
+    @staticmethod
+    def _post_openai_chat(
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        *,
+        timeout: float = 45.0,
+        transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
+    ) -> str:
+        content, _, _ = RuntimeSecretsService._post_openai_chat_with_usage(
+            url, headers, payload, timeout=timeout, transport_fn=transport_fn
+        )
+        return content
 
 
 _DEFAULT_RUNTIME_SECRETS: Optional[RuntimeSecretsService] = None
