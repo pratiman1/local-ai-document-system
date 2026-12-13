@@ -42,6 +42,35 @@ from config.settings import (
 from ocr.base_engine import OCREngine
 from ocr.engine_factory import get_engine
 from ocr.language_mapping import map_app_lang_to_tesseract
+
+
+def maybe_upgrade_low_confidence_scan_with_do_vlm(
+    page_text: str,
+    confidence: float,
+    image_b64: str,
+    *,
+    confidence_threshold: float = 65.0,
+    runtime_secrets: Optional[Any] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+) -> Tuple[str, bool]:
+    """
+    Upgrades low-confidence scanned pages (<65% Tesseract OCR confidence) using
+    DigitalOcean Serverless VLM OCR when configured in Admin Vault.
+    Returns `(final_text, upgraded_via_vlm)`. Zero overhead when confidence >= threshold or offline.
+    """
+    if float(confidence) >= float(confidence_threshold) or not (image_b64 or "").strip():
+        return page_text, False
+    try:
+        rts = runtime_secrets
+        if rts is None:
+            from services.runtime_secrets import get_runtime_secrets_service
+            rts = get_runtime_secrets_service()
+        res = rts.call_do_vlm_ocr(image_b64, transport_fn=transport_fn)
+        if res.get("ok") and str(res.get("text") or "").strip():
+            return str(res["text"]).strip(), True
+    except Exception:
+        pass
+    return page_text, False
 from services.tenant_context import (
     TenantJobContext,
     TenantIsolationError,
