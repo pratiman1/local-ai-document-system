@@ -153,6 +153,11 @@ from services.humanizer_engine import (
     humanize_translation_page,
     run_human_quality_book_benchmark,
 )
+from services.workflow_navigator import (
+    compute_guided_workflow_state,
+    consume_pending_tab_navigation,
+    request_tab_navigation,
+)
 from services.local_ai_formatter import (
     CORRECTION_MODES,
     SUGGESTED_LOCAL_MODELS,
@@ -4579,17 +4584,21 @@ def _render_word_studio_tab(
                         "success",
                         f"Handed off '{st.session_state['editorial_book_title']}' ({len(st.session_state['segments'])} segments) from Page Editing Studio.",
                     )
-                    st.session_state["studio_action_notice"] = (
-                        "success",
-                        "➡️ Book sent to **✍️ Editorial Studio**! Click the **🤖 AI Correction & Editorial Studio** tab above to continue.",
+                    request_tab_navigation(
+                        st.session_state,
+                        "ai_corr",
+                        notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio** ({len(st.session_state['segments'])} segments).",
                     )
                     st.rerun()
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
-            "Upload and process a document in the **Translate & Publish** tab first. "
+            "Step 1 required: Upload and convert a document in **📖 Translate & Convert** first. "
             "Once processed, your book will appear here for 1-click full-book proofreading."
         )
+        if st.button("📖 Go to Step 1: Translate & Convert →", type="primary", key="word_empty_go_translate"):
+            request_tab_navigation(st.session_state, "translate")
+            st.rerun()
         return
 
     # Show 1-click status notice cleanly right below the 3-step bar too
@@ -7866,12 +7875,19 @@ def _render_admin_governance_tab(
                         actor_user_id=current_user.user_id,
                     )
                     _el_dl = round(time.monotonic() - _t0_dl, 1)
-                    _ok_cnt += 1
+                    _dl_st = str(dl_res.get("status") or "")
+                    if _dl_st in ("downloaded_on_disk", "already_downloaded", "downloaded"):
+                        _ok_cnt += 1
+                        _st_badge = "✅ Downloaded & Ready on Disk"
+                    elif _dl_st == "requires_hf_token":
+                        _st_badge = "🔑 Requires HF Token / Access"
+                    else:
+                        _st_badge = f"⚠️ {_dl_st or 'Not Downloaded'}"
                     _dl_results.append({
                         "Model": dl_mid,
-                        "Status": "✅ Downloaded & Ready on Disk",
+                        "Status": _st_badge,
                         "Time (s)": _el_dl,
-                        "Details": dl_res.get("message", "Downloaded successfully"),
+                        "Details": dl_res.get("message", "Done"),
                     })
                 except Exception as dl_exc:
                     _el_dl = round(time.monotonic() - _t0_dl, 1)
@@ -8367,7 +8383,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.image(str(_klingua_logo), width=110)
         st.subheader(f"👤 {current_user.full_name}")
         st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
-        if st.button("Sign Out"):
+        if st.button("Sign Out", key="sidebar_sign_out_btn"):
             auth_db.revoke_session(session_token)
             st.session_state["_clear_session_cookie_once"] = True
             for key in (
@@ -8688,7 +8704,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 help="Kept strictly in browser session memory; never written to disk, SQLite, or logs.",
             )
             if st.session_state.get("online_api_key"):
-                if st.button("Clear API Key from Session"):
+                if st.button("Clear API Key from Session", key="sidebar_clear_api_key_btn"):
                     st.session_state["online_api_key"] = ""
                     st.rerun()
         else:
@@ -8740,17 +8756,70 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ("gov", "🛡️ Admin Governance"),
         ])
 
-    rendered_tabs = st.tabs([lbl for _, lbl in tab_defs])
-    top_tabs = {k: t for (k, _), t in zip(tab_defs, rendered_tabs)}
+    valid_tab_keys = [k for k, _ in tab_defs]
+    tab_label_map = {k: lbl for k, lbl in tab_defs}
+    active_main_tab, _nav_notice = consume_pending_tab_navigation(
+        st.session_state,
+        valid_tab_keys,
+        default_tab="translate",
+    )
 
-    tab_translate = top_tabs["translate"]
-    tab_word = top_tabs["word"]
-    tab_ai_corr = top_tabs["ai_corr"]
-    tab_books = top_tabs["books"]
-    tab_history = top_tabs["history"]
+    active_main_tab = st.radio(
+        "Workspace Navigation",
+        options=valid_tab_keys,
+        format_func=lambda k: tab_label_map[k],
+        horizontal=True,
+        key="active_main_tab",
+        label_visibility="collapsed",
+    )
+
+    if _nav_notice is not None:
+        _n_lvl, _n_msg = _nav_notice
+        if _n_lvl == "warning":
+            st.warning(_n_msg)
+        elif _n_lvl == "info":
+            st.info(_n_msg)
+        else:
+            st.success(_n_msg)
+
+    # Phase 25: Guided Workflow Stepper Strip (live status + 1-click Next Step jump)
+    _wf_state = compute_guided_workflow_state(
+        st.session_state,
+        active_tab_key=active_main_tab,
+        nyayaflow_enabled=nyayaflow_enabled,
+    )
+    with st.container(border=True):
+        _step_cols = st.columns([1.15, 1.15, 1.2, 1.15, 1.35])
+        for _sc, _s_item in zip(_step_cols[:4], _wf_state["steps"]):
+            with _sc:
+                _is_cur = _s_item["current"]
+                _lbl = f"{_s_item['badge']} **{_s_item['short_label']}**" if _is_cur else f"{_s_item['badge']} {_s_item['short_label']}"
+                if st.button(
+                    _lbl,
+                    key=f"guided_step_btn_{_s_item['tab_key']}",
+                    use_container_width=True,
+                    disabled=_is_cur,
+                    help=_s_item["hint"],
+                ):
+                    request_tab_navigation(st.session_state, _s_item["tab_key"])
+                    st.rerun()
+        with _step_cols[4]:
+            _nxt = _wf_state["next_step"]
+            if _nxt and _nxt["tab_key"] != active_main_tab:
+                if st.button(
+                    f"Next: Step {_nxt['step']} →",
+                    type="primary",
+                    key="guided_next_step_btn",
+                    use_container_width=True,
+                    help=_nxt["hint"],
+                ):
+                    request_tab_navigation(st.session_state, _nxt["tab_key"])
+                    st.rerun()
+            else:
+                st.caption(f"Progress: {_wf_state['completed_count']}/{_wf_state['total_steps']} steps done")
 
     if is_admin:
-        with top_tabs["threads"]:
+        if active_main_tab == "threads":
             _render_threads_and_cloud_advisor_tab(
                 current_user=current_user,
                 thread_registry=thread_registry,
@@ -8759,14 +8828,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 source_lang=source_lang,
                 target_lang=target_langs[0] if target_langs else settings.default_target_lang,
             )
-        with top_tabs["gov"]:
+        if active_main_tab == "gov":
             _render_admin_governance_tab(
                 current_user=current_user,
                 auth_db=auth_db,
             )
 
-    if nyayaflow_enabled and "nyayaflow" in top_tabs:
-        with top_tabs["nyayaflow"]:
+    if nyayaflow_enabled and "nyayaflow" in valid_tab_keys:
+        if active_main_tab == "nyayaflow":
             from nyayaflow.ui import render_nyayaflow_workspace
 
             _render_with_error_boundary(
@@ -8779,7 +8848,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 ),
             )
 
-    with tab_ai_corr:
+    if active_main_tab == "ai_corr":
         _pend_ai_mode = st.session_state.pop("_pending_ai_corr_mode", None)
         if _pend_ai_mode in ("editorial", "quick_rag"):
             st.session_state["ai_corr_workspace_mode"] = _pend_ai_mode
@@ -8841,7 +8910,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 ),
             )
 
-    with tab_word:
+    if active_main_tab == "word":
         _render_with_error_boundary(
             "word_studio",
             lambda: _render_word_studio_tab(
@@ -8857,7 +8926,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ),
         )
 
-    with tab_translate:
+    if active_main_tab == "translate":
         multi_bundle = st.session_state.get("multi_bundle")
         last_publish = st.session_state.get("last_publish_result")
 
@@ -9034,12 +9103,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 run_bg_clicked = st.button(
                     "🚀 Start Conversion (Live Across All Tabs — Recommended)",
                     type="primary",
+                    key="step2_start_bg_conv_btn",
                     disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
                     help="Runs the full 5-stage workflow in the background with an auto-refreshing visual progress tracker pinned across all tabs.",
                 )
             with btn_col2:
                 run_clicked = st.button(
                     "▶ Run Live Foreground Pipeline (Watch Page-by-Page)",
+                    key="step2_start_fg_conv_btn",
                     disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
                 )
 
@@ -9557,7 +9628,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     )
                                     st.session_state["nf_active_matter_id"] = target_mid
                                     st.session_state["nf_guided_stage_idx"] = int(_st_idx_sel)
-                                    st.success(f"✅ {ing_res['prompt_review_message']}")
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "nyayaflow",
+                                        notice=f"✅ {ing_res['prompt_review_message']}",
+                                    )
+                                    st.rerun()
                             except Exception as _nf_push_exc:
                                 st.error(f"Ingestion failed: {sanitize_error_message(_nf_push_exc)}")
                     st.divider()
@@ -9603,19 +9679,28 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 if not ready_langs:
                     st.info(
-                        "Open the **📝 Proofreading Studio (MS Word)** tab above to review editing suggestions, "
-                        "adjust page alignment, optionally polish with Claude/ChatGPT/Gemini, and click "
-                        "**✅ Mark Proofreading Complete** to unlock Save & Publish."
+                        "Step 2: Open **📝 Page Editing Studio** to review editing suggestions, "
+                        "adjust page alignment, optionally polish with local/online AI, and click "
+                        "**✅ Mark Proofreading Complete** to unlock Step 4 Save & Publish."
                     )
+                    if st.button("📝 Open Step 2: Page Editing Studio →", type="primary", key="step3_open_word_studio_btn"):
+                        request_tab_navigation(st.session_state, "word")
+                        st.rerun()
 
             if ready_langs:
                 with st.container(border=True):
                     # ---- Guided Next-Step Hand-Off Strip (Translate -> Page Editing / Editorial Studio) ----
                     with st.container(border=True):
-                        st.markdown("**Next Step — Proofread & Publish Your Converted Book:**")
+                        st.markdown("**Next Step — Proofread & Polish Your Converted Book:**")
                         nh1, nh2 = st.columns(2)
                         with nh1:
-                            st.info("👉 Open **📝 Page Editing Studio** above for 1-click full-book AI grammar, formatting, viewer & Book Library save.")
+                            if st.button(
+                                "📝 Open in Page Editing Studio →",
+                                use_container_width=True,
+                                key="step3_ready_open_word_btn",
+                            ):
+                                request_tab_navigation(st.session_state, "word")
+                                st.rerun()
                         with nh2:
                             if st.button(
                                 "➡️ Send Book to ✍️ Editorial Studio (Glossary, Human Review & EPUB 3)",
@@ -9633,7 +9718,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     st.session_state["editorial_chapter_reviews"] = {}
                                     st.session_state["ed_active_stage"] = "editor"
                                     st.session_state["_pending_ai_corr_mode"] = "editorial"
-                                    st.success("Loaded into **✍️ Editorial Studio**! Click the **🤖 AI Correction & Editorial Studio** tab above.")
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "ai_corr",
+                                        notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio**.",
+                                    )
+                                    st.rerun()
 
                     st.subheader("Step 4 — Save & Publish Proofread Documents")
                     col_fmt, col_save = st.columns(2)
@@ -9703,6 +9793,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         f"🚀 Save & Publish ({len(ready_langs)} Proofread Language(s))",
                         type="primary",
                         disabled=(not chosen_formats),
+                        key="step4_publish_btn",
                     ):
                         exp_prog = st.progress(0.0, text="Publishing proofread documents...")
                         try:
@@ -9853,13 +9944,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 on_accept_rebuild=_on_s4_rebuild,
                             )
 
-    with tab_books:
+    if active_main_tab == "books":
         st.subheader("📚 Your Local Book Library")
         try:
             ctx_books = auth_db.mint_verified_context_for_session(session_token)
             grouped_books = list_saved_book_files(ctx_books, storage_manager)
             if not grouped_books:
-                st.info("No books saved yet. Complete proofreading in Page Editing Studio or enable 'Save to my local Book Folder' when publishing.")
+                st.info("No books saved yet. Complete Step 1–4 in Translate & Convert or Page Editing Studio to save your first book.")
+                if st.button("📖 Go to Step 1: Translate & Convert →", type="primary", key="books_empty_go_translate"):
+                    request_tab_navigation(st.session_state, "translate")
+                    st.rerun()
             else:
                 dup_scan = detect_duplicate_books(grouped_books)
                 if dup_scan["has_duplicates"]:
@@ -10074,11 +10168,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception as exc:
             st.error(f"Could not load Book Library: {sanitize_error_message(exc)}")
 
-    with tab_history:
+    if active_main_tab == "history":
         st.subheader("Your Recent Jobs")
         jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=30)
         if not jobs:
-            st.info("No translation jobs recorded yet.")
+            st.info("No translation jobs recorded yet. Start your first conversion in Translate & Convert.")
+            if st.button("📖 Go to Step 1: Translate & Convert →", type="primary", key="history_empty_go_translate"):
+                request_tab_navigation(st.session_state, "translate")
+                st.rerun()
         else:
             for job in jobs:
                 with st.container(border=True):

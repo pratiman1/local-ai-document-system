@@ -1,0 +1,167 @@
+"""
+services/workflow_navigator.py
+------------------------------
+Phase 25: Guided Multi-Tab Workflow State Machine & Interlink Navigator.
+
+Provides a deterministic, 100% pure-Python model for:
+- Tracking the user's live progress across the 4 core document steps (+ optional NyayaFlow AI):
+    Step 1: Translate & Convert (`translate`)
+    Step 2: Page Editing Studio (`word`)
+    Step 3: AI Correction & Editorial Studio (`ai_corr`)
+    Step 4: Book Library & Export (`books`)
+    Optional: NyayaFlow AI (`nyayaflow`)
+- Computing the next recommended step and safe programmatic tab switches (`_pending_main_tab`)
+  so cross-tab handoff buttons jump directly to the destination tab with zero StreamlitAPIException.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
+
+GUIDED_STEPS: Tuple[Dict[str, str], ...] = (
+    {
+        "step": "1",
+        "tab_key": "translate",
+        "short_label": "1. Upload & Translate",
+        "action_label": "📖 Go to Step 1: Translate & Convert",
+        "hint": "Upload a document, choose target language(s) & Human-Quality mode, and start conversion.",
+    },
+    {
+        "step": "2",
+        "tab_key": "word",
+        "short_label": "2. Proofread & Edit",
+        "action_label": "📝 Go to Step 2: Page Editing Studio",
+        "hint": "Review translated pages side-by-side, apply grammar fixes, and mark proofreading complete.",
+    },
+    {
+        "step": "3",
+        "tab_key": "ai_corr",
+        "short_label": "3. AI Polish & Editorial",
+        "action_label": "🤖 Go to Step 3: AI Correction & Editorial",
+        "hint": "Run 5-stage Editorial Book Studio, glossary checks, or Offline Book RAG Q&A.",
+    },
+    {
+        "step": "4",
+        "tab_key": "books",
+        "short_label": "4. Book Library & Export",
+        "action_label": "📚 Go to Step 4: Book Library",
+        "hint": "Preview, convert, and download your exact-format PDF, DOCX, HTML Flipbook, or EPUB.",
+    },
+)
+
+
+def request_tab_navigation(
+    session_state: MutableMapping[str, Any],
+    target_tab_key: str,
+    *,
+    notice: str = "",
+    notice_level: str = "success",
+) -> None:
+    """
+    Queues a safe programmatic tab switch consumed BEFORE `st.radio(key='active_main_tab')`
+    renders on the next rerun (prevents StreamlitAPIException).
+    """
+    clean_key = (target_tab_key or "translate").strip()
+    session_state["_pending_main_tab"] = clean_key
+    if notice:
+        session_state["_pending_nav_notice"] = (notice_level, notice)
+
+
+def consume_pending_tab_navigation(
+    session_state: MutableMapping[str, Any],
+    valid_tab_keys: Sequence[str],
+    *,
+    default_tab: str = "translate",
+) -> Tuple[str, Optional[Tuple[str, str]]]:
+    """
+    Applies any queued `_pending_main_tab` to `session_state['active_main_tab']`
+    before the tab selector widget is instantiated.
+    Returns `(active_tab_key, optional_notice_tuple)`.
+    """
+    valid = list(valid_tab_keys)
+    fallback = default_tab if default_tab in valid else (valid[0] if valid else "translate")
+
+    pending = session_state.pop("_pending_main_tab", None)
+    if isinstance(pending, str) and pending in valid:
+        session_state["active_main_tab"] = pending
+
+    current = session_state.get("active_main_tab")
+    if current not in valid:
+        session_state["active_main_tab"] = fallback
+
+    notice = session_state.pop("_pending_nav_notice", None)
+    if not (isinstance(notice, tuple) and len(notice) == 2):
+        notice = None
+    return str(session_state["active_main_tab"]), notice
+
+
+def compute_guided_workflow_state(
+    session_state: MutableMapping[str, Any],
+    *,
+    active_tab_key: str = "translate",
+    nyayaflow_enabled: bool = False,
+) -> Dict[str, Any]:
+    """
+    Computes live completion state across all 4 guided steps and determines the
+    single clearest next recommended action for the user.
+    """
+    multi_bundle = session_state.get("multi_bundle")
+    proc_bundle = session_state.get("processed_bundle")
+
+    has_translated = False
+    proofread_done = False
+    if isinstance(multi_bundle, dict) and isinstance(multi_bundle.get("languages"), dict) and multi_bundle["languages"]:
+        has_translated = True
+        proofread_done = any(
+            isinstance(lb, dict) and bool(lb.get("proofreading_complete"))
+            for lb in multi_bundle["languages"].values()
+        )
+    elif isinstance(proc_bundle, dict) and bool(proc_bundle.get("pages")):
+        has_translated = True
+        proofread_done = bool(proc_bundle.get("proofreading_complete"))
+
+    editorial_done = bool(session_state.get("segments")) or bool(session_state.get("editorial_chapter_reviews"))
+    published_done = bool(session_state.get("last_published_bundle") or session_state.get("published_files"))
+
+    done_map = {
+        "translate": has_translated,
+        "word": proofread_done,
+        "ai_corr": editorial_done,
+        "books": published_done,
+    }
+
+    steps_out: List[Dict[str, Any]] = []
+    next_step: Optional[Dict[str, Any]] = None
+    for spec in GUIDED_STEPS:
+        tk = spec["tab_key"]
+        is_done = bool(done_map.get(tk, False))
+        is_current = (active_tab_key == tk)
+        status = "done" if is_done else ("current" if is_current else "pending")
+        badge = "✅" if is_done else ("🔵" if is_current else "⚪")
+        item = {
+            **spec,
+            "done": is_done,
+            "current": is_current,
+            "status": status,
+            "badge": badge,
+        }
+        steps_out.append(item)
+        if not is_done and next_step is None:
+            next_step = item
+
+    if next_step is None:
+        next_step = steps_out[-1]
+
+    completed_count = sum(1 for s in steps_out if s["done"])
+    return {
+        "steps": steps_out,
+        "completed_count": completed_count,
+        "total_steps": len(steps_out),
+        "progress_fraction": round(completed_count / float(len(steps_out)), 2),
+        "next_step": next_step,
+        "has_translated": has_translated,
+        "proofread_done": proofread_done,
+        "nyayaflow_enabled": nyayaflow_enabled,
+    }
