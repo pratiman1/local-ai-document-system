@@ -539,3 +539,325 @@ def run_human_quality_book_benchmark(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
+
+# ---------------------------------------------------------------------------
+# Master Phase 3: Strict JSON 1-to-1 Block-Parity Polisher & Sign-Off Report
+# ---------------------------------------------------------------------------
+
+def _extract_json_array_or_object(raw_text: str) -> Any:
+    """Safely extracts a JSON object or array from an LLM response (stripping markdown fences if any)."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        # Attempt to locate outermost [...] or {...}
+        for open_c, close_c in (("[", "]"), ("{", "}")):
+            i0 = cleaned.find(open_c)
+            i1 = cleaned.rfind(close_c)
+            if i0 != -1 and i1 > i0:
+                try:
+                    return json.loads(cleaned[i0 : i1 + 1])
+                except Exception:
+                    pass
+    return None
+
+
+def polish_editorial_blocks_batch(
+    blocks: Sequence[Dict[str, Any]],
+    *,
+    source_lang: str = "eng",
+    target_lang: str = "hin",
+    tone_profile: str = "natural_book",
+    glossary: Optional[Dict[str, str]] = None,
+    previous_context_summary: str = "",
+    batch_size: int = 8,
+    ai_call_fn: Optional[Callable[[str, str, float], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Master Phase 3 Human-First Editorial Polisher with strict 1-to-1 `block_id` parity
+    and code-enforced deterministic post-validators:
+      1. Immutable `is_human_locked` blocks are copied verbatim regardless of LLM output.
+      2. Strict `block_id` parity check (auto-retries once at temperature=0.0, then falls back cleanly).
+      3. Regex numeric/date/currency preservation guard (reverts & flags review on any discrepancy).
+      4. Length-ratio anomaly guard (<0.55x or >1.65x flags `needs_human_review=True`).
+      5. Target-script guard (`verify_target_script`).
+      6. Failover routing via `RuntimeSecretsService.call_active_ai_polisher` (DO -> Ollama -> Human-Only).
+    """
+    from translation.script_guard import score_translation_fluency
+
+    t0 = time.perf_counter()
+    norm_blocks = [dict(b) for b in blocks]
+    if not norm_blocks:
+        return {
+            "blocks": [],
+            "provider_used": "none",
+            "ai_polished_count": 0,
+            "human_locked_count": 0,
+            "reverted_count": 0,
+            "needs_review_count": 0,
+            "retries_performed": 0,
+            "elapsed_ms": 0.0,
+        }
+
+    tone_spec = HUMANIZER_TONE_PROFILES.get(tone_profile) or HUMANIZER_TONE_PROFILES["natural_book"]
+    src_name = _lang_name(source_lang)
+    tgt_name = _lang_name(target_lang)
+
+    def _invoke_ai(sys_p: str, usr_p: str, temp: float) -> Dict[str, Any]:
+        if ai_call_fn is not None:
+            return ai_call_fn(sys_p, usr_p, temp)
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            rts = get_runtime_secrets_service()
+            res = rts.call_active_ai_polisher(
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+                temperature=temp,
+            )
+            return {
+                "ok": bool(res.get("ok")),
+                "content": str(res.get("text") or res.get("content") or ""),
+                "provider": str(res.get("provider") or "human_only"),
+            }
+        except Exception as exc:
+            return {"ok": False, "content": "", "provider": "human_only", "error": str(exc)}
+
+    sys_prompt = (
+        f"You are a senior native {tgt_name} literary editor post-editing a {src_name}->{tgt_name} translation.\n"
+        f"Tone directive: {tone_spec['instruction']}\n"
+        "Return STRICT JSON ONLY: an array of objects with exact 1-to-1 `block_id` parity:\n"
+        '[{"block_id": "...", "polished_text": "...", "edit_action": "polished|unchanged", '
+        '"issues_fixed": ["..."], "needs_human_review": false, "human_review_reason": ""}]\n'
+        "NEVER alter numbers, dates, currency amounts, or section citations. NEVER merge or drop blocks."
+    )
+
+    out_blocks: List[Dict[str, Any]] = []
+    provider_used = "human_only"
+    ai_polished_count = 0
+    human_locked_count = 0
+    reverted_count = 0
+    needs_review_count = 0
+    retries_performed = 0
+    rolling_ctx = (previous_context_summary or "").strip()
+    step = max(1, min(12, int(batch_size)))
+
+    for start in range(0, len(norm_blocks), step):
+        chunk = norm_blocks[start : start + step]
+        # Separate immutable human-locked blocks from editable blocks before calling LLM
+        editable = [b for b in chunk if not b.get("is_human_locked")]
+        expected_ids = [str(b["block_id"]) for b in editable]
+
+        parsed_by_id: Dict[str, Dict[str, Any]] = {}
+        if editable:
+            payload_in = {
+                "previous_context_summary": rolling_ctx[-300:],
+                "glossary": dict(list((glossary or {}).items())[:15]),
+                "blocks": [
+                    {
+                        "block_id": str(b["block_id"]),
+                        "block_type": str(b.get("block_type") or "paragraph"),
+                        "source_text": str(b.get("source_text") or ""),
+                        "raw_translated_text": str(b.get("raw_translated_text") or ""),
+                    }
+                    for b in editable
+                ],
+            }
+            usr_prompt = json.dumps(payload_in, ensure_ascii=False)
+
+            for attempt, temp in enumerate((0.15, 0.0)):
+                resp = _invoke_ai(sys_prompt, usr_prompt, temp)
+                if resp.get("provider"):
+                    provider_used = str(resp["provider"])
+                if not resp.get("ok"):
+                    break
+                parsed = _extract_json_array_or_object(str(resp.get("content") or ""))
+                items = parsed.get("blocks") if isinstance(parsed, dict) else parsed
+                if isinstance(items, list):
+                    cand_map: Dict[str, Dict[str, Any]] = {}
+                    for it in items:
+                        if isinstance(it, dict) and str(it.get("block_id") or "") in expected_ids:
+                            cand_map[str(it["block_id"])] = it
+                    # Strict 1-to-1 block_id parity check
+                    if len(cand_map) == len(expected_ids) and set(cand_map.keys()) == set(expected_ids):
+                        parsed_by_id = cand_map
+                        break
+                if attempt == 0:
+                    retries_performed += 1
+
+        # Assemble chunk in exact original order with deterministic validators
+        for blk in chunk:
+            bid = str(blk["block_id"])
+            src = str(blk.get("source_text") or "")
+            raw_tr = str(blk.get("raw_translated_text") or "")
+
+            # Guard 1: Immutable is_human_locked enforcement
+            if blk.get("is_human_locked"):
+                locked_txt = str(blk.get("human_locked_text") or raw_tr)
+                fl = score_translation_fluency(src, locked_txt, source_lang, target_lang)
+                human_locked_count += 1
+                out_blocks.append({
+                    **blk,
+                    "polished_text": locked_txt,
+                    "edit_action": "human_locked_preserved",
+                    "fluency_score": int(fl["score"]),
+                    "needs_human_review": False,
+                    "human_review_reason": "",
+                    "issues_fixed": [],
+                    "preserved_entities_check": True,
+                })
+                rolling_ctx = locked_txt[-240:]
+                continue
+
+            llm_item = parsed_by_id.get(bid)
+            if not llm_item or not str(llm_item.get("polished_text") or "").strip():
+                fl = score_translation_fluency(src, raw_tr, source_lang, target_lang)
+                needs_review_count += 1
+                out_blocks.append({
+                    **blk,
+                    "polished_text": raw_tr,
+                    "edit_action": "fallback_raw_draft",
+                    "fluency_score": int(fl["score"]),
+                    "needs_human_review": True,
+                    "human_review_reason": "AI unavailable or batch parity mismatch; preserved faithful Pass-1 draft.",
+                    "issues_fixed": [],
+                    "preserved_entities_check": True,
+                })
+                rolling_ctx = raw_tr[-240:]
+                continue
+
+            cand = str(llm_item["polished_text"]).strip()
+            review_reasons: List[str] = []
+            reverted = False
+
+            # Guard 2: Strict numeric/date/currency preservation
+            raw_nums = sorted(re.findall(r"\d+(?:[.,:/-]\d+)*", raw_tr))
+            cand_nums = sorted(re.findall(r"\d+(?:[.,:/-]\d+)*", cand))
+            entities_ok = (raw_nums == cand_nums)
+            if not entities_ok:
+                reverted = True
+                review_reasons.append(f"Numeric/date mismatch ({raw_nums} -> {cand_nums})")
+
+            # Guard 3: Target-script integrity
+            sc_chk = verify_target_script(src, cand, source_lang, target_lang)
+            if not sc_chk.get("ok", True):
+                reverted = True
+                review_reasons.append(f"Script check failed ({sc_chk.get('reason', '')})")
+
+            # Guard 4: Length-ratio anomaly guard (<0.55x or >1.65x)
+            if len(raw_tr.strip()) >= 20:
+                l_ratio = len(cand) / max(1, len(raw_tr.strip()))
+                if l_ratio < 0.55 or l_ratio > 1.65:
+                    review_reasons.append(f"Length ratio anomaly ({l_ratio:.2f}x)")
+
+            final_txt = raw_tr if reverted else cand
+            if reverted:
+                reverted_count += 1
+                edit_action = "reverted_to_raw"
+            elif final_txt.strip() != raw_tr.strip():
+                ai_polished_count += 1
+                edit_action = str(llm_item.get("edit_action") or "polished")
+            else:
+                edit_action = "unchanged"
+
+            llm_flagged = bool(llm_item.get("needs_human_review"))
+            if llm_flagged and llm_item.get("human_review_reason"):
+                review_reasons.append(str(llm_item["human_review_reason"]))
+            needs_rev = bool(reverted or llm_flagged or review_reasons)
+            if needs_rev:
+                needs_review_count += 1
+
+            fl = score_translation_fluency(src, final_txt, source_lang, target_lang)
+            out_blocks.append({
+                **blk,
+                "polished_text": final_txt,
+                "edit_action": edit_action,
+                "fluency_score": int(fl["score"]),
+                "needs_human_review": needs_rev,
+                "human_review_reason": "; ".join(review_reasons),
+                "issues_fixed": list(llm_item.get("issues_fixed") or []),
+                "preserved_entities_check": entities_ok,
+            })
+            rolling_ctx = final_txt[-240:]
+
+    return {
+        "blocks": out_blocks,
+        "provider_used": provider_used,
+        "ai_polished_count": ai_polished_count,
+        "human_locked_count": human_locked_count,
+        "reverted_count": reverted_count,
+        "needs_review_count": needs_review_count,
+        "retries_performed": retries_performed,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def build_quality_signoff_report(
+    blocks: Sequence[Dict[str, Any]],
+    *,
+    book_title: str = "Translated Document",
+    source_lang: str = "eng",
+    target_lang: str = "hin",
+    provider_used: str = "human_only",
+    tone_profile: str = "natural_book",
+) -> Dict[str, Any]:
+    """
+    Generates an exportable Quality, Alignment & Human Sign-Off Provenance Report
+    (both structured JSON summary and XSS-safe standalone HTML).
+    """
+    total = len(blocks)
+    locked = sum(1 for b in blocks if b.get("edit_action") == "human_locked_preserved" or b.get("is_human_locked"))
+    polished = sum(1 for b in blocks if b.get("edit_action") == "polished")
+    reverted = sum(1 for b in blocks if b.get("edit_action") == "reverted_to_raw")
+    flagged = sum(1 for b in blocks if b.get("needs_human_review"))
+    scores = [int(b.get("fluency_score", 100)) for b in blocks]
+    avg_fluency = round(sum(scores) / max(1, len(scores)), 1)
+    signoff_ready = bool(total > 0 and flagged == 0 and reverted == 0)
+
+    rows_html: List[str] = []
+    for b in blocks:
+        bid = html_lib.escape(str(b.get("block_id", "")))
+        act = html_lib.escape(str(b.get("edit_action", "unchanged")))
+        fl_sc = int(b.get("fluency_score", 100))
+        rev_flag = "⚠️ Review" if b.get("needs_human_review") else "✅ Verified"
+        reason = html_lib.escape(str(b.get("human_review_reason") or ""))
+        rows_html.append(
+            f"<tr><td>{bid}</td><td>{act}</td><td>{fl_sc}/100</td><td>{rev_flag}</td><td>{reason}</td></tr>"
+        )
+
+    html_report = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        f"<title>Quality & Sign-Off Report — {html_lib.escape(book_title)}</title>"
+        "<style>body{font-family:system-ui,sans-serif;margin:24px;color:#111}table{border-collapse:collapse;width:100%}"
+        "th,td{border:1px solid #ddd;padding:8px;text-align:left}th{background:#f5f5f5}</style></head><body>"
+        f"<h1>Quality, Alignment & Human Sign-Off Report</h1>"
+        f"<p><strong>Document:</strong> {html_lib.escape(book_title)} · "
+        f"<strong>Pair:</strong> {html_lib.escape(source_lang)} → {html_lib.escape(target_lang)} · "
+        f"<strong>Provider:</strong> {html_lib.escape(provider_used)} · "
+        f"<strong>Tone:</strong> {html_lib.escape(tone_profile)}</p>"
+        f"<p><strong>Summary:</strong> {total} blocks | {polished} AI-Polished | {locked} Human-Locked | "
+        f"{reverted} Auto-Reverted | {flagged} Flagged for Review | Avg Fluency: {avg_fluency}/100 | "
+        f"<strong>Sign-Off Ready:</strong> {'YES' if signoff_ready else 'NO (Review Flagged Blocks)'}</p>"
+        "<table><thead><tr><th>Block ID</th><th>Action</th><th>Fluency</th><th>Status</th><th>Notes</th></tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody></table></body></html>"
+    )
+
+    return {
+        "book_title": book_title,
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "provider_used": provider_used,
+        "tone_profile": tone_profile,
+        "total_blocks": total,
+        "human_locked_blocks": locked,
+        "ai_polished_blocks": polished,
+        "reverted_blocks": reverted,
+        "needs_review_blocks": flagged,
+        "average_fluency_score": avg_fluency,
+        "signoff_ready": signoff_ready,
+        "html_report": html_report,
+    }
+
+

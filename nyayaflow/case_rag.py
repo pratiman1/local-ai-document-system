@@ -73,6 +73,53 @@ def compute_deterministic_embedding(text: str, dim: int = EMBEDDING_DIM) -> np.n
     return vec
 
 
+def compute_hybrid_embedding(
+    text: str,
+    *,
+    dim: int = EMBEDDING_DIM,
+    use_do_embeddings: Optional[bool] = None,
+    runtime_secrets: Optional[Any] = None,
+    transport_fn: Optional[Callable[..., Any]] = None,
+) -> Tuple[np.ndarray, str]:
+    """
+    Master Phase 4 Hybrid Legal Embedder:
+    - When `use_do_embeddings` (or `NYAYAFLOW_USE_DO_EMBEDDINGS=true`) is active and DigitalOcean
+      Serverless Inference is configured, calls `/v1/embeddings` and deterministically projects/normalizes
+      to `dim=384` float32 (preserving 100% compatibility with existing SQLite & pgvector schemas).
+    - Automatically falls back to `compute_deterministic_embedding` when offline, unconfigured, or on 402/429.
+    """
+    want_do = (
+        bool(use_do_embeddings)
+        if use_do_embeddings is not None
+        else (os.environ.get("NYAYAFLOW_USE_DO_EMBEDDINGS", "false").strip().lower() in ("1", "true", "yes"))
+    )
+    if want_do and (text or "").strip():
+        try:
+            rts = runtime_secrets
+            if rts is None:
+                from services.runtime_secrets import get_runtime_secrets_service
+                rts = get_runtime_secrets_service()
+            res = rts.call_do_embeddings([text], transport_fn=transport_fn)
+            if res.get("ok") and res.get("vectors"):
+                raw = np.asarray(res["vectors"][0], dtype=np.float32).flatten()
+                if raw.size > 0:
+                    if raw.size >= dim:
+                        # Fold-add chunks into dim buckets to retain full signal without losing tail dims
+                        vec = np.zeros(dim, dtype=np.float32)
+                        for idx_v, val in enumerate(raw):
+                            vec[idx_v % dim] += val
+                    else:
+                        vec = np.zeros(dim, dtype=np.float32)
+                        vec[: raw.size] = raw
+                    norm = float(np.linalg.norm(vec))
+                    if norm > 1e-8:
+                        vec /= norm
+                    return vec, "do_serverless_embeddings"
+        except Exception:
+            pass
+    return compute_deterministic_embedding(text, dim=dim), "local_deterministic_384"
+
+
 def chunk_legal_pages(
     pages: Sequence[Dict[str, Any]],
     *,

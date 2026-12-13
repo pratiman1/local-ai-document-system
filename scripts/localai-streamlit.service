@@ -8,12 +8,18 @@ Type=simple
 WorkingDirectory=/root/local-ai-document-system
 Environment="APP_EXECUTION_MODE=server"
 Environment="LOCALAI_MAX_CONCURRENT_JOBS=1"
+Environment="LOCALAI_ENABLE_LOCAL_LLM=true"
+Environment="LOCALAI_LOCAL_LLM_URL=http://127.0.0.1:11434/v1"
 Environment="OMP_NUM_THREADS=1"
+Environment="MKL_NUM_THREADS=1"
+Environment="OPENBLAS_NUM_THREADS=1"
 Environment="LOCALAI_TORCH_THREADS=1"
 Environment="LOCALAI_INDICTRANS_NUM_BEAMS=1"
 Environment="LOCALAI_INDICTRANS_BATCH_SIZE=1"
 Environment="LOCALAI_LOCAL_LLM_TIMEOUT=60"
-ExecStart=/root/local-ai-document-system/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true
+Environment="TOKENIZERS_PARALLELISM=false"
+LimitNOFILE=65535
+ExecStart=/root/local-ai-document-system/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none
 Restart=always
 RestartSec=3
 StandardOutput=append:/root/local-ai-document-system/logs/streamlit.log

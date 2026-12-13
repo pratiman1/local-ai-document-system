@@ -1,0 +1,4 @@
+# /etc/sudoers.d/localai-ollama (install with: chmod 0440 && visudo -cf)
+# Grants ONLY restricted systemd lifecycle control for the local loopback Ollama daemon.
+# Replace `localai` with the non-root Linux user running the app if not running as root.
+localai ALL=(root) NOPASSWD: /usr/bin/systemctl start ollama, /usr/bin/systemctl stop ollama, /usr/bin/systemctl restart ollama, /usr/bin/systemctl status ollama
