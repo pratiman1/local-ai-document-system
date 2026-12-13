@@ -158,6 +158,14 @@ from services.workflow_navigator import (
     consume_pending_tab_navigation,
     request_tab_navigation,
 )
+from services.do_cloud_controller import (
+    DEFAULT_ORCHESTRATOR_SCRIPT,
+    DO_ALLOWED_ACTIONS,
+    DO_ALLOWED_REGIONS,
+    DO_DROPLET_PRESETS,
+    evaluate_cloud_demand_triggers,
+    execute_do_cloud_action,
+)
 from services.local_ai_formatter import (
     CORRECTION_MODES,
     SUGGESTED_LOCAL_MODELS,
@@ -8275,6 +8283,179 @@ def _render_admin_governance_tab(
         if _last_dl_log:
             st.markdown("**Last Model Download Result:**")
             st.dataframe(_last_dl_log, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.markdown("##### ☁️ DigitalOcean Cloud Orchestrator & Deployment Automation (Ubuntu OS)")
+        st.caption(
+            "Harness DigitalOcean Droplets (CPU / NVIDIA GPU), Spaces Backup, Managed PostgreSQL + `pgvector`, "
+            "NVMe Block Volumes, Cloud Firewalls, Zero-Downtime Deploy & SSL directly from Admin Governance. "
+            "Tokens stay strictly in session RAM and are never written to disk or logs."
+        )
+
+        # Demand-driven auto-advisor based on live host metrics
+        _os_m = get_os_performance_metrics(storage_path=PROJECT_ROOT / "storage")
+        _do_demand = evaluate_cloud_demand_triggers(
+            cpu_percent=float(_os_m.get("cpu_percent", 0.0)),
+            ram_percent=float(_os_m.get("ram_percent", 0.0)),
+            disk_percent=float(_os_m.get("disk_percent", 0.0)),
+            disk_free_gb=float(_os_m.get("disk_free_gb", 100.0)),
+        )
+        if _do_demand["needs_action"]:
+            for _trig in _do_demand["triggers"]:
+                st.warning(
+                    f"⚡ **Demand Trigger ({_trig['metric']}):** {_trig['reason']} "
+                    f"→ Recommended action: `{_trig['recommended_action']}` (`{_trig['recommended_size']}`)"
+                )
+        else:
+            st.info(
+                f"🟢 **Host Healthy** — Recommended DO Baseline: `{_do_demand['advisor_tier']}` "
+                f"({_do_demand['advisor_monthly_cost']})"
+            )
+
+        # Session-only DigitalOcean credentials
+        _dc1, _dc2, _dc3, _dc4 = st.columns([1.4, 1.2, 1.2, 0.8])
+        with _dc1:
+            _do_tok = st.text_input(
+                "DO API Token (Session-Only)",
+                type="password",
+                value=st.session_state.get("do_session_api_token", ""),
+                key="gov_do_api_token_input",
+                help="Passed strictly via ephemeral subprocess env; never persisted to SQLite or disk.",
+            )
+            st.session_state["do_session_api_token"] = _do_tok
+        with _dc2:
+            _sp_key = st.text_input(
+                "DO Spaces Key (Optional)",
+                type="password",
+                value=st.session_state.get("do_session_spaces_key", ""),
+                key="gov_do_spaces_key_input",
+            )
+            st.session_state["do_session_spaces_key"] = _sp_key
+        with _dc3:
+            _sp_sec = st.text_input(
+                "DO Spaces Secret (Optional)",
+                type="password",
+                value=st.session_state.get("do_session_spaces_secret", ""),
+                key="gov_do_spaces_secret_input",
+            )
+            st.session_state["do_session_spaces_secret"] = _sp_sec
+        with _dc4:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button("🧹 Clear Keys", key="gov_do_clear_keys_btn", use_container_width=True):
+                st.session_state.pop("do_session_api_token", None)
+                st.session_state.pop("do_session_spaces_key", None)
+                st.session_state.pop("do_session_spaces_secret", None)
+                st.rerun()
+
+        _da1, _da2, _da3 = st.columns([1.6, 1.2, 1.4])
+        with _da1:
+            _do_action = st.selectbox(
+                "DigitalOcean Orchestration Action",
+                options=list(DO_ALLOWED_ACTIONS.keys()),
+                format_func=lambda k: DO_ALLOWED_ACTIONS[k]["label"],
+                key="gov_do_action_select",
+            )
+        with _da2:
+            _do_region = st.selectbox(
+                "DO Region",
+                options=list(DO_ALLOWED_REGIONS.keys()),
+                index=0,
+                format_func=lambda r: DO_ALLOWED_REGIONS[r],
+                key="gov_do_region_select",
+            )
+        with _da3:
+            _do_size = st.selectbox(
+                "Droplet / GPU Preset",
+                options=list(DO_DROPLET_PRESETS.keys()),
+                index=1,
+                format_func=lambda s: f"{DO_DROPLET_PRESETS[s]['label']} (~${DO_DROPLET_PRESETS[s]['monthly_usd']}/mo)",
+                key="gov_do_size_select",
+            )
+
+        _act_meta = DO_ALLOWED_ACTIONS[_do_action]
+        st.caption(f"ℹ️ {_act_meta['description']}")
+
+        _dp1, _dp2, _dp3 = st.columns(3)
+        with _dp1:
+            _do_droplet_name = st.text_input("Droplet / DB / Volume Name", value="localai-doc-node", key="gov_do_res_name")
+        with _dp2:
+            _do_droplet_id = st.text_input("Existing Droplet ID (for Resize/Attach)", value="", key="gov_do_droplet_id")
+        with _dp3:
+            _do_domain = st.text_input("Custom Domain / Bucket", value="localai-doc-backups", key="gov_do_domain_bucket")
+
+        _do_vol_gb = 50
+        if _do_action == "provision-volume":
+            _do_vol_gb = st.slider("NVMe Volume Size (GB)", min_value=10, max_value=500, value=50, step=10, key="gov_do_vol_gb")
+
+        _ds1, _ds2 = st.columns(2)
+        with _ds1:
+            _do_dry_run = st.checkbox(
+                "🧪 Dry-Run Preview (Safe — No Cloud Billing)",
+                value=True,
+                key="gov_do_dry_run_chk",
+            )
+        with _ds2:
+            _do_confirm_billable = st.checkbox(
+                "💳 Confirm Live Billable DigitalOcean Provisioning",
+                value=False,
+                disabled=_do_dry_run or (not _act_meta["billable"]),
+                key="gov_do_confirm_billable_chk",
+            )
+
+        _db1, _db2 = st.columns([2.0, 1.2])
+        with _db1:
+            if st.button(
+                f"☁️ Run `{_do_action}` ({'Dry-Run' if _do_dry_run else 'LIVE'})",
+                type="primary",
+                key="gov_do_run_action_btn",
+                use_container_width=True,
+            ):
+                try:
+                    _do_res = execute_do_cloud_action(
+                        current_user=current_user,
+                        action=_do_action,
+                        dry_run=_do_dry_run,
+                        confirm_billable=_do_confirm_billable,
+                        do_api_token=st.session_state.get("do_session_api_token", ""),
+                        do_spaces_key=st.session_state.get("do_session_spaces_key", ""),
+                        do_spaces_secret=st.session_state.get("do_session_spaces_secret", ""),
+                        region=_do_region,
+                        size_slug=_do_size,
+                        droplet_name=_do_droplet_name,
+                        droplet_id=_do_droplet_id,
+                        bucket_name=_do_domain,
+                        volume_name=_do_droplet_name,
+                        volume_gb=_do_vol_gb,
+                        db_name=_do_droplet_name,
+                        domain_name=_do_domain,
+                        auth_db=auth_db,
+                    )
+                    st.session_state["gov_do_last_result"] = _do_res
+                except Exception as _do_exc:
+                    st.error(f"❌ DigitalOcean action blocked/failed: {sanitize_error_message(_do_exc)}")
+        with _db2:
+            if DEFAULT_ORCHESTRATOR_SCRIPT.is_file():
+                st.download_button(
+                    "⬇️ Download Ubuntu Script",
+                    data=DEFAULT_ORCHESTRATOR_SCRIPT.read_bytes(),
+                    file_name="do_cloud_orchestrator.sh",
+                    mime="text/x-shellscript",
+                    key="gov_do_download_script_btn",
+                    use_container_width=True,
+                )
+
+        _last_do_res = st.session_state.get("gov_do_last_result")
+        if isinstance(_last_do_res, dict):
+            if _last_do_res.get("ok"):
+                st.success(
+                    f"✅ `{_last_do_res['action']}` ({'Dry-Run' if _last_do_res['dry_run'] else 'LIVE'}) "
+                    f"succeeded in {_last_do_res['elapsed_ms']} ms"
+                )
+            else:
+                st.error(
+                    f"❌ `{_last_do_res['action']}` exited with code {_last_do_res['returncode']}"
+                )
+            st.code(_last_do_res.get("log") or "(no output)", language="text")
 
 
 @st.cache_resource(show_spinner=False)
