@@ -275,12 +275,21 @@ def _check_indictrans2_disk(
     installed_dirs: List[str] = []
     for d in ("en-indic", "indic-en", "indic-indic"):
         d_path = root / d
-        if d_path.is_dir() and any(d_path.iterdir()):
+        if d_path.is_dir():
+            files = [p.name.lower() for p in d_path.iterdir() if p.is_file()]
             if require_ct2:
-                if (d_path / "model.bin").is_file() or any(p.name.endswith(".bin") for p in d_path.iterdir() if p.is_file()):
+                if (d_path / "model.bin").is_file() or any(f.endswith(".bin") for f in files):
                     installed_dirs.append(d)
             else:
-                installed_dirs.append(d)
+                has_weights = any(
+                    f.endswith((".safetensors", ".bin", ".pt", ".onnx")) for f in files
+                )
+                has_meta = any(
+                    "tokenizer" in f or "spm" in f or "vocab" in f or "config.json" in f or "metadata.json" in f
+                    for f in files
+                )
+                if has_weights and has_meta:
+                    installed_dirs.append(d)
 
     has_direction_weights = direction in installed_dirs
     downloaded = has_direction_weights and (len(missing_pkgs) == 0)

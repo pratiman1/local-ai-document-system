@@ -4224,14 +4224,64 @@ def _render_bg_tracker_body(
                 ),
                 unsafe_allow_html=True,
             )
-            bc1, bc2 = st.columns([4.5, 1.0])
-            with bc1:
-                st.error(
-                    f"❌ Conversion failed (`{latest['original_filename']}`): "
-                    f"{latest.get('error_message') or 'Unknown error'}"
+            _err_msg_txt = str(latest.get("error_message") or "Unknown error")
+            st.error(
+                f"❌ Conversion failed (`{latest['original_filename']}`): {_err_msg_txt}"
+            )
+            # 1-Click Recovery CTA Buttons (auto-detect best genuinely ready model on disk)
+            _fail_src = str(latest.get("source_lang") or "eng")
+            _fail_tgt = str((targets or ["hin"])[0])
+            _ready_alts = [
+                m
+                for m in list_available_translation_models(
+                    _fail_src,
+                    _fail_tgt,
+                    allow_online_ai=False,
+                    probe_ollama=False,
+                    models_root=PROJECT_ROOT / "models",
                 )
-            with bc2:
-                if st.button("Dismiss", key=f"bg_dismiss_{latest['job_id']}"):
+                if m.get("ready")
+            ]
+            _best_alt = _ready_alts[0] if _ready_alts else None
+            _is_adm_err = str(getattr(current_user, "role", "") or "").lower() == "admin"
+
+            cta1, cta2, cta3 = st.columns([2.1, 1.5, 0.9])
+            with cta1:
+                if _best_alt is not None:
+                    if st.button(
+                        f"🔄 Switch to {_best_alt['label']} & Retry →",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"bg_cta_switch_retry_{latest['job_id']}",
+                    ):
+                        st.session_state["_pending_translation_model_id"] = _best_alt["model_id"]
+                        st.session_state["dismissed_bg_err_id"] = latest["job_id"]
+                        st.session_state["_preflight_modal_open"] = True
+                        st.session_state["_preflight_dismissed_sig"] = ""
+                        request_tab_navigation(st.session_state, "translate")
+                        st.rerun()
+                else:
+                    if st.button(
+                        "📖 Review Settings & Retry →",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"bg_cta_retry_{latest['job_id']}",
+                    ):
+                        st.session_state["dismissed_bg_err_id"] = latest["job_id"]
+                        request_tab_navigation(st.session_state, "translate")
+                        st.rerun()
+            with cta2:
+                if _is_adm_err:
+                    if st.button(
+                        "📦 Open Admin Model Checklist",
+                        use_container_width=True,
+                        key=f"bg_cta_admin_models_{latest['job_id']}",
+                    ):
+                        st.session_state["dismissed_bg_err_id"] = latest["job_id"]
+                        request_tab_navigation(st.session_state, "gov")
+                        st.rerun()
+            with cta3:
+                if st.button("✖️ Dismiss", use_container_width=True, key=f"bg_dismiss_{latest['job_id']}"):
                     st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                     st.rerun()
 
@@ -9038,6 +9088,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _gov_def_mid = st.session_state.get("gov_applied_translation_model")
         _eff_def_mid = _gov_def_mid if _gov_def_mid in model_ids else rec_mid
         default_m_idx = model_ids.index(_eff_def_mid) if _eff_def_mid in model_ids else 0
+
+        # Consume safe pending model switch queued by 1-click error CTA or Preflight Dialog
+        _pend_mid = st.session_state.pop("_pending_translation_model_id", None)
+        if _pend_mid and _pend_mid in model_ids:
+            st.session_state["selected_translation_model_id"] = _pend_mid
 
         st.info(f"💡 **Recommended:** `{rec_mid}` — {rec_info.get('recommendation_reason', '')}")
         selected_translation_model_id = st.selectbox(

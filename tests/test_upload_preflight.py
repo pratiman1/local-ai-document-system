@@ -125,6 +125,25 @@ def test_auto_configure_runs_safely_offline(tmp_path):
     assert len(res["actions"]) >= 1
 
 
+def test_empty_or_metadata_only_indictrans_dir_is_not_marked_downloaded(tmp_path):
+    """Regression: a 0.0 MB folder with only README/.cache must NOT be marked downloaded."""
+    from services.translation_models import _check_indictrans2_disk
+
+    empty_dir = tmp_path / "indictrans2-1b" / "en-indic"
+    empty_dir.mkdir(parents=True)
+    (empty_dir / "README.md").write_text("incomplete download", encoding="utf-8")
+
+    res_bad = _check_indictrans2_disk("eng", "hin", models_root=tmp_path, subdir="indictrans2-1b")
+    assert res_bad["downloaded"] is False
+    assert res_bad["disk_status"] == "not_downloaded"
+
+    # Once real weights + config exist, it must be recognized (assuming packages or checking installed_directions)
+    (empty_dir / "model.safetensors").write_bytes(b"weights")
+    (empty_dir / "config.json").write_text("{}", encoding="utf-8")
+    res_good = _check_indictrans2_disk("eng", "hin", models_root=tmp_path, subdir="indictrans2-1b")
+    assert "en-indic" in res_good["installed_directions"]
+
+
 def test_upload_preflight_modules_are_headless():
     for rel in ("services/upload_preflight.py", "services/upload_preflight_ui.py"):
         tree = ast.parse(Path(rel).read_text(encoding="utf-8"))
