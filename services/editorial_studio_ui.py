@@ -161,7 +161,7 @@ def render_do_ai_command_bar(key_prefix: str = "ed_do") -> Dict[str, Any]:
     do_cfg = rts.get_do_inference_config()
 
     if not do_models:
-        do_models = [do_cfg.get("polish_model") or "llama3.3-instruct-70b"]
+        do_models = [do_cfg.get("polish_model") or "llama3.3-70b-instruct"]
 
     with st.container(border=True):
         c1, c2, c3 = st.columns([2.1, 1.9, 1.2])

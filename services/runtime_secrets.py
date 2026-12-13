@@ -441,6 +441,14 @@ class RuntimeSecretsService:
                             "human_review_recommended": False,
                             "fallback_reason": "",
                         }
+                except urllib.error.HTTPError as he:
+                    err_body = ""
+                    try:
+                        err_body = he.read().decode("utf-8", errors="replace").strip()[:220]
+                    except Exception:
+                        pass
+                    detail = f"DO Inference HTTP {he.code} (model={model})" + (f": {err_body}" if err_body else "")
+                    reasons.append(self._vault.redact_secrets(detail))
                 except Exception as exc:
                     reasons.append(self._vault.redact_secrets(f"DO Inference error: {type(exc).__name__}"))
 
@@ -565,7 +573,12 @@ class RuntimeSecretsService:
         if transport_fn is not None:
             return (transport_fn(url, headers, payload) or "").strip()
         raw = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+        req_headers = {
+            "Accept": "application/json",
+            "User-Agent": "KLINGUA-AI/1.0",
+            **headers,
+        }
+        req = urllib.request.Request(url, data=raw, headers=req_headers, method="POST")
         ctx = get_secure_ssl_context() if url.startswith("https://") else None
         with urllib.request.urlopen(req, timeout=max(3.0, float(timeout)), context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
