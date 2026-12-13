@@ -4676,12 +4676,19 @@ def _render_word_studio_tab(
                 _all_res = run_complete_book_ai_pipeline(
                     active_bundle,
                     model_name=_chosen_ai_m,
-                    progress_cb=lambda frac, msg: _pbar.progress(min(1.0, float(frac)), text=msg),
+                    progress_cb=lambda frac, msg: _pbar.progress(min(0.85, float(frac) * 0.85), text=msg),
                 )
-                _pbar.progress(1.0, text="All 4 AI enhancement stages complete!")
+                from services.book_quality_benchmark import run_book_deliverable_benchmark as _run_bm_pipe
+                _bm_pipe = _run_bm_pipe(
+                    active_bundle,
+                    model_name=_chosen_ai_m,
+                    use_ai_critic=True,
+                    progress_cb=lambda frac, msg: _pbar.progress(min(1.0, 0.85 + float(frac) * 0.15), text=msg),
+                )
+                _pbar.progress(1.0, text=f"All 4 AI stages + Benchmark complete ({_bm_pipe['overall_score']}/100 · {_bm_pipe['grade']})!")
                 _sync_bundle_state()
                 st.session_state["studio_book_ai_result"] = {
-                    "action": "🚀 Complete 4-Stage AI Enhancement Pipeline",
+                    "action": "🚀 Complete 4-Stage AI Enhancement + Deliverable Benchmark",
                     "book": _bk_title_top,
                     "pages": _bk_pg_cnt,
                     "detail": (
@@ -4689,7 +4696,7 @@ def _render_word_studio_tab(
                         f"Grammar Fixed ({_all_res['step2_grammar']['changed_pages']} updated) · "
                         f"Input Aligned ({_all_res['step3_alignment']['alignment_applied']}) · "
                         f"Human Polished ({_all_res['step4_humanize']['polished_pages']} updated) · "
-                        f"Human Readability: {_all_res['scorecard']['human_readability']}/100!"
+                        f"Benchmark: {_bm_pipe['overall_score']}/100 ({_bm_pipe['grade']} — {_bm_pipe['grade_label']})"
                     ),
                     "elapsed": round(time.monotonic() - _t0, 2),
                     "suggestions": [],
@@ -4844,7 +4851,7 @@ def _render_word_studio_tab(
                     hide_index=True,
                 )
 
-        # ---- Gated Final Output Format Selector & Viewer (ONLY visible after all 4 sequences complete) ----
+        # ---- Deliverable-Aware Pre-Viewer Benchmark & Format-Selectable Final Output Viewer ----
         _all_4_sequences_done = bool(
             _sd.get("translate")
             and _sd.get("grammar")
@@ -4854,163 +4861,332 @@ def _render_word_studio_tab(
         if not _all_4_sequences_done:
             st.session_state["studio_full_book_viewer_open"] = False
             st.caption(
-                "🔒 **Final Output Viewer is locked** until all 4 sequences above are completed "
+                "🔒 **Deliverable Benchmark & Final Output Viewer are locked** until all 4 sequences above are completed "
                 "(1. Correct Translation → 2. 100% Grammar → 3. Input Alignment → 4. Human-Grade Polish)."
             )
         else:
+            from services.book_quality_benchmark import (
+                auto_fix_flagged_benchmark_pages as _auto_fix_bm,
+                run_book_deliverable_benchmark as _run_bm,
+            )
+
             st.divider()
-            st.markdown("##### 👁️ Final Output Preview — Choose Format to Inspect Before Saving / Downloading")
-            _fmt_labels = {
-                "pdf": "📄 PDF Viewer (Rendered Pages)",
-                "docx": "📝 Word Document (.docx)",
-                "html": "🌐 Interactive HTML Book (.html)",
-                "xlsx": "📊 Excel Bilingual Sheet (.xlsx)",
-                "txt": "📃 Plain Text (.txt)",
-                "md": "📑 Markdown (.md)",
-            }
-            _vf_col1, _vf_col2 = st.columns([2.2, 1.3])
-            with _vf_col1:
-                _chosen_view_fmt = st.selectbox(
-                    "Which format would you like to view the final output in?",
-                    options=list(_fmt_labels.keys()),
-                    format_func=lambda f: _fmt_labels.get(f, f.upper()),
-                    key=f"studio_final_view_fmt_{_lk_top}",
+            st.markdown("##### 🏆 Deliverable Readiness Benchmark — Input vs Output & Human-Readability Audit")
+            _bm_rep = active_bundle.get("benchmark_report")
+            _bm_ctrl1, _bm_ctrl2, _bm_ctrl3 = st.columns([1.8, 1.4, 1.4])
+            with _bm_ctrl1:
+                _use_ai_judge = st.checkbox(
+                    f"Include AI Model Critic (`{_chosen_ai_m}`)",
+                    value=True,
+                    key=f"studio_bm_ai_critic_{_lk_top}",
+                    help="Uses the active AI model to compare Input vs Output excerpts for human-likeness & meaning fidelity.",
                 )
-            with _vf_col2:
-                st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-                _viewer_open_now = bool(st.session_state.get("studio_full_book_viewer_open", False))
+            with _bm_ctrl2:
                 if st.button(
-                    "✖️ Close Final Viewer" if _viewer_open_now else f"👁️ View Final {_chosen_view_fmt.upper()}",
-                    type="primary",
+                    "🔄 Re-Run Benchmark Audit" if isinstance(_bm_rep, dict) else "🔬 Run Final Benchmark Audit",
+                    type="secondary" if isinstance(_bm_rep, dict) else "primary",
                     use_container_width=True,
-                    key=f"book_ai_view_btn_{_lk_top}",
+                    key=f"studio_bm_run_btn_{_lk_top}",
                 ):
-                    st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
+                    _t0 = time.monotonic()
+                    _pbar = st.progress(0.0, text="Benchmarking Input vs Output across every page & word...")
+                    _bm_rep = _run_bm(
+                        active_bundle,
+                        model_name=_chosen_ai_m,
+                        use_ai_critic=_use_ai_judge,
+                        progress_cb=lambda f, m: _pbar.progress(min(1.0, float(f)), text=m),
+                    )
+                    _pbar.progress(1.0, text=f"Benchmark complete: {_bm_rep['overall_score']}/100 ({_bm_rep['grade']})")
+                    _sync_bundle_state()
                     st.rerun()
-
-            if st.session_state.get("studio_full_book_viewer_open", False):
-                _all_pages_sorted = sorted(
-                    active_bundle.get("pages") or [],
-                    key=lambda p: int(p.get("page_number", 0)),
-                )
-                _bk_stem = str(active_bundle.get("doc_stem") or _bk_title_top or "book")
-                _fp_hash = hashlib.sha1(
-                    "".join(
-                        f"{p.get('page_number')}:{p.get('translated_text', '')[:120]}:{len(str(p.get('translated_text', '')))}"
-                        for p in _all_pages_sorted
-                    ).encode("utf-8", errors="replace")
-                ).hexdigest()[:12]
-                _cache_key = f"{_bk_stem}|{_bk_lang_top}|{_chosen_view_fmt}|{_fp_hash}"
-                _cached_art = st.session_state.get("_studio_final_viewer_art")
-                if not isinstance(_cached_art, dict) or _cached_art.get("cache_key") != _cache_key:
-                    with st.spinner(f"Rendering final {_chosen_view_fmt.upper()} preview for `{_bk_title_top}`..."):
-                        _rendered_art = render_structured_document(
-                            _all_pages_sorted,
-                            output_format=_chosen_view_fmt,
-                            target_lang=_bk_lang_top,
-                            doc_stem=_bk_stem,
-                            book_title=_bk_title_top,
-                            source_pdf_path=str(active_bundle.get("input_pdf_path") or "") or None,
-                        )
-                        _cached_art = {
-                            "cache_key": _cache_key,
-                            "bytes": _rendered_art["bytes"],
-                            "filename": _rendered_art["filename"],
-                            "mime": _rendered_art["mime"],
-                            "format": _chosen_view_fmt,
-                        }
-                        st.session_state["_studio_final_viewer_art"] = _cached_art
-
-                _art_bytes = _cached_art["bytes"]
-                _art_fname = _cached_art["filename"]
-                _art_mime = _cached_art["mime"]
-                _art_kb = round(len(_art_bytes) / 1024.0, 1)
-
-                _vh1, _vh2 = st.columns([3.0, 1.4])
-                with _vh1:
-                    st.markdown(
-                        f"#### 📖 Final {_chosen_view_fmt.upper()} Output Viewer — `{_art_fname}` ({_art_kb} KB)"
-                    )
-                with _vh2:
-                    st.download_button(
-                        f"⬇️ Download {_chosen_view_fmt.upper()}",
-                        data=_art_bytes,
-                        file_name=_art_fname,
-                        mime=_art_mime,
+            with _bm_ctrl3:
+                _flagged_pgs = list(_bm_rep.get("flagged_page_numbers") or []) if isinstance(_bm_rep, dict) else []
+                if isinstance(_bm_rep, dict) and _flagged_pgs:
+                    if st.button(
+                        f"⚡ Auto-Fix {len(_flagged_pgs)} Flagged Page(s)",
+                        type="primary",
                         use_container_width=True,
-                        key=f"studio_final_viewer_dl_{_lk_top}_{_chosen_view_fmt}",
+                        key=f"studio_bm_autofix_{_lk_top}",
+                        help="Runs targeted Translation + Grammar + Alignment + Human Polish only on pages below benchmark, then re-audits.",
+                    ):
+                        _t0 = time.monotonic()
+                        _pbar = st.progress(0.0, text=f"Auto-fixing {len(_flagged_pgs)} flagged page(s)...")
+                        _fx = _auto_fix_bm(
+                            active_bundle,
+                            model_name=_chosen_ai_m,
+                            use_ai_critic=_use_ai_judge,
+                            progress_cb=lambda f, m: _pbar.progress(min(1.0, float(f)), text=m),
+                        )
+                        _pbar.progress(1.0, text=f"Auto-fix complete: {_fx['before_score']} → {_fx['after_score']}/100!")
+                        _sync_bundle_state()
+                        st.session_state["studio_book_ai_result"] = {
+                            "action": "⚡ Benchmark Self-Healing Auto-Fix",
+                            "book": _bk_title_top,
+                            "pages": _fx["fixed_pages"],
+                            "detail": f"Improved benchmark score from {_fx['before_score']}/100 → {_fx['after_score']}/100 across {_fx['fixed_pages']} flagged page(s).",
+                            "elapsed": round(time.monotonic() - _t0, 2),
+                            "suggestions": [],
+                        }
+                        st.rerun()
+
+            _viewer_unlocked = False
+            if not isinstance(_bm_rep, dict):
+                st.session_state["studio_full_book_viewer_open"] = False
+                st.info(
+                    "👉 **Pre-Delivery Check Required:** Click **🔬 Run Final Benchmark Audit** above so KLINGUA AI "
+                    "verifies every page and word (Input vs Output completeness, factual integrity, and human naturalness) "
+                    "before unlocking the Final Output Viewer."
+                )
+            else:
+                _bm_score = int(_bm_rep.get("overall_score", 0))
+                _bm_grade = str(_bm_rep.get("grade", "B"))
+                _bm_glabel = str(_bm_rep.get("grade_label", ""))
+                _bm_passed = bool(_bm_rep.get("passed", False))
+                _pillars = _bm_rep.get("pillars") or {}
+                _aic = _bm_rep.get("ai_critic") or {}
+
+                # Executive Deliverable Banner
+                _b_bg = "#ecfdf5" if _bm_passed else "#fffbeb"
+                _b_bd = "#10b981" if _bm_passed else "#f59e0b"
+                _b_fg = "#065f46" if _bm_passed else "#92400e"
+                _b_ico = "🏆" if _bm_passed else "⚠️"
+                _b_headline = (
+                    f"CERTIFIED HUMAN-GRADE DELIVERABLE · Grade {_bm_grade} ({_bm_score}/100) — {_bm_glabel}"
+                    if _bm_passed
+                    else f"BENCHMARK REVIEW NEEDED · Grade {_bm_grade} ({_bm_score}/100) — {_bm_glabel}"
+                )
+                st.markdown(
+                    f"<div style='background:{_b_bg};border:1.5px solid {_b_bd};border-radius:10px;"
+                    f"padding:14px 18px;margin:8px 0 12px 0;color:{_b_fg};'>"
+                    f"<div style='font-size:16px;font-weight:700;'>{_b_ico} {html_lib.escape(_b_headline)}</div>"
+                    f"<div style='font-size:13px;margin-top:4px;'>Input: <b>{_bm_rep.get('total_input_words', 0):,} words</b> → "
+                    f"Output: <b>{_bm_rep.get('total_output_words', 0):,} words</b> across <b>{_bm_rep.get('total_pages', 0)} page(s)</b> · "
+                    f"AI Critic: <b>{html_lib.escape(str(_aic.get('verdict', 'System Deep Audit')))}</b></div></div>",
+                    unsafe_allow_html=True,
+                )
+
+                # 5 Pillar Score Bars
+                _pc1, _pc2, _pc3, _pc4, _pc5 = st.columns(5)
+                _pc1.metric("Completeness", f"{_pillars.get('completeness', 0)}/100")
+                _pc2.metric("Factual & Numbers", f"{_pillars.get('factual_integrity', 0)}/100")
+                _pc3.metric("Word Readability", f"{_pillars.get('word_readability', 0)}/100")
+                _pc4.metric("Human Naturalness", f"{_pillars.get('human_naturalness', 0)}/100")
+                _pc5.metric("Layout Parity", f"{_pillars.get('structural_parity', 0)}/100")
+
+                # App Deliverables Self-Awareness Checklist + AI Critic Summary
+                _dl_c1, _dl_c2 = st.columns([1.4, 1.2])
+                with _dl_c1:
+                    st.markdown("**📋 Deliverable Readiness Checklist**")
+                    for _dl in _bm_rep.get("deliverables") or []:
+                        _di = "✅" if _dl.get("passed") else "❌"
+                        st.markdown(f"- {_di} **{_dl.get('label')}** — _{_dl.get('detail')}_")
+                with _dl_c2:
+                    st.markdown("**🤖 AI Model Critic Verdict (Input vs Output)**")
+                    if _aic.get("used_ai"):
+                        st.success(
+                            f"**{_aic.get('verdict')}** (`{_aic.get('model')}`) · "
+                            f"Overall: **{_aic.get('model_overall_score')}/100** · "
+                            f"Human-Likeness: **{_aic.get('human_likeness_score')}/100** · "
+                            f"Fidelity: **{_aic.get('meaning_fidelity_score')}/100**\n\n"
+                            f"{_aic.get('editor_summary', '')}"
+                        )
+                        for _fn in _aic.get("flagged_notes") or []:
+                            st.caption(f"• {_fn}")
+                    else:
+                        st.caption(
+                            f"System Deep Audit active ({_aic.get('fallback_reason') or 'AI critic skipped'}). "
+                            "Enable Local Ollama or DigitalOcean Serverless Inference in Admin Vault for hybrid AI critic scoring."
+                        )
+
+                # Page-by-Page Input vs Output Word Readability Table
+                with st.expander(
+                    f"🔍 Page-by-Page Input vs Output Comparison & Word Audit ({len(_bm_rep.get('page_reports') or [])} Pages)",
+                    expanded=not _bm_passed,
+                ):
+                    st.dataframe(
+                        [
+                            {
+                                "Page": r["page_number"],
+                                "Score": f"{r['page_score']}/100",
+                                "Input Words": r["src_words"],
+                                "Output Words": r["tgt_words"],
+                                "Completeness": f"{r['completeness_score']}%",
+                                "Readability": f"{r['readability_score']}%",
+                                "Leaked Words": ", ".join(r.get("leaked_words") or []) or "—",
+                                "Missing Numbers": ", ".join(r.get("missing_numbers") or []) or "—",
+                                "Status": "✅ Ready" if not r["needs_fix"] else f"⚠️ {('; '.join(r['critical_issues'] + r['issues']))[:80]}",
+                            }
+                            for r in (_bm_rep.get("page_reports") or [])
+                        ],
+                        use_container_width=True,
+                        hide_index=True,
                     )
 
-                _pv_page_key = f"studio_final_viewer_pg_{_lk_top}_{_chosen_view_fmt}"
-                _cur_vpg = int(st.session_state.get(_pv_page_key, 1))
-                _preview = extract_structured_preview(
-                    _art_bytes,
-                    _art_fname,
-                    page_number=_cur_vpg,
-                    dpi=130,
-                )
-                _total_vpg = max(1, int(_preview.get("page_count", 1)))
-                if _total_vpg > 1:
-                    _vp1, _vp2, _vp3 = st.columns([1, 2, 1])
-                    with _vp1:
-                        if st.button("◀ Prev Page", disabled=_cur_vpg <= 1, use_container_width=True, key=f"sfv_prev_{_lk_top}_{_chosen_view_fmt}"):
-                            st.session_state[_pv_page_key] = max(1, _cur_vpg - 1)
-                            st.rerun()
-                    with _vp2:
+                if _bm_passed:
+                    _viewer_unlocked = True
+                else:
+                    _viewer_unlocked = st.checkbox(
+                        "⚠️ Unlock Final Output Viewer anyway (recommended: click ⚡ Auto-Fix Flagged Pages first)",
+                        value=False,
+                        key=f"studio_bm_override_{_lk_top}",
+                    )
+                    if not _viewer_unlocked:
+                        st.session_state["studio_full_book_viewer_open"] = False
+
+            if _viewer_unlocked:
+                st.divider()
+                st.markdown("##### 👁️ Final Output Preview — Choose Format to Inspect Before Saving / Downloading")
+                _fmt_labels = {
+                    "pdf": "📄 PDF Viewer (Rendered Pages)",
+                    "docx": "📝 Word Document (.docx)",
+                    "html": "🌐 Interactive HTML Book (.html)",
+                    "xlsx": "📊 Excel Bilingual Sheet (.xlsx)",
+                    "txt": "📃 Plain Text (.txt)",
+                    "md": "📑 Markdown (.md)",
+                }
+                _vf_col1, _vf_col2 = st.columns([2.2, 1.3])
+                with _vf_col1:
+                    _chosen_view_fmt = st.selectbox(
+                        "Which format would you like to view the final output in?",
+                        options=list(_fmt_labels.keys()),
+                        format_func=lambda f: _fmt_labels.get(f, f.upper()),
+                        key=f"studio_final_view_fmt_{_lk_top}",
+                    )
+                with _vf_col2:
+                    st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                    _viewer_open_now = bool(st.session_state.get("studio_full_book_viewer_open", False))
+                    if st.button(
+                        "✖️ Close Final Viewer" if _viewer_open_now else f"👁️ View Final {_chosen_view_fmt.upper()}",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"book_ai_view_btn_{_lk_top}",
+                    ):
+                        st.session_state["studio_full_book_viewer_open"] = not _viewer_open_now
+                        st.rerun()
+
+                if st.session_state.get("studio_full_book_viewer_open", False):
+                    _all_pages_sorted = sorted(
+                        active_bundle.get("pages") or [],
+                        key=lambda p: int(p.get("page_number", 0)),
+                    )
+                    _bk_stem = str(active_bundle.get("doc_stem") or _bk_title_top or "book")
+                    _fp_hash = hashlib.sha1(
+                        "".join(
+                            f"{p.get('page_number')}:{p.get('translated_text', '')[:120]}:{len(str(p.get('translated_text', '')))}"
+                            for p in _all_pages_sorted
+                        ).encode("utf-8", errors="replace")
+                    ).hexdigest()[:12]
+                    _cache_key = f"{_bk_stem}|{_bk_lang_top}|{_chosen_view_fmt}|{_fp_hash}"
+                    _cached_art = st.session_state.get("_studio_final_viewer_art")
+                    if not isinstance(_cached_art, dict) or _cached_art.get("cache_key") != _cache_key:
+                        with st.spinner(f"Rendering final {_chosen_view_fmt.upper()} preview for `{_bk_title_top}`..."):
+                            _rendered_art = render_structured_document(
+                                _all_pages_sorted,
+                                output_format=_chosen_view_fmt,
+                                target_lang=_bk_lang_top,
+                                doc_stem=_bk_stem,
+                                book_title=_bk_title_top,
+                                source_pdf_path=str(active_bundle.get("input_pdf_path") or "") or None,
+                            )
+                            _cached_art = {
+                                "cache_key": _cache_key,
+                                "bytes": _rendered_art["bytes"],
+                                "filename": _rendered_art["filename"],
+                                "mime": _rendered_art["mime"],
+                                "format": _chosen_view_fmt,
+                            }
+                            st.session_state["_studio_final_viewer_art"] = _cached_art
+
+                    _art_bytes = _cached_art["bytes"]
+                    _art_fname = _cached_art["filename"]
+                    _art_mime = _cached_art["mime"]
+                    _art_kb = round(len(_art_bytes) / 1024.0, 1)
+
+                    _vh1, _vh2 = st.columns([3.0, 1.4])
+                    with _vh1:
                         st.markdown(
-                            f"<div style='text-align:center;padding-top:6px;font-weight:600;'>"
-                            f"Page {_preview.get('page_number', _cur_vpg)} of {_total_vpg}</div>",
+                            f"#### 📖 Final {_chosen_view_fmt.upper()} Output Viewer — `{_art_fname}` ({_art_kb} KB)"
+                        )
+                    with _vh2:
+                        st.download_button(
+                            f"⬇️ Download {_chosen_view_fmt.upper()}",
+                            data=_art_bytes,
+                            file_name=_art_fname,
+                            mime=_art_mime,
+                            use_container_width=True,
+                            key=f"studio_final_viewer_dl_{_lk_top}_{_chosen_view_fmt}",
+                        )
+
+                    _pv_page_key = f"studio_final_viewer_pg_{_lk_top}_{_chosen_view_fmt}"
+                    _cur_vpg = int(st.session_state.get(_pv_page_key, 1))
+                    _preview = extract_structured_preview(
+                        _art_bytes,
+                        _art_fname,
+                        page_number=_cur_vpg,
+                        dpi=130,
+                    )
+                    _total_vpg = max(1, int(_preview.get("page_count", 1)))
+                    if _total_vpg > 1:
+                        _vp1, _vp2, _vp3 = st.columns([1, 2, 1])
+                        with _vp1:
+                            if st.button("◀ Prev Page", disabled=_cur_vpg <= 1, use_container_width=True, key=f"sfv_prev_{_lk_top}_{_chosen_view_fmt}"):
+                                st.session_state[_pv_page_key] = max(1, _cur_vpg - 1)
+                                st.rerun()
+                        with _vp2:
+                            st.markdown(
+                                f"<div style='text-align:center;padding-top:6px;font-weight:600;'>"
+                                f"Page {_preview.get('page_number', _cur_vpg)} of {_total_vpg}</div>",
+                                unsafe_allow_html=True,
+                            )
+                        with _vp3:
+                            if st.button("Next Page ▶", disabled=_cur_vpg >= _total_vpg, use_container_width=True, key=f"sfv_next_{_lk_top}_{_chosen_view_fmt}"):
+                                st.session_state[_pv_page_key] = min(_total_vpg, _cur_vpg + 1)
+                                st.rerun()
+
+                    _pkind = _preview.get("kind", "text")
+                    if _pkind == "pdf" and _preview.get("png_bytes"):
+                        st.image(
+                            _preview["png_bytes"],
+                            caption=f"{_art_fname} — Page {_preview.get('page_number', 1)} of {_total_vpg}",
+                            use_container_width=True,
+                        )
+                    elif _pkind == "html":
+                        import streamlit.components.v1 as _st_fv_components
+                        _st_fv_components.html(_preview.get("html", ""), height=560, scrolling=True)
+                    elif _pkind == "docx":
+                        _docx_paras = _preview.get("page_paragraphs") or []
+                        _vdir = "rtl" if _bk_lang_top in ("urd", "ara") else "ltr"
+                        _docx_html = "".join(
+                            f"<p style='margin:0 0 12px 0;text-indent:1.5em;'>{html_lib.escape(p)}</p>"
+                            for p in _docx_paras
+                        )
+                        st.caption(
+                            f"DOCX Preview · {len(_preview.get('paragraphs') or [])} paragraph(s) · "
+                            f"{int(_preview.get('image_count', 0))} embedded image(s)"
+                        )
+                        st.markdown(
+                            f"<div style='background:#ffffff;color:#111827;padding:28px 34px;border:1px solid #cbd5e1;"
+                            f"border-radius:8px;max-height:560px;overflow-y:auto;direction:{_vdir};"
+                            f"text-align:justify;line-height:1.75;font-family:Noto Serif,Georgia,serif;'>"
+                            f"{_docx_html or '<em>(Empty document)</em>'}</div>",
                             unsafe_allow_html=True,
                         )
-                    with _vp3:
-                        if st.button("Next Page ▶", disabled=_cur_vpg >= _total_vpg, use_container_width=True, key=f"sfv_next_{_lk_top}_{_chosen_view_fmt}"):
-                            st.session_state[_pv_page_key] = min(_total_vpg, _cur_vpg + 1)
-                            st.rerun()
-
-                _pkind = _preview.get("kind", "text")
-                if _pkind == "pdf" and _preview.get("png_bytes"):
-                    st.image(
-                        _preview["png_bytes"],
-                        caption=f"{_art_fname} — Page {_preview.get('page_number', 1)} of {_total_vpg}",
-                        use_container_width=True,
-                    )
-                elif _pkind == "html":
-                    import streamlit.components.v1 as _st_fv_components
-                    _st_fv_components.html(_preview.get("html", ""), height=560, scrolling=True)
-                elif _pkind == "docx":
-                    _docx_paras = _preview.get("page_paragraphs") or []
-                    _vdir = "rtl" if _bk_lang_top in ("urd", "ara") else "ltr"
-                    _docx_html = "".join(
-                        f"<p style='margin:0 0 12px 0;text-indent:1.5em;'>{html_lib.escape(p)}</p>"
-                        for p in _docx_paras
-                    )
-                    st.caption(
-                        f"DOCX Preview · {len(_preview.get('paragraphs') or [])} paragraph(s) · "
-                        f"{int(_preview.get('image_count', 0))} embedded image(s)"
-                    )
-                    st.markdown(
-                        f"<div style='background:#ffffff;color:#111827;padding:28px 34px;border:1px solid #cbd5e1;"
-                        f"border-radius:8px;max-height:560px;overflow-y:auto;direction:{_vdir};"
-                        f"text-align:justify;line-height:1.75;font-family:Noto Serif,Georgia,serif;'>"
-                        f"{_docx_html or '<em>(Empty document)</em>'}</div>",
-                        unsafe_allow_html=True,
-                    )
-                elif _pkind == "xlsx":
-                    _xrows = _preview.get("rows") or []
-                    if _xrows:
-                        st.dataframe(_xrows, use_container_width=True)
+                    elif _pkind == "xlsx":
+                        _xrows = _preview.get("rows") or []
+                        if _xrows:
+                            st.dataframe(_xrows, use_container_width=True)
+                        else:
+                            st.info("No rows found in Excel sheet.")
+                    elif _pkind == "markdown":
+                        st.markdown(_preview.get("text_preview", ""))
                     else:
-                        st.info("No rows found in Excel sheet.")
-                elif _pkind == "markdown":
-                    st.markdown(_preview.get("text_preview", ""))
-                else:
-                    st.text_area(
-                        "Final Plain Text Output",
-                        value=_preview.get("text_preview", ""),
-                        height=480,
-                        disabled=True,
-                        key=f"sfv_txt_{_lk_top}_{_chosen_view_fmt}",
-                    )
+                        st.text_area(
+                            "Final Plain Text Output",
+                            value=_preview.get("text_preview", ""),
+                            height=480,
+                            disabled=True,
+                            key=f"sfv_txt_{_lk_top}_{_chosen_view_fmt}",
+                        )
 
     # Keep page-by-page manual editor collapsed by default until user explicitly turns it ON
     _open_page_editor = st.toggle(
