@@ -436,6 +436,25 @@ def save_editor_bundle_to_book_folder(
         except Exception:
             spaces_synced = False
 
+        # Maintain strict Source -> Translated lineage when source_book_id is present
+        src_book_id = str(bundle.get("source_book_id") or "").strip()
+        if src_book_id:
+            try:
+                from services.book_lineage_store import get_book_lineage_store
+                get_book_lineage_store().register_or_update_translation(
+                    source_book_id=src_book_id,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    target_lang=target_lang,
+                    output_format=norm_fmt,
+                    filename=filename,
+                    stored_path=str(out_path),
+                    status="proofread",
+                    job_id=str(bundle.get("job_id") or ""),
+                )
+            except Exception:
+                pass
+
         return {
             "book_context": clean_book_ctx,
             "export_format": norm_fmt,
@@ -446,6 +465,7 @@ def save_editor_bundle_to_book_folder(
             "replaced_duplicates": replaced_duplicates,
             "spaces_synced": spaces_synced,
             "spaces_key": spaces_key if spaces_synced else "",
+            "source_book_id": src_book_id,
         }
 
 

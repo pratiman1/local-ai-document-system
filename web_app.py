@@ -4547,6 +4547,8 @@ def _render_word_studio_tab(
                             mark_language_proofreading_complete(multi_bundle, active_lang, complete=True)
                             st.session_state["multi_bundle"] = multi_bundle
                         active_bundle["proofreading_complete"] = True
+                        if not active_bundle.get("source_book_id") and st.session_state.get("active_source_book_id"):
+                            active_bundle["source_book_id"] = st.session_state["active_source_book_id"]
                         ctx_mv = auth_db.mint_verified_context_for_session(session_token)
                         mv_res = save_editor_bundle_to_book_folder(
                             active_bundle,
@@ -8941,15 +8943,127 @@ def _render_app_core(settings: WebServerSettings) -> None:
             active_step = 4 if any_done else 3
         _render_step_banner(active_step)
 
-        # ---- Step 1: Universal Upload & Auto-Detected Document Profile ----
+        # ---- Step 1: Library-First Upload, Metadata Scan, Duplicate Block & Book Selection ----
         with st.container(border=True):
-            st.subheader("Step 1 — Upload Any Supported Document & Confirm Settings")
+            st.subheader("Step 1 — Upload or Select Source Book from Library")
+            from services.book_lineage_store import get_book_lineage_store as _get_lineage_s1
+            from services.book_metadata_scanner import scan_uploaded_book_metadata as _scan_book_meta
+
+            _lineage_s1 = _get_lineage_s1()
+            _lib_sources = _lineage_s1.list_source_books(current_user.tenant_id, limit=100)
+
+            _step1_mode = st.radio(
+                "Choose Book Source",
+                options=["upload", "library"],
+                format_func=lambda m: (
+                    "📤 Upload New Book (Auto-Scans Metadata & Saves to Library)"
+                    if m == "upload"
+                    else f"📚 Select Existing Source Book from Library ({len(_lib_sources)} saved)"
+                ),
+                horizontal=True,
+                key="step1_book_input_mode",
+            )
+
+            class _LibFileProxy:
+                def __init__(self, fname: str, payload: bytes) -> None:
+                    self.name = fname
+                    self._payload = payload
+                    self.size = len(payload)
+
+                def getvalue(self) -> bytes:
+                    return self._payload
+
+            uploaded_file = None
+            active_source_book: Optional[Dict[str, Any]] = None
+            scanned_book_meta: Optional[Dict[str, Any]] = None
             col_up, col_ctx = st.columns([2, 1])
-            with col_up:
-                uploaded_file = st.file_uploader(
-                    f"Upload PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (max {settings.max_upload_mb} MB)",
-                    type=list(UNIVERSAL_UPLOAD_TYPES),
-                )
+
+            if _step1_mode == "library":
+                with col_up:
+                    if not _lib_sources:
+                        st.info("No source books in your Library yet. Switch to **📤 Upload New Book** to add your first book.")
+                    else:
+                        _chosen_src = st.selectbox(
+                            "Select Source Book from Your Book Library",
+                            options=_lib_sources,
+                            format_func=lambda sb: (
+                                f"📖 {sb['title'] or sb['original_filename']} ({sb['doc_type']}, {sb['page_count']} pg) "
+                                f"— Translations: {', '.join(t['target_lang'] for t in sb.get('translations') or []) or 'None yet'}"
+                            ),
+                            key="step1_library_source_select",
+                        )
+                        try:
+                            _ctx_ls1 = auth_db.mint_verified_context_for_session(session_token)
+                            _src_p = storage_manager.verify_path_ownership(_chosen_src["stored_path"], context=_ctx_ls1, require_job=False)
+                            if _src_p.is_file():
+                                uploaded_file = _LibFileProxy(_chosen_src["original_filename"], _src_p.read_bytes())
+                                active_source_book = _chosen_src
+                                st.session_state["active_source_book_id"] = _chosen_src["id"]
+                                st.success(
+                                    f"📚 Linked to Library Source Book **`{_chosen_src['title']}`** (`{_chosen_src['id']}`) — "
+                                    "new translations will be tracked cleanly under this source book."
+                                )
+                            else:
+                                st.warning("Source file missing on disk. Please upload a fresh copy.")
+                        except Exception as _ls_exc:
+                            st.error(f"Could not load library source book: {sanitize_error_message(_ls_exc)}")
+            else:
+                with col_up:
+                    uploaded_file = st.file_uploader(
+                        f"Upload PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (max {settings.max_upload_mb} MB)",
+                        type=list(UNIVERSAL_UPLOAD_TYPES),
+                    )
+                if uploaded_file is not None:
+                    _raw_up_b = uploaded_file.getvalue()
+                    _scan_key = (uploaded_file.name, len(_raw_up_b))
+                    if st.session_state.get("_step1_scan_key") != _scan_key:
+                        scanned_book_meta = _scan_book_meta(_raw_up_b, uploaded_file.name)
+                        st.session_state["_step1_scan_meta"] = scanned_book_meta
+                        st.session_state["_step1_scan_key"] = _scan_key
+                    else:
+                        scanned_book_meta = st.session_state.get("_step1_scan_meta")
+
+                    if scanned_book_meta:
+                        _dup_src = _lineage_s1.find_duplicate_source_book(
+                            tenant_id=current_user.tenant_id,
+                            sha256_hash=scanned_book_meta["sha256_hash"],
+                            text_fingerprint=scanned_book_meta.get("text_fingerprint", ""),
+                        )
+                        if _dup_src is not None:
+                            active_source_book = _dup_src
+                            st.session_state["active_source_book_id"] = _dup_src["id"]
+                            _ex_trns = ", ".join(
+                                f"{t['target_lang']} ({t['status']})" for t in (_dup_src.get("translations") or [])
+                            ) or "None yet"
+                            st.warning(
+                                f"📚 **Duplicate Upload Prevented:** `{uploaded_file.name}` already exists in your Book Library as "
+                                f"**`{_dup_src['title'] or _dup_src['original_filename']}`** (`{_dup_src['id']}` · Match: `{_dup_src.get('duplicate_match_reason')}`).  \n"
+                                f"Existing translations: `{_ex_trns}`. **Strict lineage active:** reusing your existing Library Source Book without saving a duplicate."
+                            )
+                        else:
+                            try:
+                                _ctx_reg = auth_db.mint_verified_context_for_session(session_token)
+                                _reg_rec, _was_dup = _lineage_s1.register_source_book(
+                                    tenant_id=current_user.tenant_id,
+                                    user_id=current_user.user_id,
+                                    book_context=sanitize_stem(Path(uploaded_file.name).stem),
+                                    filename=uploaded_file.name,
+                                    file_bytes=_raw_up_b,
+                                    ctx=_ctx_reg,
+                                    storage_manager=storage_manager,
+                                    scanned_meta=scanned_book_meta,
+                                )
+                                active_source_book = _reg_rec
+                                st.session_state["active_source_book_id"] = _reg_rec["id"]
+                                st.success(
+                                    f"✅ **Scanned & Saved to Book Library (`source/`):** `{_reg_rec['title']}` "
+                                    f"· Author: `{_reg_rec['author'] or 'Unknown'}` · `{_reg_rec['doc_type']}` · "
+                                    f"`{_reg_rec['page_count']}` pg · `{_reg_rec['word_count']}` words · "
+                                    f"`{_reg_rec['image_count']}` img"
+                                    + (f" · ISBN: `{_reg_rec['isbn']}`" if _reg_rec.get("isbn") else "")
+                                )
+                            except Exception as _reg_exc:
+                                st.caption(f"Lineage registration skipped: {sanitize_error_message(_reg_exc)}")
 
             doc_profile: Optional[Dict[str, Any]] = None
             if uploaded_file is not None:
@@ -10003,6 +10117,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 _lib_bg_jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
                 _tree_data = build_book_library_tree(grouped_books, active_jobs=_lib_bg_jobs)
+
+                # Show Strict Source -> Translated Lineage Metadata Catalog (if any registered source books)
+                from services.book_lineage_store import get_book_lineage_store as _get_lin_tab
+                _lin_sources = _get_lin_tab().list_source_books(current_user.tenant_id, limit=100)
+                if _lin_sources:
+                    with st.expander(f"🔗 Registered Source Books & Translation Lineage ({len(_lin_sources)} Source Book(s))", expanded=True):
+                        for _sb in _lin_sources:
+                            _tr_list = _sb.get("translations") or []
+                            _tr_badges = ", ".join(f"`{t['target_lang']}` ({t['status']})" for t in _tr_list) or "*No translations yet — select this book in Step 1 to translate*"
+                            st.markdown(
+                                f"📥 **{_sb['title'] or _sb['original_filename']}** (`{_sb['id']}`) · "
+                                f"Author: `{_sb['author'] or 'Unknown'}` · `{_sb['doc_type']}` · "
+                                f"`{_sb['page_count']}` pg · `{_sb['word_count']}` words · Lang: `{_sb['source_lang']}`  \n"
+                                f"&nbsp;&nbsp;&nbsp;&nbsp;`└──` 📤 **Linked Translations:** {_tr_badges}"
+                            )
                 _tsum = _tree_data["summary"]
                 tm1, tm2, tm3, tm4 = st.columns(4)
                 tm1.metric("📚 Books", _tsum["total_books"])
