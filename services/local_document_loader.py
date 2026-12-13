@@ -661,3 +661,117 @@ def deduplicate_book_library(
         "removed_names": removed_names,
         "freed_bytes": freed_bytes,
     }
+
+
+def _classify_book_file(path: Path, *, book_name: str, active_filenames: set[str]) -> Dict[str, Any]:
+    """Classifies a saved Book Library file as `source` or `converted` with a human-readable status."""
+    name_low = path.name.lower()
+    stem_low = path.stem.lower()
+    ext_low = path.suffix.lower()
+    parent_low = path.parent.name.lower()
+
+    is_source = (
+        stem_low.endswith("_ref")
+        or stem_low.startswith("source_")
+        or stem_low.startswith("orig_")
+        or parent_low in ("source", "uploads", "original")
+    )
+
+    if path.name in active_filenames:
+        role = "converted"
+        status_badge = "🔄 Converting"
+    elif is_source:
+        role = "source"
+        status_badge = "📄 Source"
+    elif any(tok in stem_low for tok in ("_edited", "_proofread", "_final")) or ext_low == ".epub":
+        role = "converted"
+        status_badge = "✅ Proofread / Final"
+    elif ext_low == ".json":
+        role = "converted"
+        status_badge = "📝 Editable Draft"
+    else:
+        role = "converted"
+        status_badge = "🔵 Converted"
+
+    lang_hint = parent_low if parent_low in SUPPORTED_LANGUAGES else ""
+    if not lang_hint:
+        for code in SUPPORTED_LANGUAGES:
+            if f"_{code}" in stem_low or stem_low.endswith(code):
+                lang_hint = code
+                break
+
+    size_kb = round(path.stat().st_size / 1024.0, 1) if path.is_file() else 0.0
+    return {
+        "path": path,
+        "name": path.name,
+        "rel_label": f"{path.parent.name}/{path.name}" if path.parent.name != book_name else path.name,
+        "role": role,
+        "status": status_badge,
+        "language": lang_hint or "—",
+        "format": ext_low.lstrip(".").upper() or "FILE",
+        "size_kb": size_kb,
+    }
+
+
+def build_book_library_tree(
+    grouped_books: Dict[str, List[Path]],
+    *,
+    active_jobs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Builds a structured tree model for Book Library:
+      Book Folder -> [Source Documents] + [Converted / Proofread Documents] with live status badges.
+    """
+    active_names = {
+        str(j.get("original_filename") or "").strip()
+        for j in (active_jobs or [])
+        if str(j.get("status") or "").lower() in ("queued", "running", "pausing", "paused", "resuming")
+    }
+    tree_nodes: List[Dict[str, Any]] = []
+    tot_sources = 0
+    tot_converted = 0
+    tot_proofread = 0
+
+    for book_name, files in (grouped_books or {}).items():
+        sources: List[Dict[str, Any]] = []
+        converted: List[Dict[str, Any]] = []
+        for fp in files or []:
+            p = Path(fp)
+            if not p.is_file():
+                continue
+            item = _classify_book_file(p, book_name=book_name, active_filenames=active_names)
+            if item["role"] == "source":
+                sources.append(item)
+                tot_sources += 1
+            else:
+                converted.append(item)
+                tot_converted += 1
+                if "Proofread" in item["status"]:
+                    tot_proofread += 1
+
+        if any("Converting" in c["status"] for c in converted):
+            book_status = "🔄 Converting"
+        elif any("Proofread" in c["status"] for c in converted):
+            book_status = "✅ Proofread & Ready"
+        elif converted:
+            book_status = "🔵 Converted"
+        else:
+            book_status = "📄 Source Only"
+
+        tree_nodes.append({
+            "book_name": book_name,
+            "status": book_status,
+            "sources": sources,
+            "converted": converted,
+            "total_files": len(sources) + len(converted),
+        })
+
+    return {
+        "books": tree_nodes,
+        "summary": {
+            "total_books": len(tree_nodes),
+            "source_files": tot_sources,
+            "converted_files": tot_converted,
+            "proofread_files": tot_proofread,
+        },
+    }

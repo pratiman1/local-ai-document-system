@@ -176,6 +176,7 @@ from services.local_ai_formatter import (
     suggest_word_improvements_entire_book,
 )
 from services.local_document_loader import (
+    build_book_library_tree,
     convert_saved_book_file,
     deduplicate_book_library,
     detect_duplicate_books,
@@ -10000,7 +10001,118 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 hide_index=True,
                             )
 
-                for book_name, files in grouped_books.items():
+                _lib_bg_jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
+                _tree_data = build_book_library_tree(grouped_books, active_jobs=_lib_bg_jobs)
+                _tsum = _tree_data["summary"]
+                tm1, tm2, tm3, tm4 = st.columns(4)
+                tm1.metric("📚 Books", _tsum["total_books"])
+                tm2.metric("📥 Source Files", _tsum["source_files"])
+                tm3.metric("📤 Converted Files", _tsum["converted_files"])
+                tm4.metric("✅ Proofread / Final", _tsum["proofread_files"])
+
+                _lib_view_mode = st.radio(
+                    "Library View",
+                    options=["tree", "flat"],
+                    format_func=lambda m: "🌳 Tree View (Source → Converted & Status)" if m == "tree" else "📋 Flat File List",
+                    horizontal=True,
+                    key="book_lib_view_mode",
+                    label_visibility="collapsed",
+                )
+
+                if _lib_view_mode == "tree":
+                    for bnode in _tree_data["books"]:
+                        bname = bnode["book_name"]
+                        with st.expander(
+                            f"📁 {bname}  —  {bnode['status']}  ({bnode['total_files']} file(s))",
+                            expanded=True,
+                        ):
+                            # Branch 1: Source Documents
+                            st.markdown("**├── 📥 Source Document(s)**")
+                            if not bnode["sources"]:
+                                st.caption("│   └── *(No separate source copy saved in folder — converted output stored directly below)*")
+                            else:
+                                for s_idx, s_item in enumerate(bnode["sources"]):
+                                    s_pref = "│   └──" if s_idx == len(bnode["sources"]) - 1 else "│   ├──"
+                                    st.markdown(
+                                        f"`{s_pref}` **{s_item['name']}** · `{s_item['format']}` · `{s_item['size_kb']} KB` · {s_item['status']}"
+                                    )
+
+                            # Branch 2: Converted & Proofread Documents (with live actions)
+                            st.markdown("**└── 📤 Converted & Proofread Document(s)**")
+                            if not bnode["converted"]:
+                                st.caption("    └── *(No converted output yet)*")
+                            else:
+                                for c_idx, c_item in enumerate(bnode["converted"]):
+                                    c_pref = "    └──" if c_idx == len(bnode["converted"]) - 1 else "    ├──"
+                                    fpath = c_item["path"]
+                                    rel_label = c_item["rel_label"]
+                                    fpath_str = str(fpath)
+                                    t1, t_fmt, t_prev, t_dl, t_tr = st.columns([2.2, 1.0, 0.8, 1.0, 0.75])
+                                    with t1:
+                                        st.markdown(
+                                            f"`{c_pref}` **{c_item['name']}**  \n"
+                                            f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{c_item['status']} · Lang: `{c_item['language']}` · `{c_item['size_kb']} KB`"
+                                        )
+                                    with t_fmt:
+                                        dl_fmt = st.selectbox(
+                                            "Format",
+                                            options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
+                                            format_func=lambda fmt: {
+                                                "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
+                                                "pdf": "📄 PDF",
+                                                "docx": "📝 DOCX",
+                                                "xlsx": "📊 EXCEL",
+                                                "html": "🌐 HTML",
+                                                "txt": "📃 TXT",
+                                                "md": "🧾 MD",
+                                            }[fmt],
+                                            label_visibility="collapsed",
+                                            key=f"tree_fmt_{bname}_{rel_label}",
+                                        )
+                                    with t_prev:
+                                        prev_token = f"{fpath_str}|{dl_fmt}"
+                                        if st.button("👁️ View", key=f"tree_view_{bname}_{rel_label}"):
+                                            st.session_state["active_book_preview_token"] = prev_token
+                                            st.session_state.pop("active_book_preview_override", None)
+                                            st.rerun()
+                                    with t_dl:
+                                        prep_token = f"{fpath_str}|{dl_fmt}"
+                                        if st.session_state.get("prepared_book_dl_token") == prep_token:
+                                            try:
+                                                if dl_fmt == "original":
+                                                    dl_bytes = fpath.read_bytes()
+                                                    dl_name = fpath.name
+                                                    dl_mime = _mime_for_path(fpath)
+                                                else:
+                                                    conv = convert_saved_book_file(
+                                                        fpath,
+                                                        dl_fmt,
+                                                        ctx=ctx_books,
+                                                        storage_manager=storage_manager,
+                                                    )
+                                                    dl_bytes = conv["bytes"]
+                                                    dl_name = conv["filename"]
+                                                    dl_mime = conv["mime"]
+                                                st.download_button(
+                                                    label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
+                                                    data=dl_bytes,
+                                                    file_name=dl_name,
+                                                    mime=dl_mime,
+                                                    type="primary",
+                                                    key=f"tree_dl_{bname}_{rel_label}_{dl_fmt}",
+                                                )
+                                            except Exception as conv_exc:
+                                                st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
+                                        else:
+                                            if st.button("📦 Prepare", key=f"tree_prep_{bname}_{rel_label}"):
+                                                st.session_state["prepared_book_dl_token"] = prep_token
+                                                st.rerun()
+                                    with t_tr:
+                                        if st.button("🗑️", key=f"tree_trash_{bname}_{rel_label}", help="Move to 7-day Trash"):
+                                            soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
+                                            st.success(f"Moved `{fpath.name}` to Trash.")
+                                            st.rerun()
+                for book_name, files in ([] if _lib_view_mode == "tree" else grouped_books.items()):
                     with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
                         for fpath in files:
                             c1, c_fmt, c_prev, c2, c3 = st.columns([2.0, 1.1, 0.85, 1.0, 0.8])

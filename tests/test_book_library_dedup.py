@@ -132,3 +132,26 @@ def test_handoff_never_mutates_ai_corr_widget_key_directly() -> None:
     word_body = web_src[word_start:word_end]
     assert 'st.session_state["ai_corr_workspace_mode"] =' not in word_body
     assert '_pending_ai_corr_mode' in word_body
+
+
+def test_build_book_library_tree_classifies_source_converted_and_status(tmp_path: Path) -> None:
+    from services.local_document_loader import build_book_library_tree
+
+    bdir = tmp_path / "gita_book"
+    bdir.mkdir(parents=True)
+    src_f = bdir / "source_gita.pdf"
+    src_f.write_bytes(b"%PDF-1.4 source")
+    conv_f = bdir / "gita_hin.pdf"
+    conv_f.write_bytes(b"%PDF-1.4 converted")
+    fin_f = bdir / "gita_hin_edited.pdf"
+    fin_f.write_bytes(b"%PDF-1.4 proofread final")
+
+    tree = build_book_library_tree({"gita_book": [src_f, conv_f, fin_f]})
+    assert tree["summary"]["total_books"] == 1
+    assert tree["summary"]["source_files"] == 1
+    assert tree["summary"]["converted_files"] == 2
+    assert tree["summary"]["proofread_files"] == 1
+    node = tree["books"][0]
+    assert node["status"] == "✅ Proofread & Ready"
+    assert node["sources"][0]["name"] == "source_gita.pdf"
+    assert any(c["status"] == "✅ Proofread / Final" for c in node["converted"])
