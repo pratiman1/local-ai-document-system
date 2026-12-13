@@ -345,12 +345,18 @@ def save_editor_bundle_to_book_folder(
             verified_src_pdf: Optional[str] = None
             if src_pdf_str and Path(src_pdf_str).is_file():
                 verified_src_pdf = str(storage_manager.verify_path_ownership(src_pdf_str, context=ctx, require_job=False))
+            from services.file_naming import build_standard_output_filename, resolve_stage_token
+
+            _src_lg = str(bundle.get("source_lang") or "eng")
+            _stg_tok = resolve_stage_token(bundle)
             rendered = render_structured_document(
                 pages,
                 output_format=norm_fmt,
                 target_lang=target_lang,
-                doc_stem=f"{doc_stem}_edited",
+                source_lang=_src_lg,
+                doc_stem=doc_stem,
                 book_title=clean_book_ctx.replace("_", " "),
+                stage=_stg_tok,
                 source_pdf_path=verified_src_pdf,
             )
             filename = rendered["filename"]
@@ -359,24 +365,42 @@ def save_editor_bundle_to_book_folder(
             out_path = resolve_within(book_dir, filename)
             atomic_write_bytes(out_path, data)
         elif norm_fmt == "txt":
+            from services.file_naming import build_standard_output_filename, resolve_stage_token
+
             parts = []
             for p in pages:
                 parts.append(f"=== Page {p['page_number']} ===\n{(p.get('translated_text') or '').strip()}\n")
             data = "\n".join(parts).encode("utf-8")
-            filename = f"{doc_stem}_{target_lang}_edited.txt"
+            filename = build_standard_output_filename(
+                doc_stem or clean_book_ctx,
+                source_lang=str(bundle.get("source_lang") or "eng"),
+                target_lang=target_lang,
+                stage=resolve_stage_token(bundle),
+                ext="txt",
+            )
             out_path = resolve_within(book_dir, filename)
             atomic_write_bytes(out_path, data)
             mime = "text/plain; charset=utf-8"
         elif norm_fmt == "md":
+            from services.file_naming import build_standard_output_filename, resolve_stage_token
+
             parts = [f"# {doc_stem} ({target_lang})\n"]
             for p in pages:
                 parts.append(f"## Page {p['page_number']}\n\n{(p.get('translated_text') or '').strip()}\n")
             data = "\n".join(parts).encode("utf-8")
-            filename = f"{doc_stem}_{target_lang}_edited.md"
+            filename = build_standard_output_filename(
+                doc_stem or clean_book_ctx,
+                source_lang=str(bundle.get("source_lang") or "eng"),
+                target_lang=target_lang,
+                stage=resolve_stage_token(bundle),
+                ext="md",
+            )
             out_path = resolve_within(book_dir, filename)
             atomic_write_bytes(out_path, data)
             mime = "text/markdown; charset=utf-8"
         else:
+            from services.file_naming import build_standard_output_filename, resolve_stage_token
+
             # PDF export: reuse verified input PDF or synthesize a reference PDF first
             src_pdf_str = bundle.get("input_pdf_path")
             src_pdf_path: Optional[Path] = None
@@ -400,7 +424,13 @@ def save_editor_bundle_to_book_folder(
                 }
                 for p in pages
             }
-            filename = f"{doc_stem}_{target_lang}_edited.pdf"
+            filename = build_standard_output_filename(
+                doc_stem or clean_book_ctx,
+                source_lang=str(bundle.get("source_lang") or "eng"),
+                target_lang=target_lang,
+                stage=resolve_stage_token(bundle),
+                ext="pdf",
+            )
             out_path = resolve_within(book_dir, filename)
             run_pdf_export_job(
                 source_pdf_path=str(src_pdf_path),
@@ -568,11 +598,24 @@ _DUP_SUFFIX_RE = re.compile(
 
 
 def _normalize_logical_book_stem(stem: str) -> str:
+    from services.file_naming import ISO_LANG_MAP, parse_standard_filename
+
+    parsed = parse_standard_filename(f"{stem}.pdf")
+    if parsed.get("is_standard"):
+        base_t = re.sub(r"[\s\-]+", "_", parsed["title_display"].strip().lower()).strip("_")
+        tgt_iso = str(parsed.get("target_code") or "").lower()
+        return f"{base_t}_{tgt_iso}".strip("_") or "book"
+
     clean = re.sub(r"[\s\-]+", "_", (stem or "").strip().lower())
     prev = None
     while prev != clean:
         prev = clean
         clean = _DUP_SUFFIX_RE.sub("", clean).strip("_")
+    # Map trailing legacy 3-letter language suffix (e.g. `_hin`) to ISO tag (`_hi`) for cross-format dedup
+    parts = clean.split("_")
+    if len(parts) >= 2 and parts[-1] in ISO_LANG_MAP:
+        parts[-1] = ISO_LANG_MAP[parts[-1]].lower()
+        clean = "_".join(parts)
     return clean or "book"
 
 

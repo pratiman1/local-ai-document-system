@@ -632,15 +632,20 @@ def render_structured_document(
     *,
     output_format: str,
     target_lang: str = "hin",
+    source_lang: str = "eng",
     doc_stem: str = "document",
     book_title: str = "",
+    stage: str = "PROOFREAD",
+    version: int = 1,
     source_pdf_path: Optional[str] = None,
     include_images: bool = True,
 ) -> Dict[str, Any]:
     """
     Renders `pages` into any of `pdf`, `docx`, `xlsx`, `html`, `txt`, `md` with zero
-    external office-library dependencies.
+    external office-library dependencies and global-standard self-describing filenames.
     """
+    from services.file_naming import build_standard_output_filename
+
     fmt = (output_format or "pdf").strip().lower()
     if fmt not in SUPPORTED_OUTPUT_FORMATS:
         raise ValueError(f"Unsupported output format '{fmt}'. Choose from {', '.join(SUPPORTED_OUTPUT_FORMATS)}.")
@@ -673,8 +678,17 @@ def render_structured_document(
         mime = "text/plain; charset=utf-8"
 
     img_count = sum(1 for pg in structured for b in (pg.get("blocks") or []) if b.get("type") == "image")
+    eff_stage = "BILINGUAL-QA" if fmt == "xlsx" and stage == "PROOFREAD" else stage
+    std_fname = build_standard_output_filename(
+        book_title or doc_stem,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        stage=eff_stage,
+        ext=fmt,
+        version=version,
+    )
     return {
-        "filename": f"{doc_stem}_{target_lang}.{fmt}",
+        "filename": std_fname,
         "bytes": data,
         "mime": mime,
         "format_ext": f".{fmt}",

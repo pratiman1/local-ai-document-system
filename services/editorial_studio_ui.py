@@ -1168,6 +1168,9 @@ def render_editorial_book_studio(
         ckey = f"{book_title}|{default_target_lang}|{sel_fmt}|{fp}"
         cart = st.session_state.get("_ed_pub_viewer_art")
         if not isinstance(cart, dict) or cart.get("ckey") != ckey:
+            from services.file_naming import build_standard_output_filename
+
+            _ed_stage = "HUMAN-CERTIFIED" if pipe_state["benchmark_passed"] else "PROOFREAD"
             with st.spinner(f"Building standards-compliant {sel_fmt.upper()} output..."):
                 if sel_fmt == "epub":
                     b_bytes = build_epub3_bytes(
@@ -1175,8 +1178,12 @@ def render_editorial_book_studio(
                         bilingual=False, original_css=orig_css, transparency_card=card,
                     )
                     val = validate_epub_bytes(b_bytes)
+                    ep_fname = build_standard_output_filename(
+                        book_title, source_lang="eng", target_lang=default_target_lang,
+                        stage="EPUB3-FINAL", ext="epub",
+                    )
                     cart = {
-                        "ckey": ckey, "bytes": b_bytes, "filename": f"{book_title}.epub",
+                        "ckey": ckey, "bytes": b_bytes, "filename": ep_fname,
                         "mime": "application/epub+zip", "validation": val,
                     }
                 elif sel_fmt == "bilingual_epub":
@@ -1185,14 +1192,19 @@ def render_editorial_book_studio(
                         bilingual=True, original_css=orig_css, transparency_card=card,
                     )
                     val = validate_epub_bytes(b_bytes)
+                    bi_fname = build_standard_output_filename(
+                        book_title, source_lang="eng", target_lang=default_target_lang,
+                        stage="BILINGUAL-EPUB3", ext="epub",
+                    )
                     cart = {
-                        "ckey": ckey, "bytes": b_bytes, "filename": f"{book_title}_bilingual.epub",
+                        "ckey": ckey, "bytes": b_bytes, "filename": bi_fname,
                         "mime": "application/epub+zip", "validation": val,
                     }
                 else:
                     art = render_structured_document(
                         pages_payload, output_format=sel_fmt, doc_stem=book_title,
                         target_lang=default_target_lang, book_title=book_title,
+                        stage="BILINGUAL-QA" if sel_fmt == "xlsx" else _ed_stage,
                     )
                     cart = {
                         "ckey": ckey, "bytes": art["bytes"], "filename": art["filename"],
@@ -1270,6 +1282,7 @@ def render_editorial_book_studio(
                     key="ed_save_to_book_lib_btn",
                 ):
                     try:
+                        from services.file_naming import build_standard_output_filename
                         from services.local_document_loader import save_editor_bundle_to_book_folder
                         from services.storage_manager import atomic_write_bytes, resolve_within, sanitize_stem
                         from services.tenant_context import tenant_job_scope
@@ -1279,15 +1292,21 @@ def render_editorial_book_studio(
                             ordered, title=book_title, author=card["editor_name"],
                             bilingual=False, original_css=orig_css, transparency_card=card,
                         )
+                        ep_std_name = build_standard_output_filename(
+                            book_title, source_lang="eng", target_lang=default_target_lang,
+                            stage="EPUB3-FINAL", ext="epub",
+                        )
                         with tenant_job_scope(_tenant_ctx):
                             bdir = resolve_within(storage_manager.get_tenant_root(_tenant_ctx), "books", clean_bk)
                             bdir.mkdir(parents=True, exist_ok=True)
-                            ep_path = resolve_within(bdir, f"{clean_bk}.epub")
+                            ep_path = resolve_within(bdir, ep_std_name)
                             atomic_write_bytes(ep_path, epub_pub)
                         ed_bundle = {
                             "doc_stem": clean_bk,
                             "book_context": clean_bk,
                             "target_lang": default_target_lang,
+                            "benchmark_report": bm_rep,
+                            "proofreading_complete": True,
                             "pages": pages_payload,
                         }
                         sv_pdf = save_editor_bundle_to_book_folder(
@@ -1299,7 +1318,7 @@ def render_editorial_book_studio(
                             replace_latest=True,
                         )
                         sp_note = " · Synced to DigitalOcean Spaces ☁️" if sv_pdf.get("spaces_synced") else ""
-                        st.success(f"Published `{clean_bk}.epub` and `{sv_pdf['filename']}` into **📚 Book Library**{sp_note}.")
+                        st.success(f"Published `{ep_std_name}` and `{sv_pdf['filename']}` into **📚 Book Library**{sp_note}.")
                     except Exception as sv_exc:
                         st.error(f"Could not save to Book Library: {sanitize_error_message(sv_exc)}")
             with pub2:

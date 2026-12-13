@@ -5138,12 +5138,15 @@ def _render_word_studio_tab(
                     _cached_art = st.session_state.get("_studio_final_viewer_art")
                     if not isinstance(_cached_art, dict) or _cached_art.get("cache_key") != _cache_key:
                         with st.spinner(f"Rendering final {_chosen_view_fmt.upper()} preview for `{_bk_title_top}`..."):
+                            from services.file_naming import resolve_stage_token as _resolve_stg_fv
                             _rendered_art = render_structured_document(
                                 _all_pages_sorted,
                                 output_format=_chosen_view_fmt,
                                 target_lang=_bk_lang_top,
+                                source_lang=str(active_bundle.get("source_lang") or "eng"),
                                 doc_stem=_bk_stem,
                                 book_title=_bk_title_top,
+                                stage=_resolve_stg_fv(active_bundle),
                                 source_pdf_path=str(active_bundle.get("input_pdf_path") or "") or None,
                             )
                             _cached_art = {

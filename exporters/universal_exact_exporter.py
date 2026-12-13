@@ -33,6 +33,7 @@ import os
 import re
 import zipfile
 from pathlib import Path
+from services.file_naming import build_standard_output_filename
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from xml.etree import ElementTree as ET
 
@@ -501,7 +502,7 @@ def export_exact_pdf_copy(
             )
         )
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact.pdf",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="pdf"),
         "bytes": final_pdf_bytes,
         "mime": "application/pdf",
         "format_ext": ".pdf",
@@ -552,7 +553,7 @@ def export_exact_image_copy(
         )
         if diag_res.get("changed") and diag_res.get("bytes"):
             return {
-                "filename": f"{doc_stem}_{target_lang}_exact{norm_ext}",
+                "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext=norm_ext),
                 "bytes": diag_res["bytes"],
                 "mime": "image/jpeg" if norm_ext == ".jpg" else "image/png",
                 "format_ext": norm_ext,
@@ -586,7 +587,7 @@ def export_exact_image_copy(
         out_img_bytes = pix.tobytes("jpeg" if norm_ext == ".jpg" else "png")
 
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact{norm_ext}",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext=norm_ext),
         "bytes": out_img_bytes,
         "mime": "image/jpeg" if norm_ext == ".jpg" else "image/png",
         "format_ext": norm_ext,
@@ -720,7 +721,7 @@ def export_exact_docx_copy(
                 zout.writestr(item, data)
 
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact.docx",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="docx"),
         "bytes": out_buf.getvalue(),
         "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "format_ext": ".docx",
@@ -800,7 +801,7 @@ def export_exact_pptx_copy(
                 zout.writestr(item, data)
 
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact.pptx",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="pptx"),
         "bytes": out_buf.getvalue(),
         "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "format_ext": ".pptx",
@@ -883,7 +884,7 @@ def export_exact_xlsx_copy(
                 zout.writestr(item, data)
 
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact.xlsx",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="xlsx"),
         "bytes": out_buf.getvalue(),
         "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "format_ext": ".xlsx",
@@ -977,7 +978,7 @@ def export_exact_html_copy(
         tm_cache=tm_cache,
     )
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact.html",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="html"),
         "bytes": out_html.encode("utf-8"),
         "mime": "text/html; charset=utf-8",
         "format_ext": ".html",
@@ -1047,7 +1048,7 @@ def export_exact_epub_copy(
                 zout.writestr(item.filename, data, compress_type=compress)
 
     return {
-        "filename": f"{doc_stem}_{target_lang}_exact.epub",
+        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="epub"),
         "bytes": out_buf.getvalue(),
         "mime": "application/epub+zip",
         "format_ext": ".epub",
@@ -1178,7 +1179,7 @@ def build_universal_exact_copy(
             if str(p.get("translated_text") or "").strip()
         )
         return {
-            "filename": f"{doc_stem}_{target_lang}_exact{ext}",
+            "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext=ext),
             "bytes": combined.encode("utf-8"),
             "mime": "text/markdown; charset=utf-8" if ext == ".md" else "text/plain; charset=utf-8",
             "format_ext": ext,
