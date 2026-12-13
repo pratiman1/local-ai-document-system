@@ -10211,64 +10211,66 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         )
                         raw_pdf_bytes = uploaded_file.getvalue()
 
-                        def _launch_chunked() -> None:
-                            try:
-                                run_chunked_processing_stages(
-                                    file_bytes=raw_pdf_bytes,
-                                    original_filename=uploaded_file.name,
-                                    source_lang=source_lang,
-                                    target_lang=target_langs[0],
-                                    mode=mode_choice,
-                                    domain_profile=domain_profile,
-                                    book_context=book_context_input or default_book_name,
-                                    chunk_size=int(chunk_size_val),
-                                    chunk_workers=int(chunk_workers_val),
-                                    provider_name=provider_name,
-                                    model_name=model_name,
-                                    api_key=api_key_bg,
-                                    redaction_enabled=redaction_enabled,
-                                    ctx=ctx_chk,
-                                    storage_manager=storage_manager,
-                                    auth_db=auth_db,
-                                    translator=warm_trans_chk,
-                                    coordinator=job_coordinator,
-                                    thread_registry=thread_registry,
-                                    ocr_dpi=settings.ocr_dpi,
-                                )
-                            except Exception as chunk_exc:
-                                safe_err = sanitize_error_message(chunk_exc)
-                                try:
-                                    job_coordinator.release_job_slot(
-                                        ctx_chk.job_id,
-                                        ctx_chk.tenant_id,
-                                        status="failed",
-                                        error_message=safe_err,
-                                    )
-                                except Exception:
-                                    pass
-                                try:
-                                    auth_db.fail_job(
-                                        job_id=ctx_chk.job_id,
-                                        tenant_id=ctx_chk.tenant_id,
-                                        error_message=safe_err,
-                                    )
-                                except Exception:
-                                    pass
+                        def _chunked_durable_runner(
+                            *,
+                            event_cb: Any = None,
+                            controller: Optional[JobExecutionController] = None,
+                            **_: Any,
+                        ) -> Dict[str, Any]:
+                            if controller is not None and controller.is_cancelled:
+                                raise JobCancelledByUser("Chunked job cancelled before start.")
+                            res_chk = run_chunked_processing_stages(
+                                file_bytes=raw_pdf_bytes,
+                                original_filename=uploaded_file.name,
+                                source_lang=source_lang,
+                                target_lang=target_langs[0],
+                                mode=mode_choice,
+                                domain_profile=domain_profile,
+                                book_context=book_context_input or default_book_name,
+                                chunk_size=int(chunk_size_val),
+                                chunk_workers=int(chunk_workers_val),
+                                provider_name=provider_name,
+                                model_name=model_name,
+                                api_key=api_key_bg,
+                                redaction_enabled=redaction_enabled,
+                                ctx=ctx_chk,
+                                storage_manager=storage_manager,
+                                auth_db=auth_db,
+                                translator=warm_trans_chk,
+                                coordinator=job_coordinator,
+                                thread_registry=thread_registry,
+                                ocr_dpi=settings.ocr_dpi,
+                            )
+                            if controller is not None and controller.is_cancelled:
+                                raise JobCancelledByUser("Chunked job cancelled by user.")
+                            return res_chk
 
                         # Quick admission pre-check so UI reports JobBusyError immediately
                         adm_now = job_coordinator.get_server_admission_status(current_user.tenant_id)
                         if not adm_now["can_submit"]:
                             st.warning(adm_now["busy_message"])
                         else:
-                            threading.Thread(
-                                target=_launch_chunked,
-                                name=f"chunk-main-{ctx_chk.job_id[:8]}",
-                                daemon=True,
-                            ).start()
+                            # Phase 2: Route chunked parallel jobs through durable BackgroundJobRunner
+                            bg_runner.start_job(
+                                tenant_id=current_user.tenant_id,
+                                user_id=current_user.user_id,
+                                job_id=ctx_chk.job_id,
+                                original_filename=uploaded_file.name,
+                                source_lang=source_lang,
+                                target_langs=target_langs,
+                                book_context=book_context_input or default_book_name,
+                                runner_fn=_chunked_durable_runner,
+                                thread_registry=thread_registry,
+                                auth_db=auth_db,
+                                job_coordinator=job_coordinator,
+                                module="translator",
+                                job_type="chunked_document_translation",
+                                input_bytes=raw_pdf_bytes,
+                            )
                             time.sleep(0.05)
                             st.success(
-                                f"⚡ Chunked parallel job `{ctx_chk.job_id}` started ({chunk_size_val} pages/chunk, "
-                                f"{chunk_workers_val} workers)! Refresh-safe progress is shown above."
+                                f"⚡ Durable chunked parallel job `{ctx_chk.job_id}` started ({chunk_size_val} pages/chunk, "
+                                f"{chunk_workers_val} workers)! Pause/Stop & refresh-safe progress are active above."
                             )
                             st.rerun()
                     except JobBusyError as busy_err:
