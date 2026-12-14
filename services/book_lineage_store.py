@@ -115,7 +115,7 @@ class BookLineageStore:
 
     def _list_translations_for_source(self, conn: sqlite3.Connection, source_book_id: str) -> List[Dict[str, Any]]:
         rows = conn.execute(
-            "SELECT * FROM translated_books WHERE source_book_id = ? ORDER BY updated_at DESC",
+            "SELECT * FROM translated_books WHERE source_book_id = ? AND status != 'deleted' ORDER BY updated_at DESC",
             (source_book_id,),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -325,6 +325,30 @@ class BookLineageStore:
             conn.execute("UPDATE source_books SET updated_at = ? WHERE id = ?", (now, source_book_id))
             row = conn.execute("SELECT * FROM translated_books WHERE id = ?", (trn_id,)).fetchone()
             return dict(row) if row else None
+
+    def mark_translation_deleted(self, tenant_id: str, stored_path: str) -> int:
+        """
+        Marks any `translated_books` lineage record matching `stored_path` (or its filename)
+        as `deleted` so trashed files never reappear as phantoms in Book Library.
+        """
+        clean_tid = str(tenant_id or "").strip()
+        clean_path = str(stored_path or "").strip()
+        if not clean_tid or not clean_path:
+            return 0
+        fname = Path(clean_path).name
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE translated_books
+                SET status = 'deleted', updated_at = ?
+                WHERE tenant_id = ?
+                  AND status != 'deleted'
+                  AND (stored_path = ? OR filename = ?)
+                """,
+                (now, clean_tid, clean_path, fname),
+            )
+            return int(cur.rowcount or 0)
 
 
 _DEFAULT_LINEAGE_STORE: Optional[BookLineageStore] = None

@@ -292,3 +292,63 @@ def compute_5step_journey_state(
         "next_banner": banner,
         "nyayaflow_enabled": nyayaflow_enabled,
     }
+
+
+_URL_NAV_KEYS = ("tab", "q", "status", "book")
+
+
+def read_url_nav_filters(
+    query_params: Any,
+    valid_tab_keys: Sequence[str],
+) -> Dict[str, str]:
+    """
+    Safely reads URL-persisted navigation and filter parameters (`tab`, `q`, `status`, `book`)
+    without touching authentication (`sid`) or OAuth (`code`, `state`) parameters.
+    """
+    out: Dict[str, str] = {"tab": "", "q": "", "status": "", "book": ""}
+    if query_params is None:
+        return out
+    valid_set = set(valid_tab_keys or ())
+    for key in _URL_NAV_KEYS:
+        try:
+            raw = query_params.get(key)
+        except Exception:
+            raw = None
+        if isinstance(raw, list):
+            raw = raw[0] if raw else ""
+        val = str(raw or "").strip()
+        if key == "tab" and val and valid_set and val not in valid_set:
+            val = ""
+        out[key] = val
+    return out
+
+
+def write_url_nav_filters(
+    query_params: Any,
+    *,
+    tab: Optional[str] = None,
+    q: Optional[str] = None,
+    status: Optional[str] = None,
+    book: Optional[str] = None,
+) -> None:
+    """
+    Persists active tab and filter state (`tab`, `q`, `status`, `book`) into
+    `st.query_params` while strictly preserving `sid` and OAuth query parameters.
+    Empty values remove only their own filter key.
+    """
+    if query_params is None:
+        return
+    updates = {"tab": tab, "q": q, "status": status, "book": book}
+    for key, val in updates.items():
+        if val is None:
+            continue
+        clean = str(val).strip()
+        try:
+            if clean and not (key == "status" and clean.lower() == "all"):
+                if str(query_params.get(key) or "") != clean:
+                    query_params[key] = clean
+            else:
+                if key in query_params:
+                    del query_params[key]
+        except Exception:
+            pass

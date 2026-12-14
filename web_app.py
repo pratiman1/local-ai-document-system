@@ -158,7 +158,15 @@ from services.workflow_navigator import (
     compute_5step_journey_state,
     compute_guided_workflow_state,
     consume_pending_tab_navigation,
+    read_url_nav_filters,
     request_tab_navigation,
+    write_url_nav_filters,
+)
+from services.library_history_orchestrator import (
+    build_unified_book_shelf,
+    delete_book_artifact_atomically,
+    resolve_fresh_download_artifact,
+    resolve_job_download_bytes,
 )
 from web.guided_outcome_workspace import (
     render_guided_outcome_workspace,
@@ -9637,6 +9645,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     valid_tab_keys = [k for k, _ in tab_defs]
     tab_label_map = {k: lbl for k, lbl in tab_defs}
+    _url_nav = read_url_nav_filters(st.query_params, valid_tab_keys)
+    if (
+        "active_main_tab" not in st.session_state
+        and "_pending_main_tab" not in st.session_state
+        and _url_nav.get("tab") in valid_tab_keys
+    ):
+        st.session_state["active_main_tab"] = _url_nav["tab"]
+
     active_main_tab, _nav_notice = consume_pending_tab_navigation(
         st.session_state,
         valid_tab_keys,
@@ -9651,6 +9667,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         key="active_main_tab",
         label_visibility="collapsed",
     )
+    write_url_nav_filters(st.query_params, tab=active_main_tab)
 
     if _nav_notice is not None:
         _n_lvl, _n_msg = _nav_notice
@@ -9720,16 +9737,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     break
         if _focus_job is not None:
             _pb_cur = st.session_state.get("processed_bundle") or {}
-            _ec_cur = _pb_cur.get("exact_copy") if isinstance(_pb_cur, dict) else None
-            _j_pdf_bytes = (
-                _ec_cur.get("bytes")
-                if isinstance(_ec_cur, dict) and str(_ec_cur.get("format_ext", "")).lower() == ".pdf"
-                else None
-            )
-            _j_docx_bytes = (
-                _ec_cur.get("bytes")
-                if isinstance(_ec_cur, dict) and str(_ec_cur.get("format_ext", "")).lower() == ".docx"
-                else None
+            _ctx_hub = None
+            _sp_hub = None
+            try:
+                _ctx_hub = auth_db.mint_verified_context_for_session(session_token)
+            except Exception:
+                _ctx_hub = None
+            try:
+                from services.runtime_secrets import get_runtime_secrets_service as _get_rts_hub
+                _sp_hub = _get_rts_hub().get_spaces_client()
+            except Exception:
+                _sp_hub = None
+            _fresh_hub = resolve_job_download_bytes(
+                _focus_job,
+                processed_bundle=_pb_cur if isinstance(_pb_cur, dict) else None,
+                ctx=_ctx_hub,
+                storage_manager=storage_manager,
+                spaces_client=_sp_hub,
             )
             render_guided_outcome_workspace(
                 st,
@@ -9738,8 +9762,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
                 nyayaflow_enabled=nyayaflow_enabled,
-                pdf_bytes=_j_pdf_bytes,
-                docx_bytes=_j_docx_bytes,
+                pdf_bytes=_fresh_hub.get("pdf_bytes"),
+                docx_bytes=_fresh_hub.get("docx_bytes"),
                 key_prefix="guided_ws",
             )
 
@@ -9907,12 +9931,28 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
             if _step1_mode == "library":
                 with col_up:
-                    if not _lib_sources:
+                    _rec_src_path = str(st.session_state.get("_pending_recovery_source_path") or "").strip()
+                    if not _lib_sources and _rec_src_path and Path(_rec_src_path).is_file():
+                        _rp = Path(_rec_src_path)
+                        uploaded_file = _LibFileProxy(_rp.name, _rp.read_bytes())
+                        st.success(f"🔄 Loaded preserved source file **`{_rp.name}`** from Durable Job Storage for recovery.")
+                    elif not _lib_sources:
                         st.info("No source books in your Library yet. Switch to **📤 Upload New Book** to add your first book.")
                     else:
+                        _target_sb_id = str(st.session_state.get("active_source_book_id") or "").strip()
+                        _default_sb_idx = 0
+                        if _target_sb_id:
+                            for _sbi, _sbo in enumerate(_lib_sources):
+                                if str(_sbo.get("id") or "") == _target_sb_id:
+                                    _default_sb_idx = _sbi
+                                    break
+                        # Sync selectbox state safely before instantiation when redirected from Library/History
+                        if st.session_state.pop("_sync_step1_library_select", False) and _lib_sources:
+                            st.session_state["step1_library_source_select"] = _lib_sources[_default_sb_idx]
                         _chosen_src = st.selectbox(
                             "Select Source Book from Your Book Library",
                             options=_lib_sources,
+                            index=_default_sb_idx,
                             format_func=lambda sb: (
                                 f"📖 {sb['title'] or sb['original_filename']} ({sb['doc_type']}, {sb['page_count']} pg) "
                                 f"— Translations: {', '.join(t['target_lang'] for t in sb.get('translations') or []) or 'None yet'}"
@@ -11186,143 +11226,511 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             )
 
     if active_main_tab == "books":
-        st.subheader("📚 Your Local Book Library")
+        st.subheader("📚 Book Library — Master Documents & Language Editions")
+        st.caption(
+            "Your canonical shelf grouped by Source Book. View previews, track every language edition, "
+            "add new target languages without re-uploading, and download certified final files."
+        )
         try:
             ctx_books = auth_db.mint_verified_context_for_session(session_token)
             grouped_books = list_saved_book_files(ctx_books, storage_manager)
-            if not grouped_books:
-                st.info("No books saved yet. Complete Step 1–4 in Translate & Convert or Page Editing Studio to save your first book.")
+            from services.book_lineage_store import get_book_lineage_store as _get_lin_tab
+            _lineage_store = _get_lin_tab()
+            _lin_sources = _lineage_store.list_source_books(current_user.tenant_id, limit=150)
+
+            _sp_lib = None
+            try:
+                from services.runtime_secrets import get_runtime_secrets_service as _get_rts_lib
+                _sp_lib = _get_rts_lib().get_spaces_client()
+            except Exception:
+                _sp_lib = None
+
+            if not grouped_books and not _lin_sources:
+                st.info("No books saved yet. Upload your first book in **📖 Translate & Convert** to populate your Book Library.")
                 if st.button("📖 Go to Step 1: Translate & Convert →", type="primary", key="books_empty_go_translate"):
                     request_tab_navigation(st.session_state, "translate")
                     st.rerun()
             else:
-                dup_scan = detect_duplicate_books(grouped_books)
-                if dup_scan["has_duplicates"]:
-                    with st.container(border=True):
-                        dc1, dc2 = st.columns([2.6, 1.4])
-                        with dc1:
-                            st.warning(
-                                f"⚠️ Detected **{dup_scan['duplicate_count']} duplicate book file(s)** "
-                                f"across {len(dup_scan['duplicate_groups'])} group(s) "
-                                f"(`{dup_scan['freed_bytes'] / 1024:.1f} KB` reclaimable). "
-                                "Keep only the newest version and move older copies to recoverable Trash."
-                            )
-                        with dc2:
-                            st.write("")
-                            if st.button(
-                                f"🧹 Merge / Remove {dup_scan['duplicate_count']} Duplicate(s)",
-                                type="primary",
-                                width="stretch",
-                                key="book_lib_dedup_btn",
-                            ):
-                                dedup_res = deduplicate_book_library(
-                                    grouped_books,
-                                    ctx=ctx_books,
-                                    storage_manager=storage_manager,
-                                    soft_delete_fn=soft_delete_book_file,
+                if grouped_books:
+                    dup_scan = detect_duplicate_books(grouped_books)
+                    if dup_scan["has_duplicates"]:
+                        with st.container(border=True):
+                            dc1, dc2 = st.columns([2.6, 1.4])
+                            with dc1:
+                                st.warning(
+                                    f"⚠️ Detected **{dup_scan['duplicate_count']} duplicate book file(s)** "
+                                    f"across {len(dup_scan['duplicate_groups'])} group(s) "
+                                    f"(`{dup_scan['freed_bytes'] / 1024:.1f} KB` reclaimable). "
+                                    "Keep only the newest version and move older copies to recoverable Trash."
                                 )
-                                st.success(
-                                    f"🧹 Cleaned {dedup_res['removed_count']} older duplicate file(s) "
-                                    f"(`{dedup_res['freed_bytes'] / 1024:.1f} KB` moved to 7-day recoverable Trash). Latest copies preserved!"
+                            with dc2:
+                                st.write("")
+                                if st.button(
+                                    f"🧹 Merge / Remove {dup_scan['duplicate_count']} Duplicate(s)",
+                                    type="primary",
+                                    width="stretch",
+                                    key="book_lib_dedup_btn",
+                                ):
+                                    dedup_res = deduplicate_book_library(
+                                        grouped_books,
+                                        ctx=ctx_books,
+                                        storage_manager=storage_manager,
+                                        soft_delete_fn=soft_delete_book_file,
+                                    )
+                                    st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                                    st.success(
+                                        f"🧹 Cleaned {dedup_res['removed_count']} older duplicate file(s) "
+                                        f"(`{dedup_res['freed_bytes'] / 1024:.1f} KB` moved to 7-day recoverable Trash). Latest copies preserved!"
+                                    )
+                                    st.rerun()
+                            with st.expander("Inspect detected duplicates (Keep Latest vs Remove Older)", expanded=False):
+                                st.dataframe(
+                                    [
+                                        {
+                                            "Reason": g["reason"],
+                                            "Keep (Latest)": g["keep"].name,
+                                            "Remove (Older Copies)": ", ".join(p.name for p in g["remove"]),
+                                            "Reclaimable (KB)": round(g["freed_bytes"] / 1024.0, 1),
+                                        }
+                                        for g in dup_scan["duplicate_groups"]
+                                    ],
+                                    width="stretch",
+                                    hide_index=True,
                                 )
-                                st.rerun()
-                        with st.expander("Inspect detected duplicates (Keep Latest vs Remove Older)", expanded=False):
-                            st.dataframe(
-                                [
-                                    {
-                                        "Reason": g["reason"],
-                                        "Keep (Latest)": g["keep"].name,
-                                        "Remove (Older Copies)": ", ".join(p.name for p in g["remove"]),
-                                        "Reclaimable (KB)": round(g["freed_bytes"] / 1024.0, 1),
-                                    }
-                                    for g in dup_scan["duplicate_groups"]
-                                ],
-                                width="stretch",
-                                hide_index=True,
-                            )
+
+                # Consume pending filter / focus-book handoffs BEFORE widgets instantiate
+                _lib_url_f = read_url_nav_filters(st.query_params, valid_tab_keys)
+                if st.session_state.pop("_pending_books_reset_filters", False):
+                    st.session_state["book_lib_search_q"] = ""
+                    st.session_state["book_lib_status_filter"] = "all"
+                    st.session_state["book_lib_focus_book"] = ""
+                else:
+                    if "_pending_books_focus_book" in st.session_state:
+                        st.session_state["book_lib_focus_book"] = str(st.session_state.pop("_pending_books_focus_book") or "")
+                    elif "book_lib_focus_book" not in st.session_state and _lib_url_f.get("book"):
+                        st.session_state["book_lib_focus_book"] = _lib_url_f["book"]
+                    if "book_lib_search_q" not in st.session_state and _lib_url_f.get("q"):
+                        st.session_state["book_lib_search_q"] = _lib_url_f["q"]
+                    if "book_lib_status_filter" not in st.session_state and _lib_url_f.get("status") in ("all", "ready", "review", "converting", "recovery", "source_only"):
+                        st.session_state["book_lib_status_filter"] = _lib_url_f["status"]
 
                 _lib_bg_jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
-                _tree_data = build_book_library_tree(grouped_books, active_jobs=_lib_bg_jobs)
+                _lib_dur_jobs = []
+                if _durable_store is not None:
+                    try:
+                        _lib_dur_jobs = _durable_store.list_jobs_for_user(
+                            user_id=current_user.user_id,
+                            tenant_id=current_user.tenant_id,
+                            limit=80,
+                        )
+                    except Exception:
+                        _lib_dur_jobs = []
+                _lib_hist_jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=80)
 
-                # Show Strict Source -> Translated Lineage Metadata Catalog (if any registered source books)
-                from services.book_lineage_store import get_book_lineage_store as _get_lin_tab
-                _lin_sources = _get_lin_tab().list_source_books(current_user.tenant_id, limit=100)
-                if _lin_sources:
-                    with st.expander(f"🔗 Registered Source Books & Translation Lineage ({len(_lin_sources)} Source Book(s))", expanded=True):
-                        for _sb in _lin_sources:
-                            _tr_list = _sb.get("translations") or []
-                            _tr_badges = ", ".join(f"`{t['target_lang']}` ({t['status']})" for t in _tr_list) or "*No translations yet — select this book in Step 1 to translate*"
-                            st.markdown(
-                                f"📥 **{_sb['title'] or _sb['original_filename']}** (`{_sb['id']}`) · "
-                                f"Author: `{_sb['author'] or 'Unknown'}` · `{_sb['doc_type']}` · "
-                                f"`{_sb['page_count']}` pg · `{_sb['word_count']}` words · Lang: `{_sb['source_lang']}`  \n"
-                                f"&nbsp;&nbsp;&nbsp;&nbsp;`└──` 📤 **Linked Translations:** {_tr_badges}"
-                            )
-                _tsum = _tree_data["summary"]
-                tm1, tm2, tm3, tm4 = st.columns(4)
-                tm1.metric("📚 Books", _tsum["total_books"])
-                tm2.metric("📥 Source Files", _tsum["source_files"])
-                tm3.metric("📤 Converted Files", _tsum["converted_files"])
-                tm4.metric("✅ Proofread / Final", _tsum["proofread_files"])
+                # Search, Status Filter & View Mode Strip
+                lf1, lf2, lf3 = st.columns([2.2, 1.4, 1.4])
+                with lf1:
+                    _lib_q = st.text_input(
+                        "Search Book Library",
+                        placeholder="🔍 Search by book title, author, filename, or language...",
+                        label_visibility="collapsed",
+                        key="book_lib_search_q",
+                    )
+                with lf2:
+                    _lib_status_f = st.selectbox(
+                        "Filter by Status",
+                        options=["all", "ready", "review", "converting", "recovery", "source_only"],
+                        format_func=lambda s: {
+                            "all": "All Statuses",
+                            "ready": "✅ Final Ready",
+                            "review": "📝 Needs Review / Proofread",
+                            "converting": "🔄 Converting / Active",
+                            "recovery": "⚠️ Needs Recovery",
+                            "source_only": "📄 Source Only",
+                        }[s],
+                        label_visibility="collapsed",
+                        key="book_lib_status_filter",
+                    )
+                with lf3:
+                    _lib_view_mode = st.radio(
+                        "Library View",
+                        options=["tree", "flat"],
+                        format_func=lambda m: "🌳 Book Shelf" if m == "tree" else "📋 Flat File List",
+                        horizontal=True,
+                        key="book_lib_view_mode",
+                        label_visibility="collapsed",
+                    )
 
-                _lib_view_mode = st.radio(
-                    "Library View",
-                    options=["tree", "flat"],
-                    format_func=lambda m: "🌳 Tree View (Source → Converted & Status)" if m == "tree" else "📋 Flat File List",
-                    horizontal=True,
-                    key="book_lib_view_mode",
-                    label_visibility="collapsed",
+                _lib_focus_book = str(st.session_state.get("book_lib_focus_book") or "").strip()
+                write_url_nav_filters(
+                    st.query_params,
+                    tab="books",
+                    q=_lib_q,
+                    status=_lib_status_f,
+                    book=_lib_focus_book,
                 )
 
-                if _lib_view_mode == "tree":
-                    for bnode in _tree_data["books"]:
+                _shelf = build_unified_book_shelf(
+                    grouped_books,
+                    source_books=_lin_sources,
+                    durable_jobs=_lib_dur_jobs,
+                    bg_jobs=_lib_bg_jobs,
+                    history_jobs=_lib_hist_jobs,
+                    nyayaflow_enabled=nyayaflow_enabled,
+                    spaces_available=_sp_lib is not None,
+                    search_query=_lib_q,
+                    status_filter=_lib_status_f,
+                    focus_book=_lib_focus_book,
+                )
+                _tsum = _shelf["summary"]
+                tm1, tm2, tm3, tm4 = st.columns(4)
+                tm1.metric("📚 Source Books", _tsum["total_books"])
+                tm2.metric("🌐 Language Editions", _tsum["total_editions"])
+                tm3.metric("✅ Final Ready", _tsum["ready_editions"])
+                tm4.metric("📝 Needs Review", _tsum["review_editions"])
+
+                if _shelf["has_active_filters"]:
+                    _af1, _af2 = st.columns([3.2, 1.0])
+                    with _af1:
+                        _f_desc = []
+                        if _lib_focus_book:
+                            _f_desc.append(f"Book: `{_lib_focus_book}`")
+                        if _lib_q:
+                            _f_desc.append(f"Search: `{_lib_q}`")
+                        if _lib_status_f != "all":
+                            _f_desc.append(f"Status: `{_lib_status_f}`")
+                        st.info(f"🔎 Showing **{len(_shelf['books'])} of {_shelf['all_books_count']}** book(s) — " + " · ".join(_f_desc))
+                    with _af2:
+                        if st.button("✖ Reset Filters", width="stretch", key="books_reset_filters_btn"):
+                            st.session_state["_pending_books_reset_filters"] = True
+                            write_url_nav_filters(st.query_params, tab="books", q="", status="all", book="")
+                            st.rerun()
+
+                def _render_inline_book_preview(
+                    _pv_fpath: Path,
+                    _pv_book_name: str,
+                    _pv_rel_label: str,
+                    _pv_dl_fmt: str,
+                    _pv_view_tag: str,
+                ) -> None:
+                    _tok = f"{str(_pv_fpath)}|{_pv_dl_fmt}"
+                    if st.session_state.get("active_book_preview_token") != _tok:
+                        return
+                    with st.container(border=True):
+                        hdr_v1, hdr_v2 = st.columns([4.0, 0.8])
+                        with hdr_v1:
+                            st.markdown(f"**👁️ Pre-Download Viewer — `{_pv_rel_label}` (`{_pv_dl_fmt.upper()}`)**")
+                        with hdr_v2:
+                            if st.button("✖ Close", key=f"close_prev_{_pv_view_tag}_{_pv_book_name}_{_pv_rel_label}"):
+                                st.session_state.pop("active_book_preview_token", None)
+                                st.session_state.pop("active_book_preview_override", None)
+                                st.rerun()
+                        ov = st.session_state.get("active_book_preview_override")
+                        if ov and ov.get("token") == _tok:
+                            pv_bytes = ov["bytes"]
+                            pv_name = ov["filename"]
+                            pv_mime = ov["mime"]
+                            pv_pages = ov.get("pages")
+                        else:
+                            _res_pv = resolve_fresh_download_artifact(
+                                _pv_fpath,
+                                _pv_dl_fmt,
+                                ctx=ctx_books,
+                                storage_manager=storage_manager,
+                                spaces_client=_sp_lib,
+                                book_slug=_pv_book_name,
+                            )
+                            if not _res_pv.get("ok"):
+                                st.error(str(_res_pv.get("error_message") or "Preview could not be loaded."))
+                                return
+                            pv_bytes = _res_pv["bytes"]
+                            pv_name = _res_pv["filename"]
+                            pv_mime = _res_pv["mime"]
+                            pv_pages = None
+
+                        inferred_lg = (
+                            _pv_fpath.parent.name.lower()
+                            if _pv_fpath.parent.name.lower() in SUPPORTED_LANGUAGES
+                            else "hin"
+                        )
+
+                        def _on_lib_rebuild(
+                            updated_pages: List[Dict[str, Any]],
+                            rebuilt_art: Dict[str, Any],
+                            _t: str = _tok,
+                        ) -> None:
+                            st.session_state["active_book_preview_override"] = {
+                                "token": _t,
+                                "bytes": rebuilt_art["bytes"],
+                                "filename": rebuilt_art["filename"],
+                                "mime": rebuilt_art["mime"],
+                                "pages": updated_pages,
+                            }
+
+                        def _save_lib_validated(
+                            val_bytes: bytes,
+                            val_name: str,
+                            _dir: Path = _pv_fpath.parent,
+                        ) -> str:
+                            stem_v = sanitize_stem(Path(val_name).stem)
+                            ext_v = Path(val_name).suffix or ".pdf"
+                            out_name = f"{stem_v}_validated{ext_v}"
+                            out_p = resolve_within(_dir, out_name)
+                            storage_manager.verify_path_ownership(out_p, context=ctx_books, require_job=False)
+                            atomic_write_bytes(out_p, val_bytes)
+                            return out_name
+
+                        try:
+                            _render_predownload_viewer_and_hitl(
+                                st,
+                                file_bytes=pv_bytes,
+                                filename=pv_name,
+                                mime=pv_mime,
+                                target_lang=inferred_lg,
+                                key_prefix=f"lib_viewer_{_pv_view_tag}_{_pv_book_name}_{_pv_rel_label}_{_pv_dl_fmt}",
+                                pages=pv_pages,
+                                on_accept_rebuild=_on_lib_rebuild,
+                                save_validated_cb=_save_lib_validated,
+                            )
+                        except Exception as pv_exc:
+                            st.error(f"Preview failed: {sanitize_error_message(pv_exc)}")
+
+                def _render_edition_row(
+                    _bname: str,
+                    _c_item: Dict[str, Any],
+                    _row_prefix: str,
+                    _view_tag: str,
+                ) -> None:
+                    fpath = Path(_c_item["path"])
+                    rel_label = str(_c_item.get("rel_label") or fpath.name)
+                    fpath_str = str(fpath)
+                    caps = _c_item.get("available_actions") or {}
+                    _can_dl = bool(caps.get("can_download_original"))
+                    _row_key_base = f"{_view_tag}_{_bname}_{rel_label}"
+
+                    t1, t_fmt, t_prev, t_act, t_tr = st.columns([2.15, 1.0, 0.72, 1.15, 0.78])
+                    with t1:
+                        st.markdown(
+                            f"`{_row_prefix}` **{_c_item['name']}**  \n"
+                            f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{_c_item['status']} · Lang: `{_c_item['language']}` · `{_c_item['size_kb']} KB`"
+                        )
+                    with t_fmt:
+                        if _can_dl:
+                            dl_fmt = st.selectbox(
+                                "Format",
+                                options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
+                                format_func=lambda fmt: {
+                                    "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
+                                    "pdf": "📄 PDF",
+                                    "docx": "📝 DOCX",
+                                    "xlsx": "📊 EXCEL",
+                                    "html": "🌐 HTML",
+                                    "txt": "📃 TXT",
+                                    "md": "🧾 MD",
+                                }[fmt],
+                                label_visibility="collapsed",
+                                key=f"fmt_{_row_key_base}",
+                            )
+                        else:
+                            dl_fmt = "original"
+                            st.caption(caps.get("disabled_reason") or "📝 Proofread first")
+                    with t_prev:
+                        prev_token = f"{fpath_str}|{dl_fmt}"
+                        if st.button(
+                            "👁️ View",
+                            key=f"view_{_row_key_base}",
+                            disabled=not bool(caps.get("can_view_preview")),
+                            width="stretch",
+                        ):
+                            st.session_state["active_book_preview_token"] = prev_token
+                            st.session_state.pop("active_book_preview_override", None)
+                            st.rerun()
+                    with t_act:
+                        if _can_dl:
+                            _f_size_b = fpath.stat().st_size if fpath.is_file() else 0
+                            _prep_cache_file = fpath.parent / ".prepared_exports" / f"{fpath.stem}.{dl_fmt}"
+                            _has_disk_prep = (
+                                dl_fmt != "original"
+                                and fpath.is_file()
+                                and _prep_cache_file.is_file()
+                                and _prep_cache_file.stat().st_mtime >= fpath.stat().st_mtime
+                            )
+                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 25 * 1024 * 1024)
+                            prep_token = f"{fpath_str}|{dl_fmt}"
+                            if _instant_orig or _has_disk_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
+                                _dl_res = resolve_fresh_download_artifact(
+                                    fpath,
+                                    dl_fmt,
+                                    ctx=ctx_books,
+                                    storage_manager=storage_manager,
+                                    spaces_client=_sp_lib,
+                                    book_slug=_bname,
+                                )
+                                if _dl_res.get("ok"):
+                                    st.download_button(
+                                        label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
+                                        data=_dl_res["bytes"],
+                                        file_name=_dl_res["filename"],
+                                        mime=_dl_res["mime"],
+                                        type="primary",
+                                        width="stretch",
+                                        key=f"dl_{_row_key_base}_{dl_fmt}",
+                                    )
+                                else:
+                                    st.error(str(_dl_res.get("error_message") or "Download failed."))
+                            else:
+                                if st.button(
+                                    f"📦 Prepare {dl_fmt.upper() if dl_fmt != 'original' else ''}".strip(),
+                                    width="stretch",
+                                    key=f"prep_{_row_key_base}_{dl_fmt}",
+                                ):
+                                    st.session_state["prepared_book_dl_token"] = prep_token
+                                    st.rerun()
+                        elif caps.get("primary_action") in ("open_live", "open_recovery"):
+                            if st.button(
+                                caps.get("primary_label") or "🔄 Open Progress →",
+                                type="primary",
+                                width="stretch",
+                                key=f"act_live_{_row_key_base}",
+                            ):
+                                if caps.get("target_journey_job_id"):
+                                    st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
+                                    st.session_state["active_bg_job_id"] = caps["target_journey_job_id"]
+                                request_tab_navigation(st.session_state, "translate")
+                                st.rerun()
+                        else:
+                            if st.button(
+                                caps.get("primary_label") or "📝 Proofread & Finalize →",
+                                type="primary",
+                                width="stretch",
+                                key=f"tree_next_proof_{_bname}_{rel_label}" if _view_tag == "tree" else f"flat_next_proof_{_bname}_{rel_label}",
+                                help=caps.get("disabled_reason") or "Open this exact file in Page Editing Studio to unlock Download.",
+                            ):
+                                try:
+                                    _ld_row = load_local_file_into_editor_bundle(
+                                        str(fpath),
+                                        ctx=ctx_books,
+                                        storage_manager=storage_manager,
+                                    )
+                                    st.session_state["studio_local_bundle"] = _ld_row
+                                    st.session_state["_pending_studio_source_mode"] = "local_file"
+                                    st.session_state.pop("word_active_page", None)
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "word",
+                                        notice=f"📝 Loaded `{fpath.name}` into **Page Editing Studio** — complete proofreading to unlock Download!",
+                                    )
+                                    st.rerun()
+                                except Exception as _row_exc:
+                                    st.error(f"Could not open file in Studio: {sanitize_error_message(_row_exc)}")
+                    with t_tr:
+                        if st.session_state.get("_pending_delete_book_path") == fpath_str:
+                            _cf1, _cf2 = st.columns(2)
+                            with _cf1:
+                                if st.button("✅", key=f"cf_del_{_row_key_base}", help="Confirm move to 7-day Trash", type="primary"):
+                                    delete_book_artifact_atomically(
+                                        fpath,
+                                        ctx=ctx_books,
+                                        storage_manager=storage_manager,
+                                        session_state=st.session_state,
+                                        lineage_store=_lineage_store,
+                                    )
+                                    st.success(f"Moved `{fpath.name}` to 7-day recoverable Trash.")
+                                    st.rerun()
+                            with _cf2:
+                                if st.button("✖", key=f"cn_del_{_row_key_base}", help="Cancel delete"):
+                                    st.session_state.pop("_pending_delete_book_path", None)
+                                    st.rerun()
+                        else:
+                            if st.button("🗑️", key=f"trash_{_row_key_base}", help="Move to 7-day Trash (asks confirmation)", width="stretch"):
+                                st.session_state["_pending_delete_book_path"] = fpath_str
+                                st.rerun()
+
+                    # Optional NyayaFlow handoff pill when module is ON & file is ready
+                    if caps.get("can_send_to_nyayaflow"):
+                        if st.button(
+                            "⚖️ Send to NyayaFlow Case",
+                            key=f"nyaya_{_row_key_base}",
+                        ):
+                            st.session_state["nyayaflow_pending_import_path"] = fpath_str
+                            request_tab_navigation(
+                                st.session_state,
+                                "nyayaflow",
+                                notice=f"⚖️ Selected `{fpath.name}` for NyayaFlow Case ingestion.",
+                            )
+                            st.rerun()
+
+                    # Inline Pre-Download Viewer works deterministically in BOTH Shelf/Tree AND Flat views!
+                    _render_inline_book_preview(fpath, _bname, rel_label, dl_fmt, _view_tag)
+
+                if not _shelf["books"]:
+                    st.warning("No books match your current filter. Click **✖ Reset Filters** above to view all books.")
+                elif _lib_view_mode == "tree":
+                    for bnode in _shelf["books"]:
                         bname = bnode["book_name"]
                         gate = bnode.get("pipeline_gate") or {}
                         allow_dl_book = bool(gate.get("allow_download", False))
+                        _ed_pills = " · ".join(
+                            f"`{e['language']}` ({e['status']})" for e in bnode["editions"][:6]
+                        ) or "`Source Only`"
                         with st.expander(
-                            f"📁 {bname}  —  {bnode['status']}  ·  {gate.get('stage_label', '')}  ({bnode['total_files']} file(s))",
+                            f"📁 {bnode['title']}  —  {bnode['status']}  ·  {_ed_pills}",
                             expanded=True,
                         ):
-                            # ---- Guided Pipeline Progress & Next Action Bar (Download locked until Step 4/4) ----
+                            # Book Header Action Bar: Metadata + Add Target Language + View Run History
+                            bh1, bh2, bh3 = st.columns([2.5, 1.25, 1.15])
+                            with bh1:
+                                _meta_bits = [f"Lang: `{bnode['source_lang']}`", f"`{bnode['doc_type']}`"]
+                                if bnode.get("author"):
+                                    _meta_bits.append(f"Author: `{bnode['author']}`")
+                                if bnode.get("page_count"):
+                                    _meta_bits.append(f"`{bnode['page_count']}` pg")
+                                if bnode.get("updated_at"):
+                                    _meta_bits.append(f"Updated `{bnode['updated_at'][:10]}`")
+                                st.caption(" · ".join(_meta_bits))
+                            with bh2:
+                                if st.button(
+                                    "➕ Add Target Language",
+                                    key=f"lib_add_lang_{bname}",
+                                    width="stretch",
+                                    disabled=not bnode["source_available"],
+                                    help="Start a new translation edition from this saved source book without re-uploading.",
+                                ):
+                                    if bnode.get("book_id"):
+                                        st.session_state["active_source_book_id"] = bnode["book_id"]
+                                        st.session_state["_sync_step1_library_select"] = True
+                                    elif bnode.get("source_file_path"):
+                                        st.session_state["_pending_recovery_source_path"] = bnode["source_file_path"]
+                                    st.session_state["_pending_step1_book_mode"] = "library"
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "translate",
+                                        notice=f"➕ Selected **`{bnode['title']}`** in Step 1 — choose your new target language(s) to start.",
+                                    )
+                                    st.rerun()
+                            with bh3:
+                                if st.button(
+                                    f"🕘 Run History ({bnode['run_count']})",
+                                    key=f"lib_view_hist_{bname}",
+                                    width="stretch",
+                                    help="Open My History filtered to all runs for this book.",
+                                ):
+                                    st.session_state["_pending_hist_focus_book"] = bnode["book_slug"]
+                                    request_tab_navigation(st.session_state, "history")
+                                    st.rerun()
+
                             st.progress(
                                 float(gate.get("stage_index", 1)) / 4.0,
                                 text=f"{gate.get('stage_label', '')} — {gate.get('guide_text', '')}",
                             )
-                            if not allow_dl_book and gate.get("next_action_label"):
-                                na_c1, na_c2 = st.columns([2.6, 1.6])
-                                with na_c1:
-                                    st.info(f"🔒 **Download locked until pipeline completes.** {gate.get('guide_text', '')}")
-                                with na_c2:
-                                    if st.button(
-                                        gate["next_action_label"],
-                                        type="primary",
-                                        width="stretch",
-                                        key=f"lib_next_action_{bname}",
-                                    ):
-                                        act_t = gate.get("next_action_type")
-                                        if act_t in ("translate", "wait_converting"):
-                                            request_tab_navigation(st.session_state, "translate")
-                                            st.rerun()
-                                        elif act_t == "proofread" and bnode["converted"]:
-                                            try:
-                                                _pf_target = bnode["converted"][0]["path"]
-                                                _loaded_pf = load_local_file_into_editor_bundle(
-                                                    str(_pf_target),
-                                                    ctx=ctx_books,
-                                                    storage_manager=storage_manager,
-                                                )
-                                                st.session_state["studio_local_bundle"] = _loaded_pf
-                                                st.session_state["_pending_studio_source_mode"] = "local_file"
-                                                st.session_state.pop("word_active_page", None)
-                                                request_tab_navigation(st.session_state, "word")
-                                                st.rerun()
-                                            except Exception as _pf_exc:
-                                                st.error(f"Could not open in Proofreading Studio: {sanitize_error_message(_pf_exc)}")
 
                             # Branch 1: Source Documents
                             st.markdown("**├── 📥 Source Document(s)**")
                             if not bnode["sources"]:
-                                st.caption("│   └── *(No separate source copy saved in folder — converted output stored directly below)*")
+                                if bnode.get("source_available"):
+                                    st.caption(f"│   └── `{Path(bnode['source_file_path']).name}` · Saved in Lineage Catalog")
+                                else:
+                                    st.caption("│   └── *(No separate source copy saved in folder — converted outputs stored below)*")
                             else:
                                 for s_idx, s_item in enumerate(bnode["sources"]):
                                     s_pref = "│   └──" if s_idx == len(bnode["sources"]) - 1 else "│   ├──"
@@ -11330,304 +11738,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         f"`{s_pref}` **{s_item['name']}** · `{s_item['format']}` · `{s_item['size_kb']} KB` · {s_item['status']}"
                                     )
 
-                            # Branch 2: Converted & Proofread Documents (Download ONLY unlocked when Proofread / Final)
-                            st.markdown("**└── 📤 Converted & Proofread Document(s)**")
-                            if not bnode["converted"]:
-                                st.caption("    └── *(No converted output yet — click Next Action above to translate)*")
+                            # Branch 2: Converted & Proofread Editions
+                            st.markdown("**└── 📤 Language Editions & Outputs**")
+                            if not bnode["editions"]:
+                                st.caption("    └── *(No converted edition yet — click **➕ Add Target Language** above to translate)*")
                             else:
-                                for c_idx, c_item in enumerate(bnode["converted"]):
-                                    c_pref = "    └──" if c_idx == len(bnode["converted"]) - 1 else "    ├──"
-                                    fpath = c_item["path"]
-                                    rel_label = c_item["rel_label"]
-                                    fpath_str = str(fpath)
-                                    _item_ready_dl = allow_dl_book and ("Proofread" in str(c_item.get("status") or ""))
-                                    t1, t_fmt, t_prev, t_dl, t_tr = st.columns([2.2, 1.0, 0.8, 1.0, 0.75])
-                                    with t1:
-                                        st.markdown(
-                                            f"`{c_pref}` **{c_item['name']}**  \n"
-                                            f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{c_item['status']} · Lang: `{c_item['language']}` · `{c_item['size_kb']} KB`"
-                                        )
-                                    with t_fmt:
-                                        if _item_ready_dl:
-                                            dl_fmt = st.selectbox(
-                                                "Format",
-                                                options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
-                                                format_func=lambda fmt: {
-                                                    "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
-                                                    "pdf": "📄 PDF",
-                                                    "docx": "📝 DOCX",
-                                                    "xlsx": "📊 EXCEL",
-                                                    "html": "🌐 HTML",
-                                                    "txt": "📃 TXT",
-                                                    "md": "🧾 MD",
-                                                }[fmt],
-                                                label_visibility="collapsed",
-                                                key=f"tree_fmt_{bname}_{rel_label}",
-                                            )
-                                        else:
-                                            dl_fmt = "original"
-                                            st.caption("📝 Needs Proofreading & Benchmark")
-                                    with t_prev:
-                                        prev_token = f"{fpath_str}|{dl_fmt}"
-                                        if st.button("👁️ View", key=f"tree_view_{bname}_{rel_label}"):
-                                            st.session_state["active_book_preview_token"] = prev_token
-                                            st.session_state.pop("active_book_preview_override", None)
-                                            st.rerun()
-                                    with t_dl:
-                                        if _item_ready_dl:
-                                            _f_size_b = fpath.stat().st_size if fpath.is_file() else 0
-                                            _prep_cache_dir = fpath.parent / ".prepared_exports"
-                                            _prep_cache_file = _prep_cache_dir / f"{fpath.stem}.{dl_fmt}"
-                                            _has_disk_prep = (
-                                                dl_fmt != "original"
-                                                and _prep_cache_file.is_file()
-                                                and _prep_cache_file.stat().st_mtime >= fpath.stat().st_mtime
-                                            )
-                                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 25 * 1024 * 1024)
-                                            prep_token = f"{fpath_str}|{dl_fmt}"
-                                            if _instant_orig or _has_disk_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
-                                                try:
-                                                    if dl_fmt == "original":
-                                                        dl_bytes = fpath.read_bytes()
-                                                        dl_name = fpath.name
-                                                        dl_mime = _mime_for_path(fpath)
-                                                    elif _has_disk_prep:
-                                                        dl_bytes = _prep_cache_file.read_bytes()
-                                                        dl_name = _prep_cache_file.name
-                                                        dl_mime = _mime_for_path(_prep_cache_file)
-                                                    else:
-                                                        conv = convert_saved_book_file(
-                                                            fpath,
-                                                            dl_fmt,
-                                                            ctx=ctx_books,
-                                                            storage_manager=storage_manager,
-                                                        )
-                                                        dl_bytes = conv["bytes"]
-                                                        dl_name = conv["filename"]
-                                                        dl_mime = conv["mime"]
-                                                        try:
-                                                            _prep_cache_dir.mkdir(parents=True, exist_ok=True)
-                                                            atomic_write_bytes(_prep_cache_file, dl_bytes)
-                                                        except Exception:
-                                                            pass
-                                                    st.download_button(
-                                                        label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
-                                                        data=dl_bytes,
-                                                        file_name=dl_name,
-                                                        mime=dl_mime,
-                                                        type="primary",
-                                                        width="stretch",
-                                                        key=f"tree_dl_{bname}_{rel_label}_{dl_fmt}",
-                                                    )
-                                                except Exception as conv_exc:
-                                                    st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
-                                            else:
-                                                if st.button(
-                                                    f"📦 Prepare {dl_fmt.upper() if dl_fmt != 'original' else ''}".strip(),
-                                                    width="stretch",
-                                                    key=f"tree_prep_{bname}_{rel_label}_{dl_fmt}",
-                                                ):
-                                                    st.session_state["prepared_book_dl_token"] = prep_token
-                                                    st.rerun()
-                                        else:
-                                            if st.button(
-                                                "📝 Proofread Now →",
-                                                type="primary",
-                                                width="stretch",
-                                                key=f"tree_next_proof_{bname}_{rel_label}",
-                                                help="Opens this exact file in Page Editing Studio to complete Grammar, Alignment, Human Polish & Benchmark so Download unlocks.",
-                                            ):
-                                                try:
-                                                    _ld_row = load_local_file_into_editor_bundle(
-                                                        str(fpath),
-                                                        ctx=ctx_books,
-                                                        storage_manager=storage_manager,
-                                                    )
-                                                    st.session_state["studio_local_bundle"] = _ld_row
-                                                    st.session_state["_pending_studio_source_mode"] = "local_file"
-                                                    st.session_state.pop("word_active_page", None)
-                                                    request_tab_navigation(
-                                                        st.session_state,
-                                                        "word",
-                                                        notice=f"📝 Loaded `{fpath.name}` into **Page Editing Studio** — complete Steps 1–5 to unlock Download!",
-                                                    )
-                                                    st.rerun()
-                                                except Exception as _row_exc:
-                                                    st.error(f"Could not open file in Studio: {sanitize_error_message(_row_exc)}")
-                                    with t_tr:
-                                        if st.button("🗑️", key=f"tree_trash_{bname}_{rel_label}", help="Move to 7-day Trash"):
-                                            soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
-                                            st.success(f"Moved `{fpath.name}` to Trash.")
-                                            st.rerun()
-                for book_name, files in ([] if _lib_view_mode == "tree" else grouped_books.items()):
-                    with st.expander(f"📁 {book_name} ({len(files)} file(s))", expanded=True):
-                        for fpath in files:
-                            c1, c_fmt, c_prev, c2, c3 = st.columns([2.0, 1.1, 0.85, 1.0, 0.8])
-                            rel_label = (
-                                f"{fpath.parent.name}/{fpath.name}"
-                                if fpath.parent.name != book_name
-                                else fpath.name
-                            )
-                            fpath_str = str(fpath)
-                            with c1:
-                                st.write(f"`{rel_label}` ({fpath.stat().st_size / 1024:.1f} KB)")
-                            with c_fmt:
-                                dl_fmt = st.selectbox(
-                                    "Format",
-                                    options=["original", "pdf", "docx", "xlsx", "html", "txt", "md"],
-                                    format_func=lambda fmt: {
-                                        "original": f"Original ({fpath.suffix.lstrip('.').upper() or 'FILE'})",
-                                        "pdf": "📄 PDF",
-                                        "docx": "📝 DOCX",
-                                        "xlsx": "📊 EXCEL (.xlsx)",
-                                        "html": "🌐 HTML",
-                                        "txt": "📃 TXT",
-                                        "md": "🧾 MD",
-                                    }[fmt],
-                                    label_visibility="collapsed",
-                                    key=f"book_fmt_{book_name}_{rel_label}",
-                                )
-                            with c_prev:
-                                prev_token = f"{fpath_str}|{dl_fmt}"
-                                if st.button("👁️ View", key=f"view_book_{book_name}_{rel_label}"):
-                                    st.session_state["active_book_preview_token"] = prev_token
-                                    st.session_state.pop("active_book_preview_override", None)
-                                    st.rerun()
-                            with c2:
-                                _f_sz_flat = fpath.stat().st_size if fpath.is_file() else 0
-                                _flat_prep_dir = fpath.parent / ".prepared_exports"
-                                _flat_prep_file = _flat_prep_dir / f"{fpath.stem}.{dl_fmt}"
-                                _has_flat_prep = (
-                                    dl_fmt != "original"
-                                    and _flat_prep_file.is_file()
-                                    and _flat_prep_file.stat().st_mtime >= fpath.stat().st_mtime
-                                )
-                                _instant_flat = (dl_fmt == "original" and _f_sz_flat <= 25 * 1024 * 1024)
-                                prep_token = f"{fpath_str}|{dl_fmt}"
-                                if _instant_flat or _has_flat_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
-                                    try:
-                                        if dl_fmt == "original":
-                                            dl_bytes = fpath.read_bytes()
-                                            dl_name = fpath.name
-                                            dl_mime = _mime_for_path(fpath)
-                                        elif _has_flat_prep:
-                                            dl_bytes = _flat_prep_file.read_bytes()
-                                            dl_name = _flat_prep_file.name
-                                            dl_mime = _mime_for_path(_flat_prep_file)
-                                        else:
-                                            conv = convert_saved_book_file(
-                                                fpath,
-                                                dl_fmt,
-                                                ctx=ctx_books,
-                                                storage_manager=storage_manager,
-                                            )
-                                            dl_bytes = conv["bytes"]
-                                            dl_name = conv["filename"]
-                                            dl_mime = conv["mime"]
-                                            try:
-                                                _flat_prep_dir.mkdir(parents=True, exist_ok=True)
-                                                atomic_write_bytes(_flat_prep_file, dl_bytes)
-                                            except Exception:
-                                                pass
-                                        st.download_button(
-                                            label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
-                                            data=dl_bytes,
-                                            file_name=dl_name,
-                                            mime=dl_mime,
-                                            type="primary",
-                                            key=f"book_{book_name}_{rel_label}_{dl_fmt}",
-                                        )
-                                    except Exception as conv_exc:
-                                        st.error(f"Convert failed: {sanitize_error_message(conv_exc)}")
-                                else:
-                                    if st.button(f"📦 Prepare {dl_fmt.upper()}", key=f"prep_book_{book_name}_{rel_label}_{dl_fmt}"):
-                                        st.session_state["prepared_book_dl_token"] = prep_token
-                                        st.rerun()
-                            with c3:
-                                if st.button("🗑️ Trash", key=f"trash_{book_name}_{rel_label}"):
-                                    soft_delete_book_file(fpath, ctx=ctx_books, storage_manager=storage_manager)
-                                    st.success(f"Moved `{fpath.name}` to 7-day recoverable Trash.")
-                                    st.rerun()
-
-                            if st.session_state.get("active_book_preview_token") == f"{fpath_str}|{dl_fmt}":
-                                with st.container(border=True):
-                                    hdr_v1, hdr_v2 = st.columns([4.0, 0.8])
-                                    with hdr_v1:
-                                        st.markdown(f"**👁️ Pre-Download Viewer — `{rel_label}` (`{dl_fmt.upper()}`)**")
-                                    with hdr_v2:
-                                        if st.button("✖ Close", key=f"close_prev_{book_name}_{rel_label}"):
-                                            st.session_state.pop("active_book_preview_token", None)
-                                            st.session_state.pop("active_book_preview_override", None)
-                                            st.rerun()
-                                    try:
-                                        ov = st.session_state.get("active_book_preview_override")
-                                        if ov and ov.get("token") == f"{fpath_str}|{dl_fmt}":
-                                            pv_bytes = ov["bytes"]
-                                            pv_name = ov["filename"]
-                                            pv_mime = ov["mime"]
-                                            pv_pages = ov.get("pages")
-                                        elif dl_fmt == "original":
-                                            pv_bytes = fpath.read_bytes()
-                                            pv_name = fpath.name
-                                            pv_mime = _mime_for_path(fpath)
-                                            pv_pages = None
-                                        else:
-                                            conv_pv = convert_saved_book_file(
-                                                fpath,
-                                                dl_fmt,
-                                                ctx=ctx_books,
-                                                storage_manager=storage_manager,
-                                            )
-                                            pv_bytes = conv_pv["bytes"]
-                                            pv_name = conv_pv["filename"]
-                                            pv_mime = conv_pv["mime"]
-                                            pv_pages = None
-
-                                        inferred_lg = (
-                                            fpath.parent.name.lower()
-                                            if fpath.parent.name.lower() in SUPPORTED_LANGUAGES
-                                            else "hin"
-                                        )
-
-                                        def _on_lib_rebuild(
-                                            updated_pages: List[Dict[str, Any]],
-                                            rebuilt_art: Dict[str, Any],
-                                            _tok: str = f"{fpath_str}|{dl_fmt}",
-                                        ) -> None:
-                                            st.session_state["active_book_preview_override"] = {
-                                                "token": _tok,
-                                                "bytes": rebuilt_art["bytes"],
-                                                "filename": rebuilt_art["filename"],
-                                                "mime": rebuilt_art["mime"],
-                                                "pages": updated_pages,
-                                            }
-
-                                        def _save_lib_validated(
-                                            val_bytes: bytes,
-                                            val_name: str,
-                                            _dir: Path = fpath.parent,
-                                        ) -> str:
-                                            stem_v = sanitize_stem(Path(val_name).stem)
-                                            ext_v = Path(val_name).suffix or ".pdf"
-                                            out_name = f"{stem_v}_validated{ext_v}"
-                                            out_p = resolve_within(_dir, out_name)
-                                            storage_manager.verify_path_ownership(out_p, context=ctx_books, require_job=False)
-                                            atomic_write_bytes(out_p, val_bytes)
-                                            return out_name
-
-                                        _render_predownload_viewer_and_hitl(
-                                            st,
-                                            file_bytes=pv_bytes,
-                                            filename=pv_name,
-                                            mime=pv_mime,
-                                            target_lang=inferred_lg,
-                                            key_prefix=f"lib_viewer_{book_name}_{rel_label}_{dl_fmt}",
-                                            pages=pv_pages,
-                                            on_accept_rebuild=_on_lib_rebuild,
-                                            save_validated_cb=_save_lib_validated,
-                                        )
-                                    except Exception as pv_exc:
-                                        st.error(f"Preview failed: {sanitize_error_message(pv_exc)}")
+                                for c_idx, c_item in enumerate(bnode["editions"]):
+                                    c_pref = "    └──" if c_idx == len(bnode["editions"]) - 1 else "    ├──"
+                                    _render_edition_row(bname, c_item, c_pref, "tree")
+                else:
+                    # Flat File List — enforces IDENTICAL capability gates & working preview
+                    for bnode in _shelf["books"]:
+                        bname = bnode["book_name"]
+                        if not bnode["editions"]:
+                            continue
+                        with st.expander(f"📁 {bnode['title']} ({len(bnode['editions'])} edition file(s))", expanded=True):
+                            for c_item in bnode["editions"]:
+                                _render_edition_row(bname, c_item, "•", "flat")
 
             trashed = list_trashed_book_files(ctx_books, storage_manager)
             if trashed:
@@ -11638,109 +11765,185 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         with tc1:
                             st.write(f"`{item['original_rel_path']}` (Deleted `{item['deleted_at'][:16]}`)")
                         with tc2:
-                            if st.button("♻️ Restore", key=f"restore_{item['trash_id']}"):
+                            if st.button("♻️ Restore", key=f"restore_{item['trash_id']}", width="stretch"):
                                 restore_trashed_book_file(item["trash_id"], ctx=ctx_books, storage_manager=storage_manager)
+                                st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
                                 st.success(f"Restored `{item['filename']}`!")
                                 st.rerun()
         except Exception as exc:
             st.error(f"Could not load Book Library: {sanitize_error_message(exc)}")
 
     if active_main_tab == "history":
-        st.subheader("🕘 My History — Job Recovery, Source Metadata & Remediation Center")
+        st.subheader("🕘 My History — Chronological Job & Recovery Ledger")
         st.caption(
-            "Inspect every conversion job with full Source Book metadata, exact failure-point diagnostics, "
-            "remediation plans, and 1-click retrieval from where failure occurred."
+            "Complete audit log of every translation, recovery, and review job. Every state provides one clear, "
+            "deterministic action that opens the exact step, book, and checkpoint."
         )
         from services.book_lineage_store import get_book_lineage_store as _get_hist_lin
         from services.history_recovery import enrich_history_jobs as _enrich_hist
 
-        raw_jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=40)
-        if not raw_jobs:
-            st.info("No translation jobs recorded yet. Start your first conversion in Translate & Convert.")
+        raw_jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=60)
+        _h_sources = _get_hist_lin().list_source_books(current_user.tenant_id, limit=150)
+        _h_bg_jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
+        _h_dur_jobs = []
+        if bg_runner.durable_store is not None:
+            try:
+                _h_dur_jobs = bg_runner.durable_store.list_jobs_for_user(
+                    user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                    limit=80,
+                )
+            except Exception:
+                _h_dur_jobs = []
+
+        enriched_jobs = _enrich_hist(
+            raw_jobs,
+            source_books=_h_sources,
+            durable_jobs=_h_dur_jobs,
+            bg_jobs=_h_bg_jobs,
+            models_root=PROJECT_ROOT / "models",
+            nyayaflow_enabled=nyayaflow_enabled,
+        )
+
+        if not enriched_jobs:
+            st.info("No translation jobs recorded yet. Start your first conversion in **📖 Translate & Convert**.")
             if st.button("📖 Go to Step 1: Translate & Convert →", type="primary", key="history_empty_go_translate"):
                 request_tab_navigation(st.session_state, "translate")
                 st.rerun()
         else:
-            _h_sources = _get_hist_lin().list_source_books(current_user.tenant_id, limit=150)
-            _h_bg_jobs = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
-            _h_dur_jobs = []
-            if bg_runner.durable_store is not None:
-                try:
-                    _h_dur_jobs = bg_runner.durable_store.list_jobs_for_user(
-                        user_id=current_user.user_id,
-                        tenant_id=current_user.tenant_id,
-                        limit=60,
-                    )
-                except Exception:
-                    _h_dur_jobs = []
+            # Consume pending History filters / focus-book handoffs BEFORE widgets render
+            _hist_url_f = read_url_nav_filters(st.query_params, valid_tab_keys)
+            if st.session_state.pop("_pending_hist_reset_filters", False):
+                st.session_state["history_search_q"] = ""
+                st.session_state["history_filter_mode"] = "all"
+                st.session_state["history_focus_book"] = ""
+            else:
+                if "_pending_hist_focus_book" in st.session_state:
+                    st.session_state["history_focus_book"] = str(st.session_state.pop("_pending_hist_focus_book") or "")
+                elif "history_focus_book" not in st.session_state and _hist_url_f.get("book"):
+                    st.session_state["history_focus_book"] = _hist_url_f["book"]
+                if "history_search_q" not in st.session_state and _hist_url_f.get("q"):
+                    st.session_state["history_search_q"] = _hist_url_f["q"]
+                if "history_filter_mode" not in st.session_state and _hist_url_f.get("status") in ("all", "recovery", "review", "ready", "active"):
+                    st.session_state["history_filter_mode"] = _hist_url_f["status"]
 
-            enriched_jobs = _enrich_hist(
-                raw_jobs,
-                source_books=_h_sources,
-                durable_jobs=_h_dur_jobs,
-                bg_jobs=_h_bg_jobs,
-                models_root=PROJECT_ROOT / "models",
-            )
-
-            # ---- Executive Summary KPIs & Quick Filter ----
             _tot_j = len(enriched_jobs)
-            _done_j = sum(1 for j in enriched_jobs if str(j.get("status", "")).lower() == "completed")
-            _rec_j = sum(1 for j in enriched_jobs if j["diagnosis"]["needs_recovery"])
-            _act_j = sum(1 for j in enriched_jobs if str(j.get("status", "")).lower() in ("running", "queued"))
+            _ready_j = sum(1 for j in enriched_jobs if j.get("canonical_status") in ("OUTCOME_READY", "CLOSED"))
+            _rev_j = sum(1 for j in enriched_jobs if j.get("canonical_status") == "NEEDS_REVIEW")
+            _rec_j = sum(1 for j in enriched_jobs if j.get("canonical_status") == "ACTION_REQUIRED")
+            _act_j = sum(1 for j in enriched_jobs if j.get("canonical_status") in ("RUNNING", "QUEUED", "PAUSED"))
 
-            hk1, hk2, hk3, hk4 = st.columns(4)
-            hk1.metric("Total Jobs", str(_tot_j))
-            hk2.metric("✅ Completed", str(_done_j))
-            hk3.metric("❌ Needs Recovery", str(_rec_j))
-            hk4.metric("⏳ Active / Queued", str(_act_j))
+            hk1, hk2, hk3, hk4, hk5 = st.columns(5)
+            hk1.metric("Total Runs", str(_tot_j))
+            hk2.metric("✅ Outcome Ready", str(_ready_j))
+            hk3.metric("📝 Needs Review", str(_rev_j))
+            hk4.metric("⚠️ Needs Recovery", str(_rec_j))
+            hk5.metric("🔄 Active / Paused", str(_act_j))
 
-            _h_filter = st.radio(
-                "Filter History",
-                options=["all", "recovery", "completed", "active"],
-                format_func=lambda f: {
-                    "all": f"All Jobs ({_tot_j})",
-                    "recovery": f"❌ Failed / Interrupted ({_rec_j})",
-                    "completed": f"✅ Completed ({_done_j})",
-                    "active": f"⏳ Active / Queued ({_act_j})",
-                }[f],
-                horizontal=True,
-                label_visibility="collapsed",
-                key="history_filter_mode",
+            hs1, hs2 = st.columns([2.2, 2.8])
+            with hs1:
+                _h_q = st.text_input(
+                    "Search History",
+                    placeholder="🔍 Search by job ID, book filename, or language...",
+                    label_visibility="collapsed",
+                    key="history_search_q",
+                )
+            with hs2:
+                _h_filter = st.radio(
+                    "Filter History",
+                    options=["all", "recovery", "review", "ready", "active"],
+                    format_func=lambda f: {
+                        "all": f"All ({_tot_j})",
+                        "recovery": f"⚠️ Recovery ({_rec_j})",
+                        "review": f"📝 Review ({_rev_j})",
+                        "ready": f"✅ Ready ({_ready_j})",
+                        "active": f"🔄 Active ({_act_j})",
+                    }[f],
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    key="history_filter_mode",
+                )
+
+            _h_focus_book = str(st.session_state.get("history_focus_book") or "").strip()
+            write_url_nav_filters(
+                st.query_params,
+                tab="history",
+                q=_h_q,
+                status=_h_filter,
+                book=_h_focus_book,
             )
-            visible_jobs = [
-                j for j in enriched_jobs
-                if _h_filter == "all"
-                or (_h_filter == "recovery" and j["diagnosis"]["needs_recovery"])
-                or (_h_filter == "completed" and str(j.get("status", "")).lower() == "completed")
-                or (_h_filter == "active" and str(j.get("status", "")).lower() in ("running", "queued"))
-            ]
+
+            _hq_low = (_h_q or "").strip().lower()
+            _hfb_low = _h_focus_book.lower()
+            visible_jobs = []
+            for j in enriched_jobs:
+                cst = str(j.get("canonical_status") or "")
+                if _h_filter == "recovery" and cst != "ACTION_REQUIRED":
+                    continue
+                if _h_filter == "review" and cst != "NEEDS_REVIEW":
+                    continue
+                if _h_filter == "ready" and cst not in ("OUTCOME_READY", "CLOSED"):
+                    continue
+                if _h_filter == "active" and cst not in ("RUNNING", "QUEUED", "PAUSED"):
+                    continue
+                if _hfb_low:
+                    if _hfb_low != str(j.get("book_slug") or "").lower() and _hfb_low not in str(j.get("original_filename") or "").lower():
+                        continue
+                if _hq_low:
+                    hay = f"{j.get('id', '')} {j.get('original_filename', '')} {j.get('source_lang', '')} {j.get('target_lang', '')} {cst}".lower()
+                    if _hq_low not in hay:
+                        continue
+                visible_jobs.append(j)
+
+            if _hq_low or _h_filter != "all" or _hfb_low:
+                hf1, hf2 = st.columns([3.2, 1.0])
+                with hf1:
+                    _hf_parts = []
+                    if _h_focus_book:
+                        _hf_parts.append(f"Book: `{_h_focus_book}`")
+                    if _h_q:
+                        _hf_parts.append(f"Search: `{_h_q}`")
+                    if _h_filter != "all":
+                        _hf_parts.append(f"Filter: `{_h_filter}`")
+                    st.info(f"🔎 Showing **{len(visible_jobs)} of {_tot_j}** run(s) — " + " · ".join(_hf_parts))
+                with hf2:
+                    if st.button("✖ Reset Filters", width="stretch", key="history_reset_filters_btn"):
+                        st.session_state["_pending_hist_reset_filters"] = True
+                        write_url_nav_filters(st.query_params, tab="history", q="", status="all", book="")
+                        st.rerun()
+
+            if not visible_jobs:
+                st.warning("No history runs match your current filter. Click **✖ Reset Filters** above.")
 
             for job in visible_jobs:
                 jid = str(job["id"])
-                st_low = str(job.get("status") or "").lower()
+                cst = str(job.get("canonical_status") or "SOURCE_ONLY")
+                caps = job.get("available_actions") or {}
                 diag = job["diagnosis"]
                 sb = job.get("source_book")
                 st_badge = {
-                    "completed": "✅ COMPLETED",
-                    "failed": "❌ FAILED",
-                    "interrupted": "⚠️ INTERRUPTED",
-                    "cancelled": "⏹️ STOPPED",
-                    "stopped": "⏹️ STOPPED",
-                    "running": "🔄 RUNNING",
-                    "queued": "⏳ QUEUED",
-                }.get(st_low, st_low.upper())
+                    "OUTCOME_READY": "✅ OUTCOME READY",
+                    "CLOSED": "🏁 CLOSED",
+                    "NEEDS_REVIEW": "📝 NEEDS REVIEW",
+                    "ACTION_REQUIRED": "⚠️ ACTION REQUIRED",
+                    "RUNNING": "🔄 RUNNING",
+                    "PAUSED": "⏸️ PAUSED",
+                    "QUEUED": "⏳ QUEUED",
+                }.get(cst, cst)
 
                 with st.container(border=True):
-                    hc1, hc2 = st.columns([3.0, 1.4])
+                    hc1, hc2 = st.columns([2.9, 1.5])
                     with hc1:
                         st.markdown(
                             f"**{st_badge}** · **{job['original_filename']}** · "
                             f"`{str(job.get('source_lang', '')).upper()}` → `{str(job.get('target_lang', '')).upper()}` "
                             f"({int(job.get('page_count') or 0)} pg · `{job.get('mode', 'offline')}`)"
                         )
-                        st.caption(f"Job `{jid}` · Created `{str(job.get('created_at', ''))[:19]}`")
+                        _dur_pct = float((job.get("durable_row") or {}).get("progress_percent") or 0.0)
+                        _dur_stg = str((job.get("durable_row") or {}).get("current_stage_label") or "")
+                        _ckpt_str = f" · `{_dur_pct:.0f}%` {_dur_stg}" if _dur_stg else ""
+                        st.caption(f"Job `{jid}` · Created `{str(job.get('created_at', ''))[:19]}`{_ckpt_str}")
 
-                        # Source Book Metadata Strip
                         if isinstance(sb, dict):
                             _meta_parts = [
                                 f"📖 **Source:** `{sb.get('title') or sb.get('original_filename')}`",
@@ -11748,7 +11951,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 f"Format: `{sb.get('doc_type') or 'FILE'}`",
                                 f"`{int(sb.get('page_count') or 0)}` pg",
                                 f"`{int(sb.get('word_count') or 0):,}` words",
-                                f"`{int(sb.get('image_count') or 0)}` img",
                             ]
                             if sb.get("isbn"):
                                 _meta_parts.append(f"ISBN: `{sb['isbn']}`")
@@ -11757,36 +11959,107 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             st.caption("📦 Original source file is preserved in Durable Job Storage for instant retrieval.")
 
                     with hc2:
-                        if st_low == "completed":
+                        # Deterministic Primary Action per Canonical State
+                        _p_act = caps.get("primary_action")
+                        if _p_act == "open_live":
                             if st.button(
-                                "📚 Open in Book Library →",
+                                caps.get("primary_label") or "🔄 Open Live Progress →",
                                 type="primary",
-                                use_container_width=True,
-                                key=f"hist_goto_lib_{jid}",
-                                help="All certified final downloads live in Book Library.",
+                                width="stretch",
+                                key=f"hist_live_{jid}",
                             ):
+                                if caps.get("target_journey_job_id"):
+                                    st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
+                                st.session_state["active_bg_job_id"] = jid
+                                request_tab_navigation(
+                                    st.session_state,
+                                    "translate",
+                                    notice=f"🔄 Opened live progress for `{job['original_filename']}`.",
+                                    notice_level="info",
+                                )
+                                st.rerun()
+                        elif _p_act == "complete_review":
+                            if st.button(
+                                caps.get("primary_label") or "📝 Complete Review & Sign-Off →",
+                                type="primary",
+                                width="stretch",
+                                key=f"hist_review_{jid}",
+                            ):
+                                if caps.get("target_journey_job_id"):
+                                    st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
+                                _out_p = str(caps.get("proofread_target_path") or "")
+                                if _out_p and Path(_out_p).is_file():
+                                    try:
+                                        _ctx_hr = auth_db.mint_verified_context_for_session(session_token)
+                                        _ld_h = load_local_file_into_editor_bundle(
+                                            _out_p,
+                                            ctx=_ctx_hr,
+                                            storage_manager=storage_manager,
+                                        )
+                                        st.session_state["studio_local_bundle"] = _ld_h
+                                        st.session_state["_pending_studio_source_mode"] = "local_file"
+                                        st.session_state.pop("word_active_page", None)
+                                        request_tab_navigation(
+                                            st.session_state,
+                                            "word",
+                                            notice=f"📝 Loaded `{Path(_out_p).name}` into **Page Editing Studio** for review & sign-off.",
+                                        )
+                                        st.rerun()
+                                    except Exception as _hr_exc:
+                                        st.error(f"Could not open in Studio: {sanitize_error_message(_hr_exc)}")
+                                else:
+                                    request_tab_navigation(st.session_state, caps.get("target_tab") or "books")
+                                    st.rerun()
+                        elif _p_act == "view_download":
+                            if st.button(
+                                caps.get("primary_label") or "📚 View & Download in Library →",
+                                type="primary",
+                                width="stretch",
+                                key=f"hist_goto_lib_{jid}",
+                                help="Opens Book Library focused directly on this book.",
+                            ):
+                                st.session_state["_pending_books_focus_book"] = caps.get("book_slug") or ""
                                 request_tab_navigation(st.session_state, "books")
                                 st.rerun()
-                            if st.button(
-                                "📝 Proofreading Studio",
-                                use_container_width=True,
-                                key=f"hist_goto_studio_{jid}",
-                            ):
-                                request_tab_navigation(st.session_state, "word")
-                                st.rerun()
+                            _sub_c1, _sub_c2 = st.columns(2)
+                            with _sub_c1:
+                                if caps.get("can_open_step4_hub"):
+                                    if st.button("📦 Step 4 Hub", width="stretch", key=f"hist_step4_{jid}"):
+                                        st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
+                                        request_tab_navigation(st.session_state, "translate")
+                                        st.rerun()
+                            with _sub_c2:
+                                _out_p2 = str(caps.get("proofread_target_path") or "")
+                                if _out_p2 and Path(_out_p2).is_file():
+                                    if st.button("📝 Studio", width="stretch", key=f"hist_studio_{jid}"):
+                                        try:
+                                            _ctx_hs = auth_db.mint_verified_context_for_session(session_token)
+                                            _ld_s = load_local_file_into_editor_bundle(
+                                                _out_p2,
+                                                ctx=_ctx_hs,
+                                                storage_manager=storage_manager,
+                                            )
+                                            st.session_state["studio_local_bundle"] = _ld_s
+                                            st.session_state["_pending_studio_source_mode"] = "local_file"
+                                            st.session_state.pop("word_active_page", None)
+                                            request_tab_navigation(st.session_state, "word")
+                                            st.rerun()
+                                        except Exception as _hs_exc:
+                                            st.error(f"Could not open in Studio: {sanitize_error_message(_hs_exc)}")
 
-                    # ---- Failure Diagnostics, Remediation Plan & 1-Click Retrieval CTAs ----
-                    if diag["needs_recovery"]:
-                        _pres_n = int(diag["preserved_pages_count"])
-                        _res_pg = int(diag["resume_from_page"])
+                    # ---- Failure Diagnostics, Remediation Plan & 1-Click Deterministic Recovery CTAs ----
+                    if cst == "ACTION_REQUIRED" or diag.get("needs_recovery"):
+                        _pres_n = int(diag.get("preserved_pages_count") or 0)
+                        _res_pg = int(diag.get("resume_from_page") or 1)
                         st.error(
                             f"**{diag['headline']}** (`{diag['failed_stage']}` · "
                             f"**{_pres_n} page(s) preserved**, resume point: **Page {_res_pg}**)\n\n"
                             f"{diag['why_it_failed']}"
                         )
-                        st.markdown("**🩺 Suggested Remediation Plan:**")
-                        for _step_i, _step_txt in enumerate(diag["remediation_steps"], start=1):
-                            st.markdown(f"{_step_i}. {_step_txt}")
+                        if diag.get("remediation_steps"):
+                            st.markdown("**🩺 Suggested Remediation Plan:**")
+                            for _step_i, _step_txt in enumerate(diag["remediation_steps"], start=1):
+                                st.markdown(f"{_step_i}. {_step_txt}")
 
                         cta1, cta2, cta3 = st.columns([1.9, 1.6, 1.3])
                         with cta1:
@@ -11794,31 +12067,37 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 if st.button(
                                     diag["primary_cta_label"],
                                     type="primary",
-                                    use_container_width=True,
+                                    width="stretch",
                                     key=f"hist_cta_admin_only_{jid}",
                                 ):
                                     request_tab_navigation(st.session_state, "gov")
                                     st.rerun()
                             else:
                                 if st.button(
-                                    diag["primary_cta_label"] or "🔄 Retrieve & Resume →",
+                                    caps.get("primary_label") or diag["primary_cta_label"] or f"⚠️ Recover & Resume (Pg {_res_pg}) →",
                                     type="primary",
-                                    use_container_width=True,
+                                    width="stretch",
                                     key=f"hist_cta_retrieve_{jid}",
                                 ):
+                                    if caps.get("target_journey_job_id"):
+                                        st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
                                     if diag.get("recommended_model_id"):
                                         st.session_state["_pending_translation_model_id"] = diag["recommended_model_id"]
                                     if isinstance(sb, dict) and sb.get("id"):
                                         st.session_state["_pending_step1_book_mode"] = "library"
                                         st.session_state["active_source_book_id"] = sb["id"]
+                                        st.session_state["_sync_step1_library_select"] = True
+                                    elif job.get("source_file_path"):
+                                        st.session_state["_pending_step1_book_mode"] = "library"
+                                        st.session_state["_pending_recovery_source_path"] = job["source_file_path"]
                                     st.session_state["_preflight_modal_open"] = True
                                     st.session_state["_preflight_dismissed_sig"] = ""
                                     request_tab_navigation(
                                         st.session_state,
                                         "translate",
                                         notice=(
-                                            f"🔄 Retrieved `{job['original_filename']}` for recovery from **Page {_res_pg}**"
-                                            + (f" using **{diag['recommended_model_label']}**" if diag.get("recommended_model_label") else "")
+                                            f"🔄 Opened recovery for `{job['original_filename']}` at **Page {_res_pg}**"
+                                            + (f" (recommended model: **{diag['recommended_model_label']}**)" if diag.get("recommended_model_label") else "")
                                             + "."
                                         ),
                                     )
@@ -11827,7 +12106,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             if _pres_n > 0:
                                 if st.button(
                                     f"📝 Open {_pres_n} Preserved Page(s) in Studio →",
-                                    use_container_width=True,
+                                    width="stretch",
                                     key=f"hist_cta_partial_{jid}",
                                 ):
                                     _part_b = bg_runner.get_partial_editor_bundle(
@@ -11847,7 +12126,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             if is_admin and diag.get("needs_admin_vault"):
                                 if st.button(
                                     "🛡️ Admin Vault / Health",
-                                    use_container_width=True,
+                                    width="stretch",
                                     key=f"hist_cta_gov_{jid}",
                                 ):
                                     request_tab_navigation(st.session_state, "gov")

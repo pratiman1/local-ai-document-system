@@ -237,11 +237,15 @@ def enrich_history_jobs(
     durable_jobs: Optional[Sequence[Dict[str, Any]]] = None,
     bg_jobs: Optional[Sequence[Dict[str, Any]]] = None,
     models_root: Optional[Path] = None,
+    nyayaflow_enabled: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Enriches `auth_db` job history entries with Source Book metadata, Durable Job
-    checkpoints, preserved partial-page counts, and structured Remediation Plans.
+    checkpoints (5-Step Outcome Journey states), preserved partial-page counts,
+    structured Remediation Plans, and deterministic `available_actions`.
     """
+    from services.library_history_orchestrator import compute_history_row_capabilities
+
     src_by_name: Dict[str, Dict[str, Any]] = {}
     for sb in (source_books or []):
         fn = str(sb.get("original_filename") or "").strip().lower()
@@ -254,8 +258,27 @@ def enrich_history_jobs(
     dur_by_id = {str(d.get("id") or ""): d for d in (durable_jobs or []) if d.get("id")}
     bg_by_id = {str(b.get("job_id") or ""): b for b in (bg_jobs or []) if b.get("job_id")}
 
+    # Merge any durable_jobs that are not yet present in auth_db jobs so active/recent 5-step runs never vanish
+    merged_raw: List[Dict[str, Any]] = [dict(j) for j in (jobs or [])]
+    seen_ids = {str(j.get("id") or "") for j in merged_raw}
+    for dj in (durable_jobs or []):
+        djid = str(dj.get("id") or "")
+        if djid and djid not in seen_ids:
+            seen_ids.add(djid)
+            merged_raw.append({
+                "id": djid,
+                "original_filename": dj.get("original_filename") or "document.pdf",
+                "status": str(dj.get("status") or "queued").lower(),
+                "source_lang": dj.get("source_lang") or "eng",
+                "target_lang": dj.get("target_lang") or "hin",
+                "page_count": int(dj.get("total_units") or 0),
+                "mode": dj.get("job_type") or "offline",
+                "error_message": dj.get("error_details") or "",
+                "created_at": dj.get("created_at") or "",
+            })
+
     enriched: List[Dict[str, Any]] = []
-    for raw_job in (jobs or []):
+    for raw_job in merged_raw:
         jid = str(raw_job.get("id") or "")
         orig_fn = str(raw_job.get("original_filename") or "document.pdf")
         dur = dur_by_id.get(jid)
@@ -270,6 +293,18 @@ def enrich_history_jobs(
         src_path_str = str((sb or {}).get("stored_path") or (dur or {}).get("input_payload_path") or "")
         source_available = bool(src_path_str and Path(src_path_str).is_file())
 
+        # Resolve output file path from durable job or linked translation
+        out_path_str = str((dur or {}).get("final_output_path") or "")
+        if not out_path_str and isinstance(sb, dict):
+            tgt_l = str(raw_job.get("target_lang") or "").strip().lower()
+            for tr in (sb.get("translations") or []):
+                if not tgt_l or str(tr.get("target_lang") or "").strip().lower() == tgt_l:
+                    cand = str(tr.get("stored_path") or "")
+                    if cand and Path(cand).is_file():
+                        out_path_str = cand
+                        break
+        book_slug = str((sb or {}).get("book_context") or Path(orig_fn).stem)
+
         diag = diagnose_job_failure_and_remediation(
             raw_job,
             durable_row=dur,
@@ -278,15 +313,21 @@ def enrich_history_jobs(
             models_root=models_root,
         )
 
-        enriched.append({
+        row_dict: Dict[str, Any] = {
             **dict(raw_job),
+            "book_slug": book_slug,
             "source_book": sb,
             "source_file_path": src_path_str if source_available else "",
             "source_available": source_available,
+            "output_file_path": out_path_str if (out_path_str and Path(out_path_str).is_file()) else "",
             "durable_row": dur,
             "bg_job": bg,
             "preserved_pages_count": diag["preserved_pages_count"],
             "diagnosis": diag,
-        })
+        }
+        caps = compute_history_row_capabilities(row_dict, nyayaflow_enabled=nyayaflow_enabled)
+        row_dict["canonical_status"] = caps["canonical_status"]
+        row_dict["available_actions"] = caps
+        enriched.append(row_dict)
 
     return enriched
