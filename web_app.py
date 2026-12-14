@@ -4598,9 +4598,25 @@ def _render_word_studio_tab(
                             format_func=lambda f: f"{f['display_label']} ({f['size_kb']} KB)",
                             key="studio_local_file_select",
                         )
+                        # Auto-load the selected Book Library file immediately when selection changes
+                        if chosen_file and st.session_state.get("_studio_loaded_local_path") != chosen_file["path"]:
+                            try:
+                                ctx_auto = auth_db.mint_verified_context_for_session(session_token)
+                                _auto_loaded = load_local_file_into_editor_bundle(
+                                    chosen_file["path"],
+                                    ctx=ctx_auto,
+                                    storage_manager=storage_manager,
+                                )
+                                st.session_state["studio_local_bundle"] = _auto_loaded
+                                st.session_state["_studio_loaded_local_path"] = chosen_file["path"]
+                                st.session_state.pop("word_active_page", None)
+                            except Exception as _auto_exc:
+                                st.session_state.pop("studio_local_bundle", None)
+                                st.session_state["_studio_loaded_local_path"] = chosen_file["path"]
+                                st.error(f"Could not load `{chosen_file['display_label']}`: {sanitize_error_message(_auto_exc)}")
                     with fc2:
                         st.write("")
-                        if st.button("📂 Load into Studio", type="primary", key="studio_load_local_btn"):
+                        if st.button("📂 Reload into Studio", type="primary", key="studio_load_local_btn"):
                             try:
                                 ctx_ld = auth_db.mint_verified_context_for_session(session_token)
                                 loaded = load_local_file_into_editor_bundle(
@@ -4609,6 +4625,7 @@ def _render_word_studio_tab(
                                     storage_manager=storage_manager,
                                 )
                                 st.session_state["studio_local_bundle"] = loaded
+                                st.session_state["_studio_loaded_local_path"] = chosen_file["path"]
                                 st.session_state.pop("word_active_page", None)
                                 st.success(f"Loaded `{loaded['original_filename']}` ({loaded['page_count']} page(s)).")
                                 st.rerun()
@@ -4688,10 +4705,20 @@ def _render_word_studio_tab(
 
     active_lang: Optional[str] = None
     active_bundle: Optional[Dict[str, Any]] = None
-    editing_local_file = (source_mode == "local_file" and st.session_state.get("studio_local_bundle") is not None)
+    editing_local_file = (source_mode == "local_file")
 
     if editing_local_file:
-        active_bundle = st.session_state["studio_local_bundle"]
+        active_bundle = st.session_state.get("studio_local_bundle")
+        if active_bundle is None or not active_bundle.get("pages"):
+            st.info(
+                "Select a file from **Your Private Book Folder** above (or click **📂 Reload into Studio**) "
+                "to open it here for proofreading."
+            )
+            return
+        st.info(
+            f"📂 **Editing Local Book Folder File:** `{active_bundle.get('original_filename', '')}` · "
+            f"**{len(active_bundle.get('pages') or [])} page(s)**"
+        )
     else:
         active_bundle = processed_bundle
         if multi_bundle and multi_bundle.get("languages"):
@@ -4723,21 +4750,27 @@ def _render_word_studio_tab(
                     1 for lg in avail_langs if multi_bundle["languages"][lg].get("proofreading_complete")
                 )
                 is_cur_done = bool(active_bundle.get("proofreading_complete"))
+                _has_saved_disk = bool(
+                    active_bundle.get("saved_to_library")
+                    or active_bundle.get("published_files")
+                    or active_bundle.get("exact_copy_artifact")
+                )
 
                 with lc2:
                     st.metric(
                         "Languages Proofread",
                         f"{completed_count} / {len(avail_langs)} Language(s)",
-                        "✅ Published to Library" if is_cur_done else "Complete Steps 1–5 Below",
+                        "✅ Saved in Library" if (is_cur_done and _has_saved_disk) else ("⏳ Click Stage 5 Save to Library" if is_cur_done else "Complete Steps 1–5 Below"),
                     )
                 with lc3:
-                    if is_cur_done:
-                        st.success(f"✅ {lang_label(active_lang)} Published")
+                    if is_cur_done and _has_saved_disk:
+                        st.success(f"✅ {lang_label(active_lang)} Saved in Library")
                         if st.button("📚 Open Book Library →", type="primary", width="stretch", key=f"word_top_goto_lib_{active_lang}"):
+                            st.session_state["_pending_books_reset_filters"] = True
                             request_tab_navigation(st.session_state, "books")
                             st.rerun()
                     else:
-                        st.info("Follow the unified **5-Stage Studio** below → Publish to **📚 Book Library** to download.")
+                        st.info("Follow the unified **5-Stage Studio** below → Click **Stage 5: Save to Library** to publish.")
 
     if active_bundle is None or not active_bundle.get("pages"):
         st.info(
@@ -11201,8 +11234,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 or "qwen2.5:3b-instruct"
                             ),
                             model_mgr=model_mgr,
+                            total_units=int(
+                                (scanned_book_meta or {}).get("page_count")
+                                or (st.session_state.get("doc_profile") or {}).get("page_count")
+                                or 0
+                            ),
                             queue_if_busy=True,
                         )
+                        st.session_state["active_journey_job_id"] = bg_job_id
+                        st.session_state.pop("_hide_journey_card_jid", None)
                         st.success(
                             f"🚀 Background job `{bg_job_id}` started! You can now switch to **📝 Proofreading Studio** "
                             "to edit any local Book Folder file or inspect completed pages while it runs."

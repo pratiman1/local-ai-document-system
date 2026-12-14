@@ -217,6 +217,19 @@ class BackgroundJobRunner:
         clean_job_id = str(job_id or f"bg_{uuid.uuid4().hex[:12]}").strip()
         targets = [str(t) for t in (target_langs or ("hin",))]
 
+        # Auto-detect true page count from PDF input_bytes whenever total_units <= 0
+        # so DurableJobStore never stores total_units=0 (which caused 'Page 1 of 1' on 11-page PDFs)
+        eff_total_units = max(0, int(total_units or 0))
+        if eff_total_units <= 0 and isinstance(input_bytes, (bytes, bytearray)) and input_bytes:
+            if str(original_filename or "").lower().endswith(".pdf") or bytes(input_bytes[:5]) == b"%PDF-":
+                try:
+                    import pymupdf
+                    with pymupdf.open(stream=bytes(input_bytes), filetype="pdf") as _pdoc_cnt:
+                        eff_total_units = max(1, len(_pdoc_cnt))
+                except Exception:
+                    eff_total_units = 0
+        total_units = eff_total_units
+
         # Durable ledger + idempotent duplicate submission guard (client_request_id)
         if self._durable_store is not None and clean_user:
             d_row, created = self._durable_store.create_or_get_job(
@@ -976,6 +989,19 @@ class BackgroundJobRunner:
                 self._pending_queue.insert(0, next_item)
                 self._renumber_queue_locked()
             return None
+
+    def get_live_job_ids(self) -> set[str]:
+        """Returns the set of job_ids that currently have a live running worker thread in RAM."""
+        with self._lock:
+            live: set[str] = set()
+            for (_tid, jid), th in list(self._threads.items()):
+                if th is not None and th.is_alive():
+                    live.add(str(jid))
+            for item in self._pending_queue:
+                q_jid = str(item.get("job_id") or "")
+                if q_jid:
+                    live.add(q_jid)
+            return live
 
     def get_queue_summary(self) -> Dict[str, Any]:
         """Privacy-safe live summary of active/queued jobs and elastic resource allocation."""

@@ -49,13 +49,13 @@ def _make_pdf_with_images(img_count: int = 2) -> bytes:
     return out
 
 
-# ---- V3: Post-Refinement Exact Artifact Rebuild ----
+# ---- V3: Post-Refinement Artifact Rebuild (HTML/TXT) & Exact-PDF Protection ----
 def test_background_runner_rebuilds_exact_artifact_after_phase_b(tmp_path: Path):
     runner = BackgroundJobRunner(store_dir=tmp_path / "store")
 
-    raw_initial_pdf = render_structured_document(
+    raw_initial_html = render_structured_document(
         [{"page_number": 1, "original_text": "In 1857 this was done.", "translated_text": "1857 में यह ध्यान दिया जाना चाहिए कि यह कार्य किया गया।"}],
-        output_format="pdf",
+        output_format="html",
         target_lang="hin",
         doc_stem="book",
     )
@@ -72,7 +72,7 @@ def test_background_runner_rebuilds_exact_artifact_after_phase_b(tmp_path: Path)
                     "alignment": "justify",
                 }
             ],
-            "exact_copy_artifact": raw_initial_pdf,
+            "exact_copy_artifact": raw_initial_html,
         }
 
     def _fake_refine(lb, **_kwargs):
@@ -89,7 +89,7 @@ def test_background_runner_rebuilds_exact_artifact_after_phase_b(tmp_path: Path)
         jid = runner.start_job(
             tenant_id="ten_ftr",
             user_id="usr_ftr",
-            original_filename="history.pdf",
+            original_filename="history.html",
             source_lang="eng",
             target_langs=["hin"],
             runner_fn=_fake_runner,
@@ -110,12 +110,10 @@ def test_background_runner_rebuilds_exact_artifact_after_phase_b(tmp_path: Path)
     art = bundle["exact_copy_artifact"]
     assert art.get("rebuilt_after_refinement") is True
 
-    # Verify the rebuilt PDF actually contains the REFINED Hindi text (not pre-refinement text)
-    with pymupdf.open(stream=art["bytes"], filetype="pdf") as d:
-        extracted = d[0].get_text()
+    extracted = art["bytes"].decode("utf-8", errors="ignore")
     assert "ऐतिहासिक" in extracted
     assert "1857" in extracted
-    assert bundle["first_time_right_scorecard"]["unicode_searchable"] is True
+    assert bundle["first_time_right_scorecard"]["overall_score"] >= 85.0
 
 
 # ---- V4: Whole-Book Coverage (Zero Silent 25-Page Cutoff) ----

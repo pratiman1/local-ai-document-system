@@ -160,6 +160,17 @@ def execute_recovery_action(
     ckpt = dict(job.get("checkpoint_data") or {})
     fp = int(fc.get("failed_page") or (int(job.get("completed_units") or 0) + 1))
     raw_total = int(fc.get("total_pages") or job.get("total_units") or 0)
+    if raw_total <= 0:
+        in_path = str(job.get("input_payload_path") or "").strip()
+        if in_path and in_path.lower().endswith(".pdf"):
+            try:
+                from pathlib import Path as _P_rec
+                if _P_rec(in_path).is_file():
+                    import pymupdf
+                    with pymupdf.open(in_path) as _pd_rec:
+                        raw_total = len(_pd_rec)
+            except Exception:
+                raw_total = 0
     tp = max(fp, raw_total) if raw_total > 0 else 0
     page_span_txt = f"Page {fp} of {tp}" if tp > 0 else f"Page {fp}"
     skipped = list(dict.fromkeys([int(p) for p in (fc.get("skipped_pages") or ckpt.get("skipped_pages") or [])]))
