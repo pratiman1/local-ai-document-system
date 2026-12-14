@@ -75,8 +75,8 @@ def main(
     parser.add_argument(
         "--direction",
         default="en-indic",
-        choices=("en-indic", "indic-en", "indic-indic"),
-        help="IndicTrans2 direction to download when downloading indictrans2.",
+        choices=("en-indic", "indic-en", "indic-indic", "all"),
+        help="IndicTrans2 direction to download (`all` downloads en-indic, indic-en, and direct indic-indic).",
     )
     args = parser.parse_args(argv)
     models_root = Path(args.models_root)
@@ -128,24 +128,30 @@ def main(
             print("[SKIP] Ollama CLI not installed on this machine; skipping tiny_aya_ollama.")
             continue
 
-        try:
-            res = download_model_to_disk(
-                mid,
-                allow_download=True,
-                direction=args.direction,
-                models_root=models_root,
-                hf_downloader=hf_downloader,
-                subprocess_runner=subprocess_runner,
-                ct2_converter=ct2_converter,
-            )
-            status = res.get("status", "unknown")
-            if status == "requires_hf_token":
-                print(f"[HF_TOKEN REQUIRED] {mid}: {res.get('message')}")
-            else:
-                print(f"[OK] {mid}: {res.get('message')}")
-        except Exception as exc:
-            print(f"[FAILED] {mid}: {exc}", file=sys.stderr)
-            exit_code = 1
+        dirs_to_fetch = (
+            ("en-indic", "indic-en", "indic-indic")
+            if (args.direction == "all" and mid in ("indictrans2", "indictrans2_1b", "indictrans2_1b_ct2"))
+            else (args.direction if args.direction != "all" else "en-indic",)
+        )
+        for fetch_dir in dirs_to_fetch:
+            try:
+                res = download_model_to_disk(
+                    mid,
+                    allow_download=True,
+                    direction=fetch_dir,
+                    models_root=models_root,
+                    hf_downloader=hf_downloader,
+                    subprocess_runner=subprocess_runner,
+                    ct2_converter=ct2_converter,
+                )
+                status = res.get("status", "unknown")
+                if status == "requires_hf_token":
+                    print(f"[HF_TOKEN REQUIRED] {mid} ({fetch_dir}): {res.get('message')}")
+                else:
+                    print(f"[OK] {mid} ({fetch_dir}): {res.get('message')}")
+            except Exception as exc:
+                print(f"[FAILED] {mid} ({fetch_dir}): {exc}", file=sys.stderr)
+                exit_code = 1
 
     print()
     _print_status_table(models_root, probe_ollama=False)

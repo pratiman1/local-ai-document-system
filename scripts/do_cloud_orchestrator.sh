@@ -97,7 +97,15 @@ doctl_exec() {
 cmd_bootstrap() {
   log_info "Bootstrapping Ubuntu host for DigitalOcean Cloud Orchestration..."
   run_cmd apt-get update -y
-  run_cmd apt-get install -y curl jq sqlite3 ufw fail2ban s3cmd nginx certbot python3-certbot-nginx
+  run_cmd apt-get install -y \
+    curl jq sqlite3 ufw fail2ban s3cmd nginx certbot python3-certbot-nginx \
+    fonts-noto-core fonts-noto-extra fonts-noto-ui-core \
+    fonts-lohit-deva fonts-lohit-mlym fonts-lohit-taml fonts-lohit-telu \
+    fonts-lohit-knda fonts-lohit-beng-bengali fonts-lohit-gujr fonts-lohit-guru fonts-lohit-orya \
+    libharfbuzz0b libfribidi0 libraqm0 \
+    tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin tesseract-ocr-mal tesseract-ocr-tam \
+    tesseract-ocr-tel tesseract-ocr-kan tesseract-ocr-ben tesseract-ocr-mar tesseract-ocr-guj \
+    tesseract-ocr-pan tesseract-ocr-ori tesseract-ocr-asm tesseract-ocr-urd tesseract-ocr-san
 
   if ! command -v doctl >/dev/null 2>&1; then
     if [[ "$DRY_RUN" == "true" ]]; then

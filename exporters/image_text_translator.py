@@ -482,6 +482,82 @@ def _translate_diagram_labels(
     return [r if r is not None else str(orig) for r, orig in zip(results, labels)]
 
 
+def erase_text_region_adaptive(
+    pil_rgb: Image.Image,
+    bbox: Tuple[float, float, float, float],
+    *,
+    pad_x: int = 3,
+    pad_y: int = 2,
+    variance_threshold: float = 14.0,
+) -> Tuple[Tuple[int, int, int], str]:
+    """
+    Phase 3 Variance-Adaptive Text Erasure on `pil_rgb` (in-place):
+    - Low perimeter variance (<= threshold, e.g. clean diagram box) -> crisp solid perimeter fill (`flat_fill`).
+    - High perimeter variance (gradients, maps, photos) -> OpenCV Telea inpainting (`cv2_telea`) when
+      `cv2` is installed, else zero-dependency NumPy bilinear boundary interpolation (`bilinear_inpaint`).
+    Returns `(bg_rgb, bg_mode)`.
+    """
+    import numpy as np
+
+    w, h = pil_rgb.size
+    x0 = max(0, int(round(bbox[0])) - pad_x)
+    y0 = max(0, int(round(bbox[1])) - pad_y)
+    x1 = min(w, int(round(bbox[2])) + pad_x)
+    y1 = min(h, int(round(bbox[3])) + pad_y)
+    bg_rgb = sample_perimeter_bg_rgb(pil_rgb, bbox)
+    if x1 <= x0 or y1 <= y0:
+        return bg_rgb, "flat_fill"
+
+    arr = np.asarray(pil_rgb, dtype=np.uint8)
+    # Collect 2px perimeter ring pixels to measure background texture/gradient variance
+    ring_parts = []
+    if y0 > 0:
+        ring_parts.append(arr[max(0, y0 - 2) : y0, x0:x1].reshape(-1, 3))
+    if y1 < h:
+        ring_parts.append(arr[y1 : min(h, y1 + 2), x0:x1].reshape(-1, 3))
+    if x0 > 0:
+        ring_parts.append(arr[y0:y1, max(0, x0 - 2) : x0].reshape(-1, 3))
+    if x1 < w:
+        ring_parts.append(arr[y0:y1, x1 : min(w, x1 + 2)].reshape(-1, 3))
+    std_val = float(np.std(np.concatenate(ring_parts, axis=0))) if ring_parts else 0.0
+
+    if std_val <= float(variance_threshold):
+        out = arr.copy()
+        out[y0:y1, x0:x1] = np.array(bg_rgb, dtype=np.uint8)
+        pil_rgb.paste(Image.fromarray(out[y0:y1, x0:x1]), (x0, y0))
+        return bg_rgb, "flat_fill"
+
+    # High-variance / gradient / photo background -> try OpenCV Telea inpainting first
+    try:
+        import cv2  # type: ignore[import-not-found]
+        m_pad = 12
+        cx0, cy0 = max(0, x0 - m_pad), max(0, y0 - m_pad)
+        cx1, cy1 = min(w, x1 + m_pad), min(h, y1 + m_pad)
+        crop = arr[cy0:cy1, cx0:cx1].copy()
+        mask = np.zeros((cy1 - cy0, cx1 - cx0), dtype=np.uint8)
+        mask[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0] = 255
+        inpainted = cv2.inpaint(crop, mask, 3, cv2.INPAINT_TELEA)
+        pil_rgb.paste(Image.fromarray(inpainted[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0]), (x0, y0))
+        return bg_rgb, "cv2_telea"
+    except Exception:
+        pass
+
+    # Zero-dependency NumPy bilinear boundary interpolation fallback (smoothly preserves gradients!)
+    bh, bw = y1 - y0, x1 - x0
+    top_row = arr[max(0, y0 - 1), x0:x1].astype(np.float32)
+    bot_row = arr[min(h - 1, y1), x0:x1].astype(np.float32)
+    left_col = arr[y0:y1, max(0, x0 - 1)].astype(np.float32)
+    right_col = arr[y0:y1, min(w - 1, x1)].astype(np.float32)
+
+    ty = np.linspace(0.0, 1.0, bh, dtype=np.float32)[:, None, None]
+    tx = np.linspace(0.0, 1.0, bw, dtype=np.float32)[None, :, None]
+    v_interp = (1.0 - ty) * top_row[None, :, :] + ty * bot_row[None, :, :]
+    h_interp = (1.0 - tx) * left_col[:, None, :] + tx * right_col[:, None, :]
+    blended = np.clip(0.5 * v_interp + 0.5 * h_interp, 0, 255).astype(np.uint8)
+    pil_rgb.paste(Image.fromarray(blended), (x0, y0))
+    return bg_rgb, "bilinear_inpaint"
+
+
 def translate_image_bytes(
     image_bytes: bytes,
     *,
@@ -494,6 +570,8 @@ def translate_image_bytes(
     min_conf: float = 55.0,
     output_format: Optional[str] = None,
     ocr_boxes_fn: Optional[Callable[[Image.Image, str], List[Dict[str, Any]]]] = None,
+    glossary: Optional[Dict[str, str]] = None,
+    label_overrides: Optional[Dict[int, str]] = None,
 ) -> Dict[str, Any]:
     """
     Translates text labels inside an embedded diagram or picture image in-place.
@@ -576,18 +654,32 @@ def translate_image_bytes(
         tm_cache=tm_cache,
     )
 
-    # Check if any label actually changed
+    # Check if any label actually changed (applying optional glossary & human label_overrides)
+    norm_glossary = {str(k).strip().lower(): str(v).strip() for k, v in (glossary or {}).items() if str(k).strip() and str(v).strip()}
+    overrides = label_overrides or {}
     label_records: List[Dict[str, Any]] = []
     any_changed = False
-    for item, tr_text in zip(grouped_labels, translated_texts):
-        clean_tr = (tr_text or "").strip()
-        if clean_tr and clean_tr != item["text"]:
+    for idx_lbl, (item, tr_text) in enumerate(zip(grouped_labels, translated_texts)):
+        src_l = item["text"]
+        if idx_lbl in overrides and str(overrides[idx_lbl]).strip():
+            clean_tr = str(overrides[idx_lbl]).strip()
+            human_locked = True
+        elif src_l.strip().lower() in norm_glossary:
+            clean_tr = norm_glossary[src_l.strip().lower()]
+            human_locked = False
+        else:
+            clean_tr = (tr_text or "").strip()
+            human_locked = False
+        if clean_tr and clean_tr != src_l:
             any_changed = True
         label_records.append(
             {
-                "source": item["text"],
-                "translated": clean_tr or item["text"],
+                "label_index": idx_lbl,
+                "source": src_l,
+                "translated": clean_tr or src_l,
                 "bbox": item["bbox"],
+                "human_locked": human_locked,
+                "bg_mode": "flat_fill",
             }
         )
 
@@ -599,6 +691,14 @@ def translate_image_bytes(
             "translated_count": 0,
             "labels": label_records,
         }
+
+    # Phase 3: Perform variance-adaptive background erasure/inpainting directly on pil_rgb
+    bg_meta_by_idx: Dict[int, Tuple[Tuple[int, int, int], str]] = {}
+    for rec in label_records:
+        if rec["translated"] and rec["translated"] != rec["source"]:
+            bg_rgb_i, bg_mode_i = erase_text_region_adaptive(pil_rgb, rec["bbox"])
+            rec["bg_mode"] = bg_mode_i
+            bg_meta_by_idx[rec["label_index"]] = (bg_rgb_i, bg_mode_i)
 
     # Build exact-pixel 72-dpi PyMuPDF canvas so HarfBuzz shapes Indic/Urdu/Latin natively
     base_buf = io.BytesIO()
@@ -639,12 +739,9 @@ def translate_image_bytes(
             box_w = max(8.0, rx1 - rx0)
             box_h = max(8.0, ry1 - ry0)
 
-            bg_rgb = sample_perimeter_bg_rgb(pil_rgb, (x0, y0, x1, y1))
+            bg_rgb, _bg_mode = bg_meta_by_idx.get(rec["label_index"], (sample_perimeter_bg_rgb(pil_rgb, (x0, y0, x1, y1)), "flat_fill"))
             ink_hex = pick_contrast_ink_hex(bg_rgb)
-            fill_norm = (bg_rgb[0] / 255.0, bg_rgb[1] / 255.0, bg_rgb[2] / 255.0)
-
             rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
-            page.draw_rect(rect, color=None, fill=fill_norm)
 
             # Allow a tiny bit of horizontal breathing room when rendering longer Indic strings
             # while staying strictly inside the canvas and box height.

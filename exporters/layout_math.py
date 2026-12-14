@@ -1052,6 +1052,7 @@ def reconstruct_pdf_deterministic(
 
     all_placed_lines: List[Dict[str, Any]] = []
     reading_order_by_page: Dict[int, List[str]] = {}
+    overflow_warnings: List[Dict[str, Any]] = []
     total_overlap_area = 0.0
     total_collisions = 0
     paragraph_mode_regions = 0
@@ -1163,6 +1164,17 @@ def reconstruct_pdf_deterministic(
                 )
                 total_overlap_area += float(fit["overlap_area"])
                 total_collisions += int(fit["collisions"])
+                if not fit.get("fits_strictly", True):
+                    placed_chars = sum(len(str(ln.get("text") or "")) for ln in fit.get("placed_lines", []))
+                    total_chars = max(1, len((t_text or "").strip()))
+                    overflow_warnings.append({
+                        "page_number": p_num,
+                        "region_id": str(rid),
+                        "bbox": [round(float(v), 2) for v in reg["bbox"]],
+                        "font_size_used": float(fit.get("fitted_font_size", s_min)),
+                        "overflow_ratio": round(max(0.0, 1.0 - (placed_chars / float(total_chars))), 3),
+                        "snippet": (t_text or "").strip()[:120],
+                    })
 
                 color_rgb = reg.get("color_rgb", [0.0, 0.0, 0.0])
                 bold = bool(reg.get("bold", False))
@@ -1218,6 +1230,7 @@ def reconstruct_pdf_deterministic(
         "collision_count": total_collisions,
         "preserved_images": preserved_images,
         "preserved_formulas": preserved_formulas,
+        "overflow_warnings": overflow_warnings,
         "telemetry": {
             "input_pages": input_page_count,
             "output_pages": output_page_count,
@@ -1225,6 +1238,7 @@ def reconstruct_pdf_deterministic(
             "paragraph_mode_regions": paragraph_mode_regions,
             "total_graphic_overlap_area": round(total_overlap_area, 4),
             "collision_count": total_collisions,
+            "overflow_warning_count": len(overflow_warnings),
             "preserved_images": preserved_images,
             "preserved_formulas": preserved_formulas,
             "elapsed_ms": elapsed_ms,

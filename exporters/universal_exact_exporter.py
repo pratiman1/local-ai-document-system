@@ -605,6 +605,25 @@ def export_exact_image_copy(
 # 4. Zero-Dependency In-Place OOXML Exporters (.docx, .pptx, .xlsx)
 # ------------------------------------------------------------------
 
+INDIC_DOCX_FONT_FAMILIES: Dict[str, str] = {
+    "hin": "Noto Sans Devanagari",
+    "mar": "Noto Sans Devanagari",
+    "nep": "Noto Sans Devanagari",
+    "san": "Noto Sans Devanagari",
+    "mal": "Noto Sans Malayalam",
+    "tam": "Noto Sans Tamil",
+    "tel": "Noto Sans Telugu",
+    "kan": "Noto Sans Kannada",
+    "ben": "Noto Sans Bengali",
+    "asm": "Noto Sans Bengali",
+    "guj": "Noto Sans Gujarati",
+    "pan": "Noto Sans Gurmukhi",
+    "ori": "Noto Sans Oriya",
+    "urd": "Noto Nastaliq Urdu",
+    "ara": "Noto Naskh Arabic",
+}
+
+
 def _translate_ooxml_paragraphs_in_xml(
     xml_bytes: bytes,
     *,
@@ -648,19 +667,46 @@ def _translate_ooxml_paragraphs_in_xml(
 
     w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    target_font = INDIC_DOCX_FONT_FAMILIES.get((target_lang or "").strip().lower(), "")
+    target_is_rtl = is_rtl_language(target_lang)
+
+    # Build child->parent map once if we need run-level complex-script font / RTL hints
+    parent_map: Dict[ET.Element, ET.Element] = {}
+    if set_docx_rtl and (target_font or target_is_rtl):
+        for par in root.iter():
+            for ch in par:
+                parent_map[ch] = par
 
     for (p_elem, t_elems, _orig), tr_txt in zip(para_nodes, translated):
         t_elems[0].text = _ILLEGAL_XML_CTRL_RE.sub("", str(tr_txt or ""))
         t_elems[0].set(xml_space, "preserve")
         for extra_t in t_elems[1:]:
             extra_t.text = ""
-        if set_docx_rtl and is_rtl_language(target_lang):
-            p_pr = p_elem.find(f"{{{w_ns}}}pPr")
-            if p_pr is None:
-                p_pr = ET.Element(f"{{{w_ns}}}pPr")
-                p_elem.insert(0, p_pr)
-            if p_pr.find(f"{{{w_ns}}}bidi") is None:
-                p_pr.append(ET.Element(f"{{{w_ns}}}bidi"))
+        if set_docx_rtl:
+            # Inject complex-script font family & RTL run property onto parent <w:r>
+            if target_font or target_is_rtl:
+                run_elem = parent_map.get(t_elems[0])
+                if run_elem is not None and run_elem.tag == f"{{{w_ns}}}r":
+                    r_pr = run_elem.find(f"{{{w_ns}}}rPr")
+                    if r_pr is None:
+                        r_pr = ET.Element(f"{{{w_ns}}}rPr")
+                        run_elem.insert(0, r_pr)
+                    if target_font:
+                        r_fonts = r_pr.find(f"{{{w_ns}}}rFonts")
+                        if r_fonts is None:
+                            r_fonts = ET.SubElement(r_pr, f"{{{w_ns}}}rFonts")
+                        r_fonts.set(f"{{{w_ns}}}cs", target_font)
+                        r_fonts.set(f"{{{w_ns}}}hAnsi", target_font)
+                        r_fonts.set(f"{{{w_ns}}}ascii", target_font)
+                    if target_is_rtl and r_pr.find(f"{{{w_ns}}}rtl") is None:
+                        ET.SubElement(r_pr, f"{{{w_ns}}}rtl")
+            if target_is_rtl:
+                p_pr = p_elem.find(f"{{{w_ns}}}pPr")
+                if p_pr is None:
+                    p_pr = ET.Element(f"{{{w_ns}}}pPr")
+                    p_elem.insert(0, p_pr)
+                if p_pr.find(f"{{{w_ns}}}bidi") is None:
+                    p_pr.append(ET.Element(f"{{{w_ns}}}bidi"))
 
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
@@ -703,8 +749,13 @@ def export_exact_docx_copy(
                     )
                     translated_images_count += t_img
                     translated_image_labels_count += t_lbl
-                if item.filename == "word/document.xml" or re.fullmatch(
-                    r"word/(?:header|footer)\d*\.xml", item.filename
+                if item.filename in (
+                    "word/document.xml",
+                    "word/footnotes.xml",
+                    "word/endnotes.xml",
+                    "word/comments.xml",
+                ) or re.fullmatch(
+                    r"word/(?:(?:header|footer)\d*|diagrams/data\d*)\.xml", item.filename
                 ):
                     data = _translate_ooxml_paragraphs_in_xml(
                         data,

@@ -10830,6 +10830,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         mime="text/html",
                         key=f"step3_dl_signoff_report_{_sr_lg}",
                     )
+                    _vqa_orig_p = _sr_bundle.get("input_pdf_path")
+                    _vqa_art = (multi_bundle.get("exact_artifacts") or {}).get(_sr_lg) or {}
+                    if _vqa_orig_p and Path(str(_vqa_orig_p)).is_file() and _vqa_art.get("format_ext") == ".pdf" and _vqa_art.get("bytes"):
+                        with st.expander("🖼️ Visual Side-by-Side Page & Picture Label QA (Fast Single-Image Re-Render)", expanded=False):
+                            from web.visual_qa_comparator import render_visual_page_and_image_qa_panel
+
+                            def _on_vqa_pdf_upd(new_pdf_b: bytes, _lg_k: str = _sr_lg) -> None:
+                                multi_bundle["exact_artifacts"][_lg_k]["bytes"] = new_pdf_b
+                                st.session_state["multi_bundle"] = multi_bundle
+
+                            render_visual_page_and_image_qa_panel(
+                                st,
+                                orig_pdf_bytes=Path(str(_vqa_orig_p)).read_bytes(),
+                                trans_pdf_bytes=_vqa_art["bytes"],
+                                total_pages=int(multi_bundle.get("page_count") or 1),
+                                source_lang=str(multi_bundle.get("source_lang") or "eng"),
+                                target_lang=_sr_lg,
+                                key_prefix=f"step3_vqa_{_sr_lg}",
+                                on_pdf_updated=_on_vqa_pdf_upd,
+                                translate_texts_fn=lambda xs: list(xs),
+                            )
 
                 pcols = st.columns(max(1, len(avail_langs)))
                 for col, lg in zip(pcols, avail_langs):
