@@ -157,7 +157,7 @@ def run_indic_core_refinement_pass(
     model_mgr: Optional[Any] = None,
     grammar_model_name: str = "qwen2.5:3b-instruct",
     dominant_alignment: Optional[str] = None,
-    max_llm_pages: int = 25,
+    max_llm_pages: Optional[int] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
@@ -197,10 +197,12 @@ def run_indic_core_refinement_pass(
             "benchmark_grade": "D",
         }
 
-    # Smart VPS page targeting for long books (> max_llm_pages)
-    if total <= max_llm_pages:
+    # Whole-book coverage by default (`max_llm_pages=None` -> zero silent 25-page cutoff!).
+    # Explicit `max_llm_pages` cap is still honored when requested by memory-constrained callers.
+    if max_llm_pages is None or total <= int(max_llm_pages):
         llm_target_pages = pages
     else:
+        cap = max(1, int(max_llm_pages))
         # Always run deterministic cleanup on 100% of pages first, then LLM-polish pages scoring < 90
         for pg in pages:
             t = str(pg.get("translated_text") or "").strip()
@@ -214,7 +216,7 @@ def run_indic_core_refinement_pass(
             for p in pages
         ]
         scored.sort(key=lambda item: item[0])
-        llm_target_pages = [p for sc, p in scored if sc < 90][:max_llm_pages] or [p for _, p in scored[:max_llm_pages]]
+        llm_target_pages = [p for sc, p in scored if sc < 90][:cap] or [p for _, p in scored[:cap]]
 
     sub_bundle = {
         "target_lang": target_lang,
@@ -253,14 +255,19 @@ def run_indic_core_refinement_pass(
     h_res = humanize_literary_entire_book(
         sub_bundle,
         model_name=grammar_model_name,
-        progress_cb=_cb(0.55, 0.30),
+        progress_cb=_cb(0.55, 0.25),
         transport_fn=transport_fn,
     )
+
+    # 3b. First-Time-Right Quality Gate & 1-Pass Auto-Heal
+    from services.first_time_right_gate import auto_heal_flagged_pages
+    ftr_res = auto_heal_flagged_pages(pages, target_lang=target_lang)
 
     bundle["step_translation_checked"] = True
     bundle["step_grammar_checked"] = True
     bundle["step_aligned_to_input"] = True
     bundle["step_human_polished"] = True
+    bundle["ftr_gate_summary"] = ftr_res
 
     # 4. Automatic 5-Pillar Deliverable Benchmark Verification
     if progress_cb is not None:
@@ -281,6 +288,8 @@ def run_indic_core_refinement_pass(
         "llm_refined_pages": len(llm_target_pages),
         "grammar_changed": int(g_res.get("changed_pages", 0)),
         "humanized_pages": int(h_res.get("polished_pages", 0)),
+        "auto_healed_pages": int(ftr_res.get("healed_pages", 0)),
+        "ftr_avg_score": float(ftr_res.get("avg_score", 100.0)),
         "alignment_applied": eff_align,
         "grammar_model_name": grammar_model_name,
         "benchmark_score": int(bm_rep["overall_score"]),

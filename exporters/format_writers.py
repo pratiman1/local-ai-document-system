@@ -522,6 +522,14 @@ def write_structured_pdf(
 
             body_rect = pymupdf.Rect(m, m, pw - m, ph - m)
             if html_parts:
+                plain_body_lines = [
+                    str(blk.get("text") or "").strip()
+                    for blk in blocks
+                    if blk.get("type", "paragraph") != "image" and str(blk.get("text") or "").strip()
+                ]
+                plain_body_joined = "\n".join(plain_body_lines)
+                has_non_ascii = any(ord(ch) >= 128 for ch in plain_body_joined)
+                prev_xobjs = {int(x[0]) for x in page.get_xobjects()} if has_non_ascii else set()
                 page.insert_htmlbox(
                     body_rect,
                     f'<div dir="{dir_attr}">{"".join(html_parts)}</div>',
@@ -529,6 +537,41 @@ def write_structured_pdf(
                     archive=archive,
                     scale_low=0.45,
                 )
+                if has_non_ascii and plain_body_joined:
+                    try:
+                        import re as _re_at
+                        import unicodedata as _ud_at
+                        from exporters.layout_math import _pdf_utf16be_hex
+
+                        for xid in [int(x[0]) for x in page.get_xobjects() if int(x[0]) not in prev_xobjs]:
+                            raw_x = doc.xref_stream(xid)
+                            if raw_x:
+                                silenced = _re_at.sub(
+                                    rb"BT\b([\s\S]*?)ET\b",
+                                    rb"/Span <</ActualText <> >> BDC BT\1ET EMC",
+                                    raw_x,
+                                )
+                                doc.update_stream(xid, silenced)
+                        clean_u = _ud_at.normalize("NFC", plain_body_joined)
+                        page.insert_text(
+                            pymupdf.Point(body_rect.x0 + 0.5, body_rect.y0 + 10.0),
+                            " ",
+                            fontsize=8.0,
+                            fontname="helv",
+                            render_mode=3,
+                        )
+                        contents = page.get_contents()
+                        if contents:
+                            last_xref = contents[-1]
+                            raw_s = doc.xref_stream(last_xref)
+                            wrapped = (
+                                f"/Span <</ActualText <{_pdf_utf16be_hex(clean_u)}>>> BDC\n".encode("ascii")
+                                + raw_s
+                                + b"\nEMC\n"
+                            )
+                            doc.update_stream(last_xref, wrapped)
+                    except Exception:
+                        pass
 
             if pg.get("show_footer") or pg.get("show_page_numbers", True):
                 ftr_bits = []

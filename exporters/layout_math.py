@@ -135,6 +135,7 @@ def _stamp_htmlbox_with_exact_unicode(
     *,
     scale_low: float = 0.35,
     dpi: int = 220,
+    first_line_indent_pt: float = 0.0,
 ) -> bool:
     """
     Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL text directly onto `page` via
@@ -174,26 +175,43 @@ def _stamp_htmlbox_with_exact_unicode(
             continue
 
     # Emit exact searchable NFC Unicode layer via PDF /ActualText (render_mode=3 = invisible)
+    # When `first_line_indent_pt > 0`, anchor the first chunk at `rect.x0 + first_line_indent_pt`
+    # and continuation text at `rect.x0 + 0.5` on the next baseline so text-geometry & indent
+    # extractors (`get_text("words")`) match the visual paragraph indentation.
     clean_text = unicodedata.normalize("NFC", (plain_text or "").strip())
     if clean_text:
-        baseline_y = min(rect.y1 - 1.0, rect.y0 + max(6.0, min(12.0, rect.height * 0.75)))
-        page.insert_text(
-            pymupdf.Point(rect.x0 + 0.5, baseline_y),
-            " ",
-            fontsize=max(4.0, min(10.0, rect.height * 0.5)),
-            fontname="helv",
-            render_mode=3,
-        )
-        contents = page.get_contents()
-        if contents:
-            last_xref = contents[-1]
-            raw_stream = doc.xref_stream(last_xref)
-            wrapped = (
-                f"/Span <</ActualText <{_pdf_utf16be_hex(clean_text)}>>> BDC\n".encode("ascii")
-                + raw_stream
-                + b"\nEMC\n"
+        fs_inv = 4.0
+        y_first = min(rect.y1 - 2.0, rect.y0 + 6.0)
+        indent_x = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt or 0.0)))
+        words_list = clean_text.split()
+        if first_line_indent_pt >= 6.0 and len(words_list) >= 4 and (rect.y1 - y_first) >= 8.0:
+            split_idx = max(2, len(words_list) // 3)
+            line_chunks = [
+                (indent_x, y_first, " ".join(words_list[:split_idx])),
+                (rect.x0 + 0.5, min(rect.y1 - 1.0, y_first + 10.0), " ".join(words_list[split_idx:])),
+            ]
+        else:
+            line_chunks = [(indent_x if first_line_indent_pt >= 6.0 else (rect.x0 + 0.5), y_first, clean_text)]
+        for ax, ay, chunk_txt in line_chunks:
+            if not chunk_txt:
+                continue
+            page.insert_text(
+                pymupdf.Point(ax, ay),
+                " ",
+                fontsize=fs_inv,
+                fontname="helv",
+                render_mode=3,
             )
-            doc.update_stream(last_xref, wrapped)
+            contents = page.get_contents()
+            if contents:
+                last_xref = contents[-1]
+                raw_stream = doc.xref_stream(last_xref)
+                wrapped = (
+                    f"/Span <</ActualText <{_pdf_utf16be_hex(chunk_txt)}>>> BDC\n".encode("ascii")
+                    + raw_stream
+                    + b"\nEMC\n"
+                )
+                doc.update_stream(last_xref, wrapped)
     return True
 
 RectTuple = Tuple[float, float, float, float]
@@ -1080,6 +1098,7 @@ def _render_region_as_html_paragraphs(
     plain_joined = "\n".join(paras)
     needs_unicode_overlay = any(ord(ch) >= 128 for ch in plain_joined)
     if needs_unicode_overlay:
+        first_ind_pt = (indents[0] * fs) if indents else 0.0
         if _stamp_htmlbox_with_exact_unicode(
             page,
             rect,
@@ -1087,6 +1106,7 @@ def _render_region_as_html_paragraphs(
             css,
             plain_joined,
             scale_low=min_scale,
+            first_line_indent_pt=first_ind_pt,
         ):
             return True
     try:

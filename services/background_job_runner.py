@@ -669,10 +669,14 @@ class BackgroundJobRunner:
                     thread_record_id=rec_id,
                     **call_kwargs,
                 )
-                # Core Indian-Language Phase B: Unload Translator RAM -> 100% Grammar + Alignment + Human SOV Polish + Benchmark
+                # Core Indian-Language Phase B: Unload Translator RAM -> 100% Grammar + Alignment + Human SOV Polish
+                # + Auto-Heal Quality Gate + Post-Refinement Exact Artifact Rebuild & Scorecard
                 _core_ref_summary = ""
+                _ref_warning = ""
                 if enable_core_indic_refinement and isinstance(bundle, dict):
                     try:
+                        from exporters.format_writers import render_structured_document
+                        from services.first_time_right_gate import build_first_time_right_scorecard
                         from services.indic_model_orchestrator import run_indic_core_refinement_pass
 
                         def _on_ref_progress(frac: float, msg: str) -> None:
@@ -689,6 +693,7 @@ class BackgroundJobRunner:
                             if isinstance(bundle.get("languages"), dict)
                             else ([bundle] if isinstance(bundle.get("pages"), list) else [])
                         )
+                        _src_raw = call_kwargs.get("file_bytes") or call_kwargs.get("raw_bytes")
                         scores_ach: List[str] = []
                         for lb in lang_bundles:
                             r_out = run_indic_core_refinement_pass(
@@ -698,11 +703,54 @@ class BackgroundJobRunner:
                                 dominant_alignment=dominant_alignment,
                                 progress_cb=_on_ref_progress,
                             )
-                            scores_ach.append(f"{r_out['benchmark_score']}/100 ({r_out['benchmark_grade']})")
+                            # Post-Refinement Exact Artifact Rebuild: ensure the exported PDF/DOCX
+                            # reflects Phase B grammar, alignment & human SOV improvements!
+                            _changed_any = bool(
+                                r_out.get("grammar_changed")
+                                or r_out.get("humanized_pages")
+                                or r_out.get("auto_healed_pages")
+                            )
+                            _prev_art = lb.get("exact_copy_artifact")
+                            if _changed_any and isinstance(lb.get("pages"), list) and lb["pages"]:
+                                try:
+                                    _fmt_ext = str(
+                                        (_prev_art or {}).get("format_ext")
+                                        or Path(original_filename).suffix
+                                        or ".pdf"
+                                    ).lstrip(".").lower()
+                                    if _fmt_ext not in ("pdf", "docx", "html", "txt", "md", "xlsx"):
+                                        _fmt_ext = "pdf"
+                                    _rebuilt = render_structured_document(
+                                        lb["pages"],
+                                        output_format=_fmt_ext,
+                                        target_lang=str(lb.get("target_lang") or "hin"),
+                                        doc_stem=Path(original_filename).stem or "translated_book",
+                                    )
+                                    if isinstance(_rebuilt, dict) and _rebuilt.get("bytes"):
+                                        lb["exact_copy_artifact"] = {
+                                            **(_prev_art if isinstance(_prev_art, dict) else {}),
+                                            **_rebuilt,
+                                            "rebuilt_after_refinement": True,
+                                        }
+                                except Exception:
+                                    pass
+
+                            # Attach First-Time-Right Publication Scorecard (Diagram parity + Unicode + Naturalness)
+                            _cur_art = lb.get("exact_copy_artifact") if isinstance(lb.get("exact_copy_artifact"), dict) else {}
+                            _sc_card = build_first_time_right_scorecard(
+                                lb,
+                                source_bytes=bytes(_src_raw) if isinstance(_src_raw, (bytes, bytearray)) else None,
+                                output_bytes=bytes(_cur_art["bytes"]) if isinstance(_cur_art.get("bytes"), (bytes, bytearray)) else None,
+                                ext=str(_cur_art.get("format_ext") or Path(original_filename).suffix or ".pdf"),
+                                target_lang=str(lb.get("target_lang") or "hin"),
+                            )
+                            lb["first_time_right_scorecard"] = _sc_card
+                            scores_ach.append(f"{_sc_card['overall_score']}/100 ({_sc_card['overall_grade']})")
                         if scores_ach:
-                            _core_ref_summary = f" · Benchmark: {', '.join(scores_ach)}"
-                    except Exception:
+                            _core_ref_summary = f" · First-Time-Right Score: {', '.join(scores_ach)}"
+                    except Exception as _ref_exc:
                         _core_ref_summary = ""
+                        _ref_warning = f"Refinement warning: {str(_ref_exc)[:160]}"
 
                 now_m = time.monotonic()
                 with self._lock:
@@ -712,7 +760,11 @@ class BackgroundJobRunner:
                         st_rec["fraction"] = 1.0
                         st_rec["stage_num"] = 6
                         st_rec["eta_seconds"] = 0.0
-                        st_rec["message"] = f"All stages complete — Grammar, Alignment & Human Polish verified{_core_ref_summary}!"
+                        st_rec["refinement_warning"] = _ref_warning
+                        if _ref_warning:
+                            st_rec["message"] = f"Translation complete (partial refinement notice: {_ref_warning})"
+                        else:
+                            st_rec["message"] = f"All stages complete — Grammar, Alignment & Human Polish verified{_core_ref_summary}!"
                         st_rec["language_status"] = {t: "done" for t in targets}
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]
