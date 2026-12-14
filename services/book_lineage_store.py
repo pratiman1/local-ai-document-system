@@ -350,6 +350,16 @@ class BookLineageStore:
             )
             return int(cur.rowcount or 0)
 
+    def delete_all_books_for_tenant(self, tenant_id: str) -> int:
+        """Deletes all source_books and translated_books lineage entries strictly for `tenant_id`."""
+        clean_tid = str(tenant_id or "").strip()
+        if not clean_tid:
+            return 0
+        with self._lock, self._connect() as conn:
+            c1 = conn.execute("DELETE FROM translated_books WHERE tenant_id = ?", (clean_tid,))
+            c2 = conn.execute("DELETE FROM source_books WHERE tenant_id = ?", (clean_tid,))
+            return int((c1.rowcount or 0) + (c2.rowcount or 0))
+
 
 _DEFAULT_LINEAGE_STORE: Optional[BookLineageStore] = None
 _LINEAGE_LOCK = threading.Lock()

@@ -9760,6 +9760,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     def _dock_stop_job(target_jid: str) -> None:
         bg_runner.cancel_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        if _durable_store is not None:
+            _durable_store.force_stop_job(
+                target_jid,
+                user_id=current_user.user_id,
+                tenant_id=current_user.tenant_id,
+                reason="Stopped by user",
+            )
+        if st.session_state.get("active_journey_job_id") == target_jid:
+            st.session_state.pop("active_journey_job_id", None)
 
     def _dock_resume_paused(target_jid: str) -> None:
         resumed = bg_runner.resume_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
@@ -11422,6 +11431,35 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     request_tab_navigation(st.session_state, "translate")
                     st.rerun()
             else:
+                # 1-Click Delete All Books toolbar (tenant-isolated, moves files to recoverable Trash + clears lineage)
+                with st.container(border=True):
+                    da1, da2 = st.columns([2.4, 1.3])
+                    with da1:
+                        _confirm_del_all_books = st.checkbox(
+                            "Confirm: Delete ALL books & language editions in this workspace",
+                            value=False,
+                            key="book_lib_confirm_delete_all",
+                        )
+                    with da2:
+                        if st.button(
+                            "🗑️ Delete All Books",
+                            width="stretch",
+                            disabled=not _confirm_del_all_books,
+                            key="book_lib_delete_all_btn",
+                        ):
+                            _del_files_cnt = 0
+                            for _bk_files in (grouped_books or {}).values():
+                                for _fp in (_bk_files or []):
+                                    try:
+                                        soft_delete_book_file(ctx_books, storage_manager, _fp)
+                                        _del_files_cnt += 1
+                                    except Exception:
+                                        pass
+                            _del_lin_cnt = _lineage_store.delete_all_books_for_tenant(current_user.tenant_id)
+                            st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                            st.success(f"🗑️ Deleted all books ({_del_files_cnt} file(s) moved to Trash, {_del_lin_cnt} catalog record(s) cleared).")
+                            st.rerun()
+
                 if grouped_books:
                     dup_scan = detect_duplicate_books(grouped_books)
                     if dup_scan["has_duplicates"]:
@@ -12011,6 +12049,34 @@ def _render_app_core(settings: WebServerSettings) -> None:
             hk4.metric("⚠️ Needs Recovery", str(_rec_j))
             hk5.metric("🔄 Active / Paused", str(_act_j))
 
+            with st.container(border=True):
+                dh1, dh2 = st.columns([2.4, 1.3])
+                with dh1:
+                    _confirm_del_all_hist = st.checkbox(
+                        "Confirm: Delete ALL job history & stopped/failed runs in this workspace",
+                        value=False,
+                        key="history_confirm_delete_all",
+                    )
+                with dh2:
+                    if st.button(
+                        "🗑️ Delete All History",
+                        width="stretch",
+                        disabled=not _confirm_del_all_hist,
+                        key="history_delete_all_btn",
+                    ):
+                        _n_auth = auth_db.clear_jobs_for_tenant(current_user.tenant_id)
+                        _n_dur = 0
+                        if bg_runner.durable_store is not None:
+                            _n_dur = bg_runner.durable_store.clear_jobs_for_user(
+                                user_id=current_user.user_id,
+                                tenant_id=current_user.tenant_id,
+                                include_active=True,
+                            )
+                        st.session_state.pop("active_journey_job_id", None)
+                        st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                        st.success(f"🗑️ Cleared all history ({_n_auth} ledger run(s) + {_n_dur} background job(s) removed).")
+                        st.rerun()
+
             hs1, hs2 = st.columns([2.2, 2.8])
             with hs1:
                 _h_q = st.text_input(
@@ -12302,6 +12368,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 ):
                                     request_tab_navigation(st.session_state, "gov")
                                     st.rerun()
+
+                    # Per-run Delete button on every History card
+                    _del_h_col1, _del_h_col2 = st.columns([4.2, 1.0])
+                    with _del_h_col2:
+                        if st.button("🗑️ Delete", width="stretch", key=f"hist_del_one_{jid}"):
+                            auth_db.delete_job_for_tenant(current_user.tenant_id, jid)
+                            if bg_runner.durable_store is not None:
+                                bg_runner.durable_store.delete_job(
+                                    jid,
+                                    user_id=current_user.user_id,
+                                    tenant_id=current_user.tenant_id,
+                                )
+                            if st.session_state.get("active_journey_job_id") == jid:
+                                st.session_state.pop("active_journey_job_id", None)
+                            st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                            st.rerun()
 
 
 if __name__ == "__main__":

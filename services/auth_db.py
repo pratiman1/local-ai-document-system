@@ -2124,3 +2124,21 @@ class AuthDatabase:
                 (user.tenant_id, user.user_id, now_iso),
             )
             return user
+
+    def delete_job_for_tenant(self, tenant_id: str, job_id: str) -> bool:
+        """Deletes a single job history record strictly scoped to `tenant_id`."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE tenant_id = ? AND id = ?",
+                (str(tenant_id), str(job_id)),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def clear_jobs_for_tenant(self, tenant_id: str) -> int:
+        """Deletes all job history records strictly scoped to `tenant_id`."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE tenant_id = ?",
+                (str(tenant_id),),
+            )
+            return int(cur.rowcount or 0)

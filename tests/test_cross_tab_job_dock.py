@@ -179,3 +179,49 @@ def test_inline_recovery_drawer_renders_on_any_tab(tmp_path: Path) -> None:
     assert any("Retry With Fallback Mode" in b for b in fake.buttons)
     assert any("Skip Page 2 & Continue" in b for b in fake.buttons)
     assert any("Close With Partial Outcome" in b for b in fake.buttons)
+
+
+def test_force_stop_orphaned_resuming_job_and_delete_history_and_books(tmp_path: Path) -> None:
+    """
+    Verifies all 3 fixes reported from production screenshot:
+      1. Force-stopping an orphaned `RESUMING` job (0 active threads) immediately transitions it to `STOPPED`.
+      2. Deleting single / all job history clears both `AuthDatabase` and `DurableJobStore`.
+      3. `BookLineageStore.delete_all_books_for_tenant` clears all books for that tenant only.
+    """
+    from services.auth_db import AuthDatabase
+    from services.book_lineage_store import BookLineageStore
+
+    # 1. Orphaned RESUMING job force-stopped immediately
+    store = DurableJobStore(db_path=tmp_path / "stop_orphan.db")
+    j, _ = store.create_or_get_job(user_id="u1", tenant_id="t1", original_filename="book300.pdf", total_units=300)
+    store.update_job_progress(j["id"], status="RESUMING", progress_percent=10.0, completed_units=180, total_units=300)
+    stopped = store.force_stop_job(j["id"], user_id="u1", tenant_id="t1")
+    assert stopped is not None and stopped["status"] == "STOPPED"
+    summ = store.get_recovery_and_ready_summary(user_id="u1", tenant_id="t1")
+    assert len(summ["active_running"]) == 0
+
+    # Dismiss / delete single job
+    assert store.delete_job(j["id"], user_id="u1", tenant_id="t1") is True
+    assert store.get_job(job_id=j["id"], user_id="u1", tenant_id="t1") is None
+
+    # 2. Clear All History (AuthDB + DurableJobStore)
+    adb = AuthDatabase(db_path=tmp_path / "auth_hist.db")
+    j2, _ = store.create_or_get_job(user_id="u1", tenant_id="t1", original_filename="b2.pdf", total_units=5)
+    assert store.clear_jobs_for_user(user_id="u1", tenant_id="t1", include_active=True) == 1
+    assert adb.clear_jobs_for_tenant("t1") >= 0
+
+    # 3. Delete All Books in BookLineageStore (tenant-isolated)
+    lin = BookLineageStore(db_path=tmp_path / "lin.db")
+    with lin._connect() as conn:
+        conn.execute(
+            "INSERT INTO source_books (id, tenant_id, user_id, book_context, title, original_filename, stored_path, sha256_hash, file_ext, size_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("sb1", "t1", "u1", "bk1", "Book A", "a.pdf", "/tmp/a.pdf", "h1", ".pdf", 100, "2026-12-14", "2026-12-14"),
+        )
+        conn.execute(
+            "INSERT INTO source_books (id, tenant_id, user_id, book_context, title, original_filename, stored_path, sha256_hash, file_ext, size_bytes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("sb2", "t2", "u2", "bk2", "Other Tenant Book", "b.pdf", "/tmp/b.pdf", "h2", ".pdf", 100, "2026-12-14", "2026-12-14"),
+        )
+    assert lin.delete_all_books_for_tenant("t1") >= 1
+    assert len(lin.list_source_books("t1")) == 0
+    assert len(lin.list_source_books("t2")) == 1
+

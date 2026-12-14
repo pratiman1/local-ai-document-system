@@ -289,6 +289,18 @@ def render_cross_tab_job_dock(
                 ):
                     if callable(on_stop_job):
                         on_stop_job(jid)
+                    durable_store.force_stop_job(jid, user_id=user_id, tenant_id=tenant_id, reason="Stopped by user")
+                    st.session_state.pop("active_journey_job_id", None)
+                    st.rerun()
+            elif st_code in ("STOPPED", "FAILED", "INTERRUPTED", "ACTION_REQUIRED"):
+                if st.button(
+                    "🗑️ Dismiss / Delete Job",
+                    width="stretch",
+                    key=f"dock_dismiss_btn_{active_tab_key}_{jid}",
+                ):
+                    durable_store.delete_job(jid, user_id=user_id, tenant_id=tenant_id)
+                    st.session_state.pop("active_journey_job_id", None)
+                    st.session_state.pop(drawer_key, None)
                     st.rerun()
             elif rev_jobs and rec_jobs:
                 top_v = rev_jobs[0]

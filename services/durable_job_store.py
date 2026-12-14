@@ -817,3 +817,78 @@ class DurableJobStore:
             "needs_review": needs_review,
             "outcome_ready": outcome_ready,
         }
+
+    def force_stop_job(
+        self,
+        job_id: str,
+        *,
+        user_id: str,
+        tenant_id: str,
+        reason: str = "Stopped by user",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Immediately marks a job `STOPPED` in SQLite WAL even if no live worker thread
+        is attached in memory (eliminates stuck `RESUMING` / orphaned `RUNNING` jobs).
+        """
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM background_jobs WHERE id = ? AND user_id = ? AND tenant_id = ?",
+                (str(job_id), str(user_id), str(tenant_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'STOPPED',
+                    current_stage_label = ?,
+                    completed_at = CASE WHEN completed_at = '' THEN ? ELSE completed_at END,
+                    updated_at = ?
+                WHERE id = ? AND user_id = ? AND tenant_id = ?
+                """,
+                (str(reason), now, now, str(job_id), str(user_id), str(tenant_id)),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'status', ?, '{"status":"STOPPED","force_stopped":true}', ?)
+                """,
+                (str(job_id), str(user_id), str(reason), now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (str(job_id),)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def delete_job(self, job_id: str, *, user_id: str, tenant_id: str) -> bool:
+        """Deletes a single durable job and its event history (strict user + tenant ownership)."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM background_jobs WHERE id = ? AND user_id = ? AND tenant_id = ?",
+                (str(job_id), str(user_id), str(tenant_id)),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def clear_jobs_for_user(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        include_active: bool = False,
+    ) -> int:
+        """Deletes durable job history for `(user_id, tenant_id)`."""
+        with self._lock, self._connect() as conn:
+            if include_active:
+                cur = conn.execute(
+                    "DELETE FROM background_jobs WHERE user_id = ? AND tenant_id = ?",
+                    (str(user_id), str(tenant_id)),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    DELETE FROM background_jobs
+                    WHERE user_id = ? AND tenant_id = ?
+                      AND status NOT IN ('QUEUED', 'RUNNING', 'PAUSING', 'STOPPING')
+                    """,
+                    (str(user_id), str(tenant_id)),
+                )
+            return int(cur.rowcount or 0)
