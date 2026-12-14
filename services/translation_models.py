@@ -1416,6 +1416,8 @@ class ModelMemoryManager:
                 pass
             return {"unloaded_model_id": prev_id, "active_model_id": None}
 
+    unload_active = unload_active_model
+
     def load_model_into_memory(
         self,
         model_id: str,

@@ -606,7 +606,7 @@ def auto_configure_preflight_environment(
 
     if model_mgr is not None and active_mid and prim_id and active_mid != prim_id:
         old_id = active_mid
-        model_mgr.unload_active()
+        model_mgr.unload_active_model()
         actions.append(f"Unloaded stale RAM model `{old_id}` to free memory for `{prim_id}`.")
 
     if is_admin and not plan.get("do_configured"):
@@ -635,7 +635,7 @@ def execute_preflight_subsystem_action(
     if action == "unload_ram":
         if model_mgr is not None:
             old = getattr(model_mgr, "active_model_id", None) or "none"
-            model_mgr.unload_active()
+            model_mgr.unload_active_model()
             return {"ok": True, "message": f"Unloaded `{old}` and freed ML RAM."}
         return {"ok": True, "message": "No active ML model currently loaded in RAM."}
 
