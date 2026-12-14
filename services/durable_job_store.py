@@ -29,8 +29,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-ACTIVE_STATUSES = frozenset({"QUEUED", "RUNNING", "PAUSING", "PAUSED", "STOPPING"})
-RESUMABLE_STATUSES = frozenset({"PAUSED", "FAILED", "STOPPED"})
+ACTIVE_STATUSES = frozenset({"QUEUED", "RUNNING", "PAUSING", "PAUSED", "RESUMING", "STOPPING"})
+RESUMABLE_STATUSES = frozenset({"PAUSED", "FAILED", "STOPPED", "INTERRUPTED", "ACTION_REQUIRED"})
+RECOVERY_NEEDED_STATUSES = frozenset({"ACTION_REQUIRED", "FAILED", "INTERRUPTED"})
+REVIEW_READY_STATUSES = frozenset({"COMPLETED", "NEEDS_REVIEW"})
+JOURNEY_STEP_FOR_STATUS: Dict[str, int] = {
+    "INPUT_READY": 1,
+    "QUEUED": 1,
+    "RUNNING": 2,
+    "PAUSING": 2,
+    "PAUSED": 2,
+    "RESUMING": 2,
+    "STOPPING": 2,
+    "STOPPED": 2,
+    "ACTION_REQUIRED": 2,
+    "FAILED": 2,
+    "INTERRUPTED": 2,
+    "COMPLETED": 3,
+    "NEEDS_REVIEW": 3,
+    "OUTCOME_READY": 4,
+    "CLOSED": 5,
+}
 _SAFE_SEG_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
 
 
@@ -132,6 +151,20 @@ class DurableJobStore:
                     ON background_job_events (job_id, seq_id ASC);
                 """
             )
+            # Additive schema migrations for Guided Outcome Journey & Failure Recovery
+            existing_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(background_jobs);").fetchall()
+            }
+            migrations = (
+                ("journey_step", "INTEGER NOT NULL DEFAULT 1"),
+                ("failure_checkpoint_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("review_signoff_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("outcome_artifacts_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("closed_at", "TEXT NOT NULL DEFAULT ''"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE background_jobs ADD COLUMN {col_name} {col_def};")
 
     def _job_artifact_dir(self, tenant_id: str, user_id: str, job_id: str) -> Path:
         target = (
@@ -149,10 +182,18 @@ class DurableJobStore:
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
-        try:
-            d["checkpoint_data"] = json.loads(d.get("checkpoint_json") or "{}")
-        except Exception:
-            d["checkpoint_data"] = {}
+        for jcol, out_key in (
+            ("checkpoint_json", "checkpoint_data"),
+            ("failure_checkpoint_json", "failure_checkpoint"),
+            ("review_signoff_json", "review_signoff"),
+            ("outcome_artifacts_json", "outcome_artifacts"),
+        ):
+            try:
+                d[out_key] = json.loads(d.get(jcol) or "{}")
+            except Exception:
+                d[out_key] = {}
+        st = str(d.get("status") or "QUEUED").upper()
+        d["journey_step"] = int(d.get("journey_step") or JOURNEY_STEP_FOR_STATUS.get(st, 1))
         return d
 
     def create_or_get_job(
@@ -514,14 +555,258 @@ class DurableJobStore:
         return [dict(r) for r in rows]
 
     def prune_completed_job_events(self) -> int:
-        """Deletes event rows for finished jobs (COMPLETED/FAILED/STOPPED) while preserving active jobs."""
+        """Deletes event rows for finished jobs (COMPLETED/FAILED/STOPPED/CLOSED) while preserving active jobs."""
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 DELETE FROM background_job_events
                 WHERE job_id IN (
-                    SELECT id FROM background_jobs WHERE status IN ('COMPLETED', 'FAILED', 'STOPPED')
+                    SELECT id FROM background_jobs WHERE status IN ('COMPLETED', 'FAILED', 'STOPPED', 'CLOSED')
                 )
                 """
             )
             return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Guided 5-Step Outcome Journey & Failure Recovery Transitions
+    # ------------------------------------------------------------------
+
+    def record_action_required(
+        self,
+        job_id: str,
+        *,
+        failure_checkpoint: Dict[str, Any],
+        error_details: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Transitions a job to `ACTION_REQUIRED` (Paused at Error) with structured page/stage checkpoint."""
+        now = _iso_now()
+        fc_json = json.dumps(failure_checkpoint or {}, ensure_ascii=False, default=str)
+        fp = int(failure_checkpoint.get("failed_page") or 1)
+        tp = int(failure_checkpoint.get("total_pages") or fp)
+        stage = str(failure_checkpoint.get("failed_stage") or "Translation")
+        label = f"Action Required: Stopped at Page {fp} of {tp} ({stage})"
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'ACTION_REQUIRED',
+                    journey_step = 2,
+                    current_stage_label = ?,
+                    failure_checkpoint_json = ?,
+                    error_details = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (label, fc_json, str(error_details or failure_checkpoint.get("plain_reason") or ""), now, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'action_required', ?, ?, ?)
+                """,
+                (job_id, row["user_id"], label, fc_json, now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def transition_to_needs_review(
+        self,
+        job_id: str,
+        *,
+        partial_outcome: bool = False,
+        checkpoint_data: Optional[Dict[str, Any]] = None,
+        note: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Advances a completed (or partial-closed) job cleanly into Step 3 (`NEEDS_REVIEW`)."""
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            cur = dict(row)
+            ckpt = {}
+            try:
+                ckpt = json.loads(cur.get("checkpoint_json") or "{}")
+            except Exception:
+                ckpt = {}
+            if checkpoint_data:
+                ckpt.update(checkpoint_data)
+            if partial_outcome:
+                ckpt["partial_outcome"] = True
+            label = note or ("Partial Outcome Ready for Review" if partial_outcome else "Ready for Step 3: Review & Sign-Off")
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'NEEDS_REVIEW',
+                    journey_step = 3,
+                    progress_percent = CASE WHEN progress_percent < 100.0 AND ? = 0 THEN 100.0 ELSE progress_percent END,
+                    current_stage_label = ?,
+                    checkpoint_json = ?,
+                    completed_at = CASE WHEN completed_at = '' THEN ? ELSE completed_at END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (1 if partial_outcome else 0, label, json.dumps(ckpt, ensure_ascii=False, default=str), now, now, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'journey', ?, ?, ?)
+                """,
+                (job_id, cur["user_id"], label, json.dumps({"status": "NEEDS_REVIEW", "partial_outcome": partial_outcome}), now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def approve_review_and_set_outcome(
+        self,
+        job_id: str,
+        *,
+        approved_by: str,
+        skipped_ai_polish: bool = False,
+        human_locked_count: int = 0,
+        overflow_warning_count: int = 0,
+        outcome_artifacts: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Explicit Step 3 closure: locks review sign-off, stores final artifacts, advances to Step 4 (`OUTCOME_READY`)."""
+        now = _iso_now()
+        signoff = {
+            "approved_by": str(approved_by or "user"),
+            "approved_at": now,
+            "skipped_ai_polish": bool(skipped_ai_polish),
+            "human_locked_count": int(human_locked_count),
+            "overflow_warning_count": int(overflow_warning_count),
+        }
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            cur = dict(row)
+            existing_arts = {}
+            try:
+                existing_arts = json.loads(cur.get("outcome_artifacts_json") or "{}")
+            except Exception:
+                existing_arts = {}
+            merged_arts = {**existing_arts, **(outcome_artifacts or {})}
+            label = "Final Outcome Ready (Step 4: Preview & Download)"
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'OUTCOME_READY',
+                    journey_step = 4,
+                    current_stage_label = ?,
+                    review_signoff_json = ?,
+                    outcome_artifacts_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    label,
+                    json.dumps(signoff, ensure_ascii=False, default=str),
+                    json.dumps(merged_arts, ensure_ascii=False, default=str),
+                    now,
+                    job_id,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'journey', ?, ?, ?)
+                """,
+                (job_id, cur["user_id"], label, json.dumps({"status": "OUTCOME_READY", **signoff}), now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def close_job(self, job_id: str, *, closed_by: str = "") -> Optional[Dict[str, Any]]:
+        """Explicit Step 4 -> Step 5 closure: transitions job to `CLOSED` (archived receipt, downloads stay available)."""
+        now = _iso_now()
+        label = "Closed & Archived (Step 5)"
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'CLOSED',
+                    journey_step = 5,
+                    current_stage_label = ?,
+                    closed_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (label, now, now, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'journey', ?, ?, ?)
+                """,
+                (job_id, row["user_id"], label, json.dumps({"status": "CLOSED", "closed_by": closed_by}), now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def reopen_job_for_edits(self, job_id: str, *, reopened_by: str = "") -> Optional[Dict[str, Any]]:
+        """Reopens a `CLOSED` or `OUTCOME_READY` job back into Step 3 (`NEEDS_REVIEW`) for further edits."""
+        now = _iso_now()
+        label = "Reopened for Edits (Step 3: Review & Sign-Off)"
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'NEEDS_REVIEW',
+                    journey_step = 3,
+                    current_stage_label = ?,
+                    closed_at = '',
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (label, now, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'journey', ?, ?, ?)
+                """,
+                (job_id, row["user_id"], label, json.dumps({"status": "NEEDS_REVIEW", "reopened_by": reopened_by}), now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def get_recovery_and_ready_summary(self, *, user_id: str, tenant_id: str, limit: int = 20) -> Dict[str, List[Dict[str, Any]]]:
+        """Returns grouped jobs for top-bar persistent recovery & finalize pills (strict tenant + user scope)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM background_jobs
+                WHERE user_id = ? AND tenant_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (str(user_id), str(tenant_id), max(1, min(100, int(limit)))),
+            ).fetchall()
+        needs_recovery: List[Dict[str, Any]] = []
+        needs_review: List[Dict[str, Any]] = []
+        outcome_ready: List[Dict[str, Any]] = []
+        for r in rows:
+            item = self._row_to_dict(r)
+            st = str(item.get("status") or "").upper()
+            if st in RECOVERY_NEEDED_STATUSES or st == "PAUSED":
+                needs_recovery.append(item)
+            elif st in REVIEW_READY_STATUSES:
+                needs_review.append(item)
+            elif st == "OUTCOME_READY":
+                outcome_ready.append(item)
+        return {
+            "needs_recovery": needs_recovery,
+            "needs_review": needs_review,
+            "outcome_ready": outcome_ready,
+        }

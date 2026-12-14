@@ -155,9 +155,14 @@ from services.humanizer_engine import (
     run_human_quality_book_benchmark,
 )
 from services.workflow_navigator import (
+    compute_5step_journey_state,
     compute_guided_workflow_state,
     consume_pending_tab_navigation,
     request_tab_navigation,
+)
+from web.guided_outcome_workspace import (
+    render_guided_outcome_workspace,
+    render_top_recovery_and_ready_pills,
 )
 from web.session_persistence import (
     build_signoff_report_from_lang_bundle,
@@ -9691,6 +9696,52 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     st.rerun()
             else:
                 st.caption(f"Progress: {_wf_state['completed_count']}/{_wf_state['total_steps']} steps done")
+
+    # Guided Outcome Journey — Persistent Top-Bar Recovery & Finalize Pills
+    _durable_store = getattr(bg_runner, "durable_store", None)
+    _rec_summary = render_top_recovery_and_ready_pills(
+        st,
+        durable_store=_durable_store,
+        user_id=current_user.user_id,
+        tenant_id=current_user.tenant_id,
+    )
+    if _durable_store is not None and active_main_tab == "translate":
+        _focus_jid = str(st.session_state.get("active_journey_job_id") or "").strip()
+        _focus_job = (
+            _durable_store.get_job(job_id=_focus_jid, user_id=current_user.user_id, tenant_id=current_user.tenant_id)
+            if _focus_jid
+            else None
+        )
+        if _focus_job is None:
+            for _bucket in ("needs_recovery", "needs_review", "outcome_ready"):
+                if _rec_summary.get(_bucket):
+                    _focus_job = _rec_summary[_bucket][0]
+                    st.session_state["active_journey_job_id"] = _focus_job["id"]
+                    break
+        if _focus_job is not None:
+            _pb_cur = st.session_state.get("processed_bundle") or {}
+            _ec_cur = _pb_cur.get("exact_copy") if isinstance(_pb_cur, dict) else None
+            _j_pdf_bytes = (
+                _ec_cur.get("bytes")
+                if isinstance(_ec_cur, dict) and str(_ec_cur.get("format_ext", "")).lower() == ".pdf"
+                else None
+            )
+            _j_docx_bytes = (
+                _ec_cur.get("bytes")
+                if isinstance(_ec_cur, dict) and str(_ec_cur.get("format_ext", "")).lower() == ".docx"
+                else None
+            )
+            render_guided_outcome_workspace(
+                st,
+                job_record=_focus_job,
+                durable_store=_durable_store,
+                user_id=current_user.user_id,
+                tenant_id=current_user.tenant_id,
+                nyayaflow_enabled=nyayaflow_enabled,
+                pdf_bytes=_j_pdf_bytes,
+                docx_bytes=_j_docx_bytes,
+                key_prefix="guided_ws",
+            )
 
     if is_admin:
         if active_main_tab == "threads":

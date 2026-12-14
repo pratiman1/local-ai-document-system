@@ -165,3 +165,130 @@ def compute_guided_workflow_state(
         "proofread_done": proofread_done,
         "nyayaflow_enabled": nyayaflow_enabled,
     }
+
+
+JOURNEY_5_STEPS: Tuple[Dict[str, Any], ...] = (
+    {"step": 1, "code": "INPUT_READY", "label": "1. Upload & Configure", "tab_key": "translate"},
+    {"step": 2, "code": "TRANSLATING", "label": "2. Translate & Extract", "tab_key": "translate"},
+    {"step": 3, "code": "NEEDS_REVIEW", "label": "3. Review & Sign-Off", "tab_key": "word"},
+    {"step": 4, "code": "OUTCOME_READY", "label": "4. Final Outcome Hub", "tab_key": "books"},
+    {"step": 5, "code": "CLOSED", "label": "5. Closed & Archived", "tab_key": "books"},
+)
+
+
+def compute_5step_journey_state(
+    job_record: Optional[Dict[str, Any]] = None,
+    *,
+    nyayaflow_enabled: bool = False,
+) -> Dict[str, Any]:
+    """
+    Computes the persistent 5-Step Guided Outcome Journey directly from a
+    `DurableJobStore` job record (100% reload & logout proof).
+    Returns step states, active step number (1-5), `action_required` flag,
+    and the single clearest "What To Do Next" banner directive.
+    """
+    if not job_record:
+        steps = [
+            {**s, "state": "current" if s["step"] == 1 else "pending", "badge": "🔵" if s["step"] == 1 else "⚪"}
+            for s in JOURNEY_5_STEPS
+        ]
+        return {
+            "active_step": 1,
+            "status": "INPUT_READY",
+            "action_required": False,
+            "steps": steps,
+            "next_banner": {
+                "level": "info",
+                "title": "Step 1: Upload & Configure",
+                "message": "Upload a PDF, DOCX, or image book, pick your target Indian language(s), and start conversion.",
+                "cta_label": "Start Translation",
+                "cta_action": "upload",
+            },
+            "nyayaflow_enabled": nyayaflow_enabled,
+        }
+
+    st = str(job_record.get("status") or "QUEUED").upper()
+    fname = str(job_record.get("original_filename") or "document")
+    fc = job_record.get("failure_checkpoint") or {}
+    action_req = st in ("ACTION_REQUIRED", "FAILED", "INTERRUPTED")
+
+    if st in ("INPUT_READY", "QUEUED"):
+        active = 1
+        banner = {
+            "level": "info",
+            "title": f"Queued: {fname}",
+            "message": "Your job is queued on the server and will begin translating momentarily.",
+            "cta_label": "View Live Progress",
+            "cta_action": "view_progress",
+        }
+    elif action_req:
+        active = 2
+        fp = int(fc.get("failed_page") or (int(job_record.get("completed_units") or 0) + 1))
+        tp = int(fc.get("total_pages") or job_record.get("total_units") or fp)
+        banner = {
+            "level": "error",
+            "title": f"Action Required — Stopped at Page {fp} of {tp}",
+            "message": str(fc.get("plain_reason") or job_record.get("error_details") or "Processing paused at an error. Choose a recovery action below."),
+            "cta_label": f"🔄 Retry From Page {fp}",
+            "cta_action": "retry_from_point",
+        }
+    elif st in ("RUNNING", "PAUSING", "PAUSED", "RESUMING", "STOPPING", "STOPPED"):
+        active = 2
+        pct = float(job_record.get("progress_percent") or 0.0)
+        banner = {
+            "level": "warning" if st in ("PAUSED", "STOPPED") else "info",
+            "title": f"{'Paused' if st == 'PAUSED' else ('Stopped' if st == 'STOPPED' else 'Translating')}: {fname} ({pct:.0f}%)",
+            "message": str(job_record.get("current_stage_label") or "Logout-safe background processing in progress."),
+            "cta_label": "▶️ Resume Job" if st == "PAUSED" else "View Progress",
+            "cta_action": "resume" if st == "PAUSED" else "view_progress",
+        }
+    elif st in ("COMPLETED", "NEEDS_REVIEW"):
+        active = 3
+        banner = {
+            "level": "success",
+            "title": f"Translation Complete — Ready for Step 3 Review ({fname})",
+            "message": "Inspect flagged blocks & translated pictures, optionally run AI Polish (or skip it), then approve to generate your Final Outcome.",
+            "cta_label": "✅ Approve & Close Review → Generate Final Outcome",
+            "cta_action": "approve_review",
+        }
+    elif st == "OUTCOME_READY":
+        active = 4
+        banner = {
+            "level": "success",
+            "title": f"Final Outcome Ready ({fname})",
+            "message": "Preview your layout-identical pages, download Final PDF / DOCX / Quality Report, or mark this job closed.",
+            "cta_label": "🏁 Mark Job Complete & Close",
+            "cta_action": "close_job",
+        }
+    else:  # CLOSED
+        active = 5
+        banner = {
+            "level": "success",
+            "title": f"Job Closed & Archived ({fname})",
+            "message": "All final files remain available for download anytime. You can reopen for edits or start a new translation.",
+            "cta_label": "➕ Start New Translation",
+            "cta_action": "new_translation",
+        }
+
+    steps_out: List[Dict[str, Any]] = []
+    for s in JOURNEY_5_STEPS:
+        num = s["step"]
+        if num < active or (st == "CLOSED" and num <= 5):
+            state, badge = "done", "✅"
+        elif num == active:
+            if action_req:
+                state, badge = "error", "⚠️"
+            else:
+                state, badge = "current", "🔵"
+        else:
+            state, badge = "pending", "⚪"
+        steps_out.append({**s, "state": state, "badge": badge})
+
+    return {
+        "active_step": active,
+        "status": st,
+        "action_required": action_req,
+        "steps": steps_out,
+        "next_banner": banner,
+        "nyayaflow_enabled": nyayaflow_enabled,
+    }
