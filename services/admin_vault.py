@@ -159,6 +159,25 @@ VAULT_KEY_SPECS: Dict[str, Dict[str, Any]] = {
         "env_fallback": ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"),
         "default": "",
     },
+    # Card 6: InvoiceFlow AI — Universal ERP Connector Secrets
+    "erp_sap_secret": {
+        "category": "invoiceflow_erp",
+        "is_secret": True,
+        "env_fallback": ("INVOICEFLOW_SAP_SECRET",),
+        "default": "",
+    },
+    "erp_tally_secret": {
+        "category": "invoiceflow_erp",
+        "is_secret": True,
+        "env_fallback": ("INVOICEFLOW_TALLY_SECRET",),
+        "default": "",
+    },
+    "erp_webhook_secret": {
+        "category": "invoiceflow_erp",
+        "is_secret": True,
+        "env_fallback": ("INVOICEFLOW_WEBHOOK_SECRET",),
+        "default": "",
+    },
     # Provider Priority Routing
     "provider_priority": {
         "category": "routing",

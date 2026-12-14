@@ -256,6 +256,7 @@ from services.hitl_refiner import (
     rebuild_validated_output,
 )
 from services.module_registry import (
+    INVOICEFLOW_MODULE_KEY,
     NYAYAFLOW_MODULE_KEY,
     is_module_enabled,
     set_module_enabled,
@@ -7537,6 +7538,32 @@ def _render_admin_governance_tab(
                     st.success("NyayaFlow AI module switched ON!")
                     st.rerun()
 
+        st.divider()
+        st.markdown("##### 🧾 Optional Module Controls — Klingua InvoiceFlow AI (VIM & ERP) [ON / OFF]")
+        invf_cfg = auth_db.get_module_config(INVOICEFLOW_MODULE_KEY, default_enabled=True)
+        ic1, ic2 = st.columns([2.2, 1.4])
+        with ic1:
+            invf_on_now = bool(invf_cfg["is_enabled"])
+            st.write(
+                f"Global Status: **{'🟢 ENABLED (ON)' if invf_on_now else '🔴 DISABLED (OFF)'}** · "
+                f"Last updated by `{invf_cfg.get('updated_by') or 'default'}`"
+            )
+            st.caption(
+                "Switching InvoiceFlow AI OFF hides its navigation tab, camera scanner, and ERP handoff cleanly "
+                "with zero data loss — all invoices, master mirrors & ERP profiles stay preserved."
+            )
+        with ic2:
+            if invf_on_now:
+                if st.button("🔴 Switch InvoiceFlow AI OFF", width="stretch", key="admin_invf_toggle_off"):
+                    set_module_enabled(auth_db, current_user, INVOICEFLOW_MODULE_KEY, False)
+                    st.warning("Klingua InvoiceFlow AI switched OFF. All invoice data is safely preserved.")
+                    st.rerun()
+            else:
+                if st.button("🟢 Switch InvoiceFlow AI ON", type="primary", width="stretch", key="admin_invf_toggle_on"):
+                    set_module_enabled(auth_db, current_user, INVOICEFLOW_MODULE_KEY, True)
+                    st.success("Klingua InvoiceFlow AI switched ON!")
+                    st.rerun()
+
         with st.expander("🏢 Per-Workspace (Tenant) Module Overrides", expanded=False):
             ov1, ov2, ov3 = st.columns([1.8, 1.3, 1.0])
             with ov1:
@@ -9664,6 +9691,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
         tenant_id=current_user.tenant_id,
         default_enabled=True,
     )
+    invoiceflow_enabled = is_module_enabled(
+        auth_db,
+        INVOICEFLOW_MODULE_KEY,
+        tenant_id=current_user.tenant_id,
+        default_enabled=True,
+    )
 
     tab_defs: List[Tuple[str, str]] = [
         ("translate", "📖 Translate & Convert"),
@@ -9672,6 +9705,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
     ]
     if nyayaflow_enabled:
         tab_defs.append(("nyayaflow", "⚖️ NyayaFlow AI"))
+    if invoiceflow_enabled:
+        tab_defs.append(("invoiceflow", "🧾 InvoiceFlow AI"))
     tab_defs.extend([
         ("books", "📚 Book Library"),
         ("history", "🕘 My History"),
@@ -9915,6 +9950,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
                     converted_bundle=st.session_state.get("multi_bundle") or st.session_state.get("processed_bundle"),
                     auth_db=auth_db,
+                ),
+            )
+
+    if invoiceflow_enabled and "invoiceflow" in valid_tab_keys:
+        if active_main_tab == "invoiceflow":
+            from invoiceflow.ui import render_invoiceflow_tab
+            from services.runtime_secrets import get_runtime_secrets_service as _get_rts_invf
+
+            _render_with_error_boundary(
+                "invoiceflow_ai",
+                lambda: render_invoiceflow_tab(
+                    st,
+                    current_user=current_user,
+                    auth_db=auth_db,
+                    runtime_secrets=_get_rts_invf(),
                 ),
             )
 

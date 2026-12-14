@@ -15,6 +15,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 NYAYAFLOW_MODULE_KEY = "nyayaflow_ai"
+INVOICEFLOW_MODULE_KEY = "invoiceflow_ai"
 
 _CACHE_LOCK = threading.Lock()
 _FLAG_CACHE: Dict[Tuple[str, str, str], Tuple[float, bool]] = {}
