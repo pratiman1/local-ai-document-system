@@ -782,7 +782,10 @@ class DurableJobStore:
             return self._row_to_dict(updated) if updated else None
 
     def get_recovery_and_ready_summary(self, *, user_id: str, tenant_id: str, limit: int = 20) -> Dict[str, List[Dict[str, Any]]]:
-        """Returns grouped jobs for top-bar persistent recovery & finalize pills (strict tenant + user scope)."""
+        """
+        Returns grouped jobs for the persistent Cross-Tab Visual Job & Recovery Dock
+        (strict tenant + user scope). Never drops active/resuming/paused/failed/ready jobs.
+        """
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
@@ -793,19 +796,23 @@ class DurableJobStore:
                 """,
                 (str(user_id), str(tenant_id), max(1, min(100, int(limit)))),
             ).fetchall()
+        active_running: List[Dict[str, Any]] = []
         needs_recovery: List[Dict[str, Any]] = []
         needs_review: List[Dict[str, Any]] = []
         outcome_ready: List[Dict[str, Any]] = []
         for r in rows:
             item = self._row_to_dict(r)
             st = str(item.get("status") or "").upper()
-            if st in RECOVERY_NEEDED_STATUSES or st == "PAUSED":
+            if st in ("QUEUED", "RUNNING", "RESUMING", "PAUSING", "STOPPING"):
+                active_running.append(item)
+            elif st in RECOVERY_NEEDED_STATUSES or st in ("PAUSED", "STOPPED"):
                 needs_recovery.append(item)
             elif st in REVIEW_READY_STATUSES:
                 needs_review.append(item)
             elif st == "OUTCOME_READY":
                 outcome_ready.append(item)
         return {
+            "active_running": active_running,
             "needs_recovery": needs_recovery,
             "needs_review": needs_review,
             "outcome_ready": outcome_ready,

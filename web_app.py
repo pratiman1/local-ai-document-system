@@ -169,6 +169,7 @@ from services.library_history_orchestrator import (
     resolve_job_download_bytes,
 )
 from web.guided_outcome_workspace import (
+    render_cross_tab_job_dock,
     render_guided_outcome_workspace,
     render_top_recovery_and_ready_pills,
 )
@@ -9237,7 +9238,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
         coordinator=job_coordinator,
         bg_runner=bg_runner,
     )
-    _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
+    # Only render legacy background banner if there is an actively running in-memory job
+    # (prevents old stopped jobs from stacking on top of the 5-Step Guided Outcome Journey)
+    _active_live_bg = [
+        _bj for _bj in bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
+        if str(_bj.get("status") or "").lower() in ("running", "queued", "pausing", "resuming")
+    ]
+    if _active_live_bg:
+        _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
 
     # Sidebar: KLINGUA AI brand (Stacked Logo + Circular Badge), Account info, Sign Out, Languages, Mode
     with st.sidebar:
@@ -9678,94 +9686,176 @@ def _render_app_core(settings: WebServerSettings) -> None:
         else:
             st.success(_n_msg)
 
-    # Phase 25: Guided Workflow Stepper Strip (live status + 1-click Next Step jump)
-    _wf_state = compute_guided_workflow_state(
-        st.session_state,
-        active_tab_key=active_main_tab,
-        nyayaflow_enabled=nyayaflow_enabled,
-    )
-    with st.container(border=True):
-        _step_cols = st.columns([1.15, 1.15, 1.2, 1.15, 1.35])
-        for _sc, _s_item in zip(_step_cols[:4], _wf_state["steps"]):
-            with _sc:
-                _is_cur = _s_item["current"]
-                _lbl = f"{_s_item['badge']} **{_s_item['short_label']}**" if _is_cur else f"{_s_item['badge']} {_s_item['short_label']}"
-                if st.button(
-                    _lbl,
-                    key=f"guided_step_btn_{_s_item['tab_key']}",
-                    width="stretch",
-                    disabled=_is_cur,
-                    help=_s_item["hint"],
-                ):
-                    request_tab_navigation(st.session_state, _s_item["tab_key"])
-                    st.rerun()
-        with _step_cols[4]:
-            _nxt = _wf_state["next_step"]
-            if _nxt and _nxt["tab_key"] != active_main_tab:
-                if st.button(
-                    f"Next: Step {_nxt['step']} →",
-                    type="primary",
-                    key="guided_next_step_btn",
-                    width="stretch",
-                    help=_nxt["hint"],
-                ):
-                    request_tab_navigation(st.session_state, _nxt["tab_key"])
-                    st.rerun()
-            else:
-                st.caption(f"Progress: {_wf_state['completed_count']}/{_wf_state['total_steps']} steps done")
-
-    # Guided Outcome Journey — Persistent Top-Bar Recovery & Finalize Pills
+    # Guided Outcome Journey — Single Unified Top Control (Zero Duplicate Banners / Zero 4-vs-5 Step Clashes)
     _durable_store = getattr(bg_runner, "durable_store", None)
-    _rec_summary = render_top_recovery_and_ready_pills(
-        st,
-        durable_store=_durable_store,
-        user_id=current_user.user_id,
-        tenant_id=current_user.tenant_id,
-    )
-    if _durable_store is not None and active_main_tab == "translate":
-        _focus_jid = str(st.session_state.get("active_journey_job_id") or "").strip()
-        _focus_job = (
-            _durable_store.get_job(job_id=_focus_jid, user_id=current_user.user_id, tenant_id=current_user.tenant_id)
-            if _focus_jid
-            else None
-        )
-        if _focus_job is None:
-            for _bucket in ("needs_recovery", "needs_review", "outcome_ready"):
-                if _rec_summary.get(_bucket):
-                    _focus_job = _rec_summary[_bucket][0]
-                    st.session_state["active_journey_job_id"] = _focus_job["id"]
-                    break
-        if _focus_job is not None:
-            _pb_cur = st.session_state.get("processed_bundle") or {}
-            _ctx_hub = None
-            _sp_hub = None
-            try:
-                _ctx_hub = auth_db.mint_verified_context_for_session(session_token)
-            except Exception:
-                _ctx_hub = None
-            try:
-                from services.runtime_secrets import get_runtime_secrets_service as _get_rts_hub
-                _sp_hub = _get_rts_hub().get_spaces_client()
-            except Exception:
-                _sp_hub = None
-            _fresh_hub = resolve_job_download_bytes(
-                _focus_job,
-                processed_bundle=_pb_cur if isinstance(_pb_cur, dict) else None,
-                ctx=_ctx_hub,
-                storage_manager=storage_manager,
-                spaces_client=_sp_hub,
+
+    def _dock_pause_job(target_jid: str) -> None:
+        bg_runner.pause_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+
+    def _dock_stop_job(target_jid: str) -> None:
+        bg_runner.cancel_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+
+    def _dock_resume_paused(target_jid: str) -> None:
+        resumed = bg_runner.resume_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        if not resumed and _durable_store is not None:
+            _durable_store.update_job_progress(
+                target_jid,
+                status="RESUMING",
+                current_stage_label="Resuming from saved checkpoint...",
+                event_type="recovery",
+                event_message="User clicked Resume from Guided Outcome Journey",
             )
-            render_guided_outcome_workspace(
-                st,
-                job_record=_focus_job,
-                durable_store=_durable_store,
+
+    def _dock_resume_worker(recovery_res: Dict[str, Any]) -> None:
+        _r_job = recovery_res.get("job") or {}
+        _r_jid = str(_r_job.get("id") or st.session_state.get("active_journey_job_id") or "")
+        if _r_jid:
+            bg_runner.resume_job(current_user.tenant_id, _r_jid, user_id=current_user.user_id)
+            st.session_state["active_journey_job_id"] = _r_jid
+            st.session_state[f"cross_tab_recovery_drawer_open_{_r_jid}"] = False
+
+    _rec_summary: Dict[str, List[Dict[str, Any]]] = {
+        "active_running": [],
+        "needs_recovery": [],
+        "needs_review": [],
+        "outcome_ready": [],
+    }
+    if _durable_store is not None:
+        try:
+            _rec_summary = _durable_store.get_recovery_and_ready_summary(
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
-                nyayaflow_enabled=nyayaflow_enabled,
-                pdf_bytes=_fresh_hub.get("pdf_bytes"),
-                docx_bytes=_fresh_hub.get("docx_bytes"),
-                key_prefix="guided_ws",
             )
+        except Exception:
+            pass
+
+    _all_attention_jobs: List[Dict[str, Any]] = (
+        list(_rec_summary.get("active_running") or [])
+        + list(_rec_summary.get("needs_recovery") or [])
+        + list(_rec_summary.get("needs_review") or [])
+        + list(_rec_summary.get("outcome_ready") or [])
+    )
+
+    _focus_job: Optional[Dict[str, Any]] = None
+    if _durable_store is not None:
+        _focus_jid = str(st.session_state.get("active_journey_job_id") or "").strip()
+        if _focus_jid:
+            _focus_job = _durable_store.get_job(
+                job_id=_focus_jid,
+                user_id=current_user.user_id,
+                tenant_id=current_user.tenant_id,
+            )
+        if _focus_job is None and _all_attention_jobs:
+            _focus_job = _all_attention_jobs[0]
+            st.session_state["active_journey_job_id"] = _focus_job["id"]
+
+    _journey_hidden = bool(
+        _focus_job is not None
+        and st.session_state.get("_hide_journey_card_jid") == str(_focus_job.get("id") or "")
+    )
+    _showing_full_journey = bool(
+        _durable_store is not None
+        and active_main_tab == "translate"
+        and _focus_job is not None
+        and not _journey_hidden
+    )
+
+    # Render ONLY ONE top guidance bar:
+    #   - On `translate` with an active/attention job -> Full 5-Step Guided Outcome Journey (never duplicated with Dock or old 4-Step bar)
+    #   - On other tabs with an active/attention job -> Compact Cross-Tab Job Dock
+    #   - When no job needs attention (or user clicked Hide) -> Compact 4-Step Workflow Strip
+    if _showing_full_journey and _focus_job is not None:
+        _pb_cur = st.session_state.get("processed_bundle") or {}
+        _ctx_hub = None
+        _sp_hub = None
+        try:
+            _ctx_hub = auth_db.mint_verified_context_for_session(session_token)
+        except Exception:
+            _ctx_hub = None
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service as _get_rts_hub
+            _sp_hub = _get_rts_hub().get_spaces_client()
+        except Exception:
+            _sp_hub = None
+        _fresh_hub = resolve_job_download_bytes(
+            _focus_job,
+            processed_bundle=_pb_cur if isinstance(_pb_cur, dict) else None,
+            ctx=_ctx_hub,
+            storage_manager=storage_manager,
+            spaces_client=_sp_hub,
+        )
+        render_guided_outcome_workspace(
+            st,
+            job_record=_focus_job,
+            durable_store=_durable_store,
+            user_id=current_user.user_id,
+            tenant_id=current_user.tenant_id,
+            nyayaflow_enabled=nyayaflow_enabled,
+            pdf_bytes=_fresh_hub.get("pdf_bytes"),
+            docx_bytes=_fresh_hub.get("docx_bytes"),
+            on_resume_worker=_dock_resume_worker,
+            on_resume_paused_job=_dock_resume_paused,
+            on_pause_job=_dock_pause_job,
+            on_stop_job=_dock_stop_job,
+            attention_jobs=_all_attention_jobs,
+            key_prefix="guided_ws",
+        )
+    elif _durable_store is not None and _all_attention_jobs and active_main_tab != "translate":
+        render_cross_tab_job_dock(
+            st,
+            durable_store=_durable_store,
+            user_id=current_user.user_id,
+            tenant_id=current_user.tenant_id,
+            active_tab_key=active_main_tab,
+            on_resume_worker=_dock_resume_worker,
+            on_pause_job=_dock_pause_job,
+            on_stop_job=_dock_stop_job,
+            on_resume_paused_job=_dock_resume_paused,
+        )
+    else:
+        if _journey_hidden and _focus_job is not None:
+            _rh1, _rh2 = st.columns([3.2, 1.2])
+            with _rh1:
+                st.caption(f"🧭 Active job `{_focus_job.get('original_filename', '')}` (`{_focus_job.get('status', '')}`) is minimized.")
+            with _rh2:
+                if st.button("🧭 Show Job Journey", key="reopen_hidden_journey_btn", width="stretch"):
+                    st.session_state.pop("_hide_journey_card_jid", None)
+                    st.rerun()
+        # Compact 4-Step Workflow Strip (shown only when no 5-Step Journey / Dock is active)
+        _wf_state = compute_guided_workflow_state(
+            st.session_state,
+            active_tab_key=active_main_tab,
+            nyayaflow_enabled=nyayaflow_enabled,
+        )
+        with st.container(border=True):
+            _step_cols = st.columns([1.15, 1.15, 1.2, 1.15, 1.35])
+            for _sc, _s_item in zip(_step_cols[:4], _wf_state["steps"]):
+                with _sc:
+                    _is_cur = _s_item["current"]
+                    _lbl = f"{_s_item['badge']} **{_s_item['short_label']}**" if _is_cur else f"{_s_item['badge']} {_s_item['short_label']}"
+                    if st.button(
+                        _lbl,
+                        key=f"guided_step_btn_{_s_item['tab_key']}",
+                        width="stretch",
+                        disabled=_is_cur,
+                        help=_s_item["hint"],
+                    ):
+                        request_tab_navigation(st.session_state, _s_item["tab_key"])
+                        st.rerun()
+            with _step_cols[4]:
+                _nxt = _wf_state["next_step"]
+                if _nxt and _nxt["tab_key"] != active_main_tab:
+                    if st.button(
+                        f"Next: Step {_nxt['step']} →",
+                        type="primary",
+                        key="guided_next_step_btn",
+                        width="stretch",
+                        help=_nxt["hint"],
+                    ):
+                        request_tab_navigation(st.session_state, _nxt["tab_key"])
+                        st.rerun()
+                else:
+                    st.caption(f"Progress: {_wf_state['completed_count']}/{_wf_state['total_steps']} steps done")
 
     if is_admin:
         if active_main_tab == "threads":

@@ -128,6 +128,238 @@ def render_top_recovery_and_ready_pills(
     return summary
 
 
+def _build_dock_status_badge_html(status: str, filename: str, stage_label: str, pct: float, done_u: int, total_u: int) -> str:
+    """Compact high-contrast HTML visual status banner for the Cross-Tab Job Dock."""
+    st_u = str(status or "").upper()
+    if st_u in ("RUNNING", "RESUMING", "QUEUED"):
+        bg, border, fg, icon = "#eff6ff", "#2563eb", "#1e3a8a", "🔄" if st_u == "RESUMING" else "🟢"
+    elif st_u in ("ACTION_REQUIRED", "FAILED", "INTERRUPTED"):
+        bg, border, fg, icon = "#fef2f2", "#ef4444", "#991b1b", "⚠️"
+    elif st_u in ("PAUSED", "PAUSING", "STOPPED", "STOPPING"):
+        bg, border, fg, icon = "#fffbeb", "#f59e0b", "#92400e", "⏸️"
+    elif st_u in ("COMPLETED", "NEEDS_REVIEW", "OUTCOME_READY"):
+        bg, border, fg, icon = "#ecfdf5", "#10b981", "#065f46", "✅"
+    else:
+        bg, border, fg, icon = "#f8fafc", "#cbd5e1", "#334155", "ℹ️"
+
+    safe_name = html_lib.escape(filename or "document")
+    safe_stage = html_lib.escape(stage_label or st_u)
+    units_txt = f"Page {done_u}/{total_u} • {pct:.0f}%" if total_u > 0 else f"{pct:.0f}%"
+    return (
+        f"<div style='padding:8px 12px;border-radius:10px;background:{bg};"
+        f"border:1.5px solid {border};color:{fg};display:flex;justify-content:space-between;"
+        f"align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;'>"
+        f"<div style='font-size:13px;font-weight:700;'>{icon} {st_u} — <code>{safe_name}</code></div>"
+        f"<div style='font-size:12.5px;'>{safe_stage} &nbsp;|&nbsp; <strong>{units_txt}</strong></div>"
+        f"</div>"
+    )
+
+
+def render_cross_tab_job_dock(
+    st: Any,
+    *,
+    durable_store: Optional[DurableJobStore],
+    user_id: str,
+    tenant_id: str,
+    active_tab_key: str = "translate",
+    on_resume_worker: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_pause_job: Optional[Callable[[str], None]] = None,
+    on_stop_job: Optional[Callable[[str], None]] = None,
+    on_resume_paused_job: Optional[Callable[[str], None]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Always-on Cross-Tab Visual Job & Recovery Dock rendered consistently above EVERY tab.
+    Guarantees:
+      - `⚠️ Resume Interrupted / Failed Job` NEVER vanishes when switching tabs or clicking Retry.
+      - Live visual progress bar + stage explanation shows what the system is doing right now.
+      - Inline 4-Action Recovery Drawer works directly on ANY tab (no forced context loss).
+    """
+    empty: Dict[str, List[Dict[str, Any]]] = {
+        "active_running": [],
+        "needs_recovery": [],
+        "needs_review": [],
+        "outcome_ready": [],
+    }
+    if durable_store is None or not user_id or not tenant_id:
+        return empty
+
+    summary = durable_store.get_recovery_and_ready_summary(user_id=user_id, tenant_id=tenant_id)
+    active_jobs = summary.get("active_running") or []
+    rec_jobs = summary.get("needs_recovery") or []
+    rev_jobs = summary.get("needs_review") or []
+    out_jobs = summary.get("outcome_ready") or []
+
+    all_attention = active_jobs + rec_jobs + rev_jobs + out_jobs
+    if not all_attention:
+        return summary
+
+    # Preserve selected job across tab switches; default to highest-priority (active -> recovery -> review -> outcome)
+    selected_jid = str(st.session_state.get("active_journey_job_id") or "").strip()
+    focus_job = next((j for j in all_attention if str(j.get("id")) == selected_jid), None)
+    if focus_job is None:
+        focus_job = all_attention[0]
+        st.session_state["active_journey_job_id"] = focus_job["id"]
+
+    jid = str(focus_job["id"])
+    st_code = str(focus_job.get("status") or "QUEUED").upper()
+    fname = str(focus_job.get("original_filename") or "document")
+    stage_lbl = str(focus_job.get("current_stage_label") or st_code)
+    pct = max(0.0, min(100.0, float(focus_job.get("progress_percent") or 0.0)))
+    done_u = int(focus_job.get("completed_units") or 0)
+    total_u = int(focus_job.get("total_units") or 0)
+    drawer_key = f"cross_tab_recovery_drawer_open_{jid}"
+
+    with st.container(border=True):
+        # 1. Visual status strip showing exact live state & what the system is doing
+        st.markdown(
+            _build_dock_status_badge_html(st_code, fname, stage_lbl, pct, done_u, total_u),
+            unsafe_allow_html=True,
+        )
+        if st_code in ("QUEUED", "RUNNING", "RESUMING", "PAUSING", "PAUSED", "ACTION_REQUIRED", "FAILED", "INTERRUPTED"):
+            if hasattr(st, "progress"):
+                st.progress(max(0.0, min(1.0, pct / 100.0)))
+
+        # 2. Consistent cross-tab action row (same buttons & visibility on EVERY tab)
+        c1, c2, c3, c4 = st.columns([1.8, 1.5, 1.3, 1.4])
+        with c1:
+            if rec_jobs:
+                top_r = rec_jobs[0]
+                is_open = bool(st.session_state.get(drawer_key, False))
+                btn_lbl = (
+                    f"🔽 Hide Recovery Actions ({len(rec_jobs)})"
+                    if (is_open and top_r["id"] == jid)
+                    else f"⚠️ Resume Interrupted / Failed Job ({len(rec_jobs)})"
+                )
+                if st.button(
+                    btn_lbl,
+                    type="primary",
+                    width="stretch",
+                    key=f"dock_recover_btn_{active_tab_key}_{top_r['id']}",
+                ):
+                    st.session_state["active_journey_job_id"] = top_r["id"]
+                    st.session_state[f"cross_tab_recovery_drawer_open_{top_r['id']}"] = not (is_open and top_r["id"] == jid)
+                    st.rerun()
+            elif st_code in ("RUNNING", "RESUMING", "QUEUED"):
+                if st.button(
+                    "⏸️ Pause Job",
+                    width="stretch",
+                    key=f"dock_pause_btn_{active_tab_key}_{jid}",
+                ):
+                    if callable(on_pause_job):
+                        on_pause_job(jid)
+                    st.rerun()
+            elif rev_jobs:
+                top_v = rev_jobs[0]
+                if st.button(
+                    f"📝 Review & Approve ({len(rev_jobs)})",
+                    type="primary",
+                    width="stretch",
+                    key=f"dock_review_btn_{active_tab_key}_{top_v['id']}",
+                ):
+                    st.session_state["active_journey_job_id"] = top_v["id"]
+                    request_tab_navigation(st.session_state, "translate", notice=f"Opened Step 3 Review for `{top_v.get('original_filename', '')}`.", notice_level="info")
+                    st.rerun()
+            elif out_jobs:
+                top_o = out_jobs[0]
+                if st.button(
+                    f"📦 Open Final Outcome ({len(out_jobs)})",
+                    type="primary",
+                    width="stretch",
+                    key=f"dock_outcome_btn_{active_tab_key}_{top_o['id']}",
+                ):
+                    st.session_state["active_journey_job_id"] = top_o["id"]
+                    request_tab_navigation(st.session_state, "translate", notice=f"Opened Step 4 Final Outcome Hub for `{top_o.get('original_filename', '')}`.", notice_level="success")
+                    st.rerun()
+
+        with c2:
+            if st_code == "PAUSED" and callable(on_resume_paused_job):
+                if st.button(
+                    "▶️ Resume Paused Job",
+                    type="primary",
+                    width="stretch",
+                    key=f"dock_resume_paused_{active_tab_key}_{jid}",
+                ):
+                    on_resume_paused_job(jid)
+                    st.rerun()
+            elif st_code in ("RUNNING", "RESUMING", "QUEUED"):
+                if st.button(
+                    "⏹️ Stop Job",
+                    width="stretch",
+                    key=f"dock_stop_btn_{active_tab_key}_{jid}",
+                ):
+                    if callable(on_stop_job):
+                        on_stop_job(jid)
+                    st.rerun()
+            elif rev_jobs and rec_jobs:
+                top_v = rev_jobs[0]
+                if st.button(
+                    f"📝 Review Ready ({len(rev_jobs)})",
+                    width="stretch",
+                    key=f"dock_rev_alt_{active_tab_key}_{top_v['id']}",
+                ):
+                    st.session_state["active_journey_job_id"] = top_v["id"]
+                    request_tab_navigation(st.session_state, "translate")
+                    st.rerun()
+            elif out_jobs and (rec_jobs or rev_jobs):
+                top_o = out_jobs[0]
+                if st.button(
+                    f"📦 Final Outcome ({len(out_jobs)})",
+                    width="stretch",
+                    key=f"dock_out_alt_{active_tab_key}_{top_o['id']}",
+                ):
+                    st.session_state["active_journey_job_id"] = top_o["id"]
+                    request_tab_navigation(st.session_state, "translate")
+                    st.rerun()
+
+        with c3:
+            if active_tab_key != "translate":
+                if st.button(
+                    "📖 Open Job Workspace",
+                    width="stretch",
+                    key=f"dock_jump_ws_{active_tab_key}_{jid}",
+                ):
+                    st.session_state["active_journey_job_id"] = jid
+                    request_tab_navigation(st.session_state, "translate")
+                    st.rerun()
+            else:
+                st.caption(f"Job ID: `{jid[:12]}`")
+
+        with c4:
+            if len(all_attention) > 1 and hasattr(st, "selectbox"):
+                ids = [str(j["id"]) for j in all_attention]
+                label_map = {
+                    str(j["id"]): f"{j.get('status')} • {str(j.get('original_filename') or j['id'])[:22]}"
+                    for j in all_attention
+                }
+                picked = st.selectbox(
+                    "Active Job",
+                    options=ids,
+                    index=ids.index(jid) if jid in ids else 0,
+                    format_func=lambda x: label_map.get(x, x),
+                    label_visibility="collapsed",
+                    key=f"dock_job_sel_{active_tab_key}",
+                )
+                if picked and picked != jid:
+                    st.session_state["active_journey_job_id"] = picked
+                    st.rerun()
+            else:
+                st.caption(f"Active Jobs: {len(active_jobs)} • Recovery: {len(rec_jobs)}")
+
+        # 3. Inline 4-Action Recovery Drawer (works directly on ANY tab without losing user's place!)
+        if st.session_state.get(drawer_key, False) and st_code in ("ACTION_REQUIRED", "FAILED", "INTERRUPTED", "PAUSED", "STOPPED"):
+            render_failure_recovery_card(
+                st,
+                job_record=focus_job,
+                durable_store=durable_store,
+                user_id=user_id,
+                tenant_id=tenant_id,
+                on_resume_worker=on_resume_worker,
+                key_prefix=f"dock_inline_rec_{active_tab_key}",
+            )
+
+    return summary
+
+
 def render_failure_recovery_card(
     st: Any,
     *,
@@ -200,14 +432,19 @@ def render_guided_outcome_workspace(
     quality_report_md: str = "",
     on_generate_final_artifacts: Optional[Callable[[Dict[str, Any], bool], Dict[str, Any]]] = None,
     on_resume_worker: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_resume_paused_job: Optional[Callable[[str], None]] = None,
+    on_pause_job: Optional[Callable[[str], None]] = None,
+    on_stop_job: Optional[Callable[[str], None]] = None,
     on_send_to_nyayaflow: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_start_new_translation: Optional[Callable[[], None]] = None,
+    attention_jobs: Optional[List[Dict[str, Any]]] = None,
     key_prefix: str = "journey",
 ) -> None:
     """
     Renders the unified 5-Step Guided Outcome Workspace for `job_record`:
       - Always-visible 5-Step Visual Journey Bar + "What To Do Next" Action Banner
       - Step 2 Recovery Card (if `ACTION_REQUIRED` / `FAILED` / `INTERRUPTED`)
+      - Step 2 Paused / Stopped / Running Action Controls (NEVER a dead-end "click Resume" with no button!)
       - Step 3 Review, Polish & Explicit Sign-Off (`COMPLETED` / `NEEDS_REVIEW`)
       - Step 4 Final Outcome & Delivery Hub (`OUTCOME_READY`)
       - Step 5 Closed & Archived Receipt (`CLOSED`)
@@ -219,7 +456,34 @@ def render_guided_outcome_workspace(
     banner = journey["next_banner"]
 
     with st.container(border=True):
-        st.markdown(f"#### 🧭 Guided Outcome Journey — `{fname}` (`{st_code}`)")
+        # Compact header with optional job switcher (if multiple jobs need attention) & Hide Card button
+        _hdr_c1, _hdr_c2, _hdr_c3 = st.columns([2.6, 1.5, 0.7])
+        with _hdr_c1:
+            st.markdown(f"#### 🧭 Guided Outcome Journey — `{fname}` (`{st_code}`)")
+        with _hdr_c2:
+            _att_list = list(attention_jobs or [])
+            if len(_att_list) > 1 and hasattr(st, "selectbox"):
+                _att_ids = [str(j["id"]) for j in _att_list]
+                _att_labels = {
+                    str(j["id"]): f"{j.get('status')} • {str(j.get('original_filename') or j['id'])[:24]}"
+                    for j in _att_list
+                }
+                _picked_j = st.selectbox(
+                    "Switch Active Job",
+                    options=_att_ids,
+                    index=_att_ids.index(jid) if jid in _att_ids else 0,
+                    format_func=lambda x: _att_labels.get(x, x),
+                    label_visibility="collapsed",
+                    key=f"{key_prefix}_switch_job_sel",
+                )
+                if _picked_j and _picked_j != jid:
+                    st.session_state["active_journey_job_id"] = _picked_j
+                    st.rerun()
+        with _hdr_c3:
+            if st.button("✖ Hide", key=f"{key_prefix}_hide_card_{jid}", width="stretch", help="Hide this journey card to focus on Step 1 Upload"):
+                st.session_state["_hide_journey_card_jid"] = jid
+                st.rerun()
+
         st.markdown(build_5step_journey_bar_html(journey), unsafe_allow_html=True)
 
         # Persistent "What To Do Next" Action Banner (never disappears on rerun)
@@ -245,6 +509,85 @@ def render_guided_outcome_workspace(
                 on_resume_worker=on_resume_worker,
                 key_prefix=f"{key_prefix}_rec",
             )
+            return
+
+        # Step 2: PAUSED / STOPPED — Real Actionable Buttons (Zero Dead-End!)
+        if st_code in ("PAUSED", "STOPPED"):
+            _done_u = int(job_record.get("completed_units") or 0)
+            p1, p2, p3 = st.columns([1.6, 1.5, 1.3])
+            with p1:
+                if st.button(
+                    "▶️ Resume From Checkpoint",
+                    type="primary",
+                    width="stretch",
+                    key=f"{key_prefix}_resume_paused_{jid}",
+                    help="Resumes processing from the last saved checkpoint without redoing completed pages.",
+                ):
+                    if callable(on_resume_paused_job):
+                        on_resume_paused_job(jid)
+                    else:
+                        res = execute_recovery_action(
+                            durable_store,
+                            jid,
+                            user_id=user_id,
+                            tenant_id=tenant_id,
+                            action="retry_from_point",
+                        )
+                        if res.get("ok") and callable(on_resume_worker):
+                            on_resume_worker(res)
+                    st.rerun()
+            with p2:
+                if _done_u > 0:
+                    if st.button(
+                        f"📦 Use {_done_u} Preserved Page(s) → Step 3",
+                        width="stretch",
+                        key=f"{key_prefix}_partial_paused_{jid}",
+                        help="Freeze preserved pages and jump straight to Step 3 Review & Download.",
+                    ):
+                        execute_recovery_action(
+                            durable_store,
+                            jid,
+                            user_id=user_id,
+                            tenant_id=tenant_id,
+                            action="close_partial",
+                        )
+                        st.rerun()
+                else:
+                    if st.button(
+                        "➕ Start Fresh Translation",
+                        width="stretch",
+                        key=f"{key_prefix}_fresh_paused_{jid}",
+                    ):
+                        durable_store.close_job(jid, closed_by=user_id)
+                        st.session_state.pop("active_journey_job_id", None)
+                        st.rerun()
+            with p3:
+                if st.button(
+                    "✖ Dismiss / Clear Job",
+                    width="stretch",
+                    key=f"{key_prefix}_dismiss_paused_{jid}",
+                    help="Archives this paused job so it no longer appears at the top of your workspace.",
+                ):
+                    durable_store.close_job(jid, closed_by=user_id)
+                    st.session_state.pop("active_journey_job_id", None)
+                    st.rerun()
+            return
+
+        # Step 2: RUNNING / QUEUED / RESUMING — Compact Live Controls
+        if st_code in ("RUNNING", "RESUMING", "QUEUED", "PAUSING", "STOPPING"):
+            r1, r2, r3 = st.columns([1.4, 1.4, 2.0])
+            with r1:
+                if st_code in ("RUNNING", "RESUMING") and callable(on_pause_job):
+                    if st.button("⏸️ Pause", width="stretch", key=f"{key_prefix}_live_pause_{jid}"):
+                        on_pause_job(jid)
+                        st.rerun()
+            with r2:
+                if callable(on_stop_job):
+                    if st.button("⏹️ Stop & Keep Pages", width="stretch", key=f"{key_prefix}_live_stop_{jid}"):
+                        on_stop_job(jid)
+                        st.rerun()
+            with r3:
+                st.caption(f"Job `{jid[:12]}` · `{float(job_record.get('progress_percent') or 0.0):.0f}%` complete")
             return
 
         # Step 3: Review, Polish & Human Sign-Off
