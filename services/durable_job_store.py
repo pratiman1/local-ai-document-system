@@ -859,6 +859,136 @@ class DurableJobStore:
             updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (str(job_id),)).fetchone()
             return self._row_to_dict(updated) if updated else None
 
+    def force_pause_job(
+        self,
+        job_id: str,
+        *,
+        user_id: str,
+        tenant_id: str,
+        reason: str = "Paused by user",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Immediately marks a job `PAUSED` in SQLite WAL even if no live worker thread
+        is attached in memory (prevents dead Pause buttons on orphaned jobs).
+        """
+        now = _iso_now()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM background_jobs WHERE id = ? AND user_id = ? AND tenant_id = ?",
+                (str(job_id), str(user_id), str(tenant_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'PAUSED',
+                    current_stage_label = ?,
+                    updated_at = ?
+                WHERE id = ? AND user_id = ? AND tenant_id = ?
+                """,
+                (str(reason), now, str(job_id), str(user_id), str(tenant_id)),
+            )
+            conn.execute(
+                """
+                INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                VALUES (?, ?, 'status', ?, '{"status":"PAUSED","force_paused":true}', ?)
+                """,
+                (str(job_id), str(user_id), str(reason), now),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (str(job_id),)).fetchone()
+            return self._row_to_dict(updated) if updated else None
+
+    def reconcile_orphaned_active_jobs(
+        self,
+        *,
+        live_job_ids: Optional[Sequence[str]] = None,
+        user_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        min_stale_seconds: float = 15.0,
+    ) -> List[str]:
+        """
+        Detects durable jobs stuck in `RUNNING`, `RESUMING`, `QUEUED`, `PAUSING`, or `STOPPING`
+        that have NO live worker thread in memory and have not updated for `min_stale_seconds`,
+        and transitions them to `ACTION_REQUIRED` with a clear recovery checkpoint.
+        """
+        live_set = {str(j) for j in (live_job_ids or []) if str(j).strip()}
+        now_dt = datetime.now(timezone.utc)
+        now_iso = _iso_now()
+        reconciled: List[str] = []
+
+        clauses = ["status IN ('RUNNING', 'RESUMING', 'QUEUED', 'PAUSING', 'STOPPING')"]
+        params: List[Any] = []
+        if user_id:
+            clauses.append("user_id = ?")
+            params.append(str(user_id))
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(str(tenant_id))
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM background_jobs WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            ).fetchall()
+            for r in rows:
+                d = self._row_to_dict(r)
+                jid = str(d["id"])
+                if jid in live_set:
+                    continue
+                if min_stale_seconds > 0:
+                    try:
+                        upd_raw = str(d.get("updated_at") or "").replace("Z", "+00:00")
+                        upd_dt = datetime.fromisoformat(upd_raw)
+                        if upd_dt.tzinfo is None:
+                            upd_dt = upd_dt.replace(tzinfo=timezone.utc)
+                        if (now_dt - upd_dt).total_seconds() < float(min_stale_seconds):
+                            continue
+                    except Exception:
+                        pass
+                done_u = int(d.get("completed_units") or 0)
+                total_u = int(d.get("total_units") or 0)
+                fp = done_u + 1
+                fc = dict(d.get("failure_checkpoint") or {})
+                fc.setdefault("failed_page", fp)
+                fc.setdefault("total_pages", total_u if total_u > 0 else 0)
+                fc.setdefault("failed_stage", str(d.get("current_stage_label") or d.get("status") or "Translation"))
+                fc.setdefault("succeeded_pages", list(range(1, done_u + 1)))
+                fc.setdefault("succeeded_count", done_u)
+                fc["plain_reason"] = (
+                    "No background worker is currently attached to this job "
+                    "(likely interrupted by a server restart or stalled resume)."
+                )
+                fc["recommended_fix"] = (
+                    "Click 'Retry From Failed Point' to spawn a fresh worker if the input file is cached, "
+                    "or 'Stop & Clear' / 'Close With Partial Outcome' to move on."
+                )
+                fc["technical_detail"] = f"Orphaned {d.get('status')} job detected with 0 live threads."
+                stage_msg = (
+                    f"Worker detached at Page {fp}" + (f" of {total_u}" if total_u > 0 else "") + " — Action Required"
+                )
+                conn.execute(
+                    """
+                    UPDATE background_jobs
+                    SET status = 'ACTION_REQUIRED',
+                        current_stage_label = ?,
+                        error_details = ?,
+                        failure_checkpoint_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (stage_msg, fc["plain_reason"], json.dumps(fc, ensure_ascii=False), now_iso, jid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                    VALUES (?, ?, 'recovery', ?, '{"status":"ACTION_REQUIRED","orphaned":true}', ?)
+                    """,
+                    (jid, str(d["user_id"]), stage_msg, now_iso),
+                )
+                reconciled.append(jid)
+        return reconciled
+
     def delete_job(self, job_id: str, *, user_id: str, tenant_id: str) -> bool:
         """Deletes a single durable job and its event history (strict user + tenant ownership)."""
         with self._lock, self._connect() as conn:

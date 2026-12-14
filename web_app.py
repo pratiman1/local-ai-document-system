@@ -10138,7 +10138,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
     _durable_store = getattr(bg_runner, "durable_store", None)
 
     def _dock_pause_job(target_jid: str) -> None:
-        bg_runner.pause_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        paused = bg_runner.pause_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        if not paused and _durable_store is not None:
+            _durable_store.force_pause_job(
+                target_jid,
+                user_id=current_user.user_id,
+                tenant_id=current_user.tenant_id,
+                reason="Paused by user",
+            )
 
     def _dock_stop_job(target_jid: str) -> None:
         bg_runner.cancel_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
@@ -10152,23 +10159,117 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if st.session_state.get("active_journey_job_id") == target_jid:
             st.session_state.pop("active_journey_job_id", None)
 
+    def _respawn_or_resume_job(target_jid: str, *, fallback_mode: str = "") -> bool:
+        """
+        Resumes a live paused thread OR spawns a real new background worker from
+        persisted input bytes. Never leaves a job in a ghost `RESUMING` state with 0 threads.
+        """
+        if bg_runner.resume_job(current_user.tenant_id, target_jid, user_id=current_user.user_id):
+            st.session_state["active_journey_job_id"] = target_jid
+            st.session_state["active_bg_job_id"] = target_jid
+            return True
+        if _durable_store is None:
+            return False
+        row = _durable_store.get_job(
+            job_id=target_jid,
+            user_id=current_user.user_id,
+            tenant_id=current_user.tenant_id,
+        )
+        if row is None:
+            return False
+        in_path_raw = str(row.get("input_payload_path") or "").strip()
+        has_cached_input = False
+        if in_path_raw:
+            try:
+                p_in = Path(in_path_raw).resolve()
+                has_cached_input = bool(
+                    _durable_store.artifacts_root.resolve() in p_in.parents and p_in.is_file()
+                )
+            except Exception:
+                has_cached_input = False
+        if has_cached_input:
+            try:
+                ctx_respawn = auth_db.mint_verified_context_for_session(session_token)
+                ckpt_r = dict(row.get("checkpoint_data") or {})
+                src_l = str(ckpt_r.get("source_lang") or source_lang or "eng")
+                tgt_ls = list(ckpt_r.get("target_langs") or target_langs or ["hin"])
+                bk_ctx = str(ckpt_r.get("book_context") or Path(str(row.get("original_filename") or "document")).stem)
+                new_id = bg_runner.resume_job_from_checkpoint(
+                    user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                    job_id=target_jid,
+                    runner_fn=run_multilang_processing_stages,
+                    runner_kwargs={
+                        "original_filename": str(row.get("original_filename") or "document.pdf"),
+                        "source_lang": src_l,
+                        "target_langs": tgt_ls,
+                        "mode": mode_choice,
+                        "domain_profile": domain_profile,
+                        "book_context": bk_ctx,
+                        "provider_name": "offline_only" if fallback_mode == "human_only" else provider_name,
+                        "model_name": model_name,
+                        "api_key": st.session_state.get("online_api_key", ""),
+                        "redaction_enabled": redaction_enabled,
+                        "ctx": ctx_respawn,
+                        "storage_manager": storage_manager,
+                        "settings": settings,
+                        "auth_db": auth_db,
+                        "speed_mode": speed_mode,
+                        "max_workers": int(selected_max_workers),
+                        "preferred_output_format": preferred_output_format,
+                        "literary_polish_mode": False if fallback_mode in ("human_only", "skip_polish_raw") else literary_polish_mode,
+                        "translate_images": False if fallback_mode == "skip_image_text" else bool(translate_images),
+                    },
+                    thread_registry=get_default_thread_registry(),
+                    auth_db=auth_db,
+                    job_coordinator=get_default_job_coordinator(),
+                )
+                if new_id:
+                    _durable_store.force_stop_job(
+                        target_jid,
+                        user_id=current_user.user_id,
+                        tenant_id=current_user.tenant_id,
+                        reason=f"Re-launched as live job {new_id[:12]}",
+                    )
+                    st.session_state["active_journey_job_id"] = new_id
+                    st.session_state["active_bg_job_id"] = new_id
+                    st.session_state["pipeline_step"] = 2
+                    return True
+            except Exception:
+                pass
+        # Honest fallback: NEVER leave the job frozen in ghost `RESUMING`
+        done_u = int(row.get("completed_units") or 0)
+        total_u = int(row.get("total_units") or 0)
+        fc_honest = dict(row.get("failure_checkpoint") or {})
+        fc_honest["failed_page"] = done_u + 1
+        fc_honest["total_pages"] = total_u if total_u > 0 else 0
+        fc_honest["plain_reason"] = (
+            "Original upload file is not cached on disk for automatic re-launch "
+            "(the previous server session ended before this job started translating)."
+        )
+        fc_honest["recommended_fix"] = (
+            "Click 'Stop & Clear' below, then re-select the book from Library (or upload again) in Step 1 to start a fresh live translation."
+        )
+        _durable_store.update_job_progress(
+            target_jid,
+            status="ACTION_REQUIRED",
+            current_stage_label="Cannot auto-resume — original file not cached (re-select in Step 1)",
+            error_details=fc_honest["plain_reason"],
+            failure_checkpoint=fc_honest,
+            event_type="recovery",
+            event_message="Auto-resume blocked: input file not cached on disk; returned to ACTION_REQUIRED.",
+        )
+        return False
+
     def _dock_resume_paused(target_jid: str) -> None:
-        resumed = bg_runner.resume_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
-        if not resumed and _durable_store is not None:
-            _durable_store.update_job_progress(
-                target_jid,
-                status="RESUMING",
-                current_stage_label="Resuming from saved checkpoint...",
-                event_type="recovery",
-                event_message="User clicked Resume from Guided Outcome Journey",
-            )
+        _respawn_or_resume_job(target_jid)
 
     def _dock_resume_worker(recovery_res: Dict[str, Any]) -> None:
         _r_job = recovery_res.get("job") or {}
         _r_jid = str(_r_job.get("id") or st.session_state.get("active_journey_job_id") or "")
+        _r_fb = str(recovery_res.get("fallback_mode") or "")
         if _r_jid:
-            bg_runner.resume_job(current_user.tenant_id, _r_jid, user_id=current_user.user_id)
-            st.session_state["active_journey_job_id"] = _r_jid
+            _respawn_or_resume_job(_r_jid, fallback_mode=_r_fb)
             st.session_state[f"cross_tab_recovery_drawer_open_{_r_jid}"] = False
 
     _rec_summary: Dict[str, List[Dict[str, Any]]] = {
@@ -10179,6 +10280,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
     }
     if _durable_store is not None:
         try:
+            _live_jids_now = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
+            _durable_store.reconcile_orphaned_active_jobs(
+                live_job_ids=_live_jids_now,
+                user_id=current_user.user_id,
+                tenant_id=current_user.tenant_id,
+                min_stale_seconds=15.0,
+            )
             _rec_summary = _durable_store.get_recovery_and_ready_summary(
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
@@ -10241,6 +10349,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             storage_manager=storage_manager,
             spaces_client=_sp_hub,
         )
+        _focus_worker_live = bool(
+            bg_runner.has_live_worker(current_user.tenant_id, str(_focus_job.get("id") or ""))
+        )
         render_guided_outcome_workspace(
             st,
             job_record=_focus_job,
@@ -10255,9 +10366,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
             on_pause_job=_dock_pause_job,
             on_stop_job=_dock_stop_job,
             attention_jobs=_all_attention_jobs,
+            worker_is_live=_focus_worker_live,
             key_prefix="guided_ws",
         )
     elif _durable_store is not None and _all_attention_jobs and active_main_tab != "translate":
+        _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
         render_cross_tab_job_dock(
             st,
             durable_store=_durable_store,
@@ -10268,6 +10381,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             on_pause_job=_dock_pause_job,
             on_stop_job=_dock_stop_job,
             on_resume_paused_job=_dock_resume_paused,
+            live_job_ids=_dock_live_ids,
         )
     else:
         if _journey_hidden and _focus_job is not None:

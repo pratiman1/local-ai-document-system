@@ -159,7 +159,9 @@ def execute_recovery_action(
     fc = dict(job.get("failure_checkpoint") or {})
     ckpt = dict(job.get("checkpoint_data") or {})
     fp = int(fc.get("failed_page") or (int(job.get("completed_units") or 0) + 1))
-    tp = max(fp, int(fc.get("total_pages") or job.get("total_units") or fp))
+    raw_total = int(fc.get("total_pages") or job.get("total_units") or 0)
+    tp = max(fp, raw_total) if raw_total > 0 else 0
+    page_span_txt = f"Page {fp} of {tp}" if tp > 0 else f"Page {fp}"
     skipped = list(dict.fromkeys([int(p) for p in (fc.get("skipped_pages") or ckpt.get("skipped_pages") or [])]))
 
     clean_action = (action or "").strip().lower()
@@ -169,7 +171,7 @@ def execute_recovery_action(
         updated = store.update_job_progress(
             job_id,
             status="RESUMING",
-            current_stage_label=f"Resuming from Page {fp} of {tp}",
+            current_stage_label=f"Resuming from {page_span_txt}",
             checkpoint_data=ckpt,
             error_details="",
             event_type="recovery",
@@ -185,7 +187,7 @@ def execute_recovery_action(
         updated = store.update_job_progress(
             job_id,
             status="RESUMING",
-            current_stage_label=f"Resuming from Page {fp} ({ckpt['fallback_mode']} fallback)",
+            current_stage_label=f"Resuming from {page_span_txt} ({ckpt['fallback_mode']} fallback)",
             checkpoint_data=ckpt,
             error_details="",
             event_type="recovery",
@@ -203,7 +205,7 @@ def execute_recovery_action(
         ckpt["needs_human_fix_pages"] = needs_fix
         ckpt["recovery_action"] = "skip_and_continue"
         next_page = fp + 1
-        if next_page > tp:
+        if tp > 0 and next_page > tp:
             updated = store.transition_to_needs_review(
                 job_id,
                 partial_outcome=False,
@@ -212,10 +214,11 @@ def execute_recovery_action(
             )
             return {"ok": True, "action": clean_action, "skipped_page": fp, "next_step": 3, "job": updated}
         ckpt["resume_from_page"] = next_page
+        next_span_txt = f"Page {next_page} of {tp}" if tp > 0 else f"Page {next_page}"
         updated = store.update_job_progress(
             job_id,
             status="RESUMING",
-            current_stage_label=f"Skipped Page {fp} (NEEDS_HUMAN_FIX) • Resuming Page {next_page} of {tp}",
+            current_stage_label=f"Skipped Page {fp} (NEEDS_HUMAN_FIX) • Resuming {next_span_txt}",
             checkpoint_data=ckpt,
             error_details="",
             event_type="recovery",

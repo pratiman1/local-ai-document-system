@@ -166,6 +166,7 @@ def render_cross_tab_job_dock(
     on_pause_job: Optional[Callable[[str], None]] = None,
     on_stop_job: Optional[Callable[[str], None]] = None,
     on_resume_paused_job: Optional[Callable[[str], None]] = None,
+    live_job_ids: Optional[List[str]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
     Always-on Cross-Tab Visual Job & Recovery Dock rendered consistently above EVERY tab.
@@ -208,6 +209,13 @@ def render_cross_tab_job_dock(
     done_u = int(focus_job.get("completed_units") or 0)
     total_u = int(focus_job.get("total_units") or 0)
     drawer_key = f"cross_tab_recovery_drawer_open_{jid}"
+    _dock_stalled = bool(
+        live_job_ids is not None
+        and st_code in ("RUNNING", "RESUMING", "QUEUED")
+        and jid not in {str(x) for x in live_job_ids}
+    )
+    if _dock_stalled:
+        stage_lbl = "⚠️ No live worker attached — click Stop Job or Re-Launch from Translate tab"
 
     with st.container(border=True):
         # 1. Visual status strip showing exact live state & what the system is doing
@@ -450,6 +458,7 @@ def render_guided_outcome_workspace(
     on_send_to_nyayaflow: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_start_new_translation: Optional[Callable[[], None]] = None,
     attention_jobs: Optional[List[Dict[str, Any]]] = None,
+    worker_is_live: Optional[bool] = None,
     key_prefix: str = "journey",
 ) -> None:
     """
@@ -585,9 +594,42 @@ def render_guided_outcome_workspace(
                     st.rerun()
             return
 
-        # Step 2: RUNNING / QUEUED / RESUMING — Compact Live Controls
+        # Step 2: RUNNING / QUEUED / RESUMING — Compact Live or Stalled Controls
         if st_code in ("RUNNING", "RESUMING", "QUEUED", "PAUSING", "STOPPING"):
-            r1, r2, r3 = st.columns([1.4, 1.4, 2.0])
+            _pct_val = max(0.0, min(100.0, float(job_record.get("progress_percent") or 0.0)))
+            if worker_is_live is False:
+                st.warning(
+                    "⚠️ **No Live Worker Running — Job is Stalled (Orphaned).** "
+                    "Nothing is translating right now (likely interrupted by a server restart). "
+                    "Click **Re-Launch Worker Now** to spawn a real worker from saved input, or **Stop & Clear Stalled Job**."
+                )
+                s1, s2, s3 = st.columns([1.6, 1.6, 1.6])
+                with s1:
+                    if callable(on_resume_paused_job):
+                        if st.button(
+                            "🔄 Re-Launch Worker Now",
+                            type="primary",
+                            width="stretch",
+                            key=f"{key_prefix}_stalled_relaunch_{jid}",
+                        ):
+                            on_resume_paused_job(jid)
+                            st.rerun()
+                with s2:
+                    if callable(on_stop_job):
+                        if st.button(
+                            "⏹️ Stop & Clear Stalled Job",
+                            width="stretch",
+                            key=f"{key_prefix}_stalled_stop_{jid}",
+                        ):
+                            on_stop_job(jid)
+                            st.rerun()
+                with s3:
+                    st.caption(f"Job `{jid[:12]}` · `{_pct_val:.0f}%` · ⚠️ 0 live threads")
+                return
+
+            if hasattr(st, "progress"):
+                st.progress(max(0.0, min(1.0, _pct_val / 100.0)))
+            r1, r2, r3, r4 = st.columns([1.1, 1.3, 1.4, 1.4])
             with r1:
                 if st_code in ("RUNNING", "RESUMING") and callable(on_pause_job):
                     if st.button("⏸️ Pause", width="stretch", key=f"{key_prefix}_live_pause_{jid}"):
@@ -599,7 +641,18 @@ def render_guided_outcome_workspace(
                         on_stop_job(jid)
                         st.rerun()
             with r3:
-                st.caption(f"Job `{jid[:12]}` · `{float(job_record.get('progress_percent') or 0.0):.0f}%` complete")
+                if st.button(
+                    "📺 Live Page Pipeline",
+                    width="stretch",
+                    key=f"{key_prefix}_live_jump_step2_{jid}",
+                    help="Jump directly to Step 2 Multi-Lang Pipeline to watch page-by-page translation progress.",
+                ):
+                    st.session_state["active_bg_job_id"] = jid
+                    st.session_state["pipeline_step"] = 2
+                    st.rerun()
+            with r4:
+                _live_tag = "🟢 Live Worker Active" if worker_is_live is True else "🔄 Active"
+                st.caption(f"{_live_tag} · `{jid[:12]}` · `{_pct_val:.0f}%`")
             return
 
         # Step 3: Review, Polish & Human Sign-Off

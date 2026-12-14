@@ -1,0 +1,224 @@
+"""
+tests/test_resuming_ghost_job_fix.py
+------------------------------------
+100% offline verification for the Stuck RESUMING (0%) Ghost Job fix:
+  1. DurableJobStore.reconcile_orphaned_active_jobs() detects RESUMING/RUNNING jobs
+     with 0 live threads and transitions them to ACTION_REQUIRED.
+  2. DurableJobStore.force_pause_job() pauses orphaned jobs cleanly in SQLite WAL.
+  3. BackgroundJobRunner.has_live_worker() & list_live_job_ids() accurately reflect
+     whether a thread is alive in memory.
+  4. execute_recovery_action() never emits misleading "Page 1 of 1" when total_units == 0.
+  5. render_guided_outcome_workspace(..., worker_is_live=False) renders the stalled warning
+     instead of pretending the job is actively translating.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+from services.background_job_runner import BackgroundJobRunner
+from services.durable_job_store import DurableJobStore
+from services.job_recovery_engine import execute_recovery_action
+from web.guided_outcome_workspace import render_guided_outcome_workspace
+
+
+class _FakeCol:
+    def __init__(self, parent: "_FakeSt"):
+        self._p = parent
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def button(self, label: str, **kwargs):
+        return self._p.button(label, **kwargs)
+
+    def caption(self, text: str):
+        self._p.captions.append(text)
+
+    def markdown(self, text: str, **kwargs):
+        self._p.markdowns.append(text)
+
+    def selectbox(self, *args, **kwargs):
+        return kwargs.get("options", [None])[0]
+
+
+class _FakeSt:
+    def __init__(self):
+        self.session_state: Dict[str, Any] = {}
+        self.warnings: List[str] = []
+        self.infos: List[str] = []
+        self.errors: List[str] = []
+        self.successes: List[str] = []
+        self.buttons: List[str] = []
+        self.captions: List[str] = []
+        self.markdowns: List[str] = []
+        self.progress_calls: List[float] = []
+
+    def container(self, **kwargs):
+        return _FakeCol(self)
+
+    def columns(self, spec):
+        n = len(spec) if isinstance(spec, (list, tuple)) else int(spec)
+        return [_FakeCol(self) for _ in range(n)]
+
+    def markdown(self, text: str, **kwargs):
+        self.markdowns.append(text)
+
+    def info(self, text: str):
+        self.infos.append(text)
+
+    def warning(self, text: str):
+        self.warnings.append(text)
+
+    def error(self, text: str):
+        self.errors.append(text)
+
+    def success(self, text: str):
+        self.successes.append(text)
+
+    def caption(self, text: str):
+        self.captions.append(text)
+
+    def progress(self, val: float):
+        self.progress_calls.append(float(val))
+
+    def button(self, label: str, **kwargs):
+        self.buttons.append(label)
+        return False
+
+    def rerun(self):
+        pass
+
+
+def test_reconcile_orphaned_resuming_job_to_action_required(tmp_path: Path):
+    store = DurableJobStore(db_path=tmp_path / "jobs.db", artifacts_root=tmp_path / "artifacts")
+    job, _ = store.create_or_get_job(
+        user_id="admin",
+        tenant_id="ten_1",
+        original_filename="Personal-Poetry-Stories-and-Poems.pdf",
+        job_id="job_4601102e",
+        total_units=0,
+    )
+    store.update_job_progress(
+        job["id"],
+        status="RESUMING",
+        current_stage_label="Resuming from Page 1",
+    )
+
+    # Live job is skipped; orphaned job is reconciled immediately when min_stale_seconds=0
+    reconciled = store.reconcile_orphaned_active_jobs(
+        live_job_ids=["some_other_live_job"],
+        user_id="admin",
+        tenant_id="ten_1",
+        min_stale_seconds=0.0,
+    )
+    assert reconciled == ["job_4601102e"]
+
+    refreshed = store.get_job(job_id="job_4601102e", user_id="admin", tenant_id="ten_1")
+    assert refreshed is not None
+    assert refreshed["status"] == "ACTION_REQUIRED"
+    assert "No background worker" in refreshed["error_details"]
+
+
+def test_force_pause_job_works_without_live_worker(tmp_path: Path):
+    store = DurableJobStore(db_path=tmp_path / "jobs.db", artifacts_root=tmp_path / "artifacts")
+    store.create_or_get_job(
+        user_id="admin",
+        tenant_id="ten_1",
+        original_filename="book.pdf",
+        job_id="job_orphan_pause",
+    )
+    store.update_job_progress("job_orphan_pause", status="RESUMING")
+
+    paused = store.force_pause_job(
+        "job_orphan_pause",
+        user_id="admin",
+        tenant_id="ten_1",
+        reason="Paused by user",
+    )
+    assert paused is not None
+    assert paused["status"] == "PAUSED"
+
+
+def test_recovery_label_never_says_page_1_of_1_when_total_unknown(tmp_path: Path):
+    store = DurableJobStore(db_path=tmp_path / "jobs.db", artifacts_root=tmp_path / "artifacts")
+    store.create_or_get_job(
+        user_id="admin",
+        tenant_id="ten_1",
+        original_filename="Personal-Poetry-Stories-and-Poems.pdf",
+        job_id="job_zero_total",
+        total_units=0,
+    )
+    res = execute_recovery_action(
+        store,
+        "job_zero_total",
+        user_id="admin",
+        tenant_id="ten_1",
+        action="retry_from_point",
+    )
+    assert res["ok"] is True
+    lbl = res["job"]["current_stage_label"]
+    assert "Page 1 of 1" not in lbl
+    assert "Resuming from Page 1" == lbl
+
+
+def test_background_job_runner_live_worker_detection(tmp_path: Path):
+    runner = BackgroundJobRunner()
+    assert runner.has_live_worker("ten_1", "nonexistent") is False
+    assert runner.list_live_job_ids("ten_1") == []
+
+    gate = threading.Event()
+
+    def _slow_worker(**kwargs):
+        gate.wait(timeout=3.0)
+        return {"pages": []}
+
+    jid = runner.start_job(
+        tenant_id="ten_1",
+        user_id="admin",
+        original_filename="live.pdf",
+        source_lang="eng",
+        target_langs=["hin"],
+        book_context="live",
+        runner_fn=_slow_worker,
+    )
+    try:
+        assert runner.has_live_worker("ten_1", jid) is True
+        assert jid in runner.list_live_job_ids("ten_1")
+    finally:
+        gate.set()
+        runner.wait_for_job("ten_1", jid, timeout=3.0)
+
+    time.sleep(0.05)
+    assert runner.has_live_worker("ten_1", jid) is False
+
+
+def test_guided_workspace_shows_stalled_warning_when_worker_not_live(tmp_path: Path):
+    store = DurableJobStore(db_path=tmp_path / "jobs.db", artifacts_root=tmp_path / "artifacts")
+    store.create_or_get_job(
+        user_id="admin",
+        tenant_id="ten_1",
+        original_filename="Personal-Poetry-Stories-and-Poems.pdf",
+        job_id="job_stalled_ui",
+    )
+    job = store.update_job_progress("job_stalled_ui", status="RESUMING", current_stage_label="Resuming from Page 1")
+    fake_st = _FakeSt()
+    render_guided_outcome_workspace(
+        fake_st,
+        job_record=job,
+        durable_store=store,
+        user_id="admin",
+        tenant_id="ten_1",
+        on_resume_paused_job=lambda _jid: None,
+        on_stop_job=lambda _jid: None,
+        worker_is_live=False,
+    )
+    assert any("No Live Worker Running" in w for w in fake_st.warnings)
+    assert any("Re-Launch Worker Now" in b for b in fake_st.buttons)
+    assert any("Stop & Clear Stalled Job" in b for b in fake_st.buttons)

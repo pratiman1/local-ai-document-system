@@ -1034,6 +1034,37 @@ class BackgroundJobRunner:
             return True
         return str(rec.get("user_id") or "").strip() == str(user_id).strip()
 
+    def has_live_worker(self, tenant_id: str, job_id: str) -> bool:
+        """Returns True iff a live worker thread or active in-memory queue slot exists for `(tenant_id, job_id)`."""
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        if not key[0] or not key[1]:
+            return False
+        with self._lock:
+            t = self._threads.get(key)
+            if t is not None and t.is_alive():
+                return True
+            if any(item.get("key") == key for item in self._pending_queue):
+                return True
+            return False
+
+    def list_live_job_ids(self, tenant_id: Optional[str] = None) -> List[str]:
+        """Returns all job_ids that currently have an alive worker thread or active FIFO queue slot."""
+        clean_tenant = str(tenant_id or "").strip()
+        live: List[str] = []
+        with self._lock:
+            for (t_id, j_id), thr in self._threads.items():
+                if clean_tenant and t_id != clean_tenant:
+                    continue
+                if thr is not None and thr.is_alive():
+                    live.append(j_id)
+            for item in self._pending_queue:
+                t_id, j_id = item.get("key", ("", ""))
+                if clean_tenant and t_id != clean_tenant:
+                    continue
+                if j_id and j_id not in live:
+                    live.append(j_id)
+        return live
+
     def pause_job(self, tenant_id: str, job_id: str, *, user_id: Optional[str] = None) -> bool:
         """Immediately transitions an active job to PAUSING and signals worker to halt cleanly."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
@@ -1348,7 +1379,7 @@ class BackgroundJobRunner:
         if self._durable_store is None:
             return None
         row = self._durable_store.get_job(user_id=user_id, tenant_id=tenant_id, job_id=job_id)
-        if row is None or row["status"] not in ("PAUSED", "FAILED", "STOPPED"):
+        if row is None or row["status"] not in ("PAUSED", "FAILED", "STOPPED", "ACTION_REQUIRED", "RESUMING", "INTERRUPTED"):
             return None
         ckpt = row.get("checkpoint_data") or {}
         in_bytes: Optional[bytes] = None
