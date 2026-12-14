@@ -2429,7 +2429,14 @@ def run_multilang_processing_stages(
                             batch_cb_exact = _batch_cb_exact
 
                         pref_fmt = (preferred_output_format or "same_as_input").strip().lower()
-                        if pref_fmt in SUPPORTED_OUTPUT_FORMATS:
+                        _in_ext_norm = ext.lstrip(".").lower()
+                        _want_structured_alt = (
+                            pref_fmt in SUPPORTED_OUTPUT_FORMATS
+                            and pref_fmt != "same_as_input"
+                            and pref_fmt != _in_ext_norm
+                            and not (_in_ext_norm in ("jpg", "jpeg", "png") and pref_fmt == "pdf")
+                        )
+                        if _want_structured_alt:
                             exact_res = render_structured_document(
                                 aligned_pages,
                                 output_format=pref_fmt,
@@ -9387,6 +9394,7 @@ def _render_predownload_viewer_and_hitl(
                         doc_stem=doc_stem,
                         source_pdf_path=source_pdf_path,
                         exact_pdf_mode=exact_pdf_mode,
+                        existing_bytes=file_bytes,
                     )
                     st.session_state.pop(pending_state_key, None)
                     if on_accept_rebuild is not None:

@@ -703,35 +703,47 @@ class BackgroundJobRunner:
                                 dominant_alignment=dominant_alignment,
                                 progress_cb=_on_ref_progress,
                             )
-                            # Post-Refinement Exact Artifact Rebuild: ensure the exported PDF/DOCX
-                            # reflects Phase B grammar, alignment & human SOV improvements!
+                            # Post-Refinement Exact Artifact Protection:
+                            # NEVER overwrite an exact-layout / photo-preserving artifact (.pdf with images,
+                            # .jpg/.png, .docx/.pptx/.xlsx/.epub) with text-only `render_structured_document`!
                             _changed_any = bool(
                                 r_out.get("grammar_changed")
                                 or r_out.get("humanized_pages")
                                 or r_out.get("auto_healed_pages")
                             )
                             _prev_art = lb.get("exact_copy_artifact")
-                            if _changed_any and isinstance(lb.get("pages"), list) and lb["pages"]:
+                            _prev_is_exact = bool(
+                                isinstance(_prev_art, dict)
+                                and _prev_art.get("bytes")
+                                and (
+                                    _prev_art.get("preserved_original_format")
+                                    or int(_prev_art.get("preserved_images") or 0) > 0
+                                    or int(_prev_art.get("translated_images_count") or 0) > 0
+                                    or str(_prev_art.get("format_ext") or "").lower()
+                                    in (".jpg", ".jpeg", ".png", ".pptx", ".xlsx", ".epub", ".docx", ".pdf")
+                                )
+                            )
+                            if _changed_any and not _prev_is_exact and isinstance(lb.get("pages"), list) and lb["pages"]:
                                 try:
                                     _fmt_ext = str(
                                         (_prev_art or {}).get("format_ext")
                                         or Path(original_filename).suffix
                                         or ".pdf"
                                     ).lstrip(".").lower()
-                                    if _fmt_ext not in ("pdf", "docx", "html", "txt", "md", "xlsx"):
-                                        _fmt_ext = "pdf"
-                                    _rebuilt = render_structured_document(
-                                        lb["pages"],
-                                        output_format=_fmt_ext,
-                                        target_lang=str(lb.get("target_lang") or "hin"),
-                                        doc_stem=Path(original_filename).stem or "translated_book",
-                                    )
-                                    if isinstance(_rebuilt, dict) and _rebuilt.get("bytes"):
-                                        lb["exact_copy_artifact"] = {
-                                            **(_prev_art if isinstance(_prev_art, dict) else {}),
-                                            **_rebuilt,
-                                            "rebuilt_after_refinement": True,
-                                        }
+                                    if _fmt_ext in ("txt", "md", "html"):
+                                        _rebuilt = render_structured_document(
+                                            lb["pages"],
+                                            output_format=_fmt_ext,
+                                            target_lang=str(lb.get("target_lang") or "hin"),
+                                            doc_stem=Path(original_filename).stem or "translated_book",
+                                            source_pdf_path=lb.get("input_pdf_path"),
+                                        )
+                                        if isinstance(_rebuilt, dict) and _rebuilt.get("bytes"):
+                                            lb["exact_copy_artifact"] = {
+                                                **(_prev_art if isinstance(_prev_art, dict) else {}),
+                                                **_rebuilt,
+                                                "rebuilt_after_refinement": True,
+                                            }
                                 except Exception:
                                     pass
 

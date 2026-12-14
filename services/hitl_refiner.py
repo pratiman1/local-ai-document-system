@@ -229,22 +229,32 @@ def rebuild_validated_output(
     book_title: str = "",
     source_pdf_path: Optional[str] = None,
     exact_pdf_mode: bool = False,
+    existing_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """
     Rebuilds the downloadable output file from human-validated pages so the user can
     immediately re-inspect the updated artifact in the viewer and download it.
+    Preserves embedded photos/scanned pages instead of overwriting them with blank white text-only PDFs.
     """
     fmt = (output_format or "pdf").strip().lower().lstrip(".")
     if fmt == "htm":
         fmt = "html"
 
-    if exact_pdf_mode and fmt == "pdf" and source_pdf_path and Path(str(source_pdf_path)).is_file():
-        return export_exact_pdf_copy(
-            str(source_pdf_path),
-            translated_pages=pages,
-            target_lang=target_lang,
-            doc_stem=doc_stem,
-        )
+    if exact_pdf_mode and fmt == "pdf":
+        if source_pdf_path and Path(str(source_pdf_path)).is_file():
+            return export_exact_pdf_copy(
+                str(source_pdf_path),
+                translated_pages=pages,
+                target_lang=target_lang,
+                doc_stem=doc_stem,
+            )
+        if existing_bytes and bytes(existing_bytes).startswith(b"%PDF"):
+            return export_exact_pdf_copy(
+                bytes(existing_bytes),
+                translated_pages=pages,
+                target_lang=target_lang,
+                doc_stem=doc_stem,
+            )
 
     if fmt not in SUPPORTED_OUTPUT_FORMATS:
         fmt = "pdf"

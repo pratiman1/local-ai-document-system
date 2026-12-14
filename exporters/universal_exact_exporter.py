@@ -64,7 +64,7 @@ _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg"})
 _RASTER_MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
-def _translate_embedded_pdf_images(
+def _translate_embedded_pdf_images_detailed(
     pdf_bytes: bytes,
     *,
     translate_texts_fn: Callable[[List[str]], List[str]],
@@ -74,16 +74,18 @@ def _translate_embedded_pdf_images(
     tenant_id: str,
     tm_cache: Optional[TranslationMemoryCache],
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
-) -> Tuple[bytes, int, int]:
+    only_pages: Optional[set] = None,
+) -> Tuple[bytes, int, int, set]:
     """
     Translates text labels inside embedded raster diagrams/pictures in a PDF in-place.
     Deduplicates by image `xref` and overlays translated diagrams onto exact original bboxes.
-    Returns `(updated_pdf_bytes, translated_images_count, translated_labels_count)`.
+    Returns `(updated_pdf_bytes, translated_images_count, translated_labels_count, translated_page_numbers)`.
     """
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     xref_cache: Dict[int, Dict[str, Any]] = {}
     translated_images = 0
     translated_labels = 0
+    translated_pages: set = set()
     any_modified = False
     try:
         max_unique_diagrams = max(1, int(os.environ.get("LOCALAI_MAX_DIAGRAM_IMAGES", "40")))
@@ -91,7 +93,9 @@ def _translate_embedded_pdf_images(
         max_unique_diagrams = 40
 
     try:
-        for page in doc:
+        for p_idx, page in enumerate(doc, start=1):
+            if only_pages is not None and p_idx not in only_pages:
+                continue
             infos = page.get_image_info(xrefs=True)
             for info in infos:
                 xref = int(info.get("xref") or 0)
@@ -128,13 +132,39 @@ def _translate_embedded_pdf_images(
                         page.insert_image(rect, stream=res["bytes"], overlay=True)
                         translated_images += 1
                         translated_labels += int(res.get("translated_count") or 0)
+                        translated_pages.add(p_idx)
                         any_modified = True
 
         if not any_modified:
-            return pdf_bytes, 0, 0
-        return doc.tobytes(deflate=True), translated_images, translated_labels
+            return pdf_bytes, 0, 0, set()
+        return doc.tobytes(deflate=True), translated_images, translated_labels, translated_pages
     finally:
         doc.close()
+
+
+def _translate_embedded_pdf_images(
+    pdf_bytes: bytes,
+    *,
+    translate_texts_fn: Callable[[List[str]], List[str]],
+    source_lang: str,
+    target_lang: str,
+    domain: str,
+    tenant_id: str,
+    tm_cache: Optional[TranslationMemoryCache],
+    ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+) -> Tuple[bytes, int, int]:
+    """Backwards-compatible wrapper returning `(pdf_bytes, translated_images, translated_labels)`."""
+    out_bytes, img_cnt, lbl_cnt, _ = _translate_embedded_pdf_images_detailed(
+        pdf_bytes,
+        translate_texts_fn=translate_texts_fn,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain=domain,
+        tenant_id=tenant_id,
+        tm_cache=tm_cache,
+        ocr_boxes_fn=ocr_boxes_fn,
+    )
+    return out_bytes, img_cnt, lbl_cnt
 
 
 def _maybe_translate_zip_media_bytes(
@@ -378,17 +408,59 @@ def export_exact_pdf_copy(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
 
-    # Check scanned pages (0 native text_regions) for block-level OCR regions
+    # Load raw PDF bytes once so scanned/photo pages can be translated in-place
+    # BEFORE deterministic text reconstruction (so we NEVER paint a white rectangle over a photo!).
     if isinstance(source_pdf_bytes_or_path, (bytes, bytearray)):
-        inspect_doc = pymupdf.open(stream=bytes(source_pdf_bytes_or_path), filetype="pdf")
+        working_pdf_bytes = bytes(source_pdf_bytes_or_path)
     else:
-        inspect_doc = pymupdf.open(str(source_pdf_bytes_or_path))
+        working_pdf_bytes = Path(str(source_pdf_bytes_or_path)).read_bytes()
 
+    scanned_photo_pages: set = set()
+    inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
     try:
         for pl in page_layouts:
             if pl.get("text_regions"):
                 continue
             p_num = int(pl["page_number"])
+            if 1 <= p_num <= len(inspect_doc) and len(inspect_doc[p_num - 1].get_images(full=True)) > 0:
+                scanned_photo_pages.add(p_num)
+    finally:
+        inspect_doc.close()
+
+    # Step A: For scanned/photo pages (like ID cards, photographed forms, book scans),
+    # run in-place 5-step image text translation FIRST so the photo itself is translated
+    # with 100% of non-text pixels (faces, emblems, borders, colors) preserved!
+    translated_images_count = 0
+    translated_image_labels_count = 0
+    already_translated_photo_pages: set = set()
+    if scanned_photo_pages and translate_texts_fn is not None:
+        working_pdf_bytes, img_cnt_sc, lbl_cnt_sc, already_translated_photo_pages = (
+            _translate_embedded_pdf_images_detailed(
+                working_pdf_bytes,
+                translate_texts_fn=translate_texts_fn,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                domain=domain,
+                tenant_id=tenant_id,
+                tm_cache=tm_cache,
+                ocr_boxes_fn=ocr_boxes_fn,
+                only_pages=scanned_photo_pages,
+            )
+        )
+        translated_images_count += img_cnt_sc
+        translated_image_labels_count += lbl_cnt_sc
+
+    # Step B: Inspect remaining scanned pages (0 native text_regions and NOT already translated in-place)
+    inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
+    try:
+        for pl in page_layouts:
+            if pl.get("text_regions"):
+                continue
+            p_num = int(pl["page_number"])
+            if p_num in already_translated_photo_pages:
+                # Photo on this page is ALREADY translated in-place — NEVER white it out!
+                continue
+            has_embedded_photo = p_num in scanned_photo_pages
             ocr_regs: List[Dict[str, Any]] = []
             if translate_texts_fn is not None and 1 <= p_num <= len(inspect_doc):
                 ocr_regs = _extract_ocr_block_regions(
@@ -409,9 +481,10 @@ def export_exact_pdf_copy(
                     )
                 ]
                 pl["text_regions"] = ocr_regs
-            else:
+            elif not has_embedded_photo:
                 page_txt = text_by_page.get(p_num, "")
                 ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
+            # If has_embedded_photo and 0 OCR blocks: leave photo 100% intact (never paint a white box over it!)
     finally:
         inspect_doc.close()
 
@@ -480,17 +553,21 @@ def export_exact_pdf_copy(
                     region_map[last_id] = "\n".join(paras[len(regs) - 1 :])
 
     rec = reconstruct_pdf_deterministic(
-        source_pdf_bytes_or_path,
+        working_pdf_bytes,
         page_layouts,
         region_map,
         target_lang=target_lang,
     )
     final_pdf_bytes = rec["pdf_bytes"]
-    translated_images_count = 0
-    translated_image_labels_count = 0
+    # Step C: Translate embedded diagrams/pictures on remaining digital pages
     if translate_images and translate_texts_fn is not None:
-        final_pdf_bytes, translated_images_count, translated_image_labels_count = (
-            _translate_embedded_pdf_images(
+        remaining_pages = {
+            int(pl["page_number"])
+            for pl in page_layouts
+            if int(pl["page_number"]) not in already_translated_photo_pages
+        }
+        if remaining_pages:
+            final_pdf_bytes, img_cnt_dig, lbl_cnt_dig, _ = _translate_embedded_pdf_images_detailed(
                 final_pdf_bytes,
                 translate_texts_fn=translate_texts_fn,
                 source_lang=source_lang,
@@ -499,8 +576,20 @@ def export_exact_pdf_copy(
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
+                only_pages=remaining_pages,
             )
-        )
+            translated_images_count += img_cnt_dig
+            translated_image_labels_count += lbl_cnt_dig
+
+    # Accurately count actual embedded images preserved in the final PDF (never falsely report 0!)
+    actual_preserved_images = int(rec.get("preserved_images", 0))
+    try:
+        with pymupdf.open(stream=final_pdf_bytes, filetype="pdf") as out_chk_doc:
+            real_img_cnt = sum(len(pg.get_images(full=True)) for pg in out_chk_doc)
+            actual_preserved_images = max(actual_preserved_images, int(real_img_cnt))
+    except Exception:
+        pass
+
     return {
         "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="pdf"),
         "bytes": final_pdf_bytes,
@@ -508,7 +597,7 @@ def export_exact_pdf_copy(
         "format_ext": ".pdf",
         "page_count": rec["page_count"],
         "input_page_count": rec["input_page_count"],
-        "preserved_images": rec["preserved_images"],
+        "preserved_images": actual_preserved_images,
         "preserved_formulas": rec["preserved_formulas"],
         "collision_count": rec["collision_count"],
         "preserved_original_format": True,
