@@ -8116,6 +8116,10 @@ def _render_admin_governance_tab(
         # ---- Automated Tier 2 Layout Engine (Yanfu Isolated Venv + IndicTrans2 OpenAI Bridge) ----
         st.divider()
         st.markdown("##### 📐 Automated Tier 2 Layout Engine — Yanfu & IndicTrans2 Loopback Bridge")
+        st.caption(
+            "🚫 **Do NOT start while downloading models or for normal conversions.** "
+            "Tier 1 Native Formula-Protected Vector Layout Engine is active by default at **0 MB extra RAM**."
+        )
         with st.expander("ℹ️ When to Start / Stop This Bridge & Why (Read Before Starting)", expanded=False):
             st.markdown(
                 "- **When to START:** Only when you want to export a **Precision Layout PDF** using **Tier 2 (Yanfu / DocTranslater)** in Step 4.\n"
@@ -8183,10 +8187,22 @@ def _render_admin_governance_tab(
                     )
                 st.rerun()
         with yb2:
+            from services.smart_model_selector import probe_infra_capacity as _probe_br_hw
+            _br_hw = _probe_br_hw()
+            _low_ram_br = float(_br_hw.get("available_ram_gb") or 4.0) < 2.5
+            _dl_active_br = any(
+                t.get("status") == "running" and "model" in str(t.get("name", "")).lower()
+                for t in thread_registry.list_threads()
+            )
             if st.button(
                 "🔌 Start Bridge (8099)",
                 key="gov_start_bridge_8099",
-                disabled=_bridge_up,
+                disabled=(_bridge_up or _dl_active_br or _low_ram_br),
+                help=(
+                    "Blocked while model downloads are running or free RAM < 2.5 GB."
+                    if (_dl_active_br or _low_ram_br)
+                    else "Start internal Tier 2 loopback bridge (only needed for Yanfu external PDF export)."
+                ),
                 width="stretch",
             ):
                 with st.spinner("Starting internal IndicTrans2 bridge on 127.0.0.1:8099..."):
@@ -8488,6 +8504,34 @@ def _render_admin_governance_tab(
                     f"🧠 Unloaded `{_prev}` from RAM (0 MB active). Model stays safely downloaded on disk.",
                 )
                 st.rerun()
+
+        # ---- Automated Disk-Only Sync (All Commercial-Safe Models, 0 MB RAM) ----
+        _missing_dl_cnt = sum(1 for r in model_rows if r["model_id"] in ALLOWLISTED_DOWNLOAD_MODEL_IDS and not r["downloaded"])
+        ad1, ad2 = st.columns([2.2, 1.5])
+        with ad1:
+            st.caption(
+                f"💾 **Disk-Only Model Sync (0 MB RAM):** {_missing_dl_cnt} allowlisted model(s) not yet on disk. "
+                "Models stay strictly on disk (0 MB RAM) until a task or user loads one."
+            )
+        with ad2:
+            if st.button(
+                f"🤖 Auto-Download All Missing ({_missing_dl_cnt}) to Disk",
+                type="primary",
+                width="stretch",
+                disabled=(_missing_dl_cnt == 0),
+                key="gov_auto_download_all_disk_btn",
+            ):
+                _bg_all = download_all_missing_models_background(
+                    models_root=PROJECT_ROOT / "models",
+                    thread_registry=thread_registry,
+                )
+                if _bg_all.get("started"):
+                    st.success(
+                        f"⬇️ Started background disk-only download for `{', '.join(_bg_all.get('queued_models', []))}` "
+                        "(0 MB loaded into RAM — track progress in Threads & System Monitor)."
+                    )
+                else:
+                    st.info(str(_bg_all.get("message") or "All allowlisted models are already downloaded on disk."))
 
         # ---- Visual Download with Live Progress Bar ----
         dl_choices = [r["model_id"] for r in model_rows if r["model_id"] in ALLOWLISTED_DOWNLOAD_MODEL_IDS]
@@ -9399,19 +9443,54 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if _pend_mid and _pend_mid in model_ids:
             st.session_state["selected_translation_model_id"] = _pend_mid
 
-        st.info(f"💡 **Recommended:** `{rec_mid}` — {rec_info.get('recommendation_reason', '')}")
+        from services.smart_model_selector import select_optimal_model_for_book_and_infra as _smart_sel_model
+        _smart_pick = _smart_sel_model(
+            source_lang=source_lang,
+            target_lang=primary_tgt_preview,
+            model_catalog=model_catalog,
+            doc_profile=st.session_state.get("doc_profile"),
+        )
+        _auto_sel_on = st.toggle(
+            "🤖 Auto-Select Model (Book + Server Capacity)",
+            value=True,
+            key="sidebar_auto_select_model",
+            help="Automatically chooses the safest, highest-quality model for your uploaded book and server RAM/CPU/GPU capacity.",
+        )
+        _smart_mid = _smart_pick["selected_model_id"]
+        _book_sig = (
+            f"{source_lang}:{primary_tgt_preview}:"
+            f"{(st.session_state.get('doc_profile') or {}).get('filename', '')}:"
+            f"{(st.session_state.get('doc_profile') or {}).get('page_count', 0)}"
+        )
+        if _auto_sel_on and _smart_mid in model_ids:
+            if st.session_state.get("_last_smart_model_sig") != _book_sig or st.session_state.get("selected_translation_model_id") != _smart_mid:
+                st.session_state["selected_translation_model_id"] = _smart_mid
+                st.session_state["_last_smart_model_sig"] = _book_sig
+
         selected_translation_model_id = st.selectbox(
             "🤖 Translation Model",
             options=model_ids,
             index=default_m_idx,
             key="selected_translation_model_id",
+            disabled=_auto_sel_on,
             format_func=lambda mid: f"{catalog_by_id[mid]['label']} · {catalog_by_id[mid]['status_badge']}",
-            help="Models stay on disk (0 MB RAM) until you click Load & Test or Start Conversion.",
+            help="Turn off Auto-Select above to manually override the model. Models stay on disk (0 MB RAM) until run.",
         )
         selected_model_meta = catalog_by_id.get(selected_translation_model_id, model_catalog[0])
-        if selected_model_meta.get("ready"):
-            st.caption(f"{selected_model_meta['status_badge']} — {selected_model_meta['reason']}")
-        else:
+        _in_ram_now = (model_mgr.active_model_id == selected_translation_model_id)
+        _is_cloud_sel = selected_translation_model_id in ("do_serverless", "online_ai")
+        _ram_state_txt = (
+            "☁️ Cloud API (0 MB Local RAM)"
+            if _is_cloud_sel
+            else ("🧠 Loaded in RAM Now" if _in_ram_now else "💾 On Disk (0 MB RAM until Run)")
+        )
+        with st.container(border=True):
+            st.markdown(
+                f"**🎯 Active Model In Effect:** `{selected_model_meta['label']}`\n\n"
+                f"{_ram_state_txt} · {'🤖 Auto-Selected' if _auto_sel_on else '👤 Manual Override'}"
+            )
+            st.caption(_smart_pick["reason"] if _auto_sel_on else selected_model_meta.get("reason", ""))
+        if not selected_model_meta.get("ready"):
             st.warning(f"{selected_model_meta['status_badge']}: {selected_model_meta['reason']}")
             if selected_model_meta.get("remediation"):
                 st.caption(f"Fix: {selected_model_meta['remediation']}")

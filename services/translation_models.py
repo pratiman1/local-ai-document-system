@@ -104,6 +104,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "indic-indic": "ai4bharat/indictrans2-indic-indic-dist-320M",
         },
         "min_disk_mb": 1500,
+        "est_ram_gb": 0.8,
         "recommended_for": "Fast low-RAM draft translation across 22 Indian languages.",
     },
     "indictrans2_1b": {
@@ -119,6 +120,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "indic-indic": "ai4bharat/indictrans2-indic-indic-1B",
         },
         "min_disk_mb": 4500,
+        "est_ram_gb": 4.5,
         "recommended_for": "16 GB+ RAM or GPU servers needing flagship 1B human-like Indian translation.",
     },
     "indictrans2_1b_ct2": {
@@ -134,6 +136,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
             "indic-indic": "ai4bharat/indictrans2-indic-indic-1B",
         },
         "min_disk_mb": 2500,
+        "est_ram_gb": 1.4,
         "recommended_for": "Best human-quality upgrade for CPU-only VPS (4-8 GB RAM) with 4-beam search.",
     },
     "sarvam_translate": {
@@ -145,6 +148,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "local_subdir": "sarvam-translate",
         "hf_repos": {"default": "sarvamai/sarvam-translate"},
         "min_disk_mb": 4500,
+        "est_ram_gb": 9.0,
         "recommended_for": "Long-form books & structured documents across 22 Indian languages.",
     },
     "vak_translate": {
@@ -156,6 +160,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "local_subdir": "vak-translate",
         "hf_repos": {"default": "shunyalabs/vak-translate"},
         "min_disk_mb": 3500,
+        "est_ram_gb": 5.0,
         "recommended_for": "Extended 55-language Indian & regional pair coverage.",
     },
     "tiny_aya_ollama": {
@@ -167,6 +172,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "local_subdir": None,
         "ollama_tag": "tiny-aya:3.35b",
         "min_disk_mb": 2500,
+        "est_ram_gb": 3.2,
         "recommended_for": "Lightweight offline Ollama servers with modest RAM/VRAM.",
     },
     "do_serverless": {
@@ -177,6 +183,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "description": "Zero-RAM cloud translation & polishing powered by the DigitalOcean Model Access Key configured in Admin & Governance.",
         "local_subdir": None,
         "min_disk_mb": 0,
+        "est_ram_gb": 0.0,
         "recommended_for": "High-speed GPU-backed translation & polishing when configured by Admin in Access Keys Vault.",
     },
     "online_ai": {
@@ -187,6 +194,7 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "description": "Optional cloud translation via OpenAI, Gemini, Anthropic, or DeepSeek (Admin-gated).",
         "local_subdir": None,
         "min_disk_mb": 0,
+        "est_ram_gb": 0.0,
         "recommended_for": "Optional cloud fallback when Admin enables Online AI.",
     },
 }
