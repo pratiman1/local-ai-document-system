@@ -9778,12 +9778,18 @@ def _render_app_core(settings: WebServerSettings) -> None:
             active_model_id=model_mgr.active_model_id,
         )
         catalog_by_id = {m["model_id"]: m for m in model_catalog}
-        model_ids = [m["model_id"] for m in model_catalog]
+        # Always sort Ready / Downloaded models first so users never accidentally pick an uninstalled model
+        model_ids = [m["model_id"] for m in sorted(model_catalog, key=lambda x: (0 if x.get("ready") else 1))]
+        ready_model_ids = [mid for mid in model_ids if catalog_by_id[mid].get("ready")]
         rec_mid = rec_info.get("recommended_model_id", model_ids[0])
+        if rec_mid not in ready_model_ids and ready_model_ids:
+            rec_mid = ready_model_ids[0]
         _pend_sel_mid = st.session_state.pop("_pending_selected_translation_model_id", None)
         if _pend_sel_mid in model_ids:
             st.session_state["selected_translation_model_id"] = _pend_sel_mid
         _gov_def_mid = st.session_state.get("gov_applied_translation_model") or gov_settings.get("default_translation_model")
+        if _gov_def_mid not in ready_model_ids:
+            _gov_def_mid = None
         _eff_def_mid = _gov_def_mid if _gov_def_mid in model_ids else rec_mid
         default_m_idx = model_ids.index(_eff_def_mid) if _eff_def_mid in model_ids else 0
 
@@ -9803,9 +9809,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
             "🤖 Auto-Select Model (Book + Server Capacity)",
             value=True,
             key="sidebar_auto_select_model",
-            help="Automatically chooses the safest, highest-quality model for your uploaded book and server RAM/CPU/GPU capacity.",
+            help="Automatically chooses the safest, highest-quality ready model for your uploaded book and server RAM/CPU/GPU capacity.",
         )
         _smart_mid = _smart_pick["selected_model_id"]
+        if _smart_mid not in ready_model_ids and ready_model_ids:
+            _smart_mid = ready_model_ids[0]
         _book_sig = (
             f"{source_lang}:{primary_tgt_preview}:"
             f"{(st.session_state.get('doc_profile') or {}).get('filename', '')}:"
@@ -9823,25 +9831,40 @@ def _render_app_core(settings: WebServerSettings) -> None:
             key="selected_translation_model_id",
             disabled=_auto_sel_on,
             format_func=lambda mid: f"{catalog_by_id[mid]['label']} · {catalog_by_id[mid]['status_badge']}",
-            help="Turn off Auto-Select above to manually override the model. Models stay on disk (0 MB RAM) until run.",
+            help="Turn off Auto-Select above to manually override the model. Ready models are listed first.",
         )
         selected_model_meta = catalog_by_id.get(selected_translation_model_id, model_catalog[0])
+        _is_ready_now = bool(selected_model_meta.get("ready"))
         _in_ram_now = (model_mgr.active_model_id == selected_translation_model_id)
         _is_cloud_sel = selected_translation_model_id in ("do_serverless", "online_ai")
-        _ram_state_txt = (
-            "☁️ Cloud API (0 MB Local RAM)"
-            if _is_cloud_sel
-            else ("🧠 Loaded in RAM Now" if _in_ram_now else "💾 On Disk (0 MB RAM until Run)")
-        )
+        if not _is_ready_now:
+            _ram_state_txt = "⚠️ Not Installed on Disk"
+        elif _is_cloud_sel:
+            _ram_state_txt = "☁️ Cloud API (0 MB Local RAM)"
+        elif _in_ram_now:
+            _ram_state_txt = "🧠 Loaded in RAM Now"
+        else:
+            _ram_state_txt = "💾 Ready on Disk (0 MB RAM until Run)"
         with st.container(border=True):
             st.markdown(
                 f"**🎯 Active Model In Effect:** `{selected_model_meta['label']}`\n\n"
                 f"{_ram_state_txt} · {'🤖 Auto-Selected' if _auto_sel_on else '👤 Manual Override'}"
             )
-            st.caption(_smart_pick["reason"] if _auto_sel_on else selected_model_meta.get("reason", ""))
-        if not selected_model_meta.get("ready"):
+            st.caption(_smart_pick["reason"] if (_auto_sel_on and _is_ready_now) else selected_model_meta.get("reason", ""))
+        if not _is_ready_now:
             st.warning(f"{selected_model_meta['status_badge']}: {selected_model_meta['reason']}")
-            if selected_model_meta.get("remediation"):
+            if ready_model_ids:
+                _best_r_id = ready_model_ids[0]
+                _best_r_lbl = catalog_by_id[_best_r_id]["label"]
+                if st.button(
+                    f"🔄 Switch to Ready Model ({_best_r_lbl})",
+                    type="primary",
+                    width="stretch",
+                    key="sidebar_switch_ready_model_btn",
+                ):
+                    st.session_state["_pending_selected_translation_model_id"] = _best_r_id
+                    st.rerun()
+            elif selected_model_meta.get("remediation"):
                 st.caption(f"Fix: {selected_model_meta['remediation']}")
 
         # Phase 24: Human-Quality Mode & Tone / Register Profile
