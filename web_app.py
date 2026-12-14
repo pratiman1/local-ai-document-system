@@ -32,7 +32,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 # Ensure project root is importable regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -8368,7 +8368,7 @@ def _render_admin_governance_tab(
             _low_ram_br = float(_br_hw.get("available_ram_gb") or 4.0) < 2.5
             _dl_active_br = any(
                 t.get("status") == "running" and "model" in str(t.get("name", "")).lower()
-                for t in thread_registry.list_threads()
+                for t in get_default_thread_registry().list_threads()
             )
             if st.button(
                 "🔌 Start Bridge (8099)",
@@ -8699,7 +8699,7 @@ def _render_admin_governance_tab(
             ):
                 _bg_all = download_all_missing_models_background(
                     models_root=PROJECT_ROOT / "models",
-                    thread_registry=thread_registry,
+                    thread_registry=get_default_thread_registry(),
                 )
                 if _bg_all.get("started"):
                     st.success(
