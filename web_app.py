@@ -9291,6 +9291,28 @@ def _render_app_core(settings: WebServerSettings) -> None:
         st.divider()
         st.header("Pipeline Settings")
 
+        # Live Admin & Governance Control-Plane Status Strip (Vault AI, Spaces, RAM & Policy)
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service as _get_rts_sb
+            _rts_sb = _get_rts_sb()
+            _ai_sub_sb = _rts_sb.get_active_ai_subsystem_summary()
+            _do_cfg_sb = _rts_sb.get_do_inference_config()
+            _spaces_ok_sb = _rts_sb.get_spaces_client() is not None
+            _act_prov_sb = str(_ai_sub_sb.get("active_provider") or "human_only")
+            _ai_lbl_sb = (
+                f"☁️ DO Serverless (`{_do_cfg_sb.get('model') or 'ready'}`)"
+                if _act_prov_sb == "do_serverless"
+                else ("🦙 Local Ollama" if _act_prov_sb == "ollama" else "👤 Offline / Human-Only")
+            )
+            _st_lbl_sb = "☁️ DO Spaces" if _spaces_ok_sb else "💾 Local Disk"
+            _ram_mid_sb = _get_model_memory_manager().active_model_id
+            _ram_lbl_sb = f"🧠 `{_ram_mid_sb}`" if _ram_mid_sb else "💤 0 MB Idle"
+            st.caption(
+                f"**Admin Control Plane:** {_ai_lbl_sb} · {_st_lbl_sb} · {_ram_lbl_sb}"
+            )
+        except Exception:
+            pass
+
         lang_items = get_language_dropdown_items()
         code_to_label = {item["code"]: item["label"] for item in lang_items}
         lang_codes = list(code_to_label.keys())
@@ -9341,7 +9363,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _pend_sel_mid = st.session_state.pop("_pending_selected_translation_model_id", None)
         if _pend_sel_mid in model_ids:
             st.session_state["selected_translation_model_id"] = _pend_sel_mid
-        _gov_def_mid = st.session_state.get("gov_applied_translation_model")
+        _gov_def_mid = st.session_state.get("gov_applied_translation_model") or gov_settings.get("default_translation_model")
         _eff_def_mid = _gov_def_mid if _gov_def_mid in model_ids else rec_mid
         default_m_idx = model_ids.index(_eff_def_mid) if _eff_def_mid in model_ids else 0
 
@@ -9442,9 +9464,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     llm_h = check_local_llm_health(timeout=1.0)
                     h_models = llm_h.get("models") or []
                     h_mod = h_models[0] if h_models else "qwen2.5:3b-instruct"
+                    _do_hum_ready = False
+                    try:
+                        from services.runtime_secrets import get_runtime_secrets_service as _get_rts_bench
+                        _do_bcfg = _get_rts_bench().get_do_inference_config()
+                        _do_hum_ready = bool(_do_bcfg.get("configured") and _do_bcfg.get("api_key"))
+                    except Exception:
+                        _do_hum_ready = False
                     use_hum = bool(
                         st.session_state.get("translation_quality_mode") == "studio_human"
-                        and llm_h.get("available")
+                        and (llm_h.get("available") or _do_hum_ready)
                     )
                     b_res = run_human_quality_book_benchmark(
                         bench_tr,
@@ -9585,7 +9614,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
         )
 
         needs_sidebar_online_key = (
-            mode_choice == "online" or selected_translation_model_id.startswith("online:")
+            mode_choice == "online"
+            or selected_translation_model_id == "online_ai"
+            or selected_translation_model_id.startswith("online:")
         ) and effective_allow_online_ai
         if needs_sidebar_online_key:
             st.warning("Online AI sends document text to your chosen provider. Keep PII redaction enabled.")

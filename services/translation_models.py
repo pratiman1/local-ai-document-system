@@ -169,6 +169,16 @@ MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
         "min_disk_mb": 2500,
         "recommended_for": "Lightweight offline Ollama servers with modest RAM/VRAM.",
     },
+    "do_serverless": {
+        "model_id": "do_serverless",
+        "name": "DigitalOcean Serverless Inference (Admin Vault)",
+        "engine_type": "do_serverless",
+        "license": "Cloud API (Admin Encrypted Vault)",
+        "description": "Zero-RAM cloud translation & polishing powered by the DigitalOcean Model Access Key configured in Admin & Governance.",
+        "local_subdir": None,
+        "min_disk_mb": 0,
+        "recommended_for": "High-speed GPU-backed translation & polishing when configured by Admin in Access Keys Vault.",
+    },
     "online_ai": {
         "model_id": "online_ai",
         "name": "Online Cloud AI Translator",
@@ -512,6 +522,112 @@ class LocalHFTranslator(Translator):
     def unload(self) -> None:
         self._model = None
         self._tokenizer = None
+
+
+class DOServerlessTranslator(Translator):
+    """Cloud translator powered by DigitalOcean Serverless Inference from the Admin Credential Vault."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        base_url: str = "https://inference.do-ai.run/v1",
+        model_name: str = "",
+        timeout: float = 60.0,
+        http_post_fn: Optional[Callable[[str, Dict[str, Any], Dict[str, str], float], Dict[str, Any]]] = None,
+    ) -> None:
+        self._explicit_key = (api_key or "").strip()
+        self._explicit_base = (base_url or "https://inference.do-ai.run/v1").strip().rstrip("/")
+        self._explicit_model = (model_name or "").strip()
+        self.timeout = float(timeout)
+        self._http_post = http_post_fn or self._default_post
+
+    def _resolve_runtime(self) -> Tuple[str, str, str]:
+        if self._explicit_key:
+            return self._explicit_key, self._explicit_base, (self._explicit_model or "llama3.3-70b-instruct")
+        from services.runtime_secrets import get_runtime_secrets_service
+        cfg = get_runtime_secrets_service().get_do_inference_config()
+        key = str(cfg.get("api_key") or "").strip()
+        base = str(cfg.get("base_url") or self._explicit_base).strip().rstrip("/")
+        model = self._explicit_model or str(cfg.get("model") or "llama3.3-70b-instruct").strip()
+        return key, base, model
+
+    def get_name(self) -> str:
+        _, _, mod = self._resolve_runtime()
+        return f"DO Serverless ({mod})"
+
+    def is_available(self) -> bool:
+        key, _, _ = self._resolve_runtime()
+        return bool(key)
+
+    def is_pair_supported(self, source: str, target: str) -> bool:
+        return bool(source and target and source != target)
+
+    def supported_pairs(self) -> List[tuple[str, str]]:
+        codes = list(SUPPORTED_LANGUAGES.keys())
+        return [(s, t) for s in codes for t in codes if s != t]
+
+    def get_installation_instructions(self, source: str = "", target: str = "") -> str:
+        return "Configure & enable DigitalOcean Serverless Inference in Admin & Governance → Cloud & AI Access Keys."
+
+    def _default_post(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def translate(self, text: str, source: str, target: str, **kwargs: Any) -> TranslationOutput:
+        clean = (text or "").strip()
+        if not clean:
+            return TranslationOutput(translated_text="", source_language=source, target_language=target)
+        key, base, model = self._resolve_runtime()
+        if not key:
+            raise TranslationError(
+                "DigitalOcean Serverless Inference is not configured. "
+                "Add your Model Access Key in Admin & Governance → Cloud & AI Access Keys."
+            )
+        src_name = _lang_display_name(source)
+        tgt_name = _lang_display_name(target)
+        payload = {
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        f"You are an expert literary and technical translator from {src_name} to {tgt_name}. "
+                        f"Translate faithfully into natural {tgt_name} in its native script. "
+                        "Preserve all numbers, dates, and formatting. Output ONLY the translation."
+                    ),
+                },
+                {"role": "user", "content": clean},
+            ],
+        }
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        try:
+            resp = self._http_post(f"{base}/chat/completions", payload, headers, self.timeout)
+            choices = resp.get("choices") or []
+            out_txt = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+        except Exception as exc:
+            raise TranslationError(f"DigitalOcean Serverless Inference failed: {exc}") from exc
+        if not out_txt:
+            raise TranslationError("DigitalOcean Serverless Inference returned empty output.")
+        return TranslationOutput(translated_text=out_txt, source_language=source, target_language=target)
+
+    def translate_batch(
+        self,
+        texts: Sequence[str],
+        source: str,
+        target: str,
+        **kwargs: Any,
+    ) -> List[TranslationOutput]:
+        return [self.translate(t, source=source, target=target, **kwargs) for t in texts]
 
 
 class OllamaTranslator(Translator):
@@ -1177,6 +1293,34 @@ class ModelMemoryManager:
             active_model_id=self.active_model_id,
         )
         if allow_online_ai:
+            # Surface DigitalOcean Serverless Inference directly from Admin Encrypted Vault
+            do_configured = False
+            do_model_name = ""
+            try:
+                from services.runtime_secrets import get_runtime_secrets_service
+                do_cfg = get_runtime_secrets_service().get_do_inference_config()
+                do_configured = bool(do_cfg.get("configured") and do_cfg.get("api_key"))
+                do_model_name = str(do_cfg.get("model") or "llama3.3-70b-instruct")
+            except Exception:
+                do_configured = False
+            checklist.append({
+                "model_id": "do_serverless",
+                "name": MODEL_CATALOG["do_serverless"]["name"],
+                "license": MODEL_CATALOG["do_serverless"]["license"],
+                "disk_status": "ready_api" if do_configured else "needs_api_key",
+                "disk_badge": f"✅ Ready (Vault · {do_model_name})" if do_configured else "🔑 Configure in Admin Vault",
+                "memory_status": "loaded_in_memory" if self.active_model_id == "do_serverless" else "unloaded",
+                "memory_badge": "☁️ DO Cloud API",
+                "disk_size_mb": 0.0,
+                "reason": (
+                    f"Connected to DigitalOcean Serverless Inference (`{do_model_name}`) via Admin Vault."
+                    if do_configured
+                    else "Not configured in Admin & Governance → Cloud & AI Access Keys."
+                ),
+                "remediation": "" if do_configured else "Paste your DigitalOcean Model Access Key in Admin & Governance.",
+                "downloaded": do_configured,
+            })
+
             has_key = bool((api_key or "").strip())
             checklist.append({
                 "model_id": "online_ai",
@@ -1380,6 +1524,12 @@ def build_translator_for_selection(
     if mid.startswith("ollama:"):
         m_name = custom_model_name.strip() or mid.split(":", 1)[1].strip() or "tiny-aya:3.35b"
         return OllamaTranslator(model_name=m_name, base_url=ollama_base_url, http_post_fn=http_post_fn)
+    if mid == "do_serverless":
+        return DOServerlessTranslator(
+            api_key=api_key,
+            model_name=custom_model_name.strip(),
+            http_post_fn=http_post_fn,
+        )
     if mid == "online_ai":
         return OnlineAITranslator(
             provider=provider or "openai",
