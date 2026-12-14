@@ -94,6 +94,13 @@ def build_health_payload(
     except Exception as exc:
         worker_info["status"] = f"degraded:{type(exc).__name__}"
 
+    indic_shaping: Dict[str, Any] = {"harfbuzz_pdf_active": False, "pil_raqm_active": False, "fonts_by_script": {}}
+    try:
+        from exporters.layout_math import check_indic_shaping_readiness
+        indic_shaping = check_indic_shaping_readiness()
+    except Exception as exc:
+        indic_shaping["error"] = type(exc).__name__
+
     overall_healthy = bool(db_ok and disk_free_gb >= 0.5)
     return {
         "status": "healthy" if overall_healthy else "degraded",
@@ -113,6 +120,7 @@ def build_health_payload(
             "spaces_configured": spaces_configured,
         },
         "active_ai_provider": ai_summary,
+        "indic_shaping": indic_shaping,
     }
 
 

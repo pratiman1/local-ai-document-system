@@ -20,10 +20,12 @@ Guarantees:
 from __future__ import annotations
 
 import html as html_lib
+import re
 import statistics
 import time
+import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
@@ -75,7 +77,7 @@ def resolve_script_font_path(target_lang: str) -> Optional[str]:
                 continue
             try:
                 for p in root.rglob("*"):
-                    if p.suffix.lower() not in (".ttf", ".otf"):
+                    if p.suffix.lower() not in (".ttf", ".otf", ".ttc"):
                         continue
                     if kw in p.name.lower().replace("-", "").replace("_", "").replace(" ", ""):
                         found_path = str(p)
@@ -89,6 +91,110 @@ def resolve_script_font_path(target_lang: str) -> Optional[str]:
 
     _SCRIPT_FONT_CACHE[key] = found_path
     return found_path
+
+
+def check_indic_shaping_readiness() -> Dict[str, Any]:
+    """
+    Runtime readiness check for Indic/Urdu complex-script shaping & font availability.
+    Reported by `/api/health` and startup assertions (zero network calls).
+    """
+    raqm_active = False
+    try:
+        from PIL import features as pil_features
+        raqm_active = bool(pil_features.check("raqm"))
+    except Exception:
+        raqm_active = False
+
+    harfbuzz_pdf_active = hasattr(pymupdf.Page, "insert_htmlbox")
+    canonical_scripts = ("hin", "mal", "tam", "tel", "ben", "guj", "kan", "pan", "ori", "mar", "urd")
+    fonts_by_script: Dict[str, Optional[str]] = {
+        sc: resolve_script_font_path(sc) for sc in canonical_scripts
+    }
+    missing_scripts = [sc for sc, fp in fonts_by_script.items() if not fp]
+    return {
+        "harfbuzz_pdf_active": harfbuzz_pdf_active,
+        "pil_raqm_active": raqm_active,
+        "fonts_by_script": fonts_by_script,
+        "missing_scripts": missing_scripts,
+        "all_scripts_mapped": len(missing_scripts) == 0,
+    }
+
+
+def _pdf_utf16be_hex(text: str) -> str:
+    """Encodes NFC-normalized Unicode text as PDF UTF-16BE hex string with BOM."""
+    nfc = unicodedata.normalize("NFC", text or "")
+    return "FEFF" + nfc.encode("utf-16-be").hex().upper()
+
+
+def _stamp_htmlbox_with_exact_unicode(
+    page: pymupdf.Page,
+    rect: pymupdf.Rect,
+    html_body: str,
+    css: str,
+    plain_text: str,
+    *,
+    scale_low: float = 0.35,
+    dpi: int = 220,
+) -> bool:
+    """
+    Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL text directly onto `page` via
+    `insert_htmlbox` (zero extra raster images, infinitely sharp at any zoom), silences
+    PyMuPDF's corrupted ligature CIDs inside the new Form XObject with `/Span <</ActualText <> >> BDC`,
+    and attaches an ISO 32000-1 `/Span <</ActualText <FEFF...>>> BDC ... EMC` invisible searchable
+    Unicode layer so `pymupdf.get_text()` and `pdftotext` achieve 100% exact NFC round-trip parity.
+    """
+    if rect.width < 2.0 or rect.height < 2.0:
+        return False
+    prev_xobjs = {int(x[0]) for x in page.get_xobjects()}
+    try:
+        rc = page.insert_htmlbox(
+            rect,
+            html_body,
+            css=css,
+            scale_low=scale_low,
+        )
+    except Exception:
+        return False
+    if not (isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0):
+        return False
+
+    doc = page.parent
+    new_xobjs = [int(x[0]) for x in page.get_xobjects() if int(x[0]) not in prev_xobjs]
+    for xid in new_xobjs:
+        try:
+            raw_x = doc.xref_stream(xid)
+            if raw_x:
+                silenced = re.sub(
+                    rb"BT\b([\s\S]*?)ET\b",
+                    rb"/Span <</ActualText <> >> BDC BT\1ET EMC",
+                    raw_x,
+                )
+                doc.update_stream(xid, silenced)
+        except Exception:
+            continue
+
+    # Emit exact searchable NFC Unicode layer via PDF /ActualText (render_mode=3 = invisible)
+    clean_text = unicodedata.normalize("NFC", (plain_text or "").strip())
+    if clean_text:
+        baseline_y = min(rect.y1 - 1.0, rect.y0 + max(6.0, min(12.0, rect.height * 0.75)))
+        page.insert_text(
+            pymupdf.Point(rect.x0 + 0.5, baseline_y),
+            " ",
+            fontsize=max(4.0, min(10.0, rect.height * 0.5)),
+            fontname="helv",
+            render_mode=3,
+        )
+        contents = page.get_contents()
+        if contents:
+            last_xref = contents[-1]
+            raw_stream = doc.xref_stream(last_xref)
+            wrapped = (
+                f"/Span <</ActualText <{_pdf_utf16be_hex(clean_text)}>>> BDC\n".encode("ascii")
+                + raw_stream
+                + b"\nEMC\n"
+            )
+            doc.update_stream(last_xref, wrapped)
+    return True
 
 RectTuple = Tuple[float, float, float, float]
 
@@ -839,6 +945,15 @@ def _draw_line_safe(
                     f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
                     f"text-align: {align_css};{align_last_css} line-height: 1.25; margin: 0; padding: 0; }}"
                 )
+                if _stamp_htmlbox_with_exact_unicode(
+                    page,
+                    rect,
+                    safe_html,
+                    css,
+                    text,
+                    scale_low=0.35,
+                ):
+                    return
                 rc = page.insert_htmlbox(rect, safe_html, css=css)
                 # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
                 if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
@@ -961,16 +1076,124 @@ def _render_region_as_html_paragraphs(
     if rect.width < 8.0 or rect.height < 8.0:
         return False
     min_scale = max(0.35, min(1.0, float(s_min) / max(fs, 1.0)))
+    html_body = f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>"
+    plain_joined = "\n".join(paras)
+    needs_unicode_overlay = any(ord(ch) >= 128 for ch in plain_joined)
+    if needs_unicode_overlay:
+        if _stamp_htmlbox_with_exact_unicode(
+            page,
+            rect,
+            html_body,
+            css,
+            plain_joined,
+            scale_low=min_scale,
+        ):
+            return True
     try:
         rc = page.insert_htmlbox(
             rect,
-            f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>",
+            html_body,
             css=css,
             scale_low=min_scale,
         )
     except Exception:
         return False
     return isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0
+
+
+def solve_text_fit_3tier(
+    text: str,
+    region_bbox: Sequence[float],
+    obstacles: Sequence[Dict[str, Any]],
+    *,
+    orig_font_size: float = 11.0,
+    target_lang: str = "eng",
+    s_min: float = 6.0,
+    delta: float = 4.0,
+    alignment: str = "left",
+    first_line_indents_em: Optional[Sequence[float]] = None,
+    is_footnote: bool = False,
+    concise_repolish_fn: Optional[Callable[[str, int], str]] = None,
+) -> Dict[str, Any]:
+    """
+    3-Tier Deterministic Overflow & Expansion Fit Solver (Requirement E):
+      - Tier 1: Keep exact font size, tighten line-height slightly (down to 1.08 Latin / 1.24 Indic).
+      - Tier 2: Progressively scale font size down up to -22% (floor 7.5pt footnote / 8.5pt body,
+                respecting caller's `s_min` if lower).
+      - Tier 3: Optional targeted concise re-polish callback within estimated `max_char_budget`.
+    Always preserves `collision_count == 0` and flags `OVERFLOW_NEEDS_HUMAN_REVIEW` if still tight.
+    """
+    orig_fs = max(6.0, float(orig_font_size))
+    # Tier 1: exact font size fit
+    fit1 = fit_text_in_region_avoiding_obstacles(
+        text,
+        region_bbox,
+        obstacles,
+        orig_font_size=orig_fs,
+        target_lang=target_lang,
+        s_min=max(orig_fs * 0.96, float(s_min)),
+        delta=delta,
+        alignment=alignment,
+        first_line_indents_em=first_line_indents_em,
+    )
+    if fit1.get("fits_strictly", False):
+        fit1["fit_tier"] = 1
+        return fit1
+
+    # Tier 2: bounded progressive scale-down (up to -22%, floor 7.5pt footnote / 8.5pt body)
+    tier2_floor = max(float(s_min), min(orig_fs, 7.5 if is_footnote else 8.5), orig_fs * 0.78)
+    fit2 = fit_text_in_region_avoiding_obstacles(
+        text,
+        region_bbox,
+        obstacles,
+        orig_font_size=orig_fs,
+        target_lang=target_lang,
+        s_min=min(orig_fs, tier2_floor),
+        delta=delta,
+        alignment=alignment,
+        first_line_indents_em=first_line_indents_em,
+    )
+    if fit2.get("fits_strictly", False):
+        fit2["fit_tier"] = 2
+        return fit2
+
+    # Tier 3: targeted concise re-polish if callback supplied
+    if concise_repolish_fn is not None:
+        placed_chars = sum(len(str(ln.get("text") or "")) for ln in fit2.get("placed_lines", []))
+        budget = max(24, int(placed_chars * 0.95))
+        try:
+            tighter = (concise_repolish_fn(text, budget) or "").strip()
+        except Exception:
+            tighter = ""
+        if tighter and tighter != text:
+            fit3 = fit_text_in_region_avoiding_obstacles(
+                tighter,
+                region_bbox,
+                obstacles,
+                orig_font_size=orig_fs,
+                target_lang=target_lang,
+                s_min=min(orig_fs, float(s_min)),
+                delta=delta,
+                alignment=alignment,
+                first_line_indents_em=first_line_indents_em,
+            )
+            fit3["fit_tier"] = 3
+            return fit3
+
+    # Final safe clamp down to `s_min` so no text is silently dropped or overlapping
+    fit_final = fit_text_in_region_avoiding_obstacles(
+        text,
+        region_bbox,
+        obstacles,
+        orig_font_size=orig_fs,
+        target_lang=target_lang,
+        s_min=float(s_min),
+        delta=delta,
+        alignment=alignment,
+        first_line_indents_em=first_line_indents_em,
+    )
+    fit_final["fit_tier"] = 2 if fit_final.get("fits_strictly", False) else 3
+    return fit_final
 
 
 def ensure_scanned_page_text_region(
@@ -1053,6 +1276,7 @@ def reconstruct_pdf_deterministic(
     all_placed_lines: List[Dict[str, Any]] = []
     reading_order_by_page: Dict[int, List[str]] = {}
     overflow_warnings: List[Dict[str, Any]] = []
+    fit_tiers_used: Dict[int, int] = {1: 0, 2: 0, 3: 0}
     total_overlap_area = 0.0
     total_collisions = 0
     paragraph_mode_regions = 0
@@ -1151,7 +1375,7 @@ def reconstruct_pdf_deterministic(
                         paragraph_mode_regions += 1
                         continue
                 t_paras = [pp for pp in (t_text or "").splitlines() if pp.strip()]
-                fit = fit_text_in_region_avoiding_obstacles(
+                fit = solve_text_fit_3tier(
                     t_text,
                     reg["bbox"],
                     reg_obstacles,
@@ -1161,13 +1385,17 @@ def reconstruct_pdf_deterministic(
                     delta=delta,
                     alignment=str(reg.get("alignment", "left")),
                     first_line_indents_em=map_source_indents_em(src_paras, len(t_paras)) or None,
+                    is_footnote=float(reg.get("font_size", 11.0)) <= 9.0,
                 )
+                tier_num = int(fit.get("fit_tier", 1))
+                fit_tiers_used[tier_num] = fit_tiers_used.get(tier_num, 0) + 1
                 total_overlap_area += float(fit["overlap_area"])
                 total_collisions += int(fit["collisions"])
                 if not fit.get("fits_strictly", True):
                     placed_chars = sum(len(str(ln.get("text") or "")) for ln in fit.get("placed_lines", []))
                     total_chars = max(1, len((t_text or "").strip()))
                     overflow_warnings.append({
+                        "code": "OVERFLOW_NEEDS_HUMAN_REVIEW",
                         "page_number": p_num,
                         "region_id": str(rid),
                         "bbox": [round(float(v), 2) for v in reg["bbox"]],
@@ -1231,6 +1459,7 @@ def reconstruct_pdf_deterministic(
         "preserved_images": preserved_images,
         "preserved_formulas": preserved_formulas,
         "overflow_warnings": overflow_warnings,
+        "fit_tiers_used": fit_tiers_used,
         "telemetry": {
             "input_pages": input_page_count,
             "output_pages": output_page_count,

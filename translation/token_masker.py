@@ -1,0 +1,182 @@
+"""
+translation/token_masker.py
+---------------------------
+Klingua AI Certification Hardening (Requirement A):
+1. Non-Translatable Token Masking: protects math/chemical formulas, URLs, emails,
+   ISBNs, statutory section codes, and standalone numbers/percentages as immutable
+   placeholders before translation and restores them verbatim afterward.
+2. Cross-Column & Cross-Page Paragraph Stitching: detects paragraphs split
+   mid-sentence across two columns or across a page break, stitches them into
+   one semantic translation unit, and proportionally re-splits the translation
+   at word boundaries back into the exact original bounding-box regions.
+
+100% pure-Python — zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Sequence, Tuple
+
+# Ordered longest/most-specific first so compound tokens are never partially split
+_NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("LATEX_DISPLAY", re.compile(r"\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]")),
+    ("URL", re.compile(r"https?://[^\s<>\"'\)\]]+|www\.[^\s<>\"'\)\]]+")),
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")),
+    ("ISBN", re.compile(r"\bISBN(?:-1[03])?:?\s*[0-9X][0-9\-X]{8,16}[0-9X]\b|\b97[89]-[0-9\-]{9,14}[0-9X]\b")),
+    (
+        "STATUTE",
+        re.compile(
+            r"\b(?:Section|Sec\.|Article|Art\.|Order|Rule)\s+[0-9A-Za-z]+(?:\([0-9A-Za-z]+\))*"
+            r"(?:\s+(?:CrPC|IPC|CPC|BNS|BNSS|BSA|IEA|Constitution))?\b"
+        ),
+    ),
+    ("EQUATION", re.compile(r"\b[A-Za-z]\s*=\s*[A-Za-z0-9\^/*+\-()]+(?:\s*[+\-/*^]\s*[A-Za-z0-9\^()]+)*")),
+    ("CHEM", re.compile(r"\b(?:H2O|CO2|NaCl|H2SO4|O2|N2|CH4|NH3|C6H12O6)\b")),
+    ("NUMBER", re.compile(r"(?<![A-Za-z0-9_])[₹$€£]?\d+(?:[.,:/\-]\d+)*%?(?![A-Za-z0-9_])")),
+)
+
+_TERMINAL_PUNCT = frozenset(".!?।॥۔:;")
+
+
+def mask_non_translatable_tokens(text: str) -> Tuple[str, Dict[str, str]]:
+    """
+    Replaces non-translatable tokens in `text` with immutable placeholders `⟦NT000⟧`.
+    Returns `(masked_text, token_map)`.
+    """
+    if not text:
+        return "", {}
+    token_map: Dict[str, str] = {}
+    masked = str(text)
+    counter = 0
+
+    for _kind, pattern in _NON_TRANSLATABLE_PATTERNS:
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal counter
+            raw_tok = match.group(0)
+            if "⟦NT" in raw_tok:
+                return raw_tok
+            key = f"⟦NT{counter:03d}⟧"
+            counter += 1
+            token_map[key] = raw_tok
+            return key
+
+        masked = pattern.sub(_repl, masked)
+
+    return masked, token_map
+
+
+def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
+    """
+    Restores all `⟦NT000⟧` placeholders verbatim (tolerating stray whitespace
+    injected around brackets by NMT/LLM engines).
+    """
+    if not text or not token_map:
+        return text or ""
+    out = str(text)
+    for key, original in token_map.items():
+        if key in out:
+            out = out.replace(key, original)
+            continue
+        # Tolerate translator-inserted spaces like `⟦ NT000 ⟧` or `[NT000]`
+        code = key.strip("⟦⟧")
+        fuzzy = re.compile(r"[⟦\[\(]\s*" + re.escape(code) + r"\s*[⟧\]\)]")
+        out = fuzzy.sub(lambda _m, orig=original: orig, out)
+    return out
+
+
+def _is_mid_sentence_break(prev_text: str, next_text: str) -> bool:
+    """Returns True if `prev_text` ends mid-sentence and `next_text` continues it."""
+    a = (prev_text or "").strip()
+    b = (next_text or "").strip()
+    if len(a) < 12 or len(b) < 8:
+        return False
+    if a[-1] in _TERMINAL_PUNCT:
+        return False
+    # Exclude obvious short headings/page numbers
+    if len(a.split()) < 4 or len(b.split()) < 3:
+        return False
+    # If next starts with lowercase Latin or a non-Latin letter, treat as continuation
+    first_ch = b[0]
+    if first_ch.islower() or (ord(first_ch) >= 0x0900 and first_ch.isalpha()):
+        return True
+    return False
+
+
+def stitch_cross_column_paragraphs(
+    page_layouts: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Scans ordered `text_regions` across columns and page boundaries in `page_layouts`
+    and returns logical translation units:
+      [{"unit_id": str, "region_ids": List[str], "region_char_lens": List[int], "text": str, "stitched": bool}]
+    """
+    ordered_regions: List[Dict[str, Any]] = []
+    for pl in page_layouts:
+        for reg in pl.get("text_regions", []):
+            txt = str(reg.get("text") or "").strip()
+            rid = str(reg.get("region_id") or "")
+            if rid and txt:
+                ordered_regions.append({"region_id": rid, "text": txt, "font_size": float(reg.get("font_size", 11.0))})
+
+    units: List[Dict[str, Any]] = []
+    i = 0
+    while i < len(ordered_regions):
+        cur = ordered_regions[i]
+        group_rids = [cur["region_id"]]
+        group_lens = [len(cur["text"])]
+        combined = cur["text"]
+        while i + 1 < len(ordered_regions):
+            nxt = ordered_regions[i + 1]
+            same_style = abs(cur["font_size"] - nxt["font_size"]) <= 1.5
+            if same_style and _is_mid_sentence_break(combined, nxt["text"]):
+                if combined.endswith("-"):
+                    combined = combined[:-1] + nxt["text"]
+                else:
+                    combined = combined + " " + nxt["text"]
+                group_rids.append(nxt["region_id"])
+                group_lens.append(len(nxt["text"]))
+                i += 1
+            else:
+                break
+        units.append({
+            "unit_id": group_rids[0],
+            "region_ids": group_rids,
+            "region_char_lens": group_lens,
+            "text": combined,
+            "stitched": len(group_rids) > 1,
+        })
+        i += 1
+    return units
+
+
+def split_stitched_translation(
+    translated_text: str,
+    original_char_lens: Sequence[int],
+) -> List[str]:
+    """
+    Proportionally re-splits a stitched translated string at word boundaries
+    matching `original_char_lens` so every bounding box receives its exact share.
+    """
+    n = len(original_char_lens)
+    if n <= 1:
+        return [(translated_text or "").strip()]
+    words = (translated_text or "").strip().split()
+    if not words:
+        return ["" for _ in range(n)]
+    total_orig = max(1, sum(max(1, int(x)) for x in original_char_lens))
+    total_words = len(words)
+
+    parts: List[str] = []
+    cursor = 0
+    for idx, orig_len in enumerate(original_char_lens):
+        if idx == n - 1:
+            parts.append(" ".join(words[cursor:]).strip())
+            break
+        remaining_slots = n - 1 - idx
+        share = max(1, int(round(total_words * (max(1, int(orig_len)) / float(total_orig)))))
+        end = min(total_words - remaining_slots, cursor + share)
+        end = max(cursor + 1, end) if cursor < total_words else cursor
+        parts.append(" ".join(words[cursor:end]).strip())
+        cursor = end
+    return parts

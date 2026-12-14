@@ -482,6 +482,70 @@ def _translate_diagram_labels(
     return [r if r is not None else str(orig) for r, orig in zip(results, labels)]
 
 
+def compute_wcag_contrast_ratio(fg_rgb: Tuple[int, int, int], bg_rgb: Tuple[int, int, int]) -> float:
+    """Computes exact WCAG 2.1 contrast ratio between foreground and background sRGB triples."""
+    def _rel_lum(rgb: Tuple[int, int, int]) -> float:
+        vals = []
+        for c in rgb[:3]:
+            s = max(0.0, min(1.0, float(c) / 255.0))
+            vals.append(s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+    l1 = _rel_lum(fg_rgb)
+    l2 = _rel_lum(bg_rgb)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return round((hi + 0.05) / (lo + 0.05), 2)
+
+
+def pick_wcag_compliant_ink(
+    bg_rgb: Tuple[int, int, int],
+    preferred_fg_rgb: Optional[Tuple[int, int, int]] = None,
+    min_ratio: float = 4.5,
+) -> Tuple[str, float]:
+    """
+    Preserves `preferred_fg_rgb` if it meets WCAG >= 4.5:1 against `bg_rgb`;
+    otherwise selects crisp high-contrast dark (#111111) or light (#FFFFFF) ink.
+    Returns `(hex_color, contrast_ratio)`.
+    """
+    if preferred_fg_rgb is not None:
+        r = compute_wcag_contrast_ratio(preferred_fg_rgb, bg_rgb)
+        if r >= min_ratio:
+            return f"#{preferred_fg_rgb[0]:02x}{preferred_fg_rgb[1]:02x}{preferred_fg_rgb[2]:02x}", r
+    dark = (17, 17, 17)
+    light = (255, 255, 255)
+    r_dark = compute_wcag_contrast_ratio(dark, bg_rgb)
+    r_light = compute_wcag_contrast_ratio(light, bg_rgb)
+    if r_dark >= r_light:
+        return "#111111", r_dark
+    return "#ffffff", r_light
+
+
+def _verify_erased_region_ghost_free(
+    pil_rgb: Image.Image,
+    bbox: Tuple[float, float, float, float],
+    bg_rgb: Tuple[int, int, int],
+) -> bool:
+    """
+    Ghost-Text Post-OCR / Stroke Guard: verifies that the erased region has no sharp
+    high-contrast residual glyph strokes before rendering translated Indic text.
+    """
+    import numpy as np
+
+    w, h = pil_rgb.size
+    x0 = max(0, int(round(bbox[0])))
+    y0 = max(0, int(round(bbox[1])))
+    x1 = min(w, int(round(bbox[2])))
+    y1 = min(h, int(round(bbox[3])))
+    if x1 <= x0 + 2 or y1 <= y0 + 2:
+        return True
+    crop = np.asarray(pil_rgb.crop((x0, y0, x1, y1)), dtype=np.float32)
+    # High-frequency local gradient (sharp glyph edges) should be minimal after clean erasure
+    gx = np.abs(np.diff(crop, axis=1)).mean(axis=-1)
+    gy = np.abs(np.diff(crop, axis=0)).mean(axis=-1)
+    sharp_ratio = float(max((gx > 35.0).mean(), (gy > 35.0).mean()))
+    return sharp_ratio < 0.08
+
+
 def erase_text_region_adaptive(
     pil_rgb: Image.Image,
     bbox: Tuple[float, float, float, float],
@@ -492,18 +556,23 @@ def erase_text_region_adaptive(
 ) -> Tuple[Tuple[int, int, int], str]:
     """
     Phase 3 Variance-Adaptive Text Erasure on `pil_rgb` (in-place):
+    - Proportional mask dilation (+10-18% of box height) eliminates anti-aliased source halos.
     - Low perimeter variance (<= threshold, e.g. clean diagram box) -> crisp solid perimeter fill (`flat_fill`).
-    - High perimeter variance (gradients, maps, photos) -> OpenCV Telea inpainting (`cv2_telea`) when
-      `cv2` is installed, else zero-dependency NumPy bilinear boundary interpolation (`bilinear_inpaint`).
+    - High perimeter variance (gradients, maps, photos) -> crop-only OpenCV Telea inpainting (`cv2_telea`)
+      when `cv2` is installed, else zero-dependency NumPy bilinear boundary interpolation (`bilinear_inpaint`).
     Returns `(bg_rgb, bg_mode)`.
     """
     import numpy as np
 
     w, h = pil_rgb.size
-    x0 = max(0, int(round(bbox[0])) - pad_x)
-    y0 = max(0, int(round(bbox[1])) - pad_y)
-    x1 = min(w, int(round(bbox[2])) + pad_x)
-    y1 = min(h, int(round(bbox[3])) + pad_y)
+    box_h = max(1.0, float(bbox[3]) - float(bbox[1]))
+    dilate = max(2, min(8, int(round(box_h * 0.14))))
+    eff_pad_x = max(int(pad_x), dilate)
+    eff_pad_y = max(int(pad_y), dilate)
+    x0 = max(0, int(round(bbox[0])) - eff_pad_x)
+    y0 = max(0, int(round(bbox[1])) - eff_pad_y)
+    x1 = min(w, int(round(bbox[2])) + eff_pad_x)
+    y1 = min(h, int(round(bbox[3])) + eff_pad_y)
     bg_rgb = sample_perimeter_bg_rgb(pil_rgb, bbox)
     if x1 <= x0 or y1 <= y0:
         return bg_rgb, "flat_fill"
@@ -692,12 +761,23 @@ def translate_image_bytes(
             "labels": label_records,
         }
 
-    # Phase 3: Perform variance-adaptive background erasure/inpainting directly on pil_rgb
+    # Phase 3 + Certification Guard: Variance-adaptive erasure + Ghost-Text verification
     bg_meta_by_idx: Dict[int, Tuple[Tuple[int, int, int], str]] = {}
     for rec in label_records:
         if rec["translated"] and rec["translated"] != rec["source"]:
             bg_rgb_i, bg_mode_i = erase_text_region_adaptive(pil_rgb, rec["bbox"])
+            ghost_ok = _verify_erased_region_ghost_free(pil_rgb, rec["bbox"], bg_rgb_i)
+            if not ghost_ok:
+                # Auto-retry with clean solid perimeter median fill to wipe any residual strokes
+                bg_rgb_i, bg_mode_i = erase_text_region_adaptive(
+                    pil_rgb,
+                    rec["bbox"],
+                    variance_threshold=9999.0,
+                )
+                ghost_ok = _verify_erased_region_ghost_free(pil_rgb, rec["bbox"], bg_rgb_i)
             rec["bg_mode"] = bg_mode_i
+            rec["ghost_check_passed"] = bool(ghost_ok)
+            rec["needs_human_review"] = not bool(ghost_ok)
             bg_meta_by_idx[rec["label_index"]] = (bg_rgb_i, bg_mode_i)
 
     # Build exact-pixel 72-dpi PyMuPDF canvas so HarfBuzz shapes Indic/Urdu/Latin natively
@@ -740,7 +820,8 @@ def translate_image_bytes(
             box_h = max(8.0, ry1 - ry0)
 
             bg_rgb, _bg_mode = bg_meta_by_idx.get(rec["label_index"], (sample_perimeter_bg_rgb(pil_rgb, (x0, y0, x1, y1)), "flat_fill"))
-            ink_hex = pick_contrast_ink_hex(bg_rgb)
+            ink_hex, contrast_ratio = pick_wcag_compliant_ink(bg_rgb)
+            rec["contrast_ratio"] = contrast_ratio
             rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
 
             # Allow a tiny bit of horizontal breathing room when rendering longer Indic strings
