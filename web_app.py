@@ -8911,6 +8911,17 @@ def _render_predownload_viewer_and_hitl(
     cur_pg = int(st.session_state.get(page_state_key, 1))
     cur_dpi = int(st.session_state.get(zoom_state_key, 130))
 
+    from web.viewer_helpers import (
+        HITL_QUICK_PRESETS,
+        ZOOM_LEVELS,
+        build_zoomable_page_viewer_html,
+        compute_render_dpi_for_zoom,
+        resolve_active_hitl_engine_info,
+    )
+    if zoom_state_key not in st.session_state or int(st.session_state[zoom_state_key]) not in ZOOM_LEVELS:
+        st.session_state[zoom_state_key] = 100
+    cur_zoom_pct = int(st.session_state[zoom_state_key])
+    cur_dpi = compute_render_dpi_for_zoom(cur_zoom_pct)
     try:
         preview = extract_structured_preview(file_bytes, filename, page_number=cur_pg, dpi=cur_dpi)
     except Exception as prev_exc:
@@ -8983,19 +8994,19 @@ def _render_predownload_viewer_and_hitl(
     with nav4:
         if preview.get("kind") == "pdf":
             _dpi_widget_key = f"{key_prefix}_dpi_sel"
-            if _dpi_widget_key not in st.session_state or st.session_state[_dpi_widget_key] not in (100, 130, 165):
-                st.session_state[_dpi_widget_key] = cur_dpi if cur_dpi in (100, 130, 165) else 130
+            if _dpi_widget_key not in st.session_state or int(st.session_state[_dpi_widget_key]) not in ZOOM_LEVELS:
+                st.session_state[_dpi_widget_key] = cur_zoom_pct if cur_zoom_pct in ZOOM_LEVELS else 100
 
-            def _sync_dpi() -> None:
-                st.session_state[zoom_state_key] = int(st.session_state.get(_dpi_widget_key, 130))
+            def _sync_zoom() -> None:
+                st.session_state[zoom_state_key] = int(st.session_state.get(_dpi_widget_key, 100))
 
             st.selectbox(
                 "Zoom",
-                options=[100, 130, 165],
-                format_func=lambda d: {100: "🔍 100%", 130: "🔍 130%", 165: "🔍 165%"}[d],
+                options=list(ZOOM_LEVELS),
+                format_func=lambda z: f"🔍 {z}%",
                 label_visibility="collapsed",
                 key=_dpi_widget_key,
-                on_change=_sync_dpi,
+                on_change=_sync_zoom,
             )
         else:
             st.caption(f"Page **{cur_pg} / {total_pgs}** · `{preview.get('size_kb', 0)} KB`")
@@ -9006,7 +9017,7 @@ def _render_predownload_viewer_and_hitl(
         else:
             st.caption(f"`{filename}` ({preview.get('size_kb', 0)} KB)")
 
-    # Visual Output Viewer Canvas
+    # Visual Output Viewer Canvas (True Scrollable Visual Zoom: 75%..200%)
     kind = preview.get("kind")
     if kind == "pdf" and preview.get("png_bytes"):
         if show_sbs and source_pdf_path and Path(str(source_pdf_path)).is_file():
@@ -9016,16 +9027,42 @@ def _render_predownload_viewer_and_hitl(
                 )
                 sc1, sc2 = st.columns(2)
                 with sc1:
-                    st.caption(f"Original — Page {cur_pg}")
                     if orig_view.get("png_bytes"):
-                        st.image(orig_view["png_bytes"], width="stretch")
+                        st.markdown(
+                            build_zoomable_page_viewer_html(
+                                orig_view["png_bytes"],
+                                zoom_pct=cur_zoom_pct,
+                                caption=f"Original — Page {cur_pg}",
+                            ),
+                            unsafe_allow_html=True,
+                        )
                 with sc2:
-                    st.caption(f"Final Output — Page {cur_pg} / {total_pgs}")
-                    st.image(preview["png_bytes"], width="stretch")
+                    st.markdown(
+                        build_zoomable_page_viewer_html(
+                            preview["png_bytes"],
+                            zoom_pct=cur_zoom_pct,
+                            caption=f"Final Output — Page {cur_pg} / {total_pgs}",
+                        ),
+                        unsafe_allow_html=True,
+                    )
             except Exception:
-                st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", width="stretch")
+                st.markdown(
+                    build_zoomable_page_viewer_html(
+                        preview["png_bytes"],
+                        zoom_pct=cur_zoom_pct,
+                        caption=f"Final Output — Page {cur_pg} / {total_pgs}",
+                    ),
+                    unsafe_allow_html=True,
+                )
         else:
-            st.image(preview["png_bytes"], caption=f"Final Output — Page {cur_pg} / {total_pgs}", width="stretch")
+            st.markdown(
+                build_zoomable_page_viewer_html(
+                    preview["png_bytes"],
+                    zoom_pct=cur_zoom_pct,
+                    caption=f"Final Output — Page {cur_pg} / {total_pgs}",
+                ),
+                unsafe_allow_html=True,
+            )
     elif kind == "image" and preview.get("png_bytes"):
         st.image(preview["png_bytes"], caption=filename, width="stretch")
     elif kind == "xlsx":
@@ -9064,6 +9101,21 @@ def _render_predownload_viewer_and_hitl(
 
     # Human-in-the-Loop (HITL) Prompt Correction Loop
     st.markdown("##### 💬 Human-in-the-Loop Validation & AI Prompt Correction")
+    _ollama_def = st.session_state.get("ai_corr_model") or "qwen2.5:1.5b-instruct"
+    _hitl_eng = resolve_active_hitl_engine_info(preferred_ollama_model=_ollama_def)
+    st.caption(
+        f"**🤖 Active Validation AI:** {_hitl_eng['badge']} · "
+        "Pick a 1-click preset or type an instruction below to let the AI fix this page and preview Before/After diffs."
+    )
+
+    # 1-Click Quick-Fix Presets (immediately triggers AI validation — zero typing needed)
+    _preset_prompt_triggered = ""
+    qp_cols = st.columns(len(HITL_QUICK_PRESETS))
+    for _qpc, _qp in zip(qp_cols, HITL_QUICK_PRESETS):
+        with _qpc:
+            if st.button(_qp["label"], width="stretch", key=f"{key_prefix}_qp_{_qp['id']}"):
+                _preset_prompt_triggered = _qp["prompt"]
+
     hitl_prompt = st.text_area(
         "Tell the AI what to fix before downloading",
         placeholder=(
@@ -9087,10 +9139,10 @@ def _render_predownload_viewer_and_hitl(
     with hcol2:
         run_hitl = st.button(
             "✨ Apply Prompt & Preview Diff",
-            type="secondary",
+            type="primary",
             width="stretch",
-            disabled=(not (hitl_prompt or "").strip()),
             key=f"{key_prefix}_hitl_run",
+            help="Runs the active AI model on the selected page(s) and displays a Before/After diff for your approval.",
         )
     with hcol3:
         if hist_obj.can_undo:
@@ -9110,25 +9162,36 @@ def _render_predownload_viewer_and_hitl(
                         on_accept_rebuild(prev_pages, rebuilt_undo)
                     st.rerun()
 
-    if run_hitl and (hitl_prompt or "").strip():
+    _effective_prompt = (_preset_prompt_triggered or (hitl_prompt or "")).strip()
+    if run_hitl and not _effective_prompt:
+        st.warning("Type an instruction in the box above or click one of the 1-click Quick-Fix buttons to run AI validation.")
+    elif (run_hitl or bool(_preset_prompt_triggered)) and _effective_prompt:
         target_pns = [cur_pg] if scope_choice == "current_page" else None
-        ollama_model = st.session_state.get("ai_corr_model") or "qwen2.5:1.5b-instruct"
-        with st.spinner("Running Human-in-the-Loop AI correction..."):
-            try:
+        ollama_model = _hitl_eng.get("model") or _ollama_def
+        scope_lbl = f"Page {cur_pg}" if scope_choice == "current_page" else f"All {len(active_pages)} pages"
+        try:
+            with st.status(f"🤖 Validating {scope_lbl} with {_hitl_eng['badge']}...", expanded=True) as _st_hitl:
+                st.write(f"1️⃣ Preparing {scope_lbl} text & locking numbers/dates...")
+                st.write(f"2️⃣ Calling `{ollama_model}` with prompt: *\"{_effective_prompt[:90]}\"*...")
                 hitl_res = apply_hitl_prompt_correction(
                     active_pages,
-                    user_prompt=hitl_prompt.strip(),
+                    user_prompt=_effective_prompt,
                     page_numbers=target_pns,
                     target_lang=target_lang,
                     model_name=ollama_model,
                 )
-                st.session_state[pending_state_key] = {
-                    "prompt": hitl_prompt.strip(),
-                    "result": hitl_res,
-                }
-                st.rerun()
-            except Exception as hitl_exc:
-                st.error(f"Prompt correction failed: {sanitize_error_message(hitl_exc)}")
+                st.write(
+                    f"3️⃣ Completed via `{hitl_res.get('engine_used', 'local_ollama')}` · "
+                    f"Modified **{hitl_res.get('changed_pages', 0)}** page(s). Building Before/After diff..."
+                )
+                _st_hitl.update(label="✅ AI Validation & Diff Ready — Review Below", state="complete", expanded=False)
+            st.session_state[pending_state_key] = {
+                "prompt": _effective_prompt,
+                "result": hitl_res,
+            }
+            st.rerun()
+        except Exception as hitl_exc:
+            st.error(f"Prompt correction failed: {sanitize_error_message(hitl_exc)}")
 
     pending = st.session_state.get(pending_state_key)
     if pending:
@@ -9192,12 +9255,21 @@ def _render_predownload_viewer_and_hitl(
         )
     with dl2:
         if save_validated_cb is not None:
-            if st.button("💾 Save Validated Copy to Book Library", width="stretch", key=f"{key_prefix}_save_val"):
+            if st.button(
+                "💾 Save Validated Copy to Book Library",
+                width="stretch",
+                key=f"{key_prefix}_save_val",
+                help="Permanently stores this reviewed & AI-corrected copy in your Book Library shelf so it stays available for future downloads and audit history.",
+            ):
                 try:
                     saved_rel = save_validated_cb(file_bytes, filename)
-                    st.success(f"Saved validated copy to `{saved_rel}`")
+                    st.success(f"✅ Certified validated copy saved to Book Library (`{saved_rel}`).")
                 except Exception as sv_exc:
                     st.error(f"Save failed: {sanitize_error_message(sv_exc)}")
+    st.caption(
+        "ℹ️ **What these two buttons do:** **Download** saves the file directly to your device; "
+        "**Save Validated Copy to Book Library** archives this reviewed version permanently in your Book Library shelf."
+    )
 
 
 def render_app() -> None:
