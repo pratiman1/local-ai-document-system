@@ -449,6 +449,11 @@ def render_guided_outcome_workspace(
     nyayaflow_enabled: bool = False,
     pdf_bytes: Optional[bytes] = None,
     docx_bytes: Optional[bytes] = None,
+    exact_bytes: Optional[bytes] = None,
+    exact_filename: str = "",
+    exact_ext: str = "",
+    exact_mime: str = "",
+    original_image_bytes: Optional[bytes] = None,
     quality_report_md: str = "",
     on_generate_final_artifacts: Optional[Callable[[Dict[str, Any], bool], Dict[str, Any]]] = None,
     on_resume_worker: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -713,8 +718,21 @@ def render_guided_outcome_workspace(
             signoff = job_record.get("review_signoff") or {}
             arts = job_record.get("outcome_artifacts") or {}
             stem = Path(fname).stem or "translated_document"
+            _is_photo_job = bool(
+                exact_bytes and str(exact_ext or "").lower() in (".jpg", ".jpeg", ".png")
+            )
 
-            if pdf_bytes:
+            if _is_photo_job and exact_bytes:
+                st.markdown("#### 🖼️ Visual Photo Outcome — Original vs. Translated")
+                if original_image_bytes:
+                    pv1, pv2 = st.columns(2)
+                    with pv1:
+                        st.image(original_image_bytes, caption=f"Original Input ({fname})", width="stretch")
+                    with pv2:
+                        st.image(exact_bytes, caption=f"Translated Output ({exact_filename or stem + exact_ext})", width="stretch")
+                else:
+                    st.image(exact_bytes, caption=f"Translated Photo ({exact_filename or stem + exact_ext})", width="stretch")
+            elif pdf_bytes:
                 try:
                     import pymupdf
                     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdoc:
@@ -735,7 +753,27 @@ def render_guided_outcome_workspace(
             st.markdown("#### 📦 Primary Final Deliverables")
             d1, d2, d3 = st.columns(3)
             with d1:
-                if pdf_bytes:
+                if _is_photo_job and exact_bytes:
+                    st.download_button(
+                        f"⬇️ Download Translated Photo ({exact_ext.upper().lstrip('.')})",
+                        data=exact_bytes,
+                        file_name=exact_filename or f"{stem}_TRANSLATED{exact_ext}",
+                        mime=exact_mime or "image/jpeg",
+                        type="primary",
+                        width="stretch",
+                        key=f"{key_prefix}_dl_photo_{jid}",
+                    )
+                elif exact_bytes and exact_ext and exact_ext not in (".pdf", ".docx"):
+                    st.download_button(
+                        f"⬇️ Download Final {exact_ext.upper().lstrip('.')}",
+                        data=exact_bytes,
+                        file_name=exact_filename or f"{stem}_FINAL{exact_ext}",
+                        mime=exact_mime or "application/octet-stream",
+                        type="primary",
+                        width="stretch",
+                        key=f"{key_prefix}_dl_exact_{jid}",
+                    )
+                elif pdf_bytes:
                     st.download_button(
                         "⬇️ Download Final PDF",
                         data=pdf_bytes,
@@ -746,9 +784,18 @@ def render_guided_outcome_workspace(
                         key=f"{key_prefix}_dl_pdf_{jid}",
                     )
                 else:
-                    st.caption("Final PDF will be ready once generated in Step 3.")
+                    st.caption("Final file will be ready once generated in Step 3.")
             with d2:
-                if docx_bytes:
+                if _is_photo_job and pdf_bytes:
+                    st.download_button(
+                        "⬇️ Download Photo-Embedded PDF",
+                        data=pdf_bytes,
+                        file_name=f"{stem}_PHOTO_FINAL.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                        key=f"{key_prefix}_dl_photo_pdf_{jid}",
+                    )
+                elif docx_bytes:
                     st.download_button(
                         "⬇️ Download Final DOCX",
                         data=docx_bytes,
@@ -818,13 +865,35 @@ def render_guided_outcome_workspace(
 
         # Step 5: Closed & Archived Receipt
         if st_code == "CLOSED":
+            _is_photo_closed = bool(
+                exact_bytes and str(exact_ext or "").lower() in (".jpg", ".jpeg", ".png")
+            )
             st.caption(
                 f"Closed at `{job_record.get('closed_at') or job_record.get('updated_at', '')}` • "
                 f"Downloads remain available anytime from Book Library / History."
             )
+            if _is_photo_closed and exact_bytes:
+                if original_image_bytes:
+                    cp1, cp2 = st.columns(2)
+                    with cp1:
+                        st.image(original_image_bytes, caption=f"Original ({fname})", width="stretch")
+                    with cp2:
+                        st.image(exact_bytes, caption=f"Translated ({exact_filename or Path(fname).stem + exact_ext})", width="stretch")
+                else:
+                    st.image(exact_bytes, caption=f"Translated Photo ({exact_filename or Path(fname).stem + exact_ext})", width="stretch")
             r1, r2, r3 = st.columns([1.5, 1.5, 1.5])
             with r1:
-                if pdf_bytes:
+                if _is_photo_closed and exact_bytes:
+                    st.download_button(
+                        f"⬇️ Download Translated Photo ({exact_ext.upper().lstrip('.')})",
+                        data=exact_bytes,
+                        file_name=exact_filename or f"{Path(fname).stem}_TRANSLATED{exact_ext}",
+                        mime=exact_mime or "image/jpeg",
+                        type="primary",
+                        width="stretch",
+                        key=f"{key_prefix}_closed_dl_photo_{jid}",
+                    )
+                elif pdf_bytes:
                     st.download_button(
                         "⬇️ Download Final PDF",
                         data=pdf_bytes,

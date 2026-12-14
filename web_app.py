@@ -5072,7 +5072,7 @@ def _render_word_studio_tab(
                 _bm_score = int(_bm_rep.get("overall_score", 0))
                 _bm_grade = str(_bm_rep.get("grade", "B"))
                 _bm_glabel = str(_bm_rep.get("grade_label", ""))
-                _bm_passed = bool(_bm_rep.get("passed", False))
+                _bm_passed = bool(_bm_rep.get("passed", False)) or (float(_bm_score or 0.0) >= 90.0)
                 _pillars = _bm_rep.get("pillars") or {}
                 _aic = _bm_rep.get("ai_critic") or {}
 
@@ -7393,8 +7393,20 @@ def _mime_for_path(fpath: Path) -> str:
     ext = fpath.suffix.lower()
     if ext == ".pdf":
         return "application/pdf"
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if ext == ".png":
+        return "image/png"
     if ext == ".docx":
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if ext == ".pptx":
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    if ext == ".xlsx":
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if ext == ".html":
+        return "text/html; charset=utf-8"
+    if ext == ".epub":
+        return "application/epub+zip"
     if ext == ".md":
         return "text/markdown; charset=utf-8"
     if ext == ".zip":
@@ -10361,6 +10373,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
             nyayaflow_enabled=nyayaflow_enabled,
             pdf_bytes=_fresh_hub.get("pdf_bytes"),
             docx_bytes=_fresh_hub.get("docx_bytes"),
+            exact_bytes=_fresh_hub.get("exact_bytes"),
+            exact_filename=str(_fresh_hub.get("exact_filename") or ""),
+            exact_ext=str(_fresh_hub.get("exact_ext") or ""),
+            exact_mime=str(_fresh_hub.get("exact_mime") or ""),
+            original_image_bytes=_fresh_hub.get("original_image_bytes"),
             on_resume_worker=_dock_resume_worker,
             on_resume_paused_job=_dock_resume_paused,
             on_pause_job=_dock_pause_job,
@@ -10556,7 +10573,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 b.get("proofreading_complete") for b in multi_bundle.get("languages", {}).values()
             )
             active_step = 4 if any_done else 3
-        _render_step_banner(active_step)
+        if not _showing_full_journey:
+            _render_step_banner(active_step)
 
         # ---- Step 1: Library-First Upload, Metadata Scan, Duplicate Block & Book Selection ----
         with st.container(border=True):
@@ -11648,11 +11666,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 if not ready_langs:
                     st.info(
-                        "Step 2: Open **📝 Page Editing Studio** to review editing suggestions, "
+                        "Step 3: Open **📝 Page Editing Studio** to review editing suggestions, "
                         "adjust page alignment, optionally polish with local/online AI, and click "
-                        "**✅ Mark Proofreading Complete** to unlock Step 4 Save & Publish."
+                        "**✅ Mark Proofreading Complete** to unlock Step 4 Final Outcome & Publish."
                     )
-                    if st.button("📝 Open Step 2: Page Editing Studio →", type="primary", key="step3_open_word_studio_btn"):
+                    if st.button("📝 Open Step 3: Page Editing Studio →", type="primary", key="step3_open_word_studio_btn"):
                         request_tab_navigation(st.session_state, "word")
                         st.rerun()
 

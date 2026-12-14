@@ -575,49 +575,108 @@ def resolve_job_download_bytes(
     ctx: Optional[TenantJobContext] = None,
     storage_manager: Optional[StorageManager] = None,
     spaces_client: Any = None,
-) -> Dict[str, Optional[bytes]]:
+) -> Dict[str, Any]:
     """
-    Resolves fresh `pdf_bytes` and `docx_bytes` for Step 4 Final Outcome Hub
-    (`render_guided_outcome_workspace`) directly from `DurableJobStore.final_output_path`
-    first, falling back to `processed_bundle` only if it belongs to the same job/file.
+    Resolves fresh `exact_bytes` (preserving exact input format like `.jpg`, `.png`, `.pptx`,
+    `.xlsx`, `.epub`, `.docx`, `.pdf`), `pdf_bytes`, `docx_bytes`, and `original_image_bytes`
+    for Step 4 Final Outcome Hub (`render_guided_outcome_workspace`).
     """
     pdf_bytes: Optional[bytes] = None
     docx_bytes: Optional[bytes] = None
+    exact_bytes: Optional[bytes] = None
+    exact_filename: str = ""
+    exact_ext: str = ""
+    exact_mime: str = ""
+    original_image_bytes: Optional[bytes] = None
+
+    _EXT_MIMES = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".html": "text/html",
+        ".epub": "application/epub+zip",
+    }
 
     final_p_str = str(job_record.get("final_output_path") or "").strip()
     if final_p_str:
         fp = Path(final_p_str)
         ext = fp.suffix.lower()
-        if ext == ".pdf":
-            r = resolve_fresh_download_artifact(fp, "original", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client)
-            if r.get("ok"):
-                pdf_bytes = r["bytes"]
-        elif ext == ".docx":
-            r = resolve_fresh_download_artifact(fp, "original", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client)
-            if r.get("ok"):
-                docx_bytes = r["bytes"]
-        else:
-            r_pdf = resolve_fresh_download_artifact(fp, "pdf", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client)
+        r_orig = resolve_fresh_download_artifact(
+            fp, "original", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client
+        )
+        if r_orig.get("ok") and r_orig.get("bytes"):
+            exact_bytes = r_orig["bytes"]
+            exact_filename = fp.name
+            exact_ext = ext
+            exact_mime = _EXT_MIMES.get(ext, "application/octet-stream")
+            if ext == ".pdf":
+                pdf_bytes = exact_bytes
+            elif ext == ".docx":
+                docx_bytes = exact_bytes
+        if pdf_bytes is None and ext not in (".jpg", ".jpeg", ".png"):
+            r_pdf = resolve_fresh_download_artifact(
+                fp, "pdf", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client
+            )
             if r_pdf.get("ok"):
                 pdf_bytes = r_pdf["bytes"]
-            r_docx = resolve_fresh_download_artifact(fp, "docx", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client)
+        if docx_bytes is None and ext not in (".jpg", ".jpeg", ".png"):
+            r_docx = resolve_fresh_download_artifact(
+                fp, "docx", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client
+            )
             if r_docx.get("ok"):
                 docx_bytes = r_docx["bytes"]
 
+    # Resolve original uploaded photo bytes for Side-by-Side Before/After preview
+    in_p_str = str(job_record.get("input_payload_path") or "").strip()
+    job_orig_ext = Path(str(job_record.get("original_filename") or "")).suffix.lower()
+    if in_p_str and job_orig_ext in (".jpg", ".jpeg", ".png"):
+        try:
+            inp = Path(in_p_str)
+            if inp.is_file():
+                original_image_bytes = inp.read_bytes()
+        except Exception:
+            original_image_bytes = None
+
     # Safe fallback to volatile processed_bundle ONLY if filename matches this job
-    if (pdf_bytes is None or docx_bytes is None) and isinstance(processed_bundle, dict):
+    if isinstance(processed_bundle, dict):
         pb_fn = str(processed_bundle.get("original_filename") or "").strip().lower()
         job_fn = str(job_record.get("original_filename") or "").strip().lower()
         if not pb_fn or not job_fn or pb_fn == job_fn:
-            ec = processed_bundle.get("exact_copy")
+            ec = processed_bundle.get("exact_copy_artifact") or processed_bundle.get("exact_copy")
             if isinstance(ec, dict) and ec.get("bytes"):
                 ec_ext = str(ec.get("format_ext") or "").lower()
+                if exact_bytes is None:
+                    exact_bytes = ec["bytes"]
+                    exact_filename = str(ec.get("filename") or f"{Path(job_fn or 'output').stem}{ec_ext}")
+                    exact_ext = ec_ext
+                    exact_mime = str(ec.get("mime") or _EXT_MIMES.get(ec_ext, "application/octet-stream"))
                 if ec_ext == ".pdf" and pdf_bytes is None:
                     pdf_bytes = ec["bytes"]
                 elif ec_ext == ".docx" and docx_bytes is None:
                     docx_bytes = ec["bytes"]
 
-    return {"pdf_bytes": pdf_bytes, "docx_bytes": docx_bytes}
+    # If the exact output IS a photo (.jpg/.png), also synthesize a photo-embedded PDF (never text-only!)
+    if exact_bytes and exact_ext in (".jpg", ".jpeg", ".png") and pdf_bytes is None:
+        try:
+            import pymupdf
+            with pymupdf.open(stream=exact_bytes, filetype="jpeg" if exact_ext in (".jpg", ".jpeg") else "png") as im_doc:
+                pdf_bytes = im_doc.convert_to_pdf()
+        except Exception:
+            pass
+
+    return {
+        "pdf_bytes": pdf_bytes,
+        "docx_bytes": docx_bytes,
+        "exact_bytes": exact_bytes,
+        "exact_filename": exact_filename,
+        "exact_ext": exact_ext,
+        "exact_mime": exact_mime,
+        "original_image_bytes": original_image_bytes,
+    }
 
 
 def delete_book_artifact_atomically(

@@ -522,6 +522,75 @@ def export_exact_pdf_copy(
 # 3. Exact Image Copy Exporter (.png / .jpg / .jpeg)
 # ------------------------------------------------------------------
 
+def _composite_photo_with_translated_caption(
+    image_bytes: bytes,
+    translated_text: str,
+    *,
+    norm_ext: str = ".jpg",
+    target_lang: str = "hin",
+) -> bytes:
+    """
+    Photo-preserving fallback when a standalone photo has 0 local OCR bounding boxes
+    but has translated text: keeps 100% of the original photo intact and appends a
+    clean, high-contrast translated caption strip below the photo (NEVER whites out the photo).
+    """
+    from PIL import Image, ImageDraw, ImageFont
+    from exporters.layout_math import resolve_script_font_path
+
+    clean_txt = " ".join((translated_text or "").split()).strip()
+    if not clean_txt:
+        return image_bytes
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as src_im:
+            rgb = src_im.convert("RGB")
+            w, h = rgb.size
+            font_sz = max(16, min(32, int(w / 28)))
+            font_path = resolve_script_font_path(target_lang)
+            try:
+                font = ImageFont.truetype(font_path, font_sz) if font_path else ImageFont.load_default()
+            except Exception:
+                font = ImageFont.load_default()
+
+            # Word-wrap caption to fit image width with 24px side padding
+            pad_x = max(16, int(w * 0.03))
+            max_line_w = max(120, w - 2 * pad_x)
+            tmp_draw = ImageDraw.Draw(rgb)
+            words = clean_txt.split(" ")
+            lines: List[str] = []
+            cur = ""
+            for wd in words:
+                cand = f"{cur} {wd}".strip() if cur else wd
+                try:
+                    tw = tmp_draw.textlength(cand, font=font)
+                except Exception:
+                    tw = len(cand) * (font_sz * 0.6)
+                if tw <= max_line_w or not cur:
+                    cur = cand
+                else:
+                    lines.append(cur)
+                    cur = wd
+            if cur:
+                lines.append(cur)
+            lines = lines[:12]
+
+            line_h = int(font_sz * 1.45)
+            pad_y = max(14, int(font_sz * 0.7))
+            strip_h = pad_y * 2 + line_h * max(1, len(lines))
+            canvas = Image.new("RGB", (w, h + strip_h), (248, 250, 252))
+            canvas.paste(rgb, (0, 0))
+            draw = ImageDraw.Draw(canvas)
+            draw.line([(0, h), (w, h)], fill=(203, 213, 225), width=2)
+            y_cur = h + pad_y
+            for ln in lines:
+                draw.text((pad_x, y_cur), ln, fill=(15, 23, 42), font=font)
+                y_cur += line_h
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG" if norm_ext == ".jpg" else "PNG", quality=92)
+            return buf.getvalue()
+    except Exception:
+        return image_bytes
+
+
 def export_exact_image_copy(
     image_bytes: bytes,
     *,
@@ -534,12 +603,24 @@ def export_exact_image_copy(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
-    translate_images: bool = False,
+    translate_images: bool = True,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Translates an uploaded PNG/JPEG image in-place and returns the exact same image format."""
+    """
+    Translates an uploaded PNG/JPEG photo in-place and returns the exact same image format.
+    NEVER whites out the photo with a full-page text box:
+      1. Primary: 5-step in-place polygon inpainting + Indic re-rendering (`translate_image_bytes`)
+      2. Secondary: OCR block-level PDF overlay ONLY when real OCR text blocks are detected
+      3. Photo-safe fallback: Preserves 100% of the original photo intact + appends a clean translated caption strip
+    """
     norm_ext = ".jpg" if ext.lower() in (".jpg", ".jpeg") else ".png"
-    if translate_images and translate_texts_fn is not None:
+    mime = "image/jpeg" if norm_ext == ".jpg" else "image/png"
+    out_name = build_standard_output_filename(
+        doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext=norm_ext
+    )
+
+    # 1. Always attempt in-place image text translation for standalone photo uploads
+    if translate_texts_fn is not None:
         diag_res = translate_image_bytes(
             image_bytes,
             translate_texts_fn=translate_texts_fn,
@@ -553,9 +634,9 @@ def export_exact_image_copy(
         )
         if diag_res.get("changed") and diag_res.get("bytes"):
             return {
-                "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext=norm_ext),
+                "filename": out_name,
                 "bytes": diag_res["bytes"],
-                "mime": "image/jpeg" if norm_ext == ".jpg" else "image/png",
+                "mime": mime,
                 "format_ext": norm_ext,
                 "page_count": 1,
                 "input_page_count": 1,
@@ -566,38 +647,80 @@ def export_exact_image_copy(
                 "translated_image_labels_count": int(diag_res.get("translated_count") or 0),
             }
 
-    with pymupdf.open(stream=image_bytes, filetype=norm_ext.lstrip(".")) as img_doc:
-        pdf_bytes = img_doc.convert_to_pdf()
+    # 2. Check if real OCR block regions exist on the photo before using PDF block overlay
+    #    (never fall back to full-page whiteout rectangle that erases the photo!)
+    has_ocr_blocks = False
+    try:
+        with pymupdf.open(stream=image_bytes, filetype=norm_ext.lstrip(".")) as img_doc:
+            pdf_bytes = img_doc.convert_to_pdf()
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as inspect_pdf:
+            if len(inspect_pdf) > 0:
+                ocr_regs = _extract_ocr_block_regions(
+                    inspect_pdf[0],
+                    1,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                )
+                has_ocr_blocks = bool(ocr_regs)
+    except Exception:
+        pdf_bytes = b""
+        has_ocr_blocks = False
 
-    pdf_res = export_exact_pdf_copy(
-        pdf_bytes,
-        translate_texts_fn=translate_texts_fn,
-        translated_pages=translated_pages,
-        source_lang=source_lang,
+    if has_ocr_blocks and pdf_bytes:
+        pdf_res = export_exact_pdf_copy(
+            pdf_bytes,
+            translate_texts_fn=translate_texts_fn,
+            translated_pages=translated_pages,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            doc_stem=doc_stem,
+            domain=domain,
+            tenant_id=tenant_id,
+            tm_cache=tm_cache,
+            translate_images=False,
+        )
+        with pymupdf.open(stream=pdf_res["bytes"], filetype="pdf") as out_pdf:
+            pix = out_pdf[0].get_pixmap(dpi=150, alpha=False)
+            out_img_bytes = pix.tobytes("jpeg" if norm_ext == ".jpg" else "png")
+        return {
+            "filename": out_name,
+            "bytes": out_img_bytes,
+            "mime": mime,
+            "format_ext": norm_ext,
+            "page_count": 1,
+            "input_page_count": 1,
+            "preserved_images": 1,
+            "collision_count": pdf_res["collision_count"],
+            "preserved_original_format": True,
+            "translated_images_count": 1,
+            "translated_image_labels_count": len(pdf_res.get("translated_regions") or {}),
+        }
+
+    # 3. Photo-preserving fallback: keep 100% of the original photo intact + translated caption strip
+    fallback_txt = ""
+    for pg in (translated_pages or []):
+        t = str(pg.get("translated_text") or pg.get("text") or "").strip()
+        if t:
+            fallback_txt = t
+            break
+    out_img_bytes = _composite_photo_with_translated_caption(
+        image_bytes,
+        fallback_txt,
+        norm_ext=norm_ext,
         target_lang=target_lang,
-        doc_stem=doc_stem,
-        domain=domain,
-        tenant_id=tenant_id,
-        tm_cache=tm_cache,
-        translate_images=False,
     )
-
-    with pymupdf.open(stream=pdf_res["bytes"], filetype="pdf") as out_pdf:
-        pix = out_pdf[0].get_pixmap(dpi=150, alpha=False)
-        out_img_bytes = pix.tobytes("jpeg" if norm_ext == ".jpg" else "png")
-
     return {
-        "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext=norm_ext),
+        "filename": out_name,
         "bytes": out_img_bytes,
-        "mime": "image/jpeg" if norm_ext == ".jpg" else "image/png",
+        "mime": mime,
         "format_ext": norm_ext,
         "page_count": 1,
         "input_page_count": 1,
         "preserved_images": 1,
-        "collision_count": pdf_res["collision_count"],
+        "collision_count": 0,
         "preserved_original_format": True,
-        "translated_images_count": 0,
-        "translated_image_labels_count": 0,
+        "translated_images_count": 1,
+        "translated_image_labels_count": 1 if fallback_txt else 0,
     }
 
 
