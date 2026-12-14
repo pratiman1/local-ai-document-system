@@ -5488,28 +5488,63 @@ def _render_word_studio_tab(
     with st.container(border=True):
         st.markdown("##### 📝 Document Ribbon — Page Alignment, Typography & Navigation")
         r1, r2, r3, r4, r5, r6 = st.columns([1.2, 1.6, 1.2, 1.0, 1.0, 1.1])
+        from services.pagination_state import (
+            apply_widget_page_change as _word_apply_pg,
+            step_pagination_state as _word_step_pg,
+            sync_pagination_widget_before_render as _word_sync_pg,
+        )
+        _word_sel_key = f"word_page_select_{lang_key}"
+        cur_p_num = _word_sync_pg(
+            st.session_state,
+            logical_key="word_active_page",
+            widget_key=_word_sel_key,
+            valid_pages=nav_page_numbers or page_numbers,
+        )
+        cur_idx = page_numbers.index(cur_p_num) if cur_p_num in page_numbers else 0
         with r1:
             nav_c1, nav_c2 = st.columns(2)
             with nav_c1:
-                if st.button("◀ Prev", disabled=(cur_idx <= 0), key=f"word_prev_{lang_key}"):
-                    st.session_state["word_active_page"] = page_numbers[cur_idx - 1]
-                    st.rerun()
+                st.button(
+                    "◀ Prev",
+                    disabled=(cur_idx <= 0),
+                    key=f"word_prev_{lang_key}",
+                    on_click=_word_step_pg,
+                    kwargs={
+                        "session_state": st.session_state,
+                        "logical_key": "word_active_page",
+                        "widget_key": _word_sel_key,
+                        "valid_pages": page_numbers,
+                        "delta": -1,
+                    },
+                )
             with nav_c2:
-                if st.button("Next ▶", disabled=(cur_idx >= len(page_numbers) - 1), key=f"word_next_{lang_key}"):
-                    st.session_state["word_active_page"] = page_numbers[cur_idx + 1]
-                    st.rerun()
+                st.button(
+                    "Next ▶",
+                    disabled=(cur_idx >= len(page_numbers) - 1),
+                    key=f"word_next_{lang_key}",
+                    on_click=_word_step_pg,
+                    kwargs={
+                        "session_state": st.session_state,
+                        "logical_key": "word_active_page",
+                        "widget_key": _word_sel_key,
+                        "valid_pages": page_numbers,
+                        "delta": 1,
+                    },
+                )
         with r2:
-            sel_idx = nav_page_numbers.index(cur_p_num) if cur_p_num in nav_page_numbers else 0
-            chosen_p = st.selectbox(
+            st.selectbox(
                 "Active Page",
                 options=nav_page_numbers,
-                index=sel_idx,
                 format_func=_page_status_label,
-                key=f"word_page_select_{lang_key}",
+                key=_word_sel_key,
+                on_change=_word_apply_pg,
+                kwargs={
+                    "session_state": st.session_state,
+                    "logical_key": "word_active_page",
+                    "widget_key": _word_sel_key,
+                    "valid_pages": nav_page_numbers,
+                },
             )
-            if chosen_p != cur_p_num:
-                st.session_state["word_active_page"] = chosen_p
-                st.rerun()
         with r3:
             align_cur = cur_page.get("alignment", "left")
             alignment = st.selectbox(
@@ -8882,46 +8917,86 @@ def _render_predownload_viewer_and_hitl(
         st.error(f"Could not render preview: {sanitize_error_message(prev_exc)}")
         return
 
+    from services.pagination_state import (
+        apply_widget_page_change as _pv_apply_pg,
+        step_pagination_state as _pv_step_pg,
+        sync_pagination_widget_before_render as _pv_sync_pg,
+    )
     total_pgs = max(1, int(preview.get("page_count", 1)))
-    cur_pg = max(1, min(total_pgs, int(preview.get("page_number", cur_pg))))
-    st.session_state[page_state_key] = cur_pg
+    _pv_valid_pages = list(range(1, total_pgs + 1))
+    _pv_pg_widget_key = f"{key_prefix}_pg_num"
+    cur_pg = _pv_sync_pg(
+        st.session_state,
+        logical_key=page_state_key,
+        widget_key=_pv_pg_widget_key,
+        valid_pages=_pv_valid_pages,
+    )
 
-    # Navigation & Zoom bar
+    # Navigation & Zoom bar (single-source-of-truth callbacks — zero snap-back to Page 1)
     nav1, nav2, nav3, nav4, nav5 = st.columns([0.8, 1.3, 0.8, 1.3, 1.5])
     with nav1:
-        if st.button("◀ Prev", key=f"{key_prefix}_prev", disabled=(cur_pg <= 1), width="stretch"):
-            st.session_state[page_state_key] = max(1, cur_pg - 1)
-            st.rerun()
+        st.button(
+            "◀ Prev",
+            key=f"{key_prefix}_prev",
+            disabled=(cur_pg <= 1),
+            width="stretch",
+            on_click=_pv_step_pg,
+            kwargs={
+                "session_state": st.session_state,
+                "logical_key": page_state_key,
+                "widget_key": _pv_pg_widget_key,
+                "valid_pages": _pv_valid_pages,
+                "delta": -1,
+            },
+        )
     with nav2:
-        chosen_pg = st.number_input(
+        st.number_input(
             "Page",
             min_value=1,
             max_value=total_pgs,
-            value=cur_pg,
             step=1,
             label_visibility="collapsed",
-            key=f"{key_prefix}_pg_num",
+            key=_pv_pg_widget_key,
+            on_change=_pv_apply_pg,
+            kwargs={
+                "session_state": st.session_state,
+                "logical_key": page_state_key,
+                "widget_key": _pv_pg_widget_key,
+                "valid_pages": _pv_valid_pages,
+            },
         )
-        if int(chosen_pg) != cur_pg:
-            st.session_state[page_state_key] = int(chosen_pg)
-            st.rerun()
     with nav3:
-        if st.button("Next ▶", key=f"{key_prefix}_next", disabled=(cur_pg >= total_pgs), width="stretch"):
-            st.session_state[page_state_key] = min(total_pgs, cur_pg + 1)
-            st.rerun()
+        st.button(
+            "Next ▶",
+            key=f"{key_prefix}_next",
+            disabled=(cur_pg >= total_pgs),
+            width="stretch",
+            on_click=_pv_step_pg,
+            kwargs={
+                "session_state": st.session_state,
+                "logical_key": page_state_key,
+                "widget_key": _pv_pg_widget_key,
+                "valid_pages": _pv_valid_pages,
+                "delta": 1,
+            },
+        )
     with nav4:
         if preview.get("kind") == "pdf":
-            dpi_choice = st.selectbox(
+            _dpi_widget_key = f"{key_prefix}_dpi_sel"
+            if _dpi_widget_key not in st.session_state or st.session_state[_dpi_widget_key] not in (100, 130, 165):
+                st.session_state[_dpi_widget_key] = cur_dpi if cur_dpi in (100, 130, 165) else 130
+
+            def _sync_dpi() -> None:
+                st.session_state[zoom_state_key] = int(st.session_state.get(_dpi_widget_key, 130))
+
+            st.selectbox(
                 "Zoom",
                 options=[100, 130, 165],
-                index=[100, 130, 165].index(cur_dpi) if cur_dpi in (100, 130, 165) else 1,
                 format_func=lambda d: {100: "🔍 100%", 130: "🔍 130%", 165: "🔍 165%"}[d],
                 label_visibility="collapsed",
-                key=f"{key_prefix}_dpi_sel",
+                key=_dpi_widget_key,
+                on_change=_sync_dpi,
             )
-            if int(dpi_choice) != cur_dpi:
-                st.session_state[zoom_state_key] = int(dpi_choice)
-                st.rerun()
         else:
             st.caption(f"Page **{cur_pg} / {total_pgs}** · `{preview.get('size_kb', 0)} KB`")
     with nav5:
