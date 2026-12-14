@@ -8980,6 +8980,14 @@ def _render_admin_governance_tab(
                 )
             st.code(_last_do_res.get("log") or "(no output)", language="text")
 
+        st.divider()
+        from web.do_cloud_automation_ui import render_do_full_cloud_automation_panel
+        render_do_full_cloud_automation_panel(
+            st,
+            current_user=current_user,
+            do_api_token=str(st.session_state.get("gov_do_api_token") or ""),
+        )
+
 
 @st.cache_resource(show_spinner=False)
 def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str, Any]:
