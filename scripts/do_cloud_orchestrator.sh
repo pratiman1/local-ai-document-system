@@ -83,11 +83,14 @@ require_do_token() {
 }
 
 doctl_exec() {
-  # Passes token via ephemeral flag/env without persisting ~/.config/doctl/config.yaml
+  # Passes token via ephemeral env + guarantees HOME & XDG_CONFIG_HOME under systemd
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "[DRY-RUN] doctl $*"
   else
-    DIGITALOCEAN_ACCESS_TOKEN="${DO_API_TOKEN}" doctl "$@"
+    local eff_home="${HOME:-/tmp}"
+    local eff_xdg="${XDG_CONFIG_HOME:-/tmp/.doctl_cfg_$$}"
+    mkdir -p "${eff_xdg}" 2>/dev/null || true
+    HOME="${eff_home}" XDG_CONFIG_HOME="${eff_xdg}" DIGITALOCEAN_ACCESS_TOKEN="${DO_API_TOKEN}" doctl "$@"
   fi
 }
 

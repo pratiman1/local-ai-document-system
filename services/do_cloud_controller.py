@@ -339,7 +339,13 @@ def execute_do_cloud_action(
         script_path=script_path,
     )
 
+    import shutil
+    import tempfile
+
     child_env = dict(os.environ)
+    ephemeral_cfg_dir = tempfile.mkdtemp(prefix="localai_doctl_cfg_")
+    child_env["HOME"] = child_env.get("HOME") or ephemeral_cfg_dir
+    child_env["XDG_CONFIG_HOME"] = ephemeral_cfg_dir
     if eff_do_token:
         child_env["DO_API_TOKEN"] = eff_do_token
     if eff_sp_key:
@@ -351,15 +357,18 @@ def execute_do_cloud_action(
     runner = subprocess_runner if subprocess_runner is not None else subprocess.run
 
     t0 = time.perf_counter()
-    proc = runner(
-        argv,
-        capture_output=True,
-        text=True,
-        timeout=max(10, int(timeout)),
-        check=False,
-        env=child_env,
-        shell=False,
-    )
+    try:
+        proc = runner(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=max(10, int(timeout)),
+            check=False,
+            env=child_env,
+            shell=False,
+        )
+    finally:
+        shutil.rmtree(ephemeral_cfg_dir, ignore_errors=True)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     rc = int(getattr(proc, "returncode", 1))
     raw_out = (getattr(proc, "stdout", "") or "") + ("\n" + getattr(proc, "stderr", "") if getattr(proc, "stderr", "") else "")
