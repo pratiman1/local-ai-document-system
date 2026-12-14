@@ -196,14 +196,20 @@ def render_do_ai_command_bar(
     with st.container(border=True):
         c1, c2, c3 = st.columns([2.1, 1.9, 1.2])
         with c1:
-            st.markdown(f"**AI Correction Engine:** {rts_sum['status_label']}")
             if do_cfg.get("configured"):
-                st.caption(
-                    f"Endpoint: `{do_cfg.get('base_url')}` · Priority: `{' → '.join(rts_sum.get('priority') or [])}`"
+                st.markdown("**Editorial AI Engine:** ☁️ DigitalOcean Serverless Inference (Ready)")
+                _prio = list(rts_sum.get("priority") or [])
+                _prio_note = (
+                    " · *(Explicitly targets DO AI here even when global priority prefers local/human)*"
+                    if _prio and _prio[0] != "do_inference"
+                    else ""
                 )
+                st.caption(f"Endpoint: `{do_cfg.get('base_url')}`{_prio_note}")
             else:
+                st.markdown(f"**Editorial AI Engine:** {rts_sum['status_label']}")
                 st.caption(
-                    "DigitalOcean Serverless Inference key not active yet — configure in **🛡️ Admin Governance → Cloud & AI Access Keys**."
+                    "🔑 DigitalOcean Serverless Inference key not configured — add it in "
+                    "**🛡️ Admin Governance → Cloud & AI Access Keys** to enable cloud editorial runs."
                 )
         with c2:
             chosen_model = st.selectbox(
@@ -369,35 +375,8 @@ def render_editorial_book_studio(
     st.session_state.setdefault("editorial_benchmark_report", None)
     st.session_state.setdefault("ed_active_stage", "setup")
 
-    # Restore saved Editorial draft on browser F5 refresh if session segments are empty
-    if not st.session_state["segments"] and _draft_path is not None:
-        _snap = load_editorial_draft_snapshot(_draft_path)
-        if _snap and _snap.get("segments"):
-            st.session_state["segments"] = _snap["segments"]
-            st.session_state["editorial_book_title"] = _snap.get("book_title") or "KLINGUA AI Book"
-            st.session_state["editorial_chapter_reviews"] = _snap.get("chapter_reviews") or {}
-            st.session_state["editorial_chapter_styles"] = _snap.get("chapter_styles") or {}
-            st.session_state["editorial_author_voice"] = _snap.get("author_voice") or ""
-            st.session_state["editorial_genre"] = _snap.get("genre") or "Fiction"
-            if _snap.get("editor_name"):
-                st.session_state["editorial_editor_name"] = _snap["editor_name"]
-            st.session_state["editorial_original_css"] = _snap.get("original_css") or ""
-
-    # Auto-load active translated book if segments are empty
-    if not st.session_state["segments"] and active_bundle and active_bundle.get("pages"):
-        bundle_sig = f"{active_bundle.get('original_filename', '')}:{len(active_bundle.get('pages', []))}"
-        if st.session_state["editorial_loaded_sig"] != bundle_sig:
-            chapters = build_chapters_from_bundle(active_bundle)
-            segs = segment_chapters_to_records(chapters)
-            st.session_state["segments"] = segs
-            st.session_state["editorial_book_title"] = (
-                active_bundle.get("original_filename") or active_bundle.get("book_context") or "KLINGUA AI Book"
-            )
-            st.session_state["editorial_chapter_reviews"] = {
-                ch["chapter"]: {"read_aloud": False, "notes": ""} for ch in chapters
-            }
-            st.session_state["editorial_loaded_sig"] = bundle_sig
-            st.session_state["editorial_benchmark_report"] = None
+    # Zero silent auto-loading: check if a saved draft exists so the user can explicitly choose to resume it
+    _saved_draft_snap = load_editorial_draft_snapshot(_draft_path) if (_draft_path is not None and not st.session_state["segments"]) else None
 
     def _persist_draft() -> None:
         if _draft_path is not None and st.session_state.get("segments"):
@@ -416,12 +395,32 @@ def render_editorial_book_studio(
             except Exception:
                 pass
 
-    # Shared DigitalOcean AI Command Bar (with live user budget & pre-run cost consent)
-    _est_book_chars = sum(len(str(s.get("source") or "")) + len(str(s.get("target") or "")) for s in (st.session_state.get("segments") or []))
+    # User-Controlled DO AI Run Scope (controls exact pre-run cost estimate)
+    _all_segs = list(st.session_state.get("segments") or [])
+    _scope_opt = st.radio(
+        "🎯 DigitalOcean AI Run Scope (controls estimated token cost)",
+        options=["sample_5", "pending_only", "entire_book"],
+        horizontal=True,
+        format_func=lambda sc: {
+            "sample_5": f"⚡ Quick Test (First 5 of {len(_all_segs)} segments)",
+            "pending_only": "🔍 Pending / Unedited Segments Only",
+            "entire_book": f"📚 Entire Loaded Book ({len(_all_segs)} segments)",
+        }[sc],
+        key="ed_do_run_scope",
+    ) if _all_segs else "sample_5"
+    if _scope_opt == "sample_5":
+        _scoped_segs = _all_segs[:5]
+    elif _scope_opt == "pending_only":
+        _scoped_segs = [s for s in _all_segs if not s.get("locked") and not s.get("human_edited")]
+    else:
+        _scoped_segs = _all_segs
+
+    # Shared DigitalOcean AI Command Bar (with live user budget & scoped pre-run cost consent)
+    _est_book_chars = sum(len(str(s.get("source") or "")) + len(str(s.get("target") or "")) for s in _scoped_segs)
     do_bar = render_do_ai_command_bar(
         key_prefix="ed_studio_do",
         current_user=current_user,
-        estimated_chars=max(1200, _est_book_chars),
+        estimated_chars=max(400, _est_book_chars),
         book_title=st.session_state["editorial_book_title"],
     )
     chosen_do_model = do_bar["selected_model"]
@@ -450,22 +449,41 @@ def render_editorial_book_studio(
 
     # ---- Decision-Centric "Next Recommended Action" Banner ----
     with st.container(border=True):
-        nb1, nb2 = st.columns([2.8, 1.4])
+        nb1, nb2 = st.columns([2.6, 1.6])
         with nb1:
-            st.markdown(
-                f"**📖 Active Book:** `{st.session_state['editorial_book_title']}` · "
-                f"**Target:** `{default_target_lang.upper()}` · "
-                f"**Benchmark:** `{pipe_state['benchmark_score']}/100` "
-                f"({'🏆 Certified' if pipe_state['benchmark_passed'] else 'Pending Gate'})"
-            )
+            if segments:
+                st.markdown(
+                    f"**📖 Active Book:** `{st.session_state['editorial_book_title']}` ({len(segments)} segments) · "
+                    f"**Target:** `{default_target_lang.upper()}` · "
+                    f"**Benchmark:** `{pipe_state['benchmark_score']}/100` "
+                    f"({'🏆 Certified' if pipe_state['benchmark_passed'] else 'Pending Gate'})"
+                )
+            else:
+                st.markdown(
+                    "**📖 No Book Loaded Yet** — Choose a book below (from **Book Library**, **Current Session**, "
+                    "**Saved Draft**, or **Upload**) before running DigitalOcean AI."
+                )
             st.info(f"**👉 Next Recommended Decision:** {pipe_state['next_action_label']}")
         with nb2:
-            st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+            if segments:
+                if st.button(
+                    "✖️ Unload / Switch Book",
+                    width="stretch",
+                    key="ed_unload_book_btn",
+                ):
+                    st.session_state["segments"] = []
+                    st.session_state["editorial_book_title"] = "KLINGUA AI Book"
+                    st.session_state["editorial_loaded_sig"] = ""
+                    st.session_state["editorial_benchmark_report"] = None
+                    st.session_state["ed_active_stage"] = "setup"
+                    st.rerun()
             if st.button(
                 pipe_state["next_action_button"],
                 type="primary",
                 width="stretch",
                 key="ed_decision_next_btn",
+                disabled=(not segments and pipe_state["recommended_stage"] != "setup"),
             ):
                 _go_to_stage(pipe_state["recommended_stage"])
 
@@ -491,6 +509,26 @@ def render_editorial_book_studio(
     # =========================================================================
     if active_stage == "setup":
         st.markdown("#### 1. Book Source, Author Voice & Style Setup")
+        if _saved_draft_snap and _saved_draft_snap.get("segments"):
+            with st.container(border=True):
+                ds1, ds2 = st.columns([2.6, 1.4])
+                with ds1:
+                    st.info(
+                        f"💾 **Saved Editorial Draft Available:** `{_saved_draft_snap.get('book_title') or 'KLINGUA AI Book'}` "
+                        f"({len(_saved_draft_snap['segments'])} segments) — click to resume at your discretion."
+                    )
+                with ds2:
+                    if st.button("💾 Resume Saved Draft", type="primary", width="stretch", key="ed_resume_saved_draft_btn"):
+                        st.session_state["segments"] = _saved_draft_snap["segments"]
+                        st.session_state["editorial_book_title"] = _saved_draft_snap.get("book_title") or "KLINGUA AI Book"
+                        st.session_state["editorial_chapter_reviews"] = _saved_draft_snap.get("chapter_reviews") or {}
+                        st.session_state["editorial_chapter_styles"] = _saved_draft_snap.get("chapter_styles") or {}
+                        st.session_state["editorial_author_voice"] = _saved_draft_snap.get("author_voice") or ""
+                        st.session_state["editorial_genre"] = _saved_draft_snap.get("genre") or "Fiction"
+                        if _saved_draft_snap.get("editor_name"):
+                            st.session_state["editorial_editor_name"] = _saved_draft_snap["editor_name"]
+                        st.session_state["editorial_original_css"] = _saved_draft_snap.get("original_css") or ""
+                        st.rerun()
         s1a, s1b = st.columns([1.4, 1.6])
         with s1a:
             with st.container(border=True):

@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional, Tuple
 
 NYAYAFLOW_MODULE_KEY = "nyayaflow_ai"
 INVOICEFLOW_MODULE_KEY = "invoiceflow_ai"
+AI_CORRECTION_STUDIO_MODULE_KEY = "ai_correction_studio"
 
 _CACHE_LOCK = threading.Lock()
 _FLAG_CACHE: Dict[Tuple[str, str, str], Tuple[float, bool]] = {}

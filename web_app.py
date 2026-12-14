@@ -256,6 +256,7 @@ from services.hitl_refiner import (
     rebuild_validated_output,
 )
 from services.module_registry import (
+    AI_CORRECTION_STUDIO_MODULE_KEY,
     INVOICEFLOW_MODULE_KEY,
     NYAYAFLOW_MODULE_KEY,
     is_module_enabled,
@@ -7713,6 +7714,32 @@ def _render_admin_governance_tab(
                     st.success("Klingua InvoiceFlow AI switched ON!")
                     st.rerun()
 
+        st.divider()
+        st.markdown("##### 🤖 Optional Module Controls — AI Correction & Editorial Studio (DigitalOcean AI) [ON / OFF]")
+        aic_cfg = auth_db.get_module_config(AI_CORRECTION_STUDIO_MODULE_KEY, default_enabled=True)
+        ac1, ac2 = st.columns([2.2, 1.4])
+        with ac1:
+            aic_on_now = bool(aic_cfg["is_enabled"])
+            st.write(
+                f"Global Status: **{'🟢 ENABLED (ON)' if aic_on_now else '🔴 DISABLED (OFF)'}** · "
+                f"Last updated by `{aic_cfg.get('updated_by') or 'default'}`"
+            )
+            st.caption(
+                "Switching AI Correction & Editorial Studio OFF hides the DigitalOcean AI editorial tab cleanly "
+                "with zero data loss — all drafts, glossaries & RAG indexes remain preserved."
+            )
+        with ac2:
+            if aic_on_now:
+                if st.button("🔴 Switch AI Correction Studio OFF", width="stretch", key="admin_aic_toggle_off"):
+                    set_module_enabled(auth_db, current_user, AI_CORRECTION_STUDIO_MODULE_KEY, False)
+                    st.warning("AI Correction & Editorial Studio switched OFF. All drafts & RAG data are preserved.")
+                    st.rerun()
+            else:
+                if st.button("🟢 Switch AI Correction Studio ON", type="primary", width="stretch", key="admin_aic_toggle_on"):
+                    set_module_enabled(auth_db, current_user, AI_CORRECTION_STUDIO_MODULE_KEY, True)
+                    st.success("AI Correction & Editorial Studio switched ON!")
+                    st.rerun()
+
         with st.expander("🏢 Per-Workspace (Tenant) Module Overrides", expanded=False):
             ov1, ov2, ov3 = st.columns([1.8, 1.3, 1.0])
             with ov1:
@@ -10037,12 +10064,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
         tenant_id=current_user.tenant_id,
         default_enabled=True,
     )
+    ai_corr_studio_enabled = is_module_enabled(
+        auth_db,
+        AI_CORRECTION_STUDIO_MODULE_KEY,
+        tenant_id=current_user.tenant_id,
+        default_enabled=True,
+    )
 
     tab_defs: List[Tuple[str, str]] = [
         ("translate", "📖 Translate & Convert"),
         ("word", "📝 Page Editing Studio"),
-        ("ai_corr", "🤖 AI Correction & Editorial Studio"),
     ]
+    if ai_corr_studio_enabled:
+        tab_defs.append(("ai_corr", "🤖 AI Correction & Editorial Studio"))
     if nyayaflow_enabled:
         tab_defs.append(("nyayaflow", "⚖️ NyayaFlow AI"))
     if invoiceflow_enabled:
@@ -10317,7 +10351,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 ),
             )
 
-    if active_main_tab == "ai_corr":
+    if ai_corr_studio_enabled and active_main_tab == "ai_corr":
         _pend_ai_mode = st.session_state.pop("_pending_ai_corr_mode", None)
         if _pend_ai_mode in ("editorial", "quick_rag"):
             st.session_state["ai_corr_workspace_mode"] = _pend_ai_mode
@@ -10338,6 +10372,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if _ai_ws_mode == "editorial":
             from services.editorial_studio_ui import render_editorial_book_studio
 
+            # Pass optional session bundle ONLY as an explicit user-loadable choice (never silently auto-loaded!)
             _ed_bundle = st.session_state.get("processed_bundle")
             if not (_ed_bundle and _ed_bundle.get("pages")):
                 _mb = st.session_state.get("multi_bundle")
@@ -10345,14 +10380,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _first_lg = next(iter(_mb["languages"].values()), None)
                     if isinstance(_first_lg, dict) and _first_lg.get("pages"):
                         _ed_bundle = _first_lg
-            if not (_ed_bundle and _ed_bundle.get("pages")):
-                _recent_bg = bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
-                if _recent_bg:
-                    _ed_bundle = bg_runner.get_partial_editor_bundle(
-                        current_user.tenant_id,
-                        _recent_bg[0]["job_id"],
-                        user_id=current_user.user_id,
-                    )
 
             _render_with_error_boundary(
                 "editorial_studio",
