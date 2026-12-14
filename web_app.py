@@ -5582,12 +5582,20 @@ def _render_word_studio_tab(
                 key=f"word_margin_{lang_key}_{cur_p_num}",
             )
 
-        opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.5, 1.3, 1.1, 1.6])
+        opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.5, 1.3, 1.2, 1.5])
         with opt_c1:
+            _same_orig_tr = (
+                editing_local_file
+                or str(cur_page.get("original_text") or "").strip() == str(cur_page.get("translated_text") or "").strip()
+            )
+            _vm_opts = ["editor_wysiwyg", "split", "focus", "preview"]
+            if "word_view_mode" not in st.session_state or st.session_state["word_view_mode"] not in _vm_opts:
+                st.session_state["word_view_mode"] = "editor_wysiwyg" if _same_orig_tr else "split"
             view_mode = st.selectbox(
                 "Workspace View",
-                options=["split", "focus", "preview"],
+                options=_vm_opts,
                 format_func=lambda v: {
+                    "editor_wysiwyg": "✏️ Editor | 🖨️ Live WYSIWYG Preview",
                     "split": "📄 Split View (Original | Editor)",
                     "focus": "✏️ Focus Editor (Full Width)",
                     "preview": "🖨️ Live Print Preview Only",
@@ -5596,17 +5604,35 @@ def _render_word_studio_tab(
             )
             split_view = view_mode == "split"
         with opt_c2:
-            apply_all = st.checkbox("Apply layout to all pages", value=False, key="word_apply_all")
+            ribbon_scope = st.radio(
+                "Ribbon Action Scope",
+                options=["page", "all"],
+                horizontal=True,
+                format_func=lambda s: f"Page {cur_p_num}" if s == "page" else f"All {len(page_numbers)} Pages",
+                key="word_ribbon_scope",
+            )
+            apply_all = (ribbon_scope == "all")
         with opt_c3:
             cur_approved = bool(cur_page.get("approved", False))
             if st.button(
-                "✅ Approved" if cur_approved else "☐ Approve Page",
+                "✅ Approved" if cur_approved else ("✅ Approve All Pages" if apply_all else "☐ Approve Page"),
                 type="primary" if cur_approved else "secondary",
-                key=f"word_approve_{lang_key}_{cur_p_num}",
+                width="stretch",
+                key=f"word_approve_{lang_key}_{cur_p_num}_{ribbon_scope}",
             ):
-                set_page_approval(active_bundle, cur_p_num, approved=not cur_approved)
+                if apply_all:
+                    from services.studio_ribbon_actions import apply_bulk_cleanup_action as _bulk_app
+                    _app_res = _bulk_app(active_bundle, action="approve_all", scope="all")
+                    st.session_state["studio_action_notice"] = ("success", f"✅ Approved all {len(page_numbers)} page(s) in this book.")
+                else:
+                    set_page_approval(active_bundle, cur_p_num, approved=not cur_approved)
+                    st.session_state["studio_action_notice"] = ("success", f"Page {cur_p_num} marked {'Approved' if not cur_approved else 'Pending'}.")
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
                 st.rerun()
         with opt_c4:
             st.caption(
@@ -5685,52 +5711,111 @@ def _render_word_studio_tab(
         with f5:
             show_page_numbers = st.checkbox("Page #", value=bool(cur_page.get("show_page_numbers", True)), key=f"word_pgnum_{lang_key}_{cur_p_num}")
 
-        # Quick Cleanup & Save to Book Folder Row
-        qc1, qc2, qc3, qc4 = st.columns(4)
-        with qc1:
-            if st.button("🔗 Join Broken Lines", key=f"qc_join_{lang_key}_{cur_p_num}"):
-                src_val = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
-                cleaned = join_broken_lines(src_val)
-                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
-                _queue_editor_sync(cleaned)
+        # Immediately persist Ribbon typography & alignment live (never lost when clicking Next ▶!)
+        from services.studio_ribbon_actions import (
+            apply_bulk_cleanup_action as _studio_bulk_clean,
+            build_live_wysiwyg_page_html as _studio_wysiwyg_html,
+            sync_ribbon_layout_live as _studio_sync_layout,
+        )
+        _live_layout_dict = {
+            "alignment": alignment,
+            "font_size": font_size,
+            "line_spacing": line_spacing,
+            "margin_preset": margin_preset,
+            "font_family": font_family,
+            "paragraph_spacing": paragraph_spacing,
+            "first_line_indent_em": first_line_indent_em,
+            "show_header": show_header,
+            "header_text": header_text,
+            "show_footer": show_footer,
+            "footer_text": footer_text,
+            "show_page_numbers": show_page_numbers,
+        }
+        _studio_sync_layout(active_bundle, cur_p_num, layout=_live_layout_dict, apply_to_all=False)
+        if editing_local_file:
+            st.session_state["studio_local_bundle"] = active_bundle
+
+        # Quick Cleanup & Immediate Full-Book Layout Apply Row
+        qc0, qc1, qc2, qc3, qc4 = st.columns([1.25, 1.05, 1.2, 1.0, 0.95])
+        with qc0:
+            if st.button(
+                f"⚡ Apply Layout ({'All ' + str(len(page_numbers)) + ' Pages' if apply_all else 'Page ' + str(cur_p_num)})",
+                type="primary",
+                width="stretch",
+                key=f"qc_apply_layout_{lang_key}_{cur_p_num}",
+            ):
+                _n_upd = _studio_sync_layout(active_bundle, cur_p_num, layout=_live_layout_dict, apply_to_all=apply_all)
+                if apply_all:
+                    for _p_it in active_bundle.get("pages", []):
+                        _pn_it = int(_p_it.get("page_number", 0))
+                        st.session_state[f"word_align_{lang_key}_{_pn_it}"] = alignment
+                        st.session_state[f"word_fs_{lang_key}_{_pn_it}"] = float(font_size)
+                        st.session_state[f"word_ls_{lang_key}_{_pn_it}"] = float(line_spacing)
+                        st.session_state[f"word_margin_{lang_key}_{_pn_it}"] = margin_preset
+                        st.session_state[f"word_ff_{lang_key}_{_pn_it}"] = font_family
+                        st.session_state[f"word_ps_{lang_key}_{_pn_it}"] = int(paragraph_spacing)
+                        st.session_state[f"word_indent_{lang_key}_{_pn_it}"] = float(first_line_indent_em)
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
                 elif multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("success", f"Joined broken lines on Page {cur_p_num}.")
+                st.session_state["studio_action_notice"] = (
+                    "success",
+                    f"✅ Applied **{alignment.title()}** alignment, **{font_size}pt {font_family}**, spacing **{line_spacing}** to **{_n_upd} page(s)**!",
+                )
+                st.rerun()
+        with qc1:
+            if st.button("🔗 Join Broken Lines", width="stretch", key=f"qc_join_{lang_key}_{cur_p_num}"):
+                cur_page["translated_text"] = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
+                _bres = _studio_bulk_clean(active_bundle, action="join_lines", target_lang=active_bundle.get("target_lang", "hin"), scope=ribbon_scope, page_number=cur_p_num)
+                for _mp in _bres["modified_page_numbers"]:
+                    _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
+                    if _mpg:
+                        _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
+                    multi_bundle["languages"][active_lang] = active_bundle
+                    st.session_state["multi_bundle"] = multi_bundle
+                st.session_state["processed_bundle"] = active_bundle
+                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
                 st.rerun()
         with qc2:
-            if st.button("✨ Fix Punctuation / Spacing", key=f"qc_punct_{lang_key}_{cur_p_num}"):
-                src_val = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
-                cleaned = fix_indic_punctuation_and_spacing(src_val, target_lang=active_bundle.get("target_lang", "hin"))
-                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
-                _queue_editor_sync(cleaned)
+            if st.button("✨ Fix Punctuation / Spacing", width="stretch", key=f"qc_punct_{lang_key}_{cur_p_num}"):
+                cur_page["translated_text"] = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
+                _bres = _studio_bulk_clean(active_bundle, action="fix_punctuation", target_lang=active_bundle.get("target_lang", "hin"), scope=ribbon_scope, page_number=cur_p_num)
+                for _mp in _bres["modified_page_numbers"]:
+                    _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
+                    if _mpg:
+                        _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
                 elif multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("success", f"Fixed punctuation & spacing on Page {cur_p_num}.")
+                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
                 st.rerun()
         with qc3:
-            if st.button("• Format Bullets", key=f"qc_bullets_{lang_key}_{cur_p_num}"):
-                src_val = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
-                cleaned = format_bullet_lists(src_val)
-                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=cleaned, alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
-                _queue_editor_sync(cleaned)
+            if st.button("• Format Bullets", width="stretch", key=f"qc_bullets_{lang_key}_{cur_p_num}"):
+                cur_page["translated_text"] = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
+                _bres = _studio_bulk_clean(active_bundle, action="format_bullets", target_lang=active_bundle.get("target_lang", "hin"), scope=ribbon_scope, page_number=cur_p_num)
+                for _mp in _bres["modified_page_numbers"]:
+                    _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
+                    if _mpg:
+                        _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
                 if editing_local_file:
                     st.session_state["studio_local_bundle"] = active_bundle
                 elif multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("success", f"Formatted bullet lists on Page {cur_p_num}.")
+                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
                 st.rerun()
         with qc4:
-            if st.button("↩️ Revert Page", key=f"qc_revert_{lang_key}_{cur_p_num}"):
+            if st.button("↩️ Revert Page", width="stretch", key=f"qc_revert_{lang_key}_{cur_p_num}"):
                 reverted_pg = reset_page_to_original(active_bundle, cur_p_num)
                 _queue_editor_sync(reverted_pg.get("translated_text", ""))
                 if editing_local_file:
@@ -5743,7 +5828,10 @@ def _render_word_studio_tab(
                 st.rerun()
 
     # ---- MS Word Paper Canvas + Editable Text ----
-    if split_view:
+    _wysiwyg_preview_col = None
+    if view_mode == "editor_wysiwyg":
+        editor_parent, _wysiwyg_preview_col = st.columns([1.05, 1.15])
+    elif split_view:
         col_left, col_right = st.columns([1, 1.35])
         with col_left:
             st.markdown(f"**Original Source — Page {cur_p_num}**")
@@ -5829,7 +5917,9 @@ def _render_word_studio_tab(
                         )
                     except Exception:
                         pass
-                if multi_bundle and active_lang:
+                if editing_local_file:
+                    st.session_state["studio_local_bundle"] = active_bundle
+                elif multi_bundle and active_lang:
                     multi_bundle["languages"][active_lang] = active_bundle
                     st.session_state["multi_bundle"] = multi_bundle
                 st.session_state["processed_bundle"] = active_bundle
@@ -5844,6 +5934,30 @@ def _render_word_studio_tab(
                 badges.append(f"AI Polished ({cur_page.get('ai_provider_used', 'AI')})")
             badge_str = " · ".join(badges) if badges else "Aligned"
             st.caption(f"Page {cur_p_num}/{len(page_numbers)} · **{wc} words** · {cc} chars · Status: `{badge_str}`")
+
+    if _wysiwyg_preview_col is not None:
+        with _wysiwyg_preview_col:
+            st.markdown(f"**🖨️ Live WYSIWYG Formatted Preview — Page {cur_p_num}** (`{alignment.title()}` · `{font_size}pt` · `{margin_preset.title()}`)")
+            st.markdown(
+                _studio_wysiwyg_html(
+                    edited_text,
+                    alignment=alignment,
+                    font_size=font_size,
+                    line_spacing=line_spacing,
+                    margin_preset=margin_preset,
+                    font_family=font_family,
+                    paragraph_spacing=paragraph_spacing,
+                    first_line_indent_em=first_line_indent_em,
+                    show_header=show_header,
+                    header_text=header_text,
+                    show_footer=show_footer,
+                    footer_text=footer_text,
+                    show_page_numbers=show_page_numbers,
+                    page_number=cur_p_num,
+                    is_rtl=str(active_bundle.get("target_lang", "")).lower() in ("urd", "ara"),
+                ),
+                unsafe_allow_html=True,
+            )
 
     # ---- Editing Suggestions & Better Word Choices Panel ----
     all_lang_suggestions = active_bundle.setdefault("suggestions", [])
