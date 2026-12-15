@@ -31,6 +31,7 @@ import html as html_lib
 import io
 import os
 import re
+import time
 import zipfile
 from pathlib import Path
 from services.file_naming import build_standard_output_filename
@@ -221,7 +222,11 @@ def _translate_unique_texts(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
-    batch_size: int = 16,
+    batch_size: Optional[int] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> List[str]:
     """
     Translates a list of strings in exact order with:
@@ -229,6 +234,8 @@ def _translate_unique_texts(
     2. Intra-document deduplication
     3. Optional per-tenant SQLite WAL TranslationMemoryCache lookup & write-back
     4. Target-language grammar/punctuation hygiene (`check_and_fix_language_grammar`)
+    5. CPU-safe batch sizing (`LOCALAI_INDICTRANS_BATCH_SIZE`), cooperative cancel/pause,
+       granular progress heartbeats, and hard deadline protection (never hangs at 96%).
     """
     if not texts:
         return []
@@ -236,6 +243,7 @@ def _translate_unique_texts(
     results: List[Optional[str]] = [None] * len(texts)
     key_to_indices: Dict[str, List[int]] = {}
     unique_to_translate: List[Tuple[str, str]] = []
+    tm_hits = 0
 
     for idx, raw in enumerate(texts):
         s = str(raw or "")
@@ -254,6 +262,7 @@ def _translate_unique_texts(
             cached = tm_cache.get(t_key)
             if cached is not None:
                 results[idx] = cached
+                tm_hits += 1
                 continue
         if t_key in key_to_indices:
             key_to_indices[t_key].append(idx)
@@ -261,9 +270,35 @@ def _translate_unique_texts(
             key_to_indices[t_key] = [idx]
             unique_to_translate.append((t_key, norm))
 
+    if batch_size is None:
+        try:
+            env_bs = int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "4"))
+            batch_size = max(1, min(16, env_bs))
+        except ValueError:
+            batch_size = 4
+
     newly_translated_pairs: List[Tuple[str, str]] = []
     step = max(1, int(batch_size))
-    for i in range(0, len(unique_to_translate), step):
+    total_unique = len(unique_to_translate)
+    if callable(progress_cb):
+        try:
+            progress_cb(0, max(1, total_unique), f"TM cache hits: {tm_hits} · Remaining regions: {total_unique}")
+        except Exception:
+            pass
+
+    for i in range(0, total_unique, step):
+        if callable(cancel_check) and cancel_check():
+            raise InterruptedError("Exact-copy finalization cancelled by user.")
+        if callable(pause_wait) and pause_wait():
+            raise InterruptedError("Exact-copy finalization cancelled while paused.")
+        if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+            # Hard deadline reached — stop extra neural calls gracefully instead of hanging for hours
+            if callable(progress_cb):
+                try:
+                    progress_cb(i, max(1, total_unique), "Finalization time budget reached — completing with saved pages")
+                except Exception:
+                    pass
+            break
         chunk = unique_to_translate[i : i + step]
         src_batch = [item[1] for item in chunk]
         out_batch = translate_texts_fn(src_batch)
@@ -277,6 +312,12 @@ def _translate_unique_texts(
             newly_translated_pairs.append((tk, final_tr))
             for orig_idx in key_to_indices[tk]:
                 results[orig_idx] = final_tr
+        if callable(progress_cb):
+            try:
+                done_now = min(total_unique, i + len(chunk))
+                progress_cb(done_now, max(1, total_unique), f"Region {done_now}/{total_unique} · TM hits: {tm_hits}")
+            except Exception:
+                pass
 
     if tm_cache is not None and newly_translated_pairs:
         tm_cache.put_many(tenant_id, newly_translated_pairs)
@@ -388,6 +429,10 @@ def export_exact_pdf_copy(
     tm_cache: Optional[TranslationMemoryCache] = None,
     translate_images: bool = False,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Produces an exact layout- and picture-preserving translated PDF:
@@ -512,6 +557,13 @@ def export_exact_pdf_copy(
                     unit_texts.append(ptxt)
                 region_unit_slots[rid] = slots
         if unit_texts:
+            def _reg_prog(done_u: int, tot_u: int, det: str) -> None:
+                if callable(progress_cb):
+                    try:
+                        progress_cb(0.20 + 0.55 * (done_u / max(1, tot_u)), f"Finalizing layout regions ({det})")
+                    except Exception:
+                        pass
+
             translated_units = _translate_unique_texts(
                 unit_texts,
                 translate_texts_fn,
@@ -520,6 +572,10 @@ def export_exact_pdf_copy(
                 domain=domain,
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
+                progress_cb=_reg_prog,
+                cancel_check=cancel_check,
+                pause_wait=pause_wait,
+                deadline_monotonic=deadline_monotonic,
             )
             for rid, slots in region_unit_slots.items():
                 region_map[rid] = "\n".join(
@@ -552,6 +608,11 @@ def export_exact_pdf_copy(
                     last_id = str(regs[-1]["region_id"])
                     region_map[last_id] = "\n".join(paras[len(regs) - 1 :])
 
+    if callable(progress_cb):
+        try:
+            progress_cb(0.80, "Reconstructing layout-identical PDF pages...")
+        except Exception:
+            pass
     rec = reconstruct_pdf_deterministic(
         working_pdf_bytes,
         page_layouts,
@@ -559,14 +620,22 @@ def export_exact_pdf_copy(
         target_lang=target_lang,
     )
     final_pdf_bytes = rec["pdf_bytes"]
-    # Step C: Translate embedded diagrams/pictures on remaining digital pages
-    if translate_images and translate_texts_fn is not None:
+    # Step C: Translate embedded diagrams/pictures on remaining digital pages (if within deadline)
+    _within_deadline = deadline_monotonic is None or time.monotonic() < float(deadline_monotonic)
+    if translate_images and translate_texts_fn is not None and _within_deadline:
+        if callable(cancel_check) and cancel_check():
+            raise InterruptedError("Exact-copy finalization cancelled by user.")
         remaining_pages = {
             int(pl["page_number"])
             for pl in page_layouts
             if int(pl["page_number"]) not in already_translated_photo_pages
         }
         if remaining_pages:
+            if callable(progress_cb):
+                try:
+                    progress_cb(0.90, f"Translating embedded diagrams across {len(remaining_pages)} page(s)...")
+                except Exception:
+                    pass
             final_pdf_bytes, img_cnt_dig, lbl_cnt_dig, _ = _translate_embedded_pdf_images_detailed(
                 final_pdf_bytes,
                 translate_texts_fn=translate_texts_fn,
@@ -935,6 +1004,10 @@ def export_exact_docx_copy(
     tm_cache: Optional[TranslationMemoryCache] = None,
     translate_images: bool = False,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Clones `.docx` ZIP byte-for-byte (preserving all pictures, tables, styles) and translates XML in-place."""
     out_buf = io.BytesIO()
@@ -1009,6 +1082,10 @@ def export_exact_pptx_copy(
     tm_cache: Optional[TranslationMemoryCache] = None,
     translate_images: bool = False,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Clones `.pptx` ZIP byte-for-byte (preserving all pictures, slide masters, themes) and translates slides in-place."""
     out_buf = io.BytesIO()
@@ -1089,6 +1166,10 @@ def export_exact_xlsx_copy(
     tm_cache: Optional[TranslationMemoryCache] = None,
     translate_images: bool = False,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Clones `.xlsx` ZIP byte-for-byte (preserving all embedded pictures, charts, styles, and
@@ -1264,6 +1345,10 @@ def export_exact_epub_copy(
     tm_cache: Optional[TranslationMemoryCache] = None,
     translate_images: bool = False,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Clones `.epub` ZIP byte-for-byte (preserving cover art, images, CSS, TOC) and translates chapters in-place."""
     out_buf = io.BytesIO()
@@ -1344,6 +1429,10 @@ def build_universal_exact_copy(
     tm_cache: Optional[TranslationMemoryCache] = None,
     translate_images: bool = False,
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Universal entry point: produces an exact same-format translated document preserving
@@ -1474,4 +1563,8 @@ def build_universal_exact_copy(
         tm_cache=tm_cache,
         translate_images=translate_images,
         ocr_boxes_fn=ocr_boxes_fn,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+        pause_wait=pause_wait,
+        deadline_monotonic=deadline_monotonic,
     )

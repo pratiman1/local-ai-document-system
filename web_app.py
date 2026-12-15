@@ -2405,12 +2405,43 @@ def run_multilang_processing_stages(
                     except Exception:
                         pass
 
+                    # Seed Translation Memory with already-translated Stage 2 paragraphs so
+                    # Exact Same-Format Copy gets instant 0ms cache hits instead of re-translating!
+                    if active_tm_cache is not None:
+                        try:
+                            from translation.translation_memory import compute_tm_key, normalize_segment_text
+                            _seed_pairs: List[Tuple[str, str]] = []
+                            for _sp in aligned_pages:
+                                _s_paras = [x.strip() for x in str(_sp.get("original_text") or "").split("\n") if x.strip()]
+                                _t_paras = [x.strip() for x in str(_sp.get("translated_text") or "").split("\n") if x.strip()]
+                                if len(_s_paras) == len(_t_paras):
+                                    for _so, _to in zip(_s_paras, _t_paras):
+                                        _nk = compute_tm_key(
+                                            tenant_id=lang_ctx.tenant_id,
+                                            source_lang=source_lang,
+                                            target_lang=tgt_lang,
+                                            domain=domain_profile,
+                                            text=normalize_segment_text(_so),
+                                        )
+                                        _seed_pairs.append((_nk, _to))
+                            if _seed_pairs:
+                                active_tm_cache.put_many(lang_ctx.tenant_id, _seed_pairs)
+                        except Exception:
+                            pass
+
                     # Auto-build Exact Same-Format Translated Copy (preserving 100% of pictures & layout)
                     exact_copy_artifact: Optional[Dict[str, Any]] = None
                     exact_saved_path = ""
                     exact_saved_name = ""
                     translated_regions_out: Optional[Dict[str, str]] = None
                     try:
+                        _emit(
+                            min(0.99, lang_base + lang_span * 0.96),
+                            f"Language {lang_idx} of {total_langs}: {lang_name} — Finalizing (1/3): Preparing exact-layout copy...",
+                            stage_num=5,
+                            completed=len(aligned_pages),
+                            total=len(aligned_pages),
+                        )
                         active_tr_obj = translator
                         if active_tr_obj is None:
                             try:
@@ -2421,12 +2452,28 @@ def run_multilang_processing_stages(
                         batch_cb_exact: Optional[Callable[[List[str]], List[str]]] = None
                         if active_tr_obj is not None:
                             def _batch_cb_exact(texts_in: List[str], _tr=active_tr_obj, _src=source_lang, _tgt=tgt_lang) -> List[str]:
+                                _check_ctrl()
                                 if hasattr(_tr, "translate_batch"):
                                     outs = _tr.translate_batch(texts_in, source=_src, target=_tgt, max_length=256)
                                     return [str(getattr(o, "translated_text", o)) for o in outs]
                                 return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
 
                             batch_cb_exact = _batch_cb_exact
+
+                        try:
+                            _exact_timeout_s = max(30.0, float(os.environ.get("LOCALAI_EXACT_COPY_TIMEOUT_SECONDS", "180")))
+                        except ValueError:
+                            _exact_timeout_s = 180.0
+                        _exact_deadline = time.monotonic() + _exact_timeout_s
+
+                        def _exact_prog_cb(sub_frac: float, sub_msg: str) -> None:
+                            _emit(
+                                min(0.995, lang_base + lang_span * (0.96 + 0.035 * max(0.0, min(1.0, float(sub_frac))))),
+                                f"Language {lang_idx} of {total_langs}: {lang_name} — {sub_msg}",
+                                stage_num=5,
+                                completed=len(aligned_pages),
+                                total=len(aligned_pages),
+                            )
 
                         pref_fmt = (preferred_output_format or "same_as_input").strip().lower()
                         _in_ext_norm = ext.lstrip(".").lower()
@@ -2466,6 +2513,10 @@ def run_multilang_processing_stages(
                                     tenant_id=lang_ctx.tenant_id,
                                     tm_cache=active_tm_cache,
                                     translate_images=bool(translate_images),
+                                    progress_cb=_exact_prog_cb,
+                                    cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                                    pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
+                                    deadline_monotonic=_exact_deadline,
                                 )
                         book_root_exact = resolve_within(
                             storage_manager.get_tenant_root(lang_ctx), "books", clean_book_ctx, tgt_lang
@@ -3844,12 +3895,40 @@ def _render_bg_tracker_body(
                     "Your conversion will start **automatically** the moment server resources free up. "
                     "You can safely switch tabs or close your browser and come back."
                 )
-            if status == "running" and float(latest.get("elapsed_seconds") or 0.0) >= 600.0 and done_pgs > 0:
+            _elapsed_now = float(latest.get("elapsed_seconds") or 0.0)
+            _is_long_finalizing = bool(
+                status == "running"
+                and done_pgs > 0
+                and ((_disp_frac >= 0.90 and _elapsed_now >= 120.0) or _elapsed_now >= 300.0)
+            )
+            if _is_long_finalizing:
                 st.warning(
-                    f"⏳ This stage has been running for {format_duration(latest.get('elapsed_seconds', 0.0))}. "
-                    f"All **{done_pgs} completed page(s)** are safely saved — you can click **⏹️ Stop & Keep Pages** "
-                    "below anytime to finish immediately without losing work."
+                    f"⏳ **Finalizing has been running for {format_duration(_elapsed_now)}.** "
+                    f"All **{done_pgs} translated page(s)** are ALREADY safely saved on disk. "
+                    "Click **⚡ Finish Now & Open Ready Pages** below to complete immediately without waiting."
                 )
+                if st.button(
+                    f"⚡ Finish Now & Open {done_pgs} Ready Page(s) →",
+                    type="primary",
+                    width="stretch",
+                    key=f"bg_finish_now_ready_{latest['job_id']}",
+                ):
+                    _part_bundle = bg_runner.get_partial_editor_bundle(
+                        current_user.tenant_id, latest["job_id"], user_id=current_user.user_id
+                    )
+                    bg_runner.cancel_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
+                    if isinstance(_part_bundle, dict) and _part_bundle.get("pages"):
+                        _t_lg = str(_part_bundle.get("target_lang") or (latest.get("target_langs") or ["hin"])[0])
+                        st.session_state["processed_bundle"] = _part_bundle
+                        st.session_state["multi_bundle"] = {
+                            "original_filename": latest.get("original_filename", "document.pdf"),
+                            "source_lang": latest.get("source_lang", "eng"),
+                            "target_langs": [_t_lg],
+                            "languages": {_t_lg: _part_bundle},
+                        }
+                        st.session_state["pipeline_step"] = 3
+                    st.session_state.pop("active_bg_job_id", None)
+                    st.rerun()
 
             # ---- Phase 23: Strict State-Machine Runtime Controls with Clear When & Why Guidance ----
             ctrl_c1, ctrl_c2, ctrl_c3, ctrl_c4 = st.columns([1.2, 1.4, 1.4, 1.4])
