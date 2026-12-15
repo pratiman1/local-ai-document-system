@@ -64,8 +64,8 @@ def test_studio_all4_runs_in_background_and_visible_in_thread_registry(tmp_path:
             progress_cb(1.0, "Benchmark complete")
         return {"overall_score": 94, "grade": "A+", "grade_label": "Publication Grade", "passed": True}
 
-    with patch("services.studio_background_pipeline.run_complete_book_ai_pipeline", side_effect=_fake_all4), \
-         patch("services.studio_background_pipeline.run_book_deliverable_benchmark", side_effect=_fake_bm):
+    with patch("services.studio_pipeline_orchestrator.run_complete_book_ai_pipeline", side_effect=_fake_all4), \
+         patch("services.studio_pipeline_orchestrator.run_book_deliverable_benchmark", side_effect=_fake_bm):
         jid = launch_studio_ai_background_job(
             bg_runner=runner,
             thread_registry=treg,

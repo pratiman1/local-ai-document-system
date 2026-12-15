@@ -4999,12 +4999,77 @@ def _render_word_studio_tab(
                 key=f"book_ai_sug_{_lk_top}",
             ):
                 _trigger_studio_bg("suggestions")
-        # Inline Book-Level Effect Summary
+        # Inline Book-Level Effect Summary + Strict 7-Gate Quality Checklist + Before/After Diff & 1-Click Page Revert
         _bk_ai_res = st.session_state.get("studio_book_ai_result")
         if isinstance(_bk_ai_res, dict):
             st.success(
                 f"**{_bk_ai_res['action']}** on `{_bk_ai_res['book']}` (`{_bk_ai_res['elapsed']}s`) — {_bk_ai_res['detail']}"
             )
+            _rework_chk = active_bundle.get("studio_rework_checklist")
+            if isinstance(_rework_chk, dict) and _rework_chk.get("checklist"):
+                _pub_ok = bool(_rework_chk.get("publication_ready"))
+                _chk_hdr = (
+                    f"✅ Strict 7-Gate Rework Quality Checklist — Publication Ready ({_rework_chk.get('overall_score', 0)}/100 · {_rework_chk.get('overall_grade', 'A')})"
+                    if _pub_ok
+                    else f"⚠️ Strict 7-Gate Rework Quality Checklist — Review Flagged Items ({_rework_chk.get('overall_score', 0)}/100)"
+                )
+                with st.expander(_chk_hdr, expanded=not _pub_ok):
+                    st.dataframe(
+                        [
+                            {
+                                "Status": {"PASS": "✅ PASS", "WARN": "⚠️ WARN", "FAIL": "❌ FAIL"}.get(g["status"], g["status"]),
+                                "Quality Gate": g["label"],
+                                "Result": g["metric"],
+                                "Verification Detail": g["detail"],
+                            }
+                            for g in _rework_chk["checklist"]
+                        ],
+                        width="stretch",
+                        hide_index=True,
+                    )
+            _changed_diff_pgs = [
+                p for p in (active_bundle.get("pages") or [])
+                if isinstance(p, dict)
+                and p.get("pre_pipeline_text")
+                and str(p.get("pre_pipeline_text")).strip() != str(p.get("translated_text") or "").strip()
+            ]
+            if _changed_diff_pgs:
+                with st.expander(f"🔍 Inspect Before vs. After Changes ({len(_changed_diff_pgs)} page(s) improved) & 1-Click Undo", expanded=False):
+                    _diff_pg = st.selectbox(
+                        "Select Improved Page to Inspect",
+                        options=_changed_diff_pgs,
+                        format_func=lambda p: f"Page {p.get('page_number', '?')}",
+                        key=f"studio_diff_pg_sel_{_lk_top}",
+                    )
+                    if _diff_pg is not None:
+                        _dpn = int(_diff_pg.get("page_number") or 1)
+                        _dc1, _dc2 = st.columns(2)
+                        with _dc1:
+                            st.caption("Before AI Pipeline")
+                            st.text_area(
+                                "Before",
+                                value=str(_diff_pg.get("pre_pipeline_text") or ""),
+                                height=160,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"studio_diff_before_{_lk_top}_{_dpn}",
+                            )
+                        with _dc2:
+                            st.caption("After AI Pipeline")
+                            st.text_area(
+                                "After",
+                                value=str(_diff_pg.get("translated_text") or ""),
+                                height=160,
+                                disabled=True,
+                                label_visibility="collapsed",
+                                key=f"studio_diff_after_{_lk_top}_{_dpn}",
+                            )
+                        if st.button(f"↩️ Revert Page {_dpn} to Pre-Pipeline Text", key=f"studio_revert_pg_{_lk_top}_{_dpn}"):
+                            _diff_pg["translated_text"] = str(_diff_pg.get("pre_pipeline_text") or "")
+                            _diff_pg["literary_polished"] = False
+                            _sync_bundle_state()
+                            st.success(f"Reverted Page {_dpn} cleanly.")
+                            st.rerun()
             if _bk_ai_res.get("suggestions"):
                 st.dataframe(
                     [

@@ -110,28 +110,34 @@ def launch_studio_ai_background_job(
         suggestions_out = []
 
         if clean_action == "all4":
-            _emit(0.02, f"Starting complete 4-stage AI enhancement ({total_pages} pages)...", 1, 5, 0)
-            all_res = run_complete_book_ai_pipeline(
+            from services.studio_pipeline_orchestrator import run_strict_studio_rework_orchestrator
+
+            _emit(0.02, f"Starting 7-Gate Strict Rework Orchestrator ({total_pages} pages)...", 1, 7, 0)
+            orch = run_strict_studio_rework_orchestrator(
                 work_bundle,
                 model_name=model_name,
-                progress_cb=lambda f, m: _emit(float(f) * 0.85, m, max(1, min(4, int(float(f) * 4) + 1)), 5, int(float(f) * total_pages)),
+                unified_single_pass=True,
+                use_ai_critic=True,
+                progress_cb=lambda f, m: _emit(
+                    float(f),
+                    m,
+                    max(1, min(7, int(float(f) * 7) + 1)),
+                    7,
+                    int(float(f) * total_pages),
+                ),
                 transport_fn=transport_fn,
             )
             _check_ctrl()
-            bm_pipe = run_book_deliverable_benchmark(
-                work_bundle,
-                model_name=model_name,
-                use_ai_critic=True,
-                progress_cb=lambda f, m: _emit(0.85 + float(f) * 0.14, m, 5, 5, total_pages),
-                transport_fn=transport_fn,
-            )
-            work_bundle["deliverable_benchmark"] = bm_pipe
+            b_r = int(orch.get("before_readability") or 0)
+            a_r = int(orch.get("after_readability") or 0)
+            bb_cnt = len(orch.get("book_bible_terms") or [])
+            pass_gates = sum(1 for g in (orch.get("checklist") or []) if g.get("status") == "PASS")
+            tot_gates = len(orch.get("checklist") or [])
             detail = (
-                f"Translation Checked ({all_res['step1_translation']['improved_pages']} updated) · "
-                f"Grammar Fixed ({all_res['step2_grammar']['changed_pages']} updated) · "
-                f"Input Aligned ({all_res['step3_alignment']['alignment_applied']}) · "
-                f"Human Polished ({all_res['step4_humanize']['polished_pages']} updated) · "
-                f"Benchmark: {bm_pipe['overall_score']}/100 ({bm_pipe['grade']} — {bm_pipe['grade_label']})"
+                f"7-Gate Orchestrator ({pass_gates}/{tot_gates} PASS · Book Bible: {bb_cnt} terms) · "
+                f"Improved: {orch.get('improved_pages', 0)} pg · Auto-Healed: {orch.get('healed_pages', 0)} pg · "
+                f"Readability: {b_r} → {a_r}/100 · "
+                f"Score: {orch['overall_score']}/100 ({orch['overall_grade']})"
             )
         elif clean_action == "translate":
             _emit(0.02, f"Checking translation accuracy across {total_pages} page(s)...", 1, 1, 0)
@@ -269,7 +275,10 @@ def apply_completed_studio_job_to_bundle(
         "step_human_polished",
         "deliverable_benchmark",
         "book_benchmark_report",
+        "first_time_right_scorecard",
+        "studio_rework_checklist",
         "dominant_alignment",
+        "book_bible_terms",
     ):
         if flag in res_b:
             active_bundle[flag] = res_b[flag]
