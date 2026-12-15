@@ -106,18 +106,51 @@ def find_duplicate_literal_widget_keys(source_text: str, *, filename: str = "web
     ]
 
 
+def extract_class_method_signatures(file_path: Path, class_name: str) -> Dict[str, Optional[Set[str]]]:
+    """
+    Returns `{method_name: allowed_kwarg_names_set_or_None_if_varkw}` for every
+    method (and alias) on `class_name`.
+    """
+    sigs: Dict[str, Optional[Set[str]]] = {}
+    if not file_path.is_file():
+        return sigs
+    tree = ast.parse(file_path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.args.kwarg is not None:
+                        sigs[item.name] = None  # Accepts arbitrary **kwargs
+                    else:
+                        allowed: Set[str] = set()
+                        for a in list(item.args.posonlyargs) + list(item.args.args) + list(item.args.kwonlyargs):
+                            if a.arg != "self":
+                                allowed.add(a.arg)
+                        sigs[item.name] = allowed
+                elif isinstance(item, ast.Assign) and isinstance(item.value, ast.Name):
+                    # Method alias like `unload_active = unload_active_model`
+                    if item.value.id in sigs:
+                        for tgt in item.targets:
+                            if isinstance(tgt, ast.Name):
+                                sigs[tgt.id] = sigs[item.value.id]
+    return sigs
+
+
 def find_broken_service_method_calls(
     source_text: str,
     *,
     filename: str,
     var_to_members: Dict[str, Tuple[str, Set[str]]],
+    var_to_sigs: Optional[Dict[str, Tuple[str, Dict[str, Optional[Set[str]]]]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Detects `<known_service_var>.<method>(...)` calls where `<method>` does NOT exist
-    on the target service class.
+    Detects:
+      1. `<known_service_var>.<method>(...)` calls where `<method>` does NOT exist on the class.
+      2. `<known_service_var>.<method>(bad_kw=...)` calls passing an unexpected keyword argument!
     """
     tree = ast.parse(source_text)
     violations: List[Dict[str, Any]] = []
+    sigs_map = var_to_sigs or {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
@@ -132,7 +165,22 @@ def find_broken_service_method_calls(
                             "variable": vname,
                             "class": cls_name,
                             "missing_method": attr,
+                            "unexpected_kwarg": "",
                         })
+                    elif vname in sigs_map:
+                        _cn, m_sigs = sigs_map[vname]
+                        if attr in m_sigs and m_sigs[attr] is not None:
+                            allowed_kw = m_sigs[attr]
+                            for kw in node.keywords:
+                                if kw.arg is not None and kw.arg not in allowed_kw:
+                                    violations.append({
+                                        "file": filename,
+                                        "line": int(node.lineno),
+                                        "variable": vname,
+                                        "class": cls_name,
+                                        "missing_method": f"{attr}({kw.arg}=...)",
+                                        "unexpected_kwarg": kw.arg,
+                                    })
     return violations
 
 
@@ -151,12 +199,15 @@ def run_code_self_audit(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
     files = _iter_server_python_files(root)
 
-    # Build live class-member map from actual repo source
+    # Build live class-member & method-signature maps from actual repo source
     var_to_members: Dict[str, Tuple[str, Set[str]]] = {}
+    var_to_sigs: Dict[str, Tuple[str, Dict[str, Optional[Set[str]]]]] = {}
     for rel_path, cls_name, var_names in SERVICE_CONTRACT_SPECS:
         members = extract_class_members(root / rel_path, cls_name)
+        sigs = extract_class_method_signatures(root / rel_path, cls_name)
         for vn in var_names:
             var_to_members[vn] = (cls_name, members)
+            var_to_sigs[vn] = (cls_name, sigs)
 
     syntax_errors: List[Dict[str, Any]] = []
     duplicate_widget_keys: List[Dict[str, Any]] = []
@@ -180,9 +231,9 @@ def run_code_self_audit(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         if rel == "web_app.py" or rel.startswith("web/"):
             duplicate_widget_keys.extend(find_duplicate_literal_widget_keys(src, filename=rel))
 
-        # 2. Cross-module service method contract checks
+        # 2. Cross-module service method & keyword-argument contract checks
         broken_service_calls.extend(
-            find_broken_service_method_calls(src, filename=rel, var_to_members=var_to_members)
+            find_broken_service_method_calls(src, filename=rel, var_to_members=var_to_members, var_to_sigs=var_to_sigs)
         )
 
         # 3. Shadowed top-level defs

@@ -279,6 +279,7 @@ class DurableJobStore:
         current_stage_label: Optional[str] = None,
         eta_seconds: Optional[float] = None,
         checkpoint_data: Optional[Dict[str, Any]] = None,
+        failure_checkpoint: Optional[Dict[str, Any]] = None,
         error_details: Optional[str] = None,
         event_type: Optional[str] = None,
         event_message: Optional[str] = None,
@@ -309,6 +310,10 @@ class DurableJobStore:
                 except Exception:
                     pass
 
+            fc_json = cur.get("failure_checkpoint_json", "{}")
+            if failure_checkpoint is not None:
+                fc_json = json.dumps(failure_checkpoint, ensure_ascii=False, default=str)
+
             conn.execute(
                 """
                 UPDATE background_jobs
@@ -319,6 +324,7 @@ class DurableJobStore:
                     current_stage_label = ?,
                     eta_seconds = ?,
                     checkpoint_json = ?,
+                    failure_checkpoint_json = ?,
                     error_details = ?,
                     started_at = ?,
                     updated_at = ?,
@@ -333,6 +339,7 @@ class DurableJobStore:
                     str(current_stage_label) if current_stage_label is not None else cur["current_stage_label"],
                     eta_seconds if eta_seconds is not None else cur["eta_seconds"],
                     ckpt_json,
+                    fc_json,
                     str(error_details) if error_details is not None else cur["error_details"],
                     started_at,
                     now,
