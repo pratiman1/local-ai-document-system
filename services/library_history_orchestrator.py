@@ -559,7 +559,9 @@ def resolve_fresh_download_artifact(
                         "mime": _mime_for_path(p),
                         "source": "digitalocean_spaces",
                     }
-            except Exception:
+            except Exception as _sp_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident("services.library_history_orchestrator", "spaces_download_bytes", _sp_exc, context=key, severity="warning")
                 continue
 
     return {

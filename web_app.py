@@ -7668,6 +7668,59 @@ def _render_admin_governance_tab(
     st.subheader("🛡️ Admin Governance & System Controls")
     st.caption("All administrative actions are RBAC-enforced in SQLite and recorded in the metadata-only audit log.")
 
+    # ---- Layer 2: Live Self-Diagnostic & Runtime Incident Center ----
+    from services.runtime_incident_store import get_runtime_incident_store as _get_inc_store
+    _inc_store = _get_inc_store()
+    _inc_sum = _inc_store.get_summary()
+    _inc_badge = f"🔴 {_inc_sum['open_incidents']} Open Incident(s)" if _inc_sum["open_incidents"] > 0 else "🟢 0 Open Incidents"
+    with st.expander(f"🩺 Live Self-Diagnostic & Runtime Incident Center ({_inc_badge})", expanded=(_inc_sum["open_incidents"] > 0)):
+        dc1, dc2, dc3, dc4 = st.columns([1.2, 1.2, 1.4, 1.4])
+        dc1.metric("Open Incidents", str(_inc_sum["open_incidents"]), f"{_inc_sum['open_occurrences']} total hit(s)")
+        dc2.metric("Resolved", str(_inc_sum["resolved_incidents"]))
+        with dc3:
+            if st.button("🔬 Run Full Code Self-Audit", type="primary", width="stretch", key="admin_run_self_audit_btn"):
+                from services.code_self_audit import run_code_self_audit as _run_csa
+                st.session_state["_admin_last_self_audit"] = _run_csa(PROJECT_ROOT)
+                st.rerun()
+        with dc4:
+            if st.button("🧹 Clear All Incidents", width="stretch", key="admin_clear_incidents_btn", disabled=(_inc_sum["open_incidents"] + _inc_sum["resolved_incidents"] == 0)):
+                _inc_store.clear_incidents(resolved_only=False)
+                st.success("Cleared runtime incident history.")
+                st.rerun()
+
+        _last_sa = st.session_state.get("_admin_last_self_audit")
+        if isinstance(_last_sa, dict):
+            if _last_sa.get("ok"):
+                st.success(
+                    f"✅ **Code Self-Audit PASSED** — Scanned `{_last_sa['files_scanned']}` files · "
+                    f"0 syntax errors · 0 duplicate widget keys · 0 broken service calls · "
+                    f"Silent `except:pass` debt: `{_last_sa['silent_except_total']}/{_last_sa['silent_except_budget_max']}`."
+                )
+            else:
+                st.error(
+                    f"❌ **Code Self-Audit Found {_last_sa.get('hard_violations_count', 0)} Violation(s)** — "
+                    f"Broken calls: `{len(_last_sa.get('broken_service_calls') or [])}` · "
+                    f"Duplicate keys: `{len(_last_sa.get('duplicate_widget_keys') or [])}`."
+                )
+
+        _open_incs = _inc_store.list_incidents(include_resolved=False, limit=30)
+        if not _open_incs:
+            st.info("🟢 No open runtime incidents recorded. Critical caught errors will automatically appear here with suggested auto-fixes.")
+        else:
+            for _inc in _open_incs:
+                ic1, ic2 = st.columns([3.8, 0.9])
+                with ic1:
+                    st.warning(
+                        f"**[{_inc['severity'].upper()}] `{_inc['module']}.{_inc['function_name']}`** "
+                        f"(`{_inc['error_type']}` · `{_inc['occurrence_count']}x` · last `{str(_inc['last_seen'])[:19]}`)\n\n"
+                        f"{_inc['sanitized_message']}\n\n"
+                        f"💡 **Suggested Fix:** {_inc['suggested_fix']}"
+                    )
+                with ic2:
+                    if st.button("✅ Resolve", key=f"admin_res_inc_{_inc['id']}", width="stretch"):
+                        _inc_store.resolve_incident(_inc["id"])
+                        st.rerun()
+
     # ---- Cloud & AI Access Keys Vault (Zero-SSH Runtime Config) ----
     with st.expander("🔑 Cloud & AI Access Keys Vault (DigitalOcean Inference, Spaces, Local Ollama & Failover)", expanded=True):
         from services.admin_vault_ui import render_admin_access_keys_vault
@@ -12132,7 +12185,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             tenant_id=current_user.tenant_id,
                             limit=80,
                         )
-                    except Exception:
+                    except Exception as _ld_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc_lib
+                        _rec_inc_lib("web_app", "book_library.list_jobs_for_user", _ld_exc)
                         _lib_dur_jobs = []
                 _lib_hist_jobs = auth_db.list_jobs_for_tenant(current_user.tenant_id, limit=80)
 
@@ -12602,7 +12657,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     tenant_id=current_user.tenant_id,
                     limit=80,
                 )
-            except Exception:
+            except Exception as _hd_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc_hist
+                _rec_inc_hist("web_app", "my_history.list_jobs_for_user", _hd_exc)
                 _h_dur_jobs = []
 
         enriched_jobs = _enrich_hist(

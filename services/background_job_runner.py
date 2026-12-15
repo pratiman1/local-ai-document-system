@@ -757,8 +757,9 @@ class BackgroundJobRunner:
                                                 **_rebuilt,
                                                 "rebuilt_after_refinement": True,
                                             }
-                                except Exception:
-                                    pass
+                                except Exception as _save_art_exc:
+                                    from services.runtime_incident_store import record_runtime_incident
+                                    record_runtime_incident("services.background_job_runner", "save_final_artifact", _save_art_exc, context=clean_job_id, severity="error")
 
                             # Attach First-Time-Right Publication Scorecard (Diagram parity + Unicode + Naturalness)
                             _cur_art = lb.get("exact_copy_artifact") if isinstance(lb.get("exact_copy_artifact"), dict) else {}
@@ -774,6 +775,8 @@ class BackgroundJobRunner:
                         if scores_ach:
                             _core_ref_summary = f" · First-Time-Right Score: {', '.join(scores_ach)}"
                     except Exception as _ref_exc:
+                        from services.runtime_incident_store import record_runtime_incident
+                        record_runtime_incident("services.background_job_runner", "phase_b_refinement", _ref_exc, context=original_filename, severity="warning")
                         _core_ref_summary = ""
                         _ref_warning = f"Refinement warning: {str(_ref_exc)[:160]}"
 
@@ -818,8 +821,9 @@ class BackgroundJobRunner:
                                 st_rec["completed_pages"][pn] = merged_pg
                                 try:
                                     self._page_store.save_page(clean_tenant, clean_job_id, pn, merged_pg)
-                                except Exception:
-                                    pass
+                                except Exception as _save_art_exc:
+                                    from services.runtime_incident_store import record_runtime_incident
+                                    record_runtime_incident("services.background_job_runner", "save_final_artifact", _save_art_exc, context=clean_job_id, severity="error")
                         st_rec["translated_pages_count"] = max(
                             st_rec.get("translated_pages_count", 0),
                             len(final_pages),
@@ -842,8 +846,9 @@ class BackgroundJobRunner:
                                         filename=str(art.get("filename") or f"translated_{original_filename}"),
                                         mime=str(art.get("mime") or "application/octet-stream"),
                                     )
-                                except Exception:
-                                    pass
+                                except Exception as _save_art_exc:
+                                    from services.runtime_incident_store import record_runtime_incident
+                                    record_runtime_incident("services.background_job_runner", "save_final_artifact", _save_art_exc, context=clean_job_id, severity="error")
                         self._mirror_durable_progress(
                             clean_job_id,
                             status="COMPLETED",
