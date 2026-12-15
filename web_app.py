@@ -3938,7 +3938,8 @@ def _render_bg_tracker_body(
             _is_long_finalizing = bool(
                 status == "running"
                 and done_pgs > 0
-                and ((_disp_frac >= 0.90 and _elapsed_now >= 120.0) or _elapsed_now >= 300.0)
+                and _disp_frac >= 0.90
+                and _elapsed_now >= 120.0
             )
             if _is_long_finalizing:
                 st.warning(
@@ -9975,7 +9976,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
             )
             _st_lbl_sb = "☁️ DO Spaces" if _spaces_ok_sb else "💾 Local Disk"
             _ram_mid_sb = _get_model_memory_manager().active_model_id
-            _ram_lbl_sb = f"🧠 `{_ram_mid_sb}`" if _ram_mid_sb else "💤 0 MB Idle"
+            _live_w_sb = []
+            try:
+                _live_w_sb = list(bg_runner.list_live_job_ids(current_user.tenant_id))
+            except Exception:
+                _live_w_sb = []
+            if _ram_mid_sb:
+                _ram_lbl_sb = f"🧠 `{_ram_mid_sb}`"
+            elif _live_w_sb:
+                _ram_lbl_sb = f"⚡ Active ({len(_live_w_sb)} job)"
+            else:
+                _ram_lbl_sb = "💤 0 MB Idle"
             st.caption(
                 f"**Admin Control Plane:** {_ai_lbl_sb} · {_st_lbl_sb} · {_ram_lbl_sb}"
             )
@@ -10746,9 +10757,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
             )
+        _active_runs_now = list(_rec_summary.get("active_running") or [])
+        if _focus_job is not None:
+            _fj_st = str(_focus_job.get("status") or "").upper()
+            _fj_lbl = str(_focus_job.get("current_stage_label") or "").strip().lower()
+            if _fj_st == "STOPPED" and (_fj_lbl.startswith("re-launched as live job") or _active_runs_now):
+                _focus_job = None
         if _focus_job is None and _all_attention_jobs:
-            _focus_job = _all_attention_jobs[0]
-            st.session_state["active_journey_job_id"] = _focus_job["id"]
+            _focus_job = _active_runs_now[0] if _active_runs_now else _all_attention_jobs[0]
+            st.session_state["active_journey_job_id"] = str(_focus_job["id"])
 
     _journey_hidden = bool(
         _focus_job is not None
@@ -11224,7 +11241,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             else:
                 with col_up:
                     _up_multi = st.file_uploader(
-                        f"Upload 1 or More Books — PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (max {settings.max_upload_mb} MB each)",
+                        f"Upload 1 or More Books — PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (workspace policy: up to {settings.max_upload_mb} MB per file)",
                         type=list(UNIVERSAL_UPLOAD_TYPES),
                         accept_multiple_files=True,
                     )
@@ -13221,10 +13238,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if "history_filter_mode" not in st.session_state and _hist_url_f.get("status") in ("all", "recovery", "review", "ready", "active"):
                     st.session_state["history_filter_mode"] = _hist_url_f["status"]
 
+            # Exclude superseded STOPPED rows ("Re-launched as live job ...") from active recovery counts
+            def _is_superseded_run(_j: Dict[str, Any]) -> bool:
+                _st_raw = str(_j.get("raw_status") or _j.get("status") or "").upper()
+                _lbl_raw = str(_j.get("current_stage_label") or _j.get("error_message") or "").strip().lower()
+                return _st_raw == "STOPPED" and _lbl_raw.startswith("re-launched as live job")
+
             _tot_j = len(enriched_jobs)
             _ready_j = sum(1 for j in enriched_jobs if j.get("canonical_status") in ("OUTCOME_READY", "CLOSED"))
             _rev_j = sum(1 for j in enriched_jobs if j.get("canonical_status") == "NEEDS_REVIEW")
-            _rec_j = sum(1 for j in enriched_jobs if j.get("canonical_status") == "ACTION_REQUIRED")
+            _rec_j = sum(
+                1 for j in enriched_jobs
+                if j.get("canonical_status") == "ACTION_REQUIRED" and not _is_superseded_run(j)
+            )
             _act_j = sum(1 for j in enriched_jobs if j.get("canonical_status") in ("RUNNING", "QUEUED", "PAUSED"))
 
             hk1, hk2, hk3, hk4, hk5 = st.columns(5)
@@ -13329,7 +13355,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         _hf_parts.append(f"Filter: `{_h_filter}`")
                     st.info(f"🔎 Showing **{len(visible_jobs)} of {_tot_j}** run(s) — " + " · ".join(_hf_parts))
                 with hf2:
-                    if st.button("✖ Reset Filters", width="stretch", key="history_reset_filters_btn"):
+                    if st.button(f"✖ Show All ({_tot_j})", width="stretch", key="history_reset_filters_btn"):
                         st.session_state["_pending_hist_reset_filters"] = True
                         write_url_nav_filters(st.query_params, tab="history", q="", status="all", book="")
                         st.rerun()

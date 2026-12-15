@@ -830,6 +830,10 @@ class DurableJobStore:
         for r in rows:
             item = self._row_to_dict(r)
             st = str(item.get("status") or "").upper()
+            stage_l = str(item.get("current_stage_label") or "").strip().lower()
+            # Exclude superseded jobs that were already re-launched as a new live worker
+            if st == "STOPPED" and stage_l.startswith("re-launched as live job"):
+                continue
             if st in ("QUEUED", "RUNNING", "RESUMING", "PAUSING", "STOPPING"):
                 active_running.append(item)
             elif st in RECOVERY_NEEDED_STATUSES or st in ("PAUSED", "STOPPED"):

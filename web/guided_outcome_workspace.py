@@ -197,8 +197,15 @@ def render_cross_tab_job_dock(
     # Preserve selected job across tab switches; default to highest-priority (active -> recovery -> review -> outcome)
     selected_jid = str(st.session_state.get("active_journey_job_id") or "").strip()
     focus_job = next((j for j in all_attention if str(j.get("id")) == selected_jid), None)
-    if focus_job is None:
-        focus_job = all_attention[0]
+    # If a live worker is actively running and focus_job is missing or points to a STOPPED/superseded job,
+    # automatically lock onto the live running job so all tabs stay 100% synchronized.
+    _live_set = {str(x) for x in (live_job_ids or [])}
+    _live_active = [j for j in active_jobs if (not _live_set) or str(j.get("id")) in _live_set]
+    if focus_job is None or (
+        _live_active
+        and str(focus_job.get("status") or "").upper() == "STOPPED"
+    ):
+        focus_job = _live_active[0] if _live_active else all_attention[0]
         st.session_state["active_journey_job_id"] = focus_job["id"]
 
     jid = str(focus_job["id"])
