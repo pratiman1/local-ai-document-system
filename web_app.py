@@ -10521,6 +10521,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             except Exception:
                 resolved_input_bytes = None
 
+        _respawn_err_detail = ""
         if resolved_input_bytes:
             try:
                 ctx_respawn = auth_db.mint_verified_context_for_session(session_token)
@@ -10528,6 +10529,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 src_l = str(ckpt_r.get("source_lang") or row.get("source_lang") or source_lang or "eng")
                 tgt_ls = list(ckpt_r.get("target_langs") or ([row.get("target_lang")] if row.get("target_lang") else target_langs) or ["hin"])
                 bk_ctx = str(ckpt_r.get("book_context") or Path(orig_fn_r).stem)
+                _safe_max_w = int(st.session_state.get("translate_convert_max_workers") or 2)
                 new_id = bg_runner.start_job(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.user_id,
@@ -10554,7 +10556,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         "settings": settings,
                         "auth_db": auth_db,
                         "speed_mode": speed_mode,
-                        "max_workers": int(selected_max_workers),
+                        "max_workers": _safe_max_w,
                         "preferred_output_format": preferred_output_format,
                         "literary_polish_mode": False if fallback_mode in ("human_only", "skip_polish_raw") else literary_polish_mode,
                         "translate_images": False if fallback_mode == "skip_image_text" else bool(translate_images),
@@ -10579,8 +10581,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     st.session_state["active_bg_job_id"] = new_id
                     st.session_state["pipeline_step"] = 2
                     return True
-            except Exception:
-                pass
+            except Exception as _resp_exc:
+                _respawn_err_detail = sanitize_error_message(_resp_exc)
         # Honest fallback: NEVER leave the job frozen in ghost `RESUMING`
         done_u = int(row.get("completed_units") or 0)
         total_u = int(row.get("total_units") or 0)
@@ -10594,8 +10596,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
             else "No pages completed before this interruption; source file can be re-selected in Step 1."
         )
         fc_honest["plain_reason"] = (
-            "Original upload file was not found in Durable Storage or Book Library for automatic re-launch."
+            f"Could not start recovery worker: {_respawn_err_detail}"
+            if _respawn_err_detail
+            else "Original upload file was not found in Durable Storage or Book Library for automatic re-launch."
         )
+        fc_honest["technical_detail"] = _respawn_err_detail or f"File lookup missed for '{orig_fn_r}'."
         fc_honest["recommended_fix"] = (
             "Re-select the book from Step 1 Book Library (or upload again) to resume cleanly, or click 'Close With Partial Outcome' to keep completed pages."
         )
