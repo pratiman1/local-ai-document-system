@@ -2123,7 +2123,7 @@ def run_multilang_processing_stages(
 
                     # Phase 24 + Max-Output Batch Upgrade: 8-block JSON Pass-2 Polisher via RuntimeSecrets failover
                     # (DigitalOcean Serverless -> Local Ollama -> Human-Only, 6-8x faster than per-paragraph HTTP)
-                    if quality_mode == "studio_human" and norm_mode == "offline":
+                    if quality_mode == "studio_human":
                         try:
                             enh_pages_map = enh_res.get("pages", {})
                             for idx_h, p_h in enumerate(translated_pages, start=1):
@@ -5553,24 +5553,34 @@ def _render_word_studio_tab(
         else:
             st.success(_n_msg)
 
-    # ---- Phase 10: Page Approval Progress Strip & Status Navigator ----
-    approved_count = sum(1 for p in pages if p.get("approved"))
-    flagged_pns = [int(p["page_number"]) for p in pages if p.get("readability_score") is not None and int(p.get("readability_score", 100)) < 80]
-    prog_c1, prog_c2 = st.columns([3.0, 1.4])
-    with prog_c1:
-        st.progress(
-            approved_count / max(1, len(pages)),
-            text=f"📋 Page Review Progress: {approved_count} of {len(pages)} page(s) approved"
-            + (f" · ⚠️ {len(flagged_pns)} page(s) flagged (<80)" if flagged_pns else ""),
-        )
-    with prog_c2:
-        only_flagged = st.checkbox(
-            f"⚠️ Only Flagged ({len(flagged_pns)})",
-            value=False,
-            disabled=(len(flagged_pns) == 0),
-            key=f"word_only_flagged_{lang_key}",
-        )
-    nav_page_numbers = flagged_pns if (only_flagged and flagged_pns) else page_numbers
+    # ---- Layer 2: Photoshop / Figma-Inspired Focus Studio (Guided Exception Flow) ----
+    from services.pagination_state import (
+        apply_widget_page_change as _word_apply_pg,
+        step_pagination_state as _word_step_pg,
+        sync_pagination_widget_before_render as _word_sync_pg,
+    )
+    from services.studio_guided_assistant import (
+        STYLE_PRESETS as _STUDIO_STYLE_PRESETS,
+        analyze_page_editing_recommendations as _analyze_page_recs,
+        build_book_publish_summary as _build_publish_summary,
+    )
+    from services.studio_ribbon_actions import (
+        apply_bulk_cleanup_action as _studio_bulk_clean,
+        build_live_wysiwyg_page_html as _studio_wysiwyg_html,
+        sync_ribbon_layout_live as _studio_sync_layout,
+    )
+
+    def _persist_manual_bundle() -> None:
+        if editing_local_file:
+            st.session_state["studio_local_bundle"] = active_bundle
+        elif multi_bundle and active_lang:
+            multi_bundle["languages"][active_lang] = active_bundle
+            st.session_state["multi_bundle"] = multi_bundle
+        st.session_state["processed_bundle"] = active_bundle
+
+    def _jump_to_page(target_pn: int) -> None:
+        st.session_state["word_active_page"] = int(target_pn)
+        st.session_state[f"word_page_select_{lang_key}"] = int(target_pn)
 
     def _page_status_label(pn: int) -> str:
         pg = next((x for x in pages if int(x["page_number"]) == pn), None)
@@ -5580,38 +5590,73 @@ def _render_word_studio_tab(
         sc_tag = f" · {int(sc)}/100" if sc is not None else ""
         if pg.get("approved"):
             return f"✅ Page {pn} (Approved{sc_tag})"
+        if sc is not None and int(sc) < 85:
+            return f"⚠️ Page {pn} (Needs Review{sc_tag})"
         if pg.get("ai_enhanced") or pg.get("literary_polished"):
             return f"✨ Page {pn} (AI Polished{sc_tag})"
         if pg.get("edited"):
             return f"✏️ Page {pn} (Edited{sc_tag})"
-        if sc is not None and int(sc) < 80:
-            return f"⚠️ Page {pn} (Needs Review{sc_tag})"
         return f"⏳ Page {pn} (Pending{sc_tag})"
 
-    # ---- MS Word Style Ribbon Toolbar ----
+    _word_sel_key = f"word_page_select_{lang_key}"
+    cur_p_num = _word_sync_pg(
+        st.session_state,
+        logical_key="word_active_page",
+        widget_key=_word_sel_key,
+        valid_pages=page_numbers,
+    )
+    cur_idx = page_numbers.index(cur_p_num) if cur_p_num in page_numbers else 0
+    cur_page = pages[cur_idx]
+    editor_key = f"word_edit_{lang_key}_{cur_p_num}"
+    pending_sync_key = f"_pending_sync_{editor_key}"
+
+    _page_recs = _analyze_page_recs(
+        cur_page,
+        pages,
+        target_lang=str(active_bundle.get("target_lang", "hin")),
+    )
+    _flagged_pns = _page_recs["flagged_pages"]
+    _next_flagged_pn = _page_recs["next_flagged_page"]
+    _next_unapproved_pn = _page_recs["next_unapproved_page"]
+    approved_count = sum(1 for p in pages if p.get("approved"))
+
+    # Read current page layout values (synced via Right Inspector 🎨 Style tab)
+    alignment = str(cur_page.get("alignment", "left"))
+    if alignment not in VALID_ALIGNMENTS:
+        alignment = "left"
+    font_size = float(cur_page.get("font_size", 11.5))
+    line_spacing = float(cur_page.get("line_spacing", 1.5))
+    margin_preset = str(cur_page.get("margin_preset", "normal"))
+    if margin_preset not in MARGIN_PRESETS:
+        margin_preset = "normal"
+    font_family = str(cur_page.get("font_family", "Noto Serif"))
+    if font_family not in VALID_FONT_FAMILIES:
+        font_family = VALID_FONT_FAMILIES[0]
+    paragraph_spacing = int(cur_page.get("paragraph_spacing", 6))
+    first_line_indent_em = float(cur_page.get("first_line_indent_em", cur_page.get("indent_em", 0.0)) or 0.0)
+    show_header = bool(cur_page.get("show_header", False))
+    header_text = str(cur_page.get("header_text", active_bundle.get("book_context", "")))
+    show_footer = bool(cur_page.get("show_footer", False))
+    footer_text = str(cur_page.get("footer_text", ""))
+    show_page_numbers = bool(cur_page.get("show_page_numbers", True))
+
+    # ---- 1. Single-Row Top Command Bar (Clean, Distraction-Free) ----
     with st.container(border=True):
-        st.markdown("##### 📝 Document Ribbon — Page Alignment, Typography & Navigation")
-        r1, r2, r3, r4, r5, r6 = st.columns([1.2, 1.6, 1.2, 1.0, 1.0, 1.1])
-        from services.pagination_state import (
-            apply_widget_page_change as _word_apply_pg,
-            step_pagination_state as _word_step_pg,
-            sync_pagination_widget_before_render as _word_sync_pg,
+        st.progress(
+            approved_count / max(1, len(pages)),
+            text=f"📋 Book Review Progress: {approved_count} / {len(pages)} page(s) approved"
+            + (f" · ⚠️ {len(_flagged_pns)} flagged for quick review" if _flagged_pns else " · ✅ No flagged pages"),
         )
-        _word_sel_key = f"word_page_select_{lang_key}"
-        cur_p_num = _word_sync_pg(
-            st.session_state,
-            logical_key="word_active_page",
-            widget_key=_word_sel_key,
-            valid_pages=nav_page_numbers or page_numbers,
-        )
-        cur_idx = page_numbers.index(cur_p_num) if cur_p_num in page_numbers else 0
-        with r1:
-            nav_c1, nav_c2 = st.columns(2)
-            with nav_c1:
+        tb1, tb2, tb3, tb4, tb5 = st.columns([0.9, 1.8, 1.3, 1.5, 1.4])
+        with tb1:
+            nv1, nv2 = st.columns(2)
+            with nv1:
                 st.button(
-                    "◀ Prev",
+                    "◀",
                     disabled=(cur_idx <= 0),
                     key=f"word_prev_{lang_key}",
+                    help="Previous page",
+                    width="stretch",
                     on_click=_word_step_pg,
                     kwargs={
                         "session_state": st.session_state,
@@ -5621,11 +5666,13 @@ def _render_word_studio_tab(
                         "delta": -1,
                     },
                 )
-            with nav_c2:
+            with nv2:
                 st.button(
-                    "Next ▶",
+                    "▶",
                     disabled=(cur_idx >= len(page_numbers) - 1),
                     key=f"word_next_{lang_key}",
+                    help="Next page",
+                    width="stretch",
                     on_click=_word_step_pg,
                     kwargs={
                         "session_state": st.session_state,
@@ -5635,323 +5682,101 @@ def _render_word_studio_tab(
                         "delta": 1,
                     },
                 )
-        with r2:
+        with tb2:
             st.selectbox(
                 "Active Page",
-                options=nav_page_numbers,
+                options=page_numbers,
                 format_func=_page_status_label,
                 key=_word_sel_key,
+                label_visibility="collapsed",
                 on_change=_word_apply_pg,
                 kwargs={
                     "session_state": st.session_state,
                     "logical_key": "word_active_page",
                     "widget_key": _word_sel_key,
-                    "valid_pages": nav_page_numbers,
+                    "valid_pages": page_numbers,
                 },
             )
-        with r3:
-            align_cur = cur_page.get("alignment", "left")
-            alignment = st.selectbox(
-                "Alignment",
-                options=list(VALID_ALIGNMENTS),
-                index=VALID_ALIGNMENTS.index(align_cur) if align_cur in VALID_ALIGNMENTS else 0,
-                format_func=lambda a: {"left": "⬅ Left", "center": "⬌ Center", "right": "➡ Right", "justify": "☰ Justify"}[a],
-                key=f"word_align_{lang_key}_{cur_p_num}",
-            )
-        with r4:
-            font_size = st.slider(
-                "Font (pt)",
-                min_value=9.0,
-                max_value=18.0,
-                value=float(cur_page.get("font_size", 11.5)),
-                step=0.5,
-                key=f"word_fs_{lang_key}_{cur_p_num}",
-            )
-        with r5:
-            line_spacing = st.slider(
-                "Line Spacing",
-                min_value=1.1,
-                max_value=2.2,
-                value=float(cur_page.get("line_spacing", 1.5)),
-                step=0.1,
-                key=f"word_ls_{lang_key}_{cur_p_num}",
-            )
-        with r6:
-            margin_cur = cur_page.get("margin_preset", "normal")
-            margin_preset = st.selectbox(
-                "Margins",
-                options=list(MARGIN_PRESETS.keys()),
-                index=list(MARGIN_PRESETS.keys()).index(margin_cur) if margin_cur in MARGIN_PRESETS else 1,
-                format_func=lambda m: m.title(),
-                key=f"word_margin_{lang_key}_{cur_p_num}",
-            )
-
-        opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.5, 1.3, 1.2, 1.5])
-        with opt_c1:
+        with tb3:
+            if _next_flagged_pn is not None:
+                if st.button(
+                    f"🎯 Next Flagged (Pg {_next_flagged_pn})",
+                    width="stretch",
+                    key=f"word_jump_flagged_{lang_key}_{cur_p_num}",
+                    help=f"Jump directly to the next page needing review ({len(_flagged_pns)} flagged total).",
+                ):
+                    _jump_to_page(_next_flagged_pn)
+                    st.rerun()
+            elif _next_unapproved_pn is not None:
+                if st.button(
+                    f"⏭ Next Pending (Pg {_next_unapproved_pn})",
+                    width="stretch",
+                    key=f"word_jump_unapp_{lang_key}_{cur_p_num}",
+                    help="Jump to the next unapproved page.",
+                ):
+                    _jump_to_page(_next_unapproved_pn)
+                    st.rerun()
+            else:
+                st.button(
+                    "✅ All Reviewed",
+                    width="stretch",
+                    disabled=True,
+                    key=f"word_all_reviewed_{lang_key}_{cur_p_num}",
+                )
+        with tb4:
             _same_orig_tr = (
                 editing_local_file
                 or str(cur_page.get("original_text") or "").strip() == str(cur_page.get("translated_text") or "").strip()
             )
-            _vm_opts = ["editor_wysiwyg", "split", "focus", "preview"]
+            _vm_opts = ["editor_wysiwyg", "split", "focus"]
             if "word_view_mode" not in st.session_state or st.session_state["word_view_mode"] not in _vm_opts:
                 st.session_state["word_view_mode"] = "editor_wysiwyg" if _same_orig_tr else "split"
             view_mode = st.selectbox(
                 "Workspace View",
                 options=_vm_opts,
                 format_func=lambda v: {
-                    "editor_wysiwyg": "✏️ Editor | 🖨️ Live WYSIWYG Preview",
-                    "split": "📄 Split View (Original | Editor)",
-                    "focus": "✏️ Focus Editor (Full Width)",
-                    "preview": "🖨️ Live Print Preview Only",
+                    "editor_wysiwyg": "✏️ Editor + Live Preview",
+                    "split": "📄 Original | Translated",
+                    "focus": "🎯 Focus Editor",
                 }[v],
                 key="word_view_mode",
-            )
-            split_view = view_mode == "split"
-        with opt_c2:
-            ribbon_scope = st.radio(
-                "Ribbon Action Scope",
-                options=["page", "all"],
-                horizontal=True,
-                format_func=lambda s: f"Page {cur_p_num}" if s == "page" else f"All {len(page_numbers)} Pages",
-                key="word_ribbon_scope",
-            )
-            apply_all = (ribbon_scope == "all")
-        with opt_c3:
-            cur_approved = bool(cur_page.get("approved", False))
-            if st.button(
-                "✅ Approved" if cur_approved else ("✅ Approve All Pages" if apply_all else "☐ Approve Page"),
-                type="primary" if cur_approved else "secondary",
-                width="stretch",
-                key=f"word_approve_{lang_key}_{cur_p_num}_{ribbon_scope}",
-            ):
-                if apply_all:
-                    from services.studio_ribbon_actions import apply_bulk_cleanup_action as _bulk_app
-                    _app_res = _bulk_app(active_bundle, action="approve_all", scope="all")
-                    st.session_state["studio_action_notice"] = ("success", f"✅ Approved all {len(page_numbers)} page(s) in this book.")
-                else:
-                    set_page_approval(active_bundle, cur_p_num, approved=not cur_approved)
-                    st.session_state["studio_action_notice"] = ("success", f"Page {cur_p_num} marked {'Approved' if not cur_approved else 'Pending'}.")
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.rerun()
-        with opt_c4:
-            st.caption(
-                f"Document: `{active_bundle['original_filename']}` · "
-                f"`{active_bundle['source_lang']}` → `{active_bundle['target_lang']}`"
-            )
-
-        # ---- Phase 10: Find & Replace Bar ----
-        with st.expander("🔍 Find & Replace (Current Page or Entire Document)", expanded=False):
-            fr1, fr2, fr3, fr4 = st.columns([1.4, 1.4, 1.1, 1.2])
-            with fr1:
-                fr_find = st.text_input("Find", key=f"fr_find_{lang_key}")
-            with fr2:
-                fr_repl = st.text_input("Replace with", key=f"fr_repl_{lang_key}")
-            with fr3:
-                fr_scope = st.selectbox("Scope", options=["page", "all"], format_func=lambda s: "Current Page" if s == "page" else "All Pages", key=f"fr_scope_{lang_key}")
-            with fr4:
-                st.write("")
-                if st.button("🔁 Replace", key=f"fr_btn_{lang_key}", disabled=(not fr_find)):
-                    fr_out = find_and_replace_in_bundle(
-                        active_bundle,
-                        fr_find,
-                        fr_repl,
-                        page_number=cur_p_num if fr_scope == "page" else None,
-                    )
-                    for _pg in active_bundle.get("pages", []):
-                        _pn = int(_pg.get("page_number", 0))
-                        if fr_scope == "all" or _pn == cur_p_num:
-                            _queue_editor_sync(_pg.get("translated_text", ""), page_num=_pn)
-                    if editing_local_file:
-                        st.session_state["studio_local_bundle"] = active_bundle
-                    elif multi_bundle and active_lang:
-                        multi_bundle["languages"][active_lang] = active_bundle
-                        st.session_state["multi_bundle"] = multi_bundle
-                    st.session_state["processed_bundle"] = active_bundle
-                    st.session_state["studio_action_notice"] = (
-                        "success",
-                        f"Replaced {fr_out['replacements']} occurrence(s) across {fr_out['pages_modified']} page(s).",
-                    )
-                    st.rerun()
-
-        # ---- Expanded MS Word Formatting Row (Font Family, Para Spacing, First-Line Indent, Header/Footer/Page #) ----
-        f1, f2, f_ind, f3, f4, f5 = st.columns([1.3, 1.1, 1.1, 1.0, 1.0, 0.8])
-        with f1:
-            font_cur = cur_page.get("font_family", "Noto Serif")
-            font_family = st.selectbox(
-                "Font Family",
-                options=list(VALID_FONT_FAMILIES),
-                index=VALID_FONT_FAMILIES.index(font_cur) if font_cur in VALID_FONT_FAMILIES else 0,
-                key=f"word_ff_{lang_key}_{cur_p_num}",
-            )
-        with f2:
-            paragraph_spacing = st.slider(
-                "Para Spacing (pt)",
-                min_value=0,
-                max_value=18,
-                value=int(cur_page.get("paragraph_spacing", 6)),
-                step=2,
-                key=f"word_ps_{lang_key}_{cur_p_num}",
-            )
-        with f_ind:
-            first_line_indent_em = st.slider(
-                "First-Line Indent (em)",
-                min_value=0.0,
-                max_value=3.0,
-                value=float(cur_page.get("first_line_indent_em", cur_page.get("indent_em", 0.0)) or 0.0),
-                step=0.25,
-                key=f"word_indent_{lang_key}_{cur_p_num}",
-            )
-        with f3:
-            show_header = st.checkbox("Header", value=bool(cur_page.get("show_header", False)), key=f"word_hdr_{lang_key}_{cur_p_num}")
-            header_text = st.text_input("Header text", value=cur_page.get("header_text", active_bundle.get("book_context", "")), disabled=not show_header, label_visibility="collapsed", key=f"word_hdr_txt_{lang_key}_{cur_p_num}")
-        with f4:
-            show_footer = st.checkbox("Footer", value=bool(cur_page.get("show_footer", False)), key=f"word_ftr_{lang_key}_{cur_p_num}")
-            footer_text = st.text_input("Footer text", value=cur_page.get("footer_text", ""), disabled=not show_footer, label_visibility="collapsed", key=f"word_ftr_txt_{lang_key}_{cur_p_num}")
-        with f5:
-            show_page_numbers = st.checkbox("Page #", value=bool(cur_page.get("show_page_numbers", True)), key=f"word_pgnum_{lang_key}_{cur_p_num}")
-
-        # Immediately persist Ribbon typography & alignment live (never lost when clicking Next ▶!)
-        from services.studio_ribbon_actions import (
-            apply_bulk_cleanup_action as _studio_bulk_clean,
-            build_live_wysiwyg_page_html as _studio_wysiwyg_html,
-            sync_ribbon_layout_live as _studio_sync_layout,
-        )
-        _live_layout_dict = {
-            "alignment": alignment,
-            "font_size": font_size,
-            "line_spacing": line_spacing,
-            "margin_preset": margin_preset,
-            "font_family": font_family,
-            "paragraph_spacing": paragraph_spacing,
-            "first_line_indent_em": first_line_indent_em,
-            "show_header": show_header,
-            "header_text": header_text,
-            "show_footer": show_footer,
-            "footer_text": footer_text,
-            "show_page_numbers": show_page_numbers,
-        }
-        _studio_sync_layout(active_bundle, cur_p_num, layout=_live_layout_dict, apply_to_all=False)
-        if editing_local_file:
-            st.session_state["studio_local_bundle"] = active_bundle
-
-        # Quick Cleanup & Immediate Full-Book Layout Apply Row
-        qc0, qc1, qc2, qc3, qc4 = st.columns([1.25, 1.05, 1.2, 1.0, 0.95])
-        with qc0:
-            if st.button(
-                f"⚡ Apply Layout ({'All ' + str(len(page_numbers)) + ' Pages' if apply_all else 'Page ' + str(cur_p_num)})",
-                type="primary",
-                width="stretch",
-                key=f"qc_apply_layout_{lang_key}_{cur_p_num}",
-            ):
-                _n_upd = _studio_sync_layout(active_bundle, cur_p_num, layout=_live_layout_dict, apply_to_all=apply_all)
-                if apply_all:
-                    for _p_it in active_bundle.get("pages", []):
-                        _pn_it = int(_p_it.get("page_number", 0))
-                        st.session_state[f"word_align_{lang_key}_{_pn_it}"] = alignment
-                        st.session_state[f"word_fs_{lang_key}_{_pn_it}"] = float(font_size)
-                        st.session_state[f"word_ls_{lang_key}_{_pn_it}"] = float(line_spacing)
-                        st.session_state[f"word_margin_{lang_key}_{_pn_it}"] = margin_preset
-                        st.session_state[f"word_ff_{lang_key}_{_pn_it}"] = font_family
-                        st.session_state[f"word_ps_{lang_key}_{_pn_it}"] = int(paragraph_spacing)
-                        st.session_state[f"word_indent_{lang_key}_{_pn_it}"] = float(first_line_indent_em)
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = (
-                    "success",
-                    f"✅ Applied **{alignment.title()}** alignment, **{font_size}pt {font_family}**, spacing **{line_spacing}** to **{_n_upd} page(s)**!",
-                )
-                st.rerun()
-        with qc1:
-            if st.button("🔗 Join Broken Lines", width="stretch", key=f"qc_join_{lang_key}_{cur_p_num}"):
-                cur_page["translated_text"] = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
-                _bres = _studio_bulk_clean(active_bundle, action="join_lines", target_lang=active_bundle.get("target_lang", "hin"), scope=ribbon_scope, page_number=cur_p_num)
-                for _mp in _bres["modified_page_numbers"]:
-                    _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
-                    if _mpg:
-                        _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
-                st.rerun()
-        with qc2:
-            if st.button("✨ Fix Punctuation / Spacing", width="stretch", key=f"qc_punct_{lang_key}_{cur_p_num}"):
-                cur_page["translated_text"] = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
-                _bres = _studio_bulk_clean(active_bundle, action="fix_punctuation", target_lang=active_bundle.get("target_lang", "hin"), scope=ribbon_scope, page_number=cur_p_num)
-                for _mp in _bres["modified_page_numbers"]:
-                    _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
-                    if _mpg:
-                        _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
-                st.rerun()
-        with qc3:
-            if st.button("• Format Bullets", width="stretch", key=f"qc_bullets_{lang_key}_{cur_p_num}"):
-                cur_page["translated_text"] = st.session_state.get(editor_key, cur_page.get("translated_text", ""))
-                _bres = _studio_bulk_clean(active_bundle, action="format_bullets", target_lang=active_bundle.get("target_lang", "hin"), scope=ribbon_scope, page_number=cur_p_num)
-                for _mp in _bres["modified_page_numbers"]:
-                    _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
-                    if _mpg:
-                        _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
-                st.rerun()
-        with qc4:
-            if st.button("↩️ Revert Page", width="stretch", key=f"qc_revert_{lang_key}_{cur_p_num}"):
-                reverted_pg = reset_page_to_original(active_bundle, cur_p_num)
-                _queue_editor_sync(reverted_pg.get("translated_text", ""))
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_action_notice"] = ("info", f"Reverted Page {cur_p_num} to its initial translation.")
-                st.rerun()
-
-    # ---- MS Word Paper Canvas + Editable Text ----
-    _wysiwyg_preview_col = None
-    if view_mode == "editor_wysiwyg":
-        editor_parent, _wysiwyg_preview_col = st.columns([1.05, 1.15])
-    elif split_view:
-        col_left, col_right = st.columns([1, 1.35])
-        with col_left:
-            st.markdown(f"**Original Source — Page {cur_p_num}**")
-            st.text_area(
-                "Original Reference (read-only)",
-                value=cur_page.get("original_text", ""),
-                height=340,
-                disabled=True,
-                key=f"word_orig_{lang_key}_{cur_p_num}",
                 label_visibility="collapsed",
             )
-        editor_parent = col_right
-    else:
-        editor_parent = st.container()
+        with tb5:
+            cur_approved = bool(cur_page.get("approved", False))
+            _approve_btn_lbl = (
+                "✅ Approved (Undo)"
+                if cur_approved
+                else (
+                    f"✓ Approve → Pg {_next_flagged_pn}"
+                    if _next_flagged_pn is not None
+                    else (
+                        f"✓ Approve → Pg {_next_unapproved_pn}"
+                        if _next_unapproved_pn is not None
+                        else "✓ Approve Page"
+                    )
+                )
+            )
+            _approve_clicked = st.button(
+                _approve_btn_lbl,
+                type="primary" if not cur_approved else "secondary",
+                width="stretch",
+                key=f"word_approve_next_{lang_key}_{cur_p_num}",
+                help="Saves your current page edits, marks this page Approved, and moves smoothly to the next page.",
+            )
 
-    with editor_parent:
+        # Guided 1-line smart recommendation strip
+        if _page_recs["severity"] == "attention":
+            st.warning(_page_recs["headline"])
+        elif _page_recs["severity"] == "info":
+            st.info(_page_recs["headline"])
+        else:
+            st.success(_page_recs["headline"])
+
+    # ---- 2. Photoshop / Figma-Style Two-Column Workspace (72% Canvas | 28% Tabbed Inspector) ----
+    _canvas_col, _inspector_col = st.columns([2.6, 1.05], gap="medium")
+
+    with _canvas_col:
         restored_draft = None
         if current_user is not None:
             try:
@@ -5965,245 +5790,675 @@ def _render_word_studio_tab(
         initial_editor_text = cur_page.get("translated_text", "")
         if restored_draft and restored_draft.get("draft_text") and restored_draft["draft_text"] != initial_editor_text:
             hhmm = str(restored_draft.get("updated_at") or "")[11:16] or "recent"
-            st.info(f"💾 Restored unsaved draft from {hhmm} UTC (refresh-safe).")
+            st.info(f"💾 Restored unsaved draft from {hhmm} UTC (auto-saved).")
             initial_editor_text = restored_draft["draft_text"]
 
-        # Apply any queued programmatic edit (Local AI, Quick Cleanup, Find & Replace, Accept Suggestion, Revert)
         if pending_sync_key in st.session_state:
             st.session_state[editor_key] = st.session_state.pop(pending_sync_key)
 
-        st.markdown(f"**Editable Document — Page {cur_p_num}**")
-        edited_text = st.text_area(
-            "Edit Translated Page",
-            value=initial_editor_text,
-            height=340,
-            key=editor_key,
-            label_visibility="collapsed",
-        )
-        if current_user is not None and edited_text != cur_page.get("translated_text", ""):
-            try:
-                auth_db.save_studio_draft(
-                    tenant_id=current_user.tenant_id,
-                    doc_key=draft_doc_key,
-                    page_number=cur_p_num,
-                    draft_text=edited_text,
-                    layout={"alignment": alignment, "font_size": font_size, "line_spacing": line_spacing},
+        if view_mode == "editor_wysiwyg":
+            ed_c, pv_c = st.columns([1.0, 1.05], gap="small")
+            with ed_c:
+                st.markdown(f"**✏️ Page {cur_p_num} Editor**")
+                edited_text = st.text_area(
+                    "Edit Translated Page",
+                    value=initial_editor_text,
+                    height=460,
+                    key=editor_key,
+                    label_visibility="collapsed",
                 )
-            except Exception:
-                pass
-        btn_c1, btn_c2 = st.columns([1, 2])
-        with btn_c1:
-            if st.button("💾 Save Page Corrections & Alignment", type="primary", key=f"word_save_{lang_key}_{cur_p_num}"):
-                apply_page_editor_changes(
-                    active_bundle,
-                    cur_p_num,
-                    translated_text=edited_text,
-                    alignment=alignment,
-                    font_size=font_size,
-                    line_spacing=line_spacing,
-                    margin_preset=margin_preset,
-                    font_family=font_family,
-                    paragraph_spacing=paragraph_spacing,
-                    first_line_indent_em=first_line_indent_em,
-                    show_header=show_header,
-                    header_text=header_text,
-                    show_footer=show_footer,
-                    footer_text=footer_text,
-                    show_page_numbers=show_page_numbers,
-                    apply_layout_to_all=apply_all,
+            with pv_c:
+                st.markdown(
+                    f"**🖨️ Live Print Preview — Page {cur_p_num}** "
+                    f"(`{alignment.title()}` · `{font_size}pt` · `{font_family}`)"
                 )
-                if current_user is not None:
-                    try:
-                        auth_db.clear_studio_draft(
-                            tenant_id=current_user.tenant_id,
-                            doc_key=draft_doc_key,
-                            page_number=cur_p_num,
-                        )
-                    except Exception:
-                        pass
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                st.success(f"Saved Page {cur_p_num}!" + (" Layout applied to all pages." if apply_all else ""))
-        with btn_c2:
-            wc = len((edited_text or "").split())
-            cc = len(edited_text or "")
-            badges = []
-            if cur_page.get("edited"):
-                badges.append("Edited")
-            if cur_page.get("ai_enhanced"):
-                badges.append(f"AI Polished ({cur_page.get('ai_provider_used', 'AI')})")
-            badge_str = " · ".join(badges) if badges else "Aligned"
-            st.caption(f"Page {cur_p_num}/{len(page_numbers)} · **{wc} words** · {cc} chars · Status: `{badge_str}`")
-
-    if _wysiwyg_preview_col is not None:
-        with _wysiwyg_preview_col:
-            st.markdown(f"**🖨️ Live WYSIWYG Formatted Preview — Page {cur_p_num}** (`{alignment.title()}` · `{font_size}pt` · `{margin_preset.title()}`)")
-            st.markdown(
-                _studio_wysiwyg_html(
-                    edited_text,
-                    alignment=alignment,
-                    font_size=font_size,
-                    line_spacing=line_spacing,
-                    margin_preset=margin_preset,
-                    font_family=font_family,
-                    paragraph_spacing=paragraph_spacing,
-                    first_line_indent_em=first_line_indent_em,
-                    show_header=show_header,
-                    header_text=header_text,
-                    show_footer=show_footer,
-                    footer_text=footer_text,
-                    show_page_numbers=show_page_numbers,
-                    page_number=cur_p_num,
-                    is_rtl=str(active_bundle.get("target_lang", "")).lower() in ("urd", "ara"),
-                ),
-                unsafe_allow_html=True,
-            )
-
-    # ---- Editing Suggestions & Better Word Choices Panel ----
-    all_lang_suggestions = active_bundle.setdefault("suggestions", [])
-    page_suggestions = [s for s in all_lang_suggestions if int(s.get("page_number", 0)) == cur_p_num]
-    pending_sugs = [s for s in page_suggestions if s.get("status", "pending") == "pending"]
-    with st.expander(
-        f"💡 Editing Suggestions & Better Word Choices — Page {cur_p_num} ({len(pending_sugs)} pending / {len(page_suggestions)} total)",
-        expanded=bool(pending_sugs),
-    ):
-        if not page_suggestions:
-            st.caption(
-                "No rule-based editing issues flagged on this page. "
-                "You can optionally generate AI better-word suggestions below."
-            )
-        else:
-            for s_idx, sug in enumerate(page_suggestions):
-                s_id = sug.get("suggestion_id", f"s_{s_idx}")
-                s_status = sug.get("status", "pending")
-                with st.container(border=True):
-                    sc1, sc2 = st.columns([3.2, 1.3])
-                    with sc1:
-                        st.markdown(
-                            f"**`{sug.get('original_phrase', '')}`** &nbsp;→&nbsp; "
-                            f"**`{sug.get('suggested_phrase', '')}`** "
-                            f"*({sug.get('source', 'offline')})*"
-                        )
-                        st.caption(f"{sug.get('reason', '')} · Status: `{s_status}`")
-                    with sc2:
-                        if s_status == "pending":
-                            bc1, bc2 = st.columns(2)
-                            with bc1:
-                                if st.button("✅ Accept", key=f"sug_acc_{lang_key}_{cur_p_num}_{s_id}"):
-                                    apply_suggestion_action(active_bundle, s_id, "accept")
-                                    _queue_editor_sync(cur_page.get("translated_text", ""))
-                                    if editing_local_file:
-                                        st.session_state["studio_local_bundle"] = active_bundle
-                                    elif multi_bundle and active_lang:
-                                        multi_bundle["languages"][active_lang] = active_bundle
-                                        st.session_state["multi_bundle"] = multi_bundle
-                                    st.session_state["processed_bundle"] = active_bundle
-                                    st.session_state["studio_action_notice"] = ("success", f"Applied suggestion on Page {cur_p_num}.")
-                                    st.rerun()
-                            with bc2:
-                                if st.button("❌ Reject", key=f"sug_rej_{lang_key}_{cur_p_num}_{s_id}"):
-                                    apply_suggestion_action(active_bundle, s_id, "reject")
-                                    if multi_bundle and active_lang:
-                                        multi_bundle["languages"][active_lang] = active_bundle
-                                        st.session_state["multi_bundle"] = multi_bundle
-                                    st.session_state["processed_bundle"] = active_bundle
-                                    st.rerun()
-                        else:
-                            st.caption("✅ Accepted" if s_status == "accepted" else "❌ Rejected")
-
-        if st.button(
-            f"✨ Generate Better Word Suggestions with AI (Page {cur_p_num})",
-            key=f"gen_ai_sugs_{lang_key}_{cur_p_num}",
-        ):
-            api_key_val = st.session_state.get("online_api_key", "")
-            ai_prov_sel = st.session_state.get("word_ai_provider", "anthropic")
-            ai_model_sel = st.session_state.get(
-                f"word_ai_model_{ai_prov_sel}",
-                SUGGESTED_AI_MODELS.get(ai_prov_sel, {}).get("recommended", ""),
-            )
-            if not api_key_val.strip():
-                st.warning("Enter an AI API key in the Suggested AI panel below (or sidebar) to generate AI word suggestions.")
-            else:
-                try:
-                    ctx_sug = auth_db.mint_verified_context_for_session(
-                        session_token,
-                        job_id=active_bundle["job_id"],
-                    )
-                    new_sugs = generate_ai_suggestions(
-                        original_text=cur_page.get("original_text", ""),
-                        translated_text=edited_text,
-                        source_lang=active_bundle.get("source_lang", "eng"),
-                        target_lang=active_bundle.get("target_lang", "hin"),
+                st.markdown(
+                    _studio_wysiwyg_html(
+                        edited_text,
+                        alignment=alignment,
+                        font_size=font_size,
+                        line_spacing=line_spacing,
+                        margin_preset=margin_preset,
+                        font_family=font_family,
+                        paragraph_spacing=paragraph_spacing,
+                        first_line_indent_em=first_line_indent_em,
+                        show_header=show_header,
+                        header_text=header_text,
+                        show_footer=show_footer,
+                        footer_text=footer_text,
+                        show_page_numbers=show_page_numbers,
                         page_number=cur_p_num,
-                        provider_name=ai_prov_sel,
-                        model_name=ai_model_sel,
-                        api_key=api_key_val,
-                        ctx=ctx_sug,
-                        storage_manager=storage_manager,
-                    )
-                    if new_sugs:
-                        active_bundle.setdefault("suggestions", []).extend(new_sugs)
-                        if multi_bundle and active_lang:
-                            multi_bundle["languages"][active_lang] = active_bundle
-                            st.session_state["multi_bundle"] = multi_bundle
-                        st.session_state["processed_bundle"] = active_bundle
-                        st.success(f"Added {len(new_sugs)} AI better-word suggestion(s) for Page {cur_p_num}.")
-                        st.rerun()
-                    else:
-                        st.info("AI found no additional word-choice improvements for this page.")
-                except Exception as exc:
-                    st.error(f"Could not generate AI suggestions: {sanitize_error_message(exc)}")
+                        is_rtl=str(active_bundle.get("target_lang", "")).lower() in ("urd", "ara"),
+                    ),
+                    unsafe_allow_html=True,
+                )
+        elif view_mode == "split":
+            orig_c, ed_c = st.columns([0.95, 1.15], gap="small")
+            with orig_c:
+                st.markdown(f"**📄 Original Source — Page {cur_p_num}**")
+                st.text_area(
+                    "Original Reference (read-only)",
+                    value=cur_page.get("original_text", ""),
+                    height=460,
+                    disabled=True,
+                    key=f"word_orig_{lang_key}_{cur_p_num}",
+                    label_visibility="collapsed",
+                )
+            with ed_c:
+                st.markdown(f"**✏️ Translated Document — Page {cur_p_num}**")
+                edited_text = st.text_area(
+                    "Edit Translated Page",
+                    value=initial_editor_text,
+                    height=460,
+                    key=editor_key,
+                    label_visibility="collapsed",
+                )
+        else:
+            st.markdown(f"**🎯 Focus Editor — Page {cur_p_num} of {len(page_numbers)}**")
+            edited_text = st.text_area(
+                "Edit Translated Page",
+                value=initial_editor_text,
+                height=500,
+                key=editor_key,
+                label_visibility="collapsed",
+            )
 
-    # Live MS Word Paper Sheet Preview (XSS-safe HTML escaping)
-    safe_paragraphs = [
-        f"<p style='margin: 0 0 {paragraph_spacing}pt 0; text-indent: {first_line_indent_em:.2f}em;'>{html_lib.escape(para).replace(chr(10), '<br>')}</p>"
-        for para in (edited_text or "").split("\n\n")
-    ]
-    safe_preview_html = "".join(safe_paragraphs)
-    hdr_html = (
-        f"<div style='font-size: 9pt; color: #64748b; border-bottom: 1px solid #e2e8f0; margin-bottom: 10px; padding-bottom: 4px;'>{html_lib.escape(header_text)}</div>"
-        if show_header and header_text
-        else ""
-    )
-    ftr_parts = []
-    if show_footer and footer_text:
-        ftr_parts.append(html_lib.escape(footer_text))
-    if show_page_numbers:
-        ftr_parts.append(f"Page {cur_p_num} of {len(page_numbers)}")
-    ftr_html = (
-        f"<div style='font-size: 9pt; color: #64748b; border-top: 1px solid #e2e8f0; margin-top: 14px; padding-top: 4px; text-align: right;'>{' · '.join(ftr_parts)}</div>"
-        if ftr_parts
-        else ""
-    )
-    pad_css = MARGIN_PRESETS.get(margin_preset, "32px 42px")
-    with st.expander(f"📄 Live Word Print Layout Preview — Page {cur_p_num}", expanded=True):
-        st.markdown(
-            f"""
-            <div style="
-                background: #ffffff;
-                color: #111827;
-                border: 1px solid #cbd5e1;
-                box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
-                border-radius: 6px;
-                padding: {pad_css};
-                text-align: {alignment};
-                font-size: {font_size}pt;
-                line-height: {line_spacing};
-                min-height: 220px;
-                font-family: '{font_family}', 'Noto Serif', 'Noto Sans', Georgia, serif;
-            ">{hdr_html}{safe_preview_html}{ftr_html}</div>
-            """,
-            unsafe_allow_html=True,
+        # Auto-save draft seamlessly on every edit so changes are never lost on page switch
+        if edited_text != cur_page.get("translated_text", ""):
+            cur_page["translated_text"] = edited_text
+            cur_page["edited"] = True
+            _persist_manual_bundle()
+            if current_user is not None:
+                try:
+                    auth_db.save_studio_draft(
+                        tenant_id=current_user.tenant_id,
+                        doc_key=draft_doc_key,
+                        page_number=cur_p_num,
+                        draft_text=edited_text,
+                        layout={"alignment": alignment, "font_size": font_size, "line_spacing": line_spacing},
+                    )
+                except Exception:
+                    pass
+
+        # Handle Top Command Bar Approve & Next click (now that edited_text is available)
+        if _approve_clicked:
+            apply_page_editor_changes(
+                active_bundle,
+                cur_p_num,
+                translated_text=edited_text,
+                alignment=alignment,
+                font_size=font_size,
+                line_spacing=line_spacing,
+                margin_preset=margin_preset,
+                font_family=font_family,
+                paragraph_spacing=paragraph_spacing,
+                first_line_indent_em=first_line_indent_em,
+                show_header=show_header,
+                header_text=header_text,
+                show_footer=show_footer,
+                footer_text=footer_text,
+                show_page_numbers=show_page_numbers,
+                apply_layout_to_all=False,
+            )
+            _new_app = not cur_approved
+            set_page_approval(active_bundle, cur_p_num, approved=_new_app)
+            if current_user is not None:
+                try:
+                    auth_db.clear_studio_draft(
+                        tenant_id=current_user.tenant_id,
+                        doc_key=draft_doc_key,
+                        page_number=cur_p_num,
+                    )
+                except Exception:
+                    pass
+            _persist_manual_bundle()
+            if _new_app:
+                _dest_pn = _next_flagged_pn or _next_unapproved_pn
+                if _dest_pn is not None and _dest_pn != cur_p_num:
+                    _jump_to_page(_dest_pn)
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"✅ Page {cur_p_num} saved & approved — jumped to Page {_dest_pn}.",
+                    )
+                else:
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"✅ Page {cur_p_num} saved & approved! All pages are ready to publish below.",
+                    )
+            else:
+                st.session_state["studio_action_notice"] = ("info", f"Page {cur_p_num} marked Pending.")
+            st.rerun()
+
+        # Compact Canvas Footer Status Strip
+        wc = len((edited_text or "").split())
+        cc = len(edited_text or "")
+        _sc_val = _page_recs["readability_score"]
+        _sc_chip = f" · Readability: `{_sc_val}/100`" if _sc_val is not None else ""
+        _st_badges = []
+        if cur_page.get("approved"):
+            _st_badges.append("Approved")
+        if cur_page.get("edited"):
+            _st_badges.append("Auto-Saved")
+        if cur_page.get("ai_enhanced"):
+            _st_badges.append(f"AI Polished ({cur_page.get('ai_provider_used', 'AI')})")
+        _st_label = " · ".join(_st_badges) if _st_badges else "Ready"
+        st.caption(
+            f"📄 Page **{cur_p_num}/{len(page_numbers)}** · **{wc} words** · {cc} chars{_sc_chip} · "
+            f"Status: `{_st_label}` · `{active_bundle.get('source_lang', 'eng')}` → `{active_bundle.get('target_lang', 'hin')}`"
         )
 
-    # ---- Quick Save / Export Edited Document Back to Local Book Folder ----
+    # ---- Right Tabbed Inspector Panel (Photoshop / Figma Style: ✨ Assist | 🎨 Style | 🧹 Tools) ----
+    with _inspector_col:
+        with st.container(border=True):
+            _insp_assist, _insp_style, _insp_tools = st.tabs(["✨ Assist", "🎨 Style", "🧹 Tools"])
+
+            # ---- TAB 1: ✨ Assist (Guided Recommendations + Scoped AI Quick-Fix) ----
+            with _insp_assist:
+                _qfixes = _page_recs["quick_fixes"]
+                if _qfixes:
+                    st.markdown(f"**Guided Fixes — Page {cur_p_num}**")
+                    for _qf in _qfixes:
+                        if st.button(
+                            _qf["label"],
+                            width="stretch",
+                            key=f"insp_qf_{_qf['id']}_{lang_key}_{cur_p_num}",
+                            help=_qf["reason"],
+                        ):
+                            if _qf["action"] in ("join_lines", "fix_punctuation", "format_bullets"):
+                                cur_page["translated_text"] = edited_text
+                                _bres = _studio_bulk_clean(
+                                    active_bundle,
+                                    action=_qf["action"],
+                                    target_lang=active_bundle.get("target_lang", "hin"),
+                                    scope="page",
+                                    page_number=cur_p_num,
+                                )
+                                _queue_editor_sync(cur_page.get("translated_text", ""), page_num=cur_p_num)
+                                _persist_manual_bundle()
+                                st.session_state["studio_action_notice"] = ("success", _bres["summary"])
+                                st.rerun()
+                            elif _qf["action"] == "ai_fix_grammar":
+                                with st.spinner(f"AI polishing Page {cur_p_num}..."):
+                                    _res_qf = local_ai_fix_grammar(
+                                        edited_text,
+                                        target_lang=str(active_bundle.get("target_lang", "hin")),
+                                        model_name=_chosen_ai_m,
+                                    )
+                                cur_page["translated_text"] = _res_qf["text"]
+                                cur_page["ai_enhanced"] = True
+                                _queue_editor_sync(_res_qf["text"], page_num=cur_p_num)
+                                _persist_manual_bundle()
+                                st.session_state["studio_action_notice"] = (
+                                    "success",
+                                    f"🪄 AI grammar polish applied to Page {cur_p_num}.",
+                                )
+                                st.rerun()
+                else:
+                    st.caption(f"✅ No layout or spacing issues detected on Page {cur_p_num}.")
+
+                st.divider()
+                st.markdown("**🤖 Scoped AI Quick-Fix**")
+                _ai_scope = st.radio(
+                    "AI Scope",
+                    options=["page", "book"],
+                    horizontal=True,
+                    format_func=lambda s: f"Page {cur_p_num}" if s == "page" else f"All {len(page_numbers)} Pages (BG)",
+                    key=f"insp_ai_scope_{lang_key}",
+                    label_visibility="collapsed",
+                )
+                _tgt_disp_lang = str(active_bundle.get("target_lang", "hin"))
+                from services.hitl_refiner import build_xss_safe_word_diff_html as _build_studio_diff
+
+                if _ai_scope == "book":
+                    st.caption(
+                        f"Runs across **all {len(page_numbers)} pages** in a background thread "
+                        "(visible in Threads & System Monitor — never blocks editing)."
+                    )
+                    if st.button(
+                        f"🚀 Run Full 7-Gate AI ({len(page_numbers)} Pages)",
+                        type="primary",
+                        width="stretch",
+                        disabled=_studio_bg_active,
+                        key=f"insp_bg_all4_{lang_key}",
+                    ):
+                        _trigger_studio_bg("all4")
+                    if st.button(
+                        f"🪄 Fix Grammar — All {len(page_numbers)} Pages",
+                        width="stretch",
+                        disabled=_studio_bg_active,
+                        key=f"insp_bg_gram_{lang_key}",
+                    ):
+                        _trigger_studio_bg("grammar")
+                    if st.button(
+                        f"📐 Auto-Align — All {len(page_numbers)} Pages",
+                        width="stretch",
+                        disabled=_studio_bg_active,
+                        key=f"insp_bg_align_{lang_key}",
+                    ):
+                        _trigger_studio_bg("align")
+                    if st.button(
+                        f"💡 Suggest Words — All {len(page_numbers)} Pages",
+                        width="stretch",
+                        disabled=_studio_bg_active,
+                        key=f"insp_bg_sug_{lang_key}",
+                    ):
+                        _trigger_studio_bg("suggestions")
+                else:
+                    if st.button(
+                        f"🪄 Fix Grammar (Page {cur_p_num})",
+                        width="stretch",
+                        key=f"insp_pg_gram_{lang_key}_{cur_p_num}",
+                    ):
+                        _t0 = time.monotonic()
+                        with st.spinner(f"Fixing grammar on Page {cur_p_num}..."):
+                            res_g = local_ai_fix_grammar(
+                                edited_text,
+                                target_lang=_tgt_disp_lang,
+                                model_name=_chosen_ai_m,
+                            )
+                        _el = round(time.monotonic() - _t0, 2)
+                        cur_page["translated_text"] = res_g["text"]
+                        cur_page["ai_enhanced"] = True
+                        _queue_editor_sync(res_g["text"], page_num=cur_p_num)
+                        _persist_manual_bundle()
+                        _changed_g = res_g["text"].strip() != (edited_text or "").strip()
+                        st.session_state["studio_local_ai_last_result"] = {
+                            "action": "🪄 Fix Grammar",
+                            "page": cur_p_num,
+                            "elapsed": _el,
+                            "changed": _changed_g,
+                            "summary": (
+                                f"Polished grammar on Page {cur_p_num}."
+                                if _changed_g
+                                else f"Page {cur_p_num} grammar is already clean."
+                            ),
+                            "before": edited_text or "",
+                            "after": res_g["text"] or "",
+                        }
+                        st.rerun()
+                    if st.button(
+                        f"📐 Auto-Format (Page {cur_p_num})",
+                        width="stretch",
+                        key=f"insp_pg_fmt_{lang_key}_{cur_p_num}",
+                    ):
+                        _t0 = time.monotonic()
+                        with st.spinner(f"Formatting Page {cur_p_num}..."):
+                            res_f = local_ai_auto_format_page(
+                                edited_text,
+                                target_lang=_tgt_disp_lang,
+                                model_name=_chosen_ai_m,
+                            )
+                        _el = round(time.monotonic() - _t0, 2)
+                        cur_page["translated_text"] = res_f["text"]
+                        _queue_editor_sync(res_f["text"], page_num=cur_p_num)
+                        _persist_manual_bundle()
+                        _changed_f = res_f["text"].strip() != (edited_text or "").strip()
+                        st.session_state["studio_local_ai_last_result"] = {
+                            "action": "📐 Auto-Format",
+                            "page": cur_p_num,
+                            "elapsed": _el,
+                            "changed": _changed_f,
+                            "summary": (
+                                f"Cleaned paragraphs on Page {cur_p_num}."
+                                if _changed_f
+                                else f"Page {cur_p_num} formatting is already clean."
+                            ),
+                            "before": edited_text or "",
+                            "after": res_f["text"] or "",
+                        }
+                        st.rerun()
+                    if st.button(
+                        f"💡 Suggest Better Words (Page {cur_p_num})",
+                        width="stretch",
+                        key=f"insp_pg_sug_{lang_key}_{cur_p_num}",
+                    ):
+                        with st.spinner(f"Analyzing word choices on Page {cur_p_num}..."):
+                            res_s = local_ai_suggest_word_improvements(
+                                edited_text,
+                                target_lang=_tgt_disp_lang,
+                                model_name=_chosen_ai_m,
+                                page_number=cur_p_num,
+                            )
+                        new_sugs = res_s.get("suggestions", [])
+                        if new_sugs:
+                            active_bundle.setdefault("suggestions", []).extend(new_sugs)
+                            _persist_manual_bundle()
+                        st.session_state["studio_action_notice"] = (
+                            "success" if new_sugs else "info",
+                            f"Added {len(new_sugs)} word suggestion(s) for Page {cur_p_num}."
+                            if new_sugs
+                            else f"No additional word suggestions needed on Page {cur_p_num}.",
+                        )
+                        st.rerun()
+
+                # Compact inline Before/After diff card (only when a single-page fix just ran)
+                _last_ai_res = st.session_state.get("studio_local_ai_last_result")
+                if isinstance(_last_ai_res, dict) and int(_last_ai_res.get("page", -1)) == cur_p_num:
+                    st.caption(f"**{_last_ai_res['action']}** ({_last_ai_res.get('elapsed', 0)}s): {_last_ai_res['summary']}")
+                    if _last_ai_res.get("changed") and _last_ai_res.get("before") and _last_ai_res.get("after"):
+                        with st.expander("🔍 View Before / After Diff", expanded=False):
+                            st.markdown(
+                                _build_studio_diff(_last_ai_res["before"], _last_ai_res["after"]),
+                                unsafe_allow_html=True,
+                            )
+                    if st.button("✖ Dismiss Diff", key=f"clr_loc_ai_res_{lang_key}_{cur_p_num}", width="stretch"):
+                        st.session_state.pop("studio_local_ai_last_result", None)
+                        st.rerun()
+
+                # Pending Word Suggestions for this page (clean inline cards)
+                all_lang_suggestions = active_bundle.setdefault("suggestions", [])
+                page_suggestions = [s for s in all_lang_suggestions if int(s.get("page_number", 0)) == cur_p_num]
+                pending_sugs = [s for s in page_suggestions if s.get("status", "pending") == "pending"]
+                if pending_sugs:
+                    st.divider()
+                    st.markdown(f"**💡 Word Suggestions ({len(pending_sugs)} pending)**")
+                    for s_idx, sug in enumerate(pending_sugs[:6]):
+                        s_id = sug.get("suggestion_id", f"s_{s_idx}")
+                        st.caption(f"`{sug.get('original_phrase', '')}` → **`{sug.get('suggested_phrase', '')}`**")
+                        sc_a, sc_r = st.columns(2)
+                        with sc_a:
+                            if st.button("✅ Apply", key=f"sug_acc_{lang_key}_{cur_p_num}_{s_id}", width="stretch"):
+                                apply_suggestion_action(active_bundle, s_id, "accept")
+                                _queue_editor_sync(cur_page.get("translated_text", ""))
+                                _persist_manual_bundle()
+                                st.session_state["studio_action_notice"] = ("success", f"Applied suggestion on Page {cur_p_num}.")
+                                st.rerun()
+                        with sc_r:
+                            if st.button("✖ Skip", key=f"sug_rej_{lang_key}_{cur_p_num}_{s_id}", width="stretch"):
+                                apply_suggestion_action(active_bundle, s_id, "reject")
+                                _persist_manual_bundle()
+                                st.rerun()
+
+                # Optional Cloud AI Polish (cleanly tucked away only when enabled by Admin)
+                if allow_online_ai:
+                    with st.expander("☁️ Cloud AI Polish (Claude / GPT / Gemini)", expanded=False):
+                        ai_prov = st.selectbox(
+                            "Provider",
+                            options=list(SUGGESTED_AI_MODELS.keys()),
+                            format_func=lambda k: SUGGESTED_AI_MODELS[k]["display_name"],
+                            key="word_ai_provider",
+                        )
+                        ai_model = st.selectbox(
+                            "Model",
+                            options=SUGGESTED_AI_MODELS[ai_prov]["models"],
+                            key=f"word_ai_model_{ai_prov}",
+                        )
+                        ai_redact = st.checkbox("Redact PII", value=True, key="word_ai_redact")
+                        st.text_input(
+                            f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} API Key",
+                            value=st.session_state.get("online_api_key", ""),
+                            type="password",
+                            key="word_ai_online_api_key",
+                        )
+                        if st.button(f"✨ Polish Page {cur_p_num}", key=f"word_ai_btn_one_{lang_key}", width="stretch"):
+                            api_key_val = str(st.session_state.get("word_ai_online_api_key") or st.session_state.get("online_api_key") or "")
+                            if not api_key_val.strip():
+                                st.error("Enter your API key above.")
+                            else:
+                                try:
+                                    ctx_ai = auth_db.mint_verified_context_for_session(session_token, job_id=active_bundle["job_id"])
+                                    res_ai = enhance_bundle_with_ai(
+                                        active_bundle,
+                                        provider_name=ai_prov,
+                                        model_name=ai_model,
+                                        api_key=api_key_val,
+                                        scope="current",
+                                        target_page=cur_p_num,
+                                        redaction_enabled=ai_redact,
+                                        ctx=ctx_ai,
+                                        storage_manager=storage_manager,
+                                    )
+                                    _queue_editor_sync(cur_page.get("translated_text", ""), page_num=cur_p_num)
+                                    _persist_manual_bundle()
+                                    st.session_state["studio_action_notice"] = (
+                                        "success",
+                                        f"Cloud AI polished Page {cur_p_num} ({res_ai['updated_pages']} updated).",
+                                    )
+                                    st.rerun()
+                                except Exception as exc:
+                                    st.error(f"Cloud AI failed: {sanitize_error_message(exc)}")
+
+            # ---- TAB 2: 🎨 Style (1-Click Presets + Clean Fine-Tune Typography) ----
+            with _insp_style:
+                style_scope = st.radio(
+                    "Apply Style To",
+                    options=["all", "page"],
+                    horizontal=True,
+                    format_func=lambda s: f"All {len(page_numbers)} Pages" if s == "all" else f"Page {cur_p_num} Only",
+                    key=f"insp_style_scope_{lang_key}",
+                )
+                style_apply_all = (style_scope == "all")
+
+                st.markdown("**1-Click Book Presets**")
+                for _p_key, _p_def in _STUDIO_STYLE_PRESETS.items():
+                    if st.button(
+                        _p_def["label"],
+                        width="stretch",
+                        key=f"insp_preset_{_p_key}_{lang_key}_{cur_p_num}",
+                        help=_p_def["description"],
+                    ):
+                        _n_pr = _studio_sync_layout(
+                            active_bundle,
+                            cur_p_num,
+                            layout=dict(_p_def["layout"]),
+                            apply_to_all=style_apply_all,
+                        )
+                        _persist_manual_bundle()
+                        st.session_state["studio_action_notice"] = (
+                            "success",
+                            f"🎨 Applied **{_p_def['label']}** preset to **{_n_pr} page(s)**.",
+                        )
+                        st.rerun()
+
+                with st.expander("⚙️ Fine-Tune Typography & Margins", expanded=False):
+                    new_alignment = st.selectbox(
+                        "Alignment",
+                        options=list(VALID_ALIGNMENTS),
+                        index=VALID_ALIGNMENTS.index(alignment),
+                        format_func=lambda a: {"left": "⬅ Left", "center": "⬌ Center", "right": "➡ Right", "justify": "☰ Justify"}[a],
+                        key=f"word_align_{lang_key}_{cur_p_num}",
+                    )
+                    new_font_family = st.selectbox(
+                        "Font Family",
+                        options=list(VALID_FONT_FAMILIES),
+                        index=VALID_FONT_FAMILIES.index(font_family),
+                        key=f"word_ff_{lang_key}_{cur_p_num}",
+                    )
+                    new_font_size = st.slider(
+                        "Font Size (pt)",
+                        min_value=9.0,
+                        max_value=18.0,
+                        value=font_size,
+                        step=0.5,
+                        key=f"word_fs_{lang_key}_{cur_p_num}",
+                    )
+                    new_line_spacing = st.slider(
+                        "Line Spacing",
+                        min_value=1.1,
+                        max_value=2.2,
+                        value=line_spacing,
+                        step=0.1,
+                        key=f"word_ls_{lang_key}_{cur_p_num}",
+                    )
+                    new_para_spacing = st.slider(
+                        "Paragraph Spacing (pt)",
+                        min_value=0,
+                        max_value=18,
+                        value=paragraph_spacing,
+                        step=2,
+                        key=f"word_ps_{lang_key}_{cur_p_num}",
+                    )
+                    new_indent = st.slider(
+                        "First-Line Indent (em)",
+                        min_value=0.0,
+                        max_value=3.0,
+                        value=first_line_indent_em,
+                        step=0.25,
+                        key=f"word_indent_{lang_key}_{cur_p_num}",
+                    )
+                    new_margin = st.selectbox(
+                        "Margins",
+                        options=list(MARGIN_PRESETS.keys()),
+                        index=list(MARGIN_PRESETS.keys()).index(margin_preset),
+                        format_func=lambda m: m.title(),
+                        key=f"word_margin_{lang_key}_{cur_p_num}",
+                    )
+                    new_show_hdr = st.checkbox("Header", value=show_header, key=f"word_hdr_{lang_key}_{cur_p_num}")
+                    new_hdr_txt = st.text_input("Header text", value=header_text, disabled=not new_show_hdr, key=f"word_hdr_txt_{lang_key}_{cur_p_num}")
+                    new_show_ftr = st.checkbox("Footer", value=show_footer, key=f"word_ftr_{lang_key}_{cur_p_num}")
+                    new_ftr_txt = st.text_input("Footer text", value=footer_text, disabled=not new_show_ftr, key=f"word_ftr_txt_{lang_key}_{cur_p_num}")
+                    new_show_pgnum = st.checkbox("Show Page Numbers", value=show_page_numbers, key=f"word_pgnum_{lang_key}_{cur_p_num}")
+
+                    if st.button(
+                        f"⚡ Apply Style ({'All ' + str(len(page_numbers)) + ' Pages' if style_apply_all else 'Page ' + str(cur_p_num)})",
+                        type="primary",
+                        width="stretch",
+                        key=f"qc_apply_layout_{lang_key}_{cur_p_num}",
+                    ):
+                        _custom_layout = {
+                            "alignment": new_alignment,
+                            "font_size": new_font_size,
+                            "line_spacing": new_line_spacing,
+                            "margin_preset": new_margin,
+                            "font_family": new_font_family,
+                            "paragraph_spacing": new_para_spacing,
+                            "first_line_indent_em": new_indent,
+                            "show_header": new_show_hdr,
+                            "header_text": new_hdr_txt,
+                            "show_footer": new_show_ftr,
+                            "footer_text": new_ftr_txt,
+                            "show_page_numbers": new_show_pgnum,
+                        }
+                        _n_upd = _studio_sync_layout(
+                            active_bundle,
+                            cur_p_num,
+                            layout=_custom_layout,
+                            apply_to_all=style_apply_all,
+                        )
+                        _persist_manual_bundle()
+                        st.session_state["studio_action_notice"] = (
+                            "success",
+                            f"✅ Applied **{new_alignment.title()} · {new_font_size}pt {new_font_family}** to **{_n_upd} page(s)**.",
+                        )
+                        st.rerun()
+
+            # ---- TAB 3: 🧹 Tools (Cleanup, Bulk Approve, Find & Replace, Revert) ----
+            with _insp_tools:
+                tools_scope = st.radio(
+                    "Cleanup Scope",
+                    options=["page", "all"],
+                    horizontal=True,
+                    format_func=lambda s: f"Page {cur_p_num}" if s == "page" else f"All {len(page_numbers)} Pages",
+                    key="word_ribbon_scope",
+                )
+                if st.button("🔗 Join Broken Lines", width="stretch", key=f"qc_join_{lang_key}_{cur_p_num}"):
+                    cur_page["translated_text"] = edited_text
+                    _bres = _studio_bulk_clean(
+                        active_bundle,
+                        action="join_lines",
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        scope=tools_scope,
+                        page_number=cur_p_num,
+                    )
+                    for _mp in _bres["modified_page_numbers"]:
+                        _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
+                        if _mpg:
+                            _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
+                    _persist_manual_bundle()
+                    st.session_state["studio_action_notice"] = ("success", _bres["summary"])
+                    st.rerun()
+
+                if st.button("✨ Fix Punctuation / Spacing", width="stretch", key=f"qc_punct_{lang_key}_{cur_p_num}"):
+                    cur_page["translated_text"] = edited_text
+                    _bres = _studio_bulk_clean(
+                        active_bundle,
+                        action="fix_punctuation",
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        scope=tools_scope,
+                        page_number=cur_p_num,
+                    )
+                    for _mp in _bres["modified_page_numbers"]:
+                        _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
+                        if _mpg:
+                            _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
+                    _persist_manual_bundle()
+                    st.session_state["studio_action_notice"] = ("success", _bres["summary"])
+                    st.rerun()
+
+                if st.button("• Format Bullets", width="stretch", key=f"qc_bullets_{lang_key}_{cur_p_num}"):
+                    cur_page["translated_text"] = edited_text
+                    _bres = _studio_bulk_clean(
+                        active_bundle,
+                        action="format_bullets",
+                        target_lang=active_bundle.get("target_lang", "hin"),
+                        scope=tools_scope,
+                        page_number=cur_p_num,
+                    )
+                    for _mp in _bres["modified_page_numbers"]:
+                        _mpg = next((p for p in active_bundle.get("pages", []) if int(p.get("page_number", 0)) == _mp), None)
+                        if _mpg:
+                            _queue_editor_sync(_mpg.get("translated_text", ""), page_num=_mp)
+                    _persist_manual_bundle()
+                    st.session_state["studio_action_notice"] = ("success", _bres["summary"])
+                    st.rerun()
+
+                if st.button(f"✅ Approve All {len(page_numbers)} Pages", width="stretch", key=f"qc_approve_all_{lang_key}"):
+                    _studio_bulk_clean(active_bundle, action="approve_all", scope="all")
+                    _persist_manual_bundle()
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"✅ Approved all {len(page_numbers)} page(s) in this book.",
+                    )
+                    st.rerun()
+
+                if st.button(f"↩️ Revert Page {cur_p_num}", width="stretch", key=f"qc_revert_{lang_key}_{cur_p_num}"):
+                    reverted_pg = reset_page_to_original(active_bundle, cur_p_num)
+                    _queue_editor_sync(reverted_pg.get("translated_text", ""))
+                    _persist_manual_bundle()
+                    st.session_state["studio_action_notice"] = ("info", f"Reverted Page {cur_p_num} to its initial translation.")
+                    st.rerun()
+
+                with st.expander("🔍 Find & Replace", expanded=False):
+                    fr_find = st.text_input("Find", key=f"fr_find_{lang_key}")
+                    fr_repl = st.text_input("Replace with", key=f"fr_repl_{lang_key}")
+                    fr_scope = st.selectbox(
+                        "Scope",
+                        options=["all", "page"],
+                        format_func=lambda s: "Entire Book" if s == "all" else f"Page {cur_p_num} Only",
+                        key=f"fr_scope_{lang_key}",
+                    )
+                    if st.button("🔁 Replace", key=f"fr_btn_{lang_key}", disabled=(not fr_find), width="stretch"):
+                        fr_out = find_and_replace_in_bundle(
+                            active_bundle,
+                            fr_find,
+                            fr_repl,
+                            page_number=cur_p_num if fr_scope == "page" else None,
+                        )
+                        for _pg in active_bundle.get("pages", []):
+                            _pn = int(_pg.get("page_number", 0))
+                            if fr_scope == "all" or _pn == cur_p_num:
+                                _queue_editor_sync(_pg.get("translated_text", ""), page_num=_pn)
+                        _persist_manual_bundle()
+                        st.session_state["studio_action_notice"] = (
+                            "success",
+                            f"Replaced {fr_out['replacements']} occurrence(s) across {fr_out['pages_modified']} page(s).",
+                        )
+                        st.rerun()
+
+    # ---- Layer 3: Unmistakable Whole-Book Publish Bar (Saves ENTIRE Book to Library) ----
+    _pub_sum = _build_publish_summary(active_bundle)
     with st.container(border=True):
-        st.markdown("##### 💾 Save Formatted Document to Local Book Folder")
-        sv1, sv2, sv3 = st.columns([1.8, 1.2, 1.4])
+        pub_h1, pub_h2 = st.columns([2.6, 1.4])
+        with pub_h1:
+            st.markdown(f"##### 📚 Publish Entire Book to Library — All {_pub_sum['total_pages']} Pages")
+            st.caption(
+                f"**Scope:** {_pub_sum['scope_text']} · "
+                f"Exports your **complete {_pub_sum['total_pages']}-page book** (all page edits & typography) into `books/{{folder}}/`."
+            )
+        with pub_h2:
+            st.markdown(f"**Status:** {_pub_sum['readiness_badge']}")
+
+        sv1, sv2, sv3 = st.columns([1.8, 1.2, 1.5])
         with sv1:
             save_ctx_name = st.text_input(
                 "Target Book Folder",
@@ -6212,10 +6467,10 @@ def _render_word_studio_tab(
             )
         with sv2:
             save_fmt = st.selectbox(
-                "Format",
+                "Export Format",
                 options=["pdf", "docx", "xlsx", "html", "txt", "md"],
                 format_func=lambda f: {
-                    "pdf": "📄 PDF",
+                    "pdf": "📄 PDF (Entire Book)",
                     "docx": "📝 Word (.docx)",
                     "xlsx": "📊 Excel (.xlsx)",
                     "html": "🌐 HTML",
@@ -6226,7 +6481,12 @@ def _render_word_studio_tab(
             )
         with sv3:
             st.write("")
-            if st.button("💾 Save to Book Folder", type="primary", key=f"studio_save_book_btn_{lang_key}"):
+            if st.button(
+                f"📚 Publish Entire Book ({_pub_sum['total_pages']} Pages)",
+                type="primary",
+                width="stretch",
+                key=f"studio_save_book_btn_{lang_key}",
+            ):
                 try:
                     apply_page_editor_changes(
                         active_bundle,
@@ -6238,12 +6498,13 @@ def _render_word_studio_tab(
                         margin_preset=margin_preset,
                         font_family=font_family,
                         paragraph_spacing=paragraph_spacing,
+                        first_line_indent_em=first_line_indent_em,
                         show_header=show_header,
                         header_text=header_text,
                         show_footer=show_footer,
                         footer_text=footer_text,
                         show_page_numbers=show_page_numbers,
-                        apply_layout_to_all=apply_all,
+                        apply_layout_to_all=False,
                     )
                     ctx_sv = auth_db.mint_verified_context_for_session(session_token)
                     saved_res = save_editor_bundle_to_book_folder(
@@ -6253,327 +6514,39 @@ def _render_word_studio_tab(
                         ctx=ctx_sv,
                         storage_manager=storage_manager,
                     )
-                    st.success(f"Saved `{saved_res['filename']}` into `books/{saved_res['book_context']}/`!")
-                except Exception as exc:
-                    st.error(f"Could not save to Book Folder: {sanitize_error_message(exc)}")
-
-    # ---- Local Offline AI Proofreading & Formatting Assistant (Ollama + Offline Fallback) ----
-    st.divider()
-    with st.container(border=True):
-        loc_health = check_local_llm_health()
-        pulled_models = list(loc_health.get("models") or [])
-        pulled_set = set(pulled_models)
-        # Prioritize actually installed Ollama models first so users never hit silent HTTP 404s
-        model_options: List[str] = []
-        for pm in pulled_models:
-            if pm not in model_options:
-                model_options.append(pm)
-        for sm in SUGGESTED_LOCAL_MODELS.keys():
-            if sm not in model_options:
-                model_options.append(sm)
-
-        def _fmt_local_model(k: str) -> str:
-            base_lbl = SUGGESTED_LOCAL_MODELS[k]["label"] if k in SUGGESTED_LOCAL_MODELS else k
-            if loc_health.get("available"):
-                return f"✅ {base_lbl} (Installed)" if k in pulled_set else f"⬇️ {base_lbl} (Not pulled)"
-            return base_lbl
-
-        from services.hitl_refiner import build_xss_safe_word_diff_html as _build_studio_diff
-        from services.runtime_secrets import get_runtime_secrets_service as _get_rts_studio
-
-        _book_disp_name = str(
-            active_bundle.get("book_context") or active_bundle.get("original_filename") or "Current Book"
-        )
-        _tgt_disp_lang = str(active_bundle.get("target_lang", "hin"))
-        _rts_studio_sum = _get_rts_studio().get_active_ai_subsystem_summary()
-
-        st.subheader("🤖 AI Proofreading & Formatting Assistant")
-        st.info(
-            f"**Target:** 📖 Book `{_book_disp_name}` · 📄 **Page {cur_p_num} of {len(page_numbers)}** · 🌐 `{_tgt_disp_lang}`  \n"
-            f"**Active AI Engine:** {_rts_studio_sum['status_label']} · Local Ollama: {loc_health['status_label']}"
-        )
-        lm1, lm2 = st.columns([2.2, 2.0])
-        with lm1:
-            local_model = st.selectbox(
-                "Local Fallback Model (used when Ollama is active)",
-                options=model_options,
-                format_func=_fmt_local_model,
-                key="studio_local_llm_model",
-            )
-        with lm2:
-            if local_model in SUGGESTED_LOCAL_MODELS:
-                st.caption(
-                    f"RAM: **{SUGGESTED_LOCAL_MODELS[local_model]['ram_gb']}** · "
-                    f"{SUGGESTED_LOCAL_MODELS[local_model]['strength']}"
-                )
-            else:
-                st.caption("Installed local Ollama model detected on this server.")
-            if loc_health.get("available") and local_model not in pulled_set:
-                st.warning(f"`{local_model}` is not pulled in Ollama yet. Run `ollama pull {local_model}` or select a ✅ Installed model.")
-
-        la1, la2, la3 = st.columns(3)
-        with la1:
-            if st.button(f"🪄 Fix Grammar — Page {cur_p_num}", width="stretch", key=f"loc_ai_gram_{lang_key}_{cur_p_num}"):
-                _t0 = time.monotonic()
-                with st.spinner(f"Fixing grammar on '{_book_disp_name}' — Page {cur_p_num}..."):
-                    res_g = local_ai_fix_grammar(
-                        edited_text,
-                        target_lang=_tgt_disp_lang,
-                        model_name=local_model,
-                    )
-                _el = round(time.monotonic() - _t0, 2)
-                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_g["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
-                _queue_editor_sync(res_g["text"])
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                _changed_g = (res_g["text"].strip() != (edited_text or "").strip())
-                st.session_state["studio_local_ai_last_result"] = {
-                    "action": "🪄 Fix Grammar",
-                    "book": _book_disp_name,
-                    "page": cur_p_num,
-                    "engine": "offline_rules" if res_g.get("used_fallback") else _rts_studio_sum["active_provider"],
-                    "model": res_g.get("model") or local_model,
-                    "elapsed": _el,
-                    "used_fallback": bool(res_g.get("used_fallback")),
-                    "fallback_reason": res_g.get("fallback_reason") or "",
-                    "changed": _changed_g,
-                    "summary": (
-                        f"Updated grammar & punctuation on Page {cur_p_num} of '{_book_disp_name}'."
-                        if _changed_g
-                        else f"Checked Page {cur_p_num} of '{_book_disp_name}' — no grammar changes needed."
-                    ),
-                    "before": edited_text or "",
-                    "after": res_g["text"] or "",
-                    "suggestions": [],
-                }
-                st.rerun()
-            st.caption(f"Fixes grammar, spelling & punctuation on **Page {cur_p_num}** of `{_book_disp_name}`.")
-        with la2:
-            if st.button(f"📐 Auto-Format Page {cur_p_num}", width="stretch", key=f"loc_ai_fmt_{lang_key}_{cur_p_num}"):
-                _t0 = time.monotonic()
-                with st.spinner(f"Auto-formatting '{_book_disp_name}' — Page {cur_p_num}..."):
-                    res_f = local_ai_auto_format_page(
-                        edited_text,
-                        target_lang=_tgt_disp_lang,
-                        model_name=local_model,
-                    )
-                _el = round(time.monotonic() - _t0, 2)
-                apply_page_editor_changes(active_bundle, cur_p_num, translated_text=res_f["text"], alignment=alignment, font_size=font_size, line_spacing=line_spacing, margin_preset=margin_preset, font_family=font_family, paragraph_spacing=paragraph_spacing, show_header=show_header, header_text=header_text, show_footer=show_footer, footer_text=footer_text, show_page_numbers=show_page_numbers)
-                _queue_editor_sync(res_f["text"])
-                if editing_local_file:
-                    st.session_state["studio_local_bundle"] = active_bundle
-                elif multi_bundle and active_lang:
-                    multi_bundle["languages"][active_lang] = active_bundle
-                    st.session_state["multi_bundle"] = multi_bundle
-                st.session_state["processed_bundle"] = active_bundle
-                _changed_f = (res_f["text"].strip() != (edited_text or "").strip())
-                st.session_state["studio_local_ai_last_result"] = {
-                    "action": "📐 Auto-Format Page & Paragraphs",
-                    "book": _book_disp_name,
-                    "page": cur_p_num,
-                    "engine": "offline_rules" if res_f.get("used_fallback") else _rts_studio_sum["active_provider"],
-                    "model": res_f.get("model") or local_model,
-                    "elapsed": _el,
-                    "used_fallback": bool(res_f.get("used_fallback")),
-                    "fallback_reason": res_f.get("fallback_reason") or "",
-                    "changed": _changed_f,
-                    "summary": (
-                        f"Joined broken line wraps & formatted paragraphs on Page {cur_p_num} of '{_book_disp_name}'."
-                        if _changed_f
-                        else f"Checked Page {cur_p_num} of '{_book_disp_name}' — paragraph formatting is already clean."
-                    ),
-                    "before": edited_text or "",
-                    "after": res_f["text"] or "",
-                    "suggestions": [],
-                }
-                st.rerun()
-            st.caption(f"Joins broken lines, cleans spacing & structures paragraphs on **Page {cur_p_num}**.")
-        with la3:
-            if st.button(f"💡 Suggest Better Words — Page {cur_p_num}", width="stretch", key=f"loc_ai_sug_{lang_key}_{cur_p_num}"):
-                _t0 = time.monotonic()
-                with st.spinner(f"Analyzing word choices on '{_book_disp_name}' — Page {cur_p_num}..."):
-                    res_s = local_ai_suggest_word_improvements(
-                        edited_text,
-                        target_lang=_tgt_disp_lang,
-                        model_name=local_model,
-                        page_number=cur_p_num,
-                    )
-                _el = round(time.monotonic() - _t0, 2)
-                new_sugs = res_s.get("suggestions", [])
-                if new_sugs:
-                    active_bundle.setdefault("suggestions", []).extend(new_sugs)
-                    if editing_local_file:
-                        st.session_state["studio_local_bundle"] = active_bundle
-                    elif multi_bundle and active_lang:
-                        multi_bundle["languages"][active_lang] = active_bundle
-                        st.session_state["multi_bundle"] = multi_bundle
-                    st.session_state["processed_bundle"] = active_bundle
-                st.session_state["studio_local_ai_last_result"] = {
-                    "action": "💡 Suggest Better Words",
-                    "book": _book_disp_name,
-                    "page": cur_p_num,
-                    "engine": "offline_rules" if res_s.get("used_fallback") else _rts_studio_sum["active_provider"],
-                    "model": res_s.get("model") or local_model,
-                    "elapsed": _el,
-                    "used_fallback": bool(res_s.get("used_fallback")),
-                    "fallback_reason": res_s.get("fallback_reason") or "",
-                    "changed": bool(new_sugs),
-                    "summary": (
-                        f"Added {len(new_sugs)} word-choice suggestion(s) for Page {cur_p_num} of '{_book_disp_name}'."
-                        if new_sugs
-                        else f"Checked Page {cur_p_num} of '{_book_disp_name}' — no additional word suggestions found."
-                    ),
-                    "before": "",
-                    "after": "",
-                    "suggestions": new_sugs,
-                }
-                st.rerun()
-            st.caption(f"Finds awkward phrases on **Page {cur_p_num}** and lists 1-click replacements.")
-
-        # ---- Inline Interactive Result & Before/After Effect Card ----
-        _last_ai_res = st.session_state.get("studio_local_ai_last_result")
-        if isinstance(_last_ai_res, dict):
-            with st.container(border=True):
-                rc1, rc2 = st.columns([4.2, 0.8])
-                with rc1:
-                    _badge_t = "⚠️ Offline Rules Fallback" if _last_ai_res.get("used_fallback") else "✅ AI Completed"
-                    st.markdown(
-                        f"**{_badge_t} · {_last_ai_res['action']}** — Book `{_last_ai_res['book']}` · "
-                        f"Page `{_last_ai_res['page']}` · Engine: `{_last_ai_res['engine']}` (`{_last_ai_res['elapsed']}s`)"
-                    )
-                    st.write(_last_ai_res["summary"])
-                    if _last_ai_res.get("used_fallback") and _last_ai_res.get("fallback_reason"):
-                        st.caption(f"Fallback reason: {_last_ai_res['fallback_reason']}")
-                with rc2:
-                    if st.button("✖️ Clear", key=f"clr_loc_ai_res_{lang_key}_{cur_p_num}", width="stretch"):
-                        st.session_state.pop("studio_local_ai_last_result", None)
-                        st.rerun()
-                if _last_ai_res.get("changed") and _last_ai_res.get("before") and _last_ai_res.get("after"):
-                    st.markdown("**Before vs. After Effect (Green = Added, Red = Removed):**")
-                    st.markdown(
-                        _build_studio_diff(_last_ai_res["before"], _last_ai_res["after"]),
-                        unsafe_allow_html=True,
-                    )
-                elif _last_ai_res.get("suggestions"):
-                    st.dataframe(
-                        [
-                            {
-                                "Original Phrase": s.get("original_phrase", ""),
-                                "Suggested Replacement": s.get("suggested_phrase", ""),
-                                "Reason": s.get("reason", ""),
-                            }
-                            for s in _last_ai_res["suggestions"]
-                        ],
-                        width="stretch",
-                        hide_index=True,
-                    )
-
-    # ---- Suggested AI Enhancement Panel (Claude / ChatGPT / Gemini / DeepSeek) ----
-    st.divider()
-    if not allow_online_ai:
-        st.info("Online Cloud AI Polish is disabled by your administrator. Use the Local Offline AI Assistant above.")
-        return
-    with st.container(border=True):
-        st.subheader("✨ Enhance Overall Document with Suggested AI Models (Claude / ChatGPT / Gemini)")
-        st.caption(
-            "Connect an AI model to polish grammar, flow, and consistency across the active page or the entire document. "
-            "Your API key stays strictly in session memory and is never saved to disk or logs."
-        )
-        ai_c1, ai_c2, ai_c3 = st.columns([1.3, 1.4, 1.5])
-        with ai_c1:
-            ai_prov = st.selectbox(
-                "Suggested AI Provider",
-                options=list(SUGGESTED_AI_MODELS.keys()),
-                format_func=lambda k: SUGGESTED_AI_MODELS[k]["display_name"],
-                key="word_ai_provider",
-            )
-            st.caption(SUGGESTED_AI_MODELS[ai_prov]["strength"])
-        with ai_c2:
-            ai_model = st.selectbox(
-                "Suggested Model",
-                options=SUGGESTED_AI_MODELS[ai_prov]["models"],
-                key=f"word_ai_model_{ai_prov}",
-            )
-            ai_redact = st.checkbox("Redact PII before sending", value=True, key="word_ai_redact")
-        with ai_c3:
-            st.text_input(
-                f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} API Key",
-                value=st.session_state.get("online_api_key", ""),
-                type="password",
-                key="word_ai_online_api_key",
-                help="Kept strictly in browser session memory; never written to disk, SQLite, or logs.",
-            )
-
-        act_c1, act_c2 = st.columns(2)
-        with act_c1:
-            enhance_one = st.button(f"✨ Enhance Current Page (Page {cur_p_num})", key=f"word_ai_btn_one_{lang_key}")
-        with act_c2:
-            enhance_all = st.button(
-                f"✨ Enhance Entire Document ({len(page_numbers)} Pages)",
-                type="primary",
-                key=f"word_ai_btn_all_{lang_key}",
-            )
-
-        if enhance_one or enhance_all:
-            api_key_val = str(st.session_state.get("word_ai_online_api_key") or st.session_state.get("online_api_key") or "")
-            if not api_key_val.strip():
-                st.error("Please enter your API key above before running AI enhancement.")
-            else:
-                apply_page_editor_changes(
-                    active_bundle,
-                    cur_p_num,
-                    translated_text=edited_text,
-                    alignment=alignment,
-                    font_size=font_size,
-                    line_spacing=line_spacing,
-                    margin_preset=margin_preset,
-                    apply_layout_to_all=apply_all,
-                )
-                ai_prog = st.progress(0.0, text="Connecting to AI model...")
-                try:
-                    ctx_ai = auth_db.mint_verified_context_for_session(
-                        session_token,
-                        job_id=active_bundle["job_id"],
-                    )
-                    res_ai = enhance_bundle_with_ai(
-                        active_bundle,
-                        provider_name=ai_prov,
-                        model_name=ai_model,
-                        api_key=api_key_val,
-                        scope="current" if enhance_one else "all",
-                        target_page=cur_p_num,
-                        redaction_enabled=ai_redact,
-                        ctx=ctx_ai,
-                        storage_manager=storage_manager,
-                        progress_cb=lambda c, t, el, eta: ai_prog.progress(
-                            min(1.0, c / max(1, t)),
-                            text=f"AI enhancing page {c} of {t}...",
-                        ),
-                    )
-                    ai_prog.progress(1.0, text="AI enhancement complete!")
-                    for _pg in active_bundle.get("pages", []):
-                        _pn = int(_pg.get("page_number", 0))
-                        if enhance_all or _pn == cur_p_num:
-                            _queue_editor_sync(_pg.get("translated_text", ""), page_num=_pn)
-                    if editing_local_file:
-                        st.session_state["studio_local_bundle"] = active_bundle
-                    elif multi_bundle and active_lang:
-                        multi_bundle["languages"][active_lang] = active_bundle
-                        st.session_state["multi_bundle"] = multi_bundle
-                    st.session_state["processed_bundle"] = active_bundle
-                    st.session_state["studio_action_notice"] = (
-                        "success",
-                        f"Enhanced {res_ai['updated_pages']} of {res_ai['total_target']} page(s) using "
-                        f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} (`{ai_model}`).",
-                    )
+                    st.session_state["studio_last_published_book"] = {
+                        "filename": saved_res["filename"],
+                        "book_context": saved_res["book_context"],
+                        "pages": _pub_sum["total_pages"],
+                    }
                     st.rerun()
                 except Exception as exc:
-                    ai_prog.empty()
-                    st.error(f"AI enhancement failed: {sanitize_error_message(exc)}")
+                    st.error(f"Could not publish book to Library: {sanitize_error_message(exc)}")
+
+        _last_pub = st.session_state.get("studio_last_published_book")
+        if isinstance(_last_pub, dict) and _last_pub.get("filename"):
+            pc1, pc2 = st.columns([2.6, 1.4])
+            with pc1:
+                st.success(
+                    f"✅ Published complete **{_last_pub.get('pages', _pub_sum['total_pages'])}-page book** "
+                    f"as `{_last_pub['filename']}` in `books/{_last_pub['book_context']}/`!"
+                )
+            with pc2:
+                if st.button(
+                    "📚 Open & Download in Book Library →",
+                    type="primary",
+                    width="stretch",
+                    key=f"studio_pub_open_lib_{lang_key}",
+                ):
+                    st.session_state["library_filter_book_context"] = ""
+                    st.session_state["library_search_query"] = ""
+                    st.session_state["library_status_filter"] = "all"
+                    request_tab_navigation(
+                        st.session_state,
+                        "library",
+                        notice=f"📚 Opened Book Library for `{_last_pub['filename']}`.",
+                    )
+                    st.rerun()
 
 
 def _render_ai_correction_tab(
@@ -7728,6 +7701,38 @@ def _render_admin_governance_tab(
 
     st.subheader("🛡️ Admin Governance & System Controls")
     st.caption("All administrative actions are RBAC-enforced in SQLite and recorded in the metadata-only audit log.")
+
+    # ---- 1-Click Client Demo Pre-Flight Check ----
+    with st.container(border=True):
+        pf_h1, pf_h2 = st.columns([2.6, 1.4])
+        with pf_h1:
+            st.markdown("#### 🎯 Client Demo Pre-Flight Check")
+            st.caption("Run 5 seconds before any client demo to verify RAM, AI Engine (DO/Ollama), Indic HarfBuzz Fonts, Zero Stuck Jobs & Human-Translation Gate.")
+        with pf_h2:
+            if st.button("🎯 Run Demo Pre-Flight Now", type="primary", width="stretch", key="admin_demo_preflight_btn"):
+                from services.demo_preflight import run_client_demo_preflight as _run_pf
+                _pf_bg = get_default_background_job_runner()
+                _pf_store = getattr(_pf_bg, "_durable_store", None)
+                st.session_state["_admin_demo_preflight_res"] = _run_pf(
+                    durable_store=_pf_store,
+                    bg_runner=_pf_bg,
+                    user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                    probe_network=True,
+                )
+                st.rerun()
+        _pf_res = st.session_state.get("_admin_demo_preflight_res")
+        if isinstance(_pf_res, dict):
+            _ov = str(_pf_res.get("overall") or "READY")
+            if _ov == "READY":
+                st.success(f"🟢 **100% READY FOR CLIENT DEMO** ({_pf_res.get('green_count', 0)}/{len(_pf_res.get('checks') or [])} checks green in {_pf_res.get('elapsed_ms', 0)} ms)")
+            elif _ov == "READY_WITH_WARNINGS":
+                st.warning(f"🟡 **DEMO READY WITH NOTES** ({_pf_res.get('green_count', 0)} green · {_pf_res.get('amber_count', 0)} amber in {_pf_res.get('elapsed_ms', 0)} ms)")
+            else:
+                st.error(f"🔴 **ACTION REQUIRED BEFORE DEMO** ({_pf_res.get('red_count', 0)} blocker(s) found)")
+            for _chk in (_pf_res.get("checks") or []):
+                _ico = "🟢" if _chk["status"] == "green" else ("🟡" if _chk["status"] == "amber" else "🔴")
+                st.markdown(f"{_ico} **{_chk['label']}** — {_chk['detail']}")
 
     # ---- Layer 2: Live Self-Diagnostic & Runtime Incident Center ----
     from services.runtime_incident_store import get_runtime_incident_store as _get_inc_store
@@ -11657,6 +11662,62 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 f"Graphic collisions: **{eart.get('collision_count', 0)}**"
                                 f"{diag_txt}"
                             )
+                    with st.expander("🕵️ Blind Human-Translation Certification Gate (Claude / ChatGPT Audit)", expanded=False):
+                        st.caption(
+                            "Audits every page against the 6 signals Claude & ChatGPT use to detect machine translation "
+                            "(calques, literal idioms, honorific drift, mechanical rhythm, English leaks, factual numbers) "
+                            "and automatically rewrites ONLY flagged pages using your active AI engine (DO llama3.3-70b-instruct → Ollama → Rules)."
+                        )
+                        _auth_lg = exact_ready_langs[0]
+                        _auth_bundle = multi_bundle["languages"][_auth_lg]
+                        _auth_key = f"blind_human_cert_{_auth_lg}_{_auth_bundle.get('doc_stem', 'doc')}"
+                        ac_b1, ac_b2 = st.columns([1.8, 1.4])
+                        with ac_b1:
+                            if st.button(
+                                "🕵️ Run Blind Human Audit & Auto-Polish Flagged Pages",
+                                type="primary",
+                                width="stretch",
+                                key=f"run_blind_cert_btn_{_auth_lg}",
+                            ):
+                                from services.human_authenticity_gate import (
+                                    run_blind_human_authenticity_certification as _run_blind_cert,
+                                )
+                                with st.spinner("Auditing all pages for MT fingerprints & polishing flagged sentences..."):
+                                    _cert_res = _run_blind_cert(
+                                        _auth_bundle.get("pages") or [],
+                                        target_lang=_auth_lg,
+                                        tone_profile=str(st.session_state.get("humanizer_tone_profile", "natural_book")),
+                                        auto_polish=True,
+                                    )
+                                _auth_bundle["pages"] = _cert_res["updated_pages"]
+                                st.session_state[_auth_key] = _cert_res
+                                st.rerun()
+                        _last_cert = st.session_state.get(_auth_key)
+                        if isinstance(_last_cert, dict):
+                            with ac_b2:
+                                from services.human_authenticity_gate import (
+                                    format_authenticity_certificate_markdown as _fmt_cert_md,
+                                )
+                                _cert_md = _fmt_cert_md(_last_cert, book_title=str(_auth_bundle.get("doc_stem") or "Translated Book"))
+                                st.download_button(
+                                    "⬇️ Download Authenticity Certificate (.md)",
+                                    data=_cert_md.encode("utf-8"),
+                                    file_name=f"{_auth_bundle.get('doc_stem', 'book')}_HUMAN_CERTIFICATE.md",
+                                    mime="text/markdown",
+                                    width="stretch",
+                                    key=f"dl_blind_cert_btn_{_auth_lg}",
+                                )
+                            if _last_cert.get("overall_score", 0) >= 90:
+                                st.success(
+                                    f"{_last_cert['verdict']} · Score: **{_last_cert['overall_score']}/100** · "
+                                    f"Polished: **{_last_cert['polished_pages']}** page(s) · "
+                                    f"Remaining MT Calques: **{_last_cert['remaining_calques']}**"
+                                )
+                            else:
+                                st.warning(
+                                    f"{_last_cert['verdict']} · Score: **{_last_cert['overall_score']}/100** · "
+                                    f"Flagged pages: {_last_cert.get('flagged_pages') or []}"
+                                )
                     with st.expander("👁️ Preview & Validate Final Output (Human-in-the-Loop Prompt Correction)", expanded=False):
                         view_lg = (
                             exact_ready_langs[0]
