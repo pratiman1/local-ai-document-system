@@ -32,6 +32,7 @@ SERVICE_CONTRACT_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("services/book_lineage_store.py", "BookLineageStore", ("lineage_store", "_lineage_store")),
     ("services/runtime_secrets.py", "RuntimeSecretsService", ("rts",)),
     ("services/runtime_incident_store.py", "RuntimeIncidentStore", ("incident_store", "_inc_store")),
+    ("services/pipeline_controller.py", "JobExecutionController", ("controller", "ctrl")),
 )
 
 # Current baseline ceiling for silent `except Exception: pass` blocks across 136 files (only allowed to shrink)

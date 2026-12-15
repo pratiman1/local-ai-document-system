@@ -4830,53 +4830,129 @@ def _render_word_studio_tab(
         qm3.metric("Approved Pages", f"{_scard['approved_pages']} / {_bk_pg_cnt}")
         qm4.metric("Active AI Engine", _rts_top_sum["active_provider"].replace("_", " ").title())
 
-        # Highlighted Next Step + 1-Click Hero Pipeline Button
+        from services.studio_background_pipeline import (
+            apply_completed_studio_job_to_bundle as _apply_studio_bg_res,
+            find_active_or_completed_studio_job as _find_studio_bg_job,
+            launch_studio_ai_background_job as _launch_studio_bg_job,
+        )
+
+        _studio_bg_runner = bg_runner if bg_runner is not None else _get_cached_background_job_runner()
+        _studio_treg = _get_cached_thread_registry()
+        _tracked_studio_jid = str(st.session_state.get("active_studio_bg_job_id") or "")
+        _studio_bg_snap = (
+            _find_studio_bg_job(
+                _studio_bg_runner,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.user_id,
+                tracked_job_id=_tracked_studio_jid,
+                book_title=_bk_title_top,
+            )
+            if current_user is not None
+            else None
+        )
+        _studio_bg_status = str((_studio_bg_snap or {}).get("status") or "").lower()
+        _studio_bg_active = _studio_bg_status in ("running", "queued", "pausing", "paused", "resuming")
+
+        # Auto-apply completed background Studio AI result when user returns from another tab or fragment finishes
+        if _studio_bg_snap is not None and _studio_bg_status == "completed":
+            _applied_jid = str(_studio_bg_snap.get("job_id") or "")
+            if _applied_jid and st.session_state.get("_last_applied_studio_bg_jid") != _applied_jid:
+                _res_meta = _apply_studio_bg_res(active_bundle, _studio_bg_snap)
+                _sync_bundle_state()
+                if isinstance(_res_meta, dict):
+                    st.session_state["studio_book_ai_result"] = _res_meta
+                st.session_state["_last_applied_studio_bg_jid"] = _applied_jid
+                st.session_state.pop("active_studio_bg_job_id", None)
+                st.rerun()
+        elif _studio_bg_snap is not None and _studio_bg_status in ("failed", "cancelled", "stopped"):
+            _err_st = str(_studio_bg_snap.get("error") or _studio_bg_snap.get("message") or "Stopped.")
+            if _studio_bg_status == "failed":
+                st.error(f"Studio AI background job failed: {_err_st}")
+            else:
+                st.warning(f"Studio AI background job stopped: {_err_st}")
+            st.session_state.pop("active_studio_bg_job_id", None)
+
+        def _trigger_studio_bg(action_code: str) -> None:
+            if current_user is None:
+                st.error("Sign in required to launch background AI enhancement.")
+                return
+            try:
+                _new_sjid = _launch_studio_bg_job(
+                    bg_runner=_studio_bg_runner,
+                    thread_registry=_studio_treg,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.user_id,
+                    active_bundle=active_bundle,
+                    action=action_code,
+                    model_name=_chosen_ai_m,
+                    book_title=_bk_title_top,
+                    target_lang=_bk_lang_top,
+                )
+                st.session_state["active_studio_bg_job_id"] = _new_sjid
+                st.session_state.pop("_last_applied_studio_bg_jid", None)
+                st.rerun()
+            except Exception as _st_bg_exc:
+                st.error(f"Could not start Studio background job: {sanitize_error_message(_st_bg_exc)}")
+
+        # Highlighted Next Step + 1-Click Hero Pipeline Button (Durable Background Thread!)
         hc1, hc2 = st.columns([2.5, 1.8])
         with hc1:
             st.info(f"**👉 Next Recommended Step:** {_scard['next_step_label']}")
         with hc2:
-            _run_all4_clicked = st.button(
+            if st.button(
                 f"🚀 Run Complete AI Pipeline (All 4 Steps · {_bk_pg_cnt} Pages)",
                 type="primary",
                 width="stretch",
+                disabled=_studio_bg_active,
                 key=f"book_ai_run_all4_{_lk_top}",
-                help="Automatically runs: 1. Correct Translation → 2. 100% Grammar → 3. Input Alignment → 4. Human-Grade Literary Polish.",
-            )
-            _pipe_progress_slot = st.empty()
-            if _run_all4_clicked:
-                _t0 = time.monotonic()
-                _pbar = _pipe_progress_slot.progress(0.0, text="Starting complete 4-stage AI book enhancement...")
-                _all_res = run_complete_book_ai_pipeline(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    progress_cb=lambda frac, msg: _pbar.progress(min(0.85, float(frac) * 0.85), text=msg),
-                )
-                from services.book_quality_benchmark import run_book_deliverable_benchmark as _run_bm_pipe
-                _bm_pipe = _run_bm_pipe(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    use_ai_critic=True,
-                    progress_cb=lambda frac, msg: _pbar.progress(min(1.0, 0.85 + float(frac) * 0.15), text=msg),
-                )
-                _pbar.progress(1.0, text=f"All 4 AI stages + Benchmark complete ({_bm_pipe['overall_score']}/100 · {_bm_pipe['grade']})!")
-                _sync_bundle_state()
-                st.session_state["studio_book_ai_result"] = {
-                    "action": "🚀 Complete 4-Stage AI Enhancement + Deliverable Benchmark",
-                    "book": _bk_title_top,
-                    "pages": _bk_pg_cnt,
-                    "detail": (
-                        f"Translation Checked ({_all_res['step1_translation']['improved_pages']} updated) · "
-                        f"Grammar Fixed ({_all_res['step2_grammar']['changed_pages']} updated) · "
-                        f"Input Aligned ({_all_res['step3_alignment']['alignment_applied']}) · "
-                        f"Human Polished ({_all_res['step4_humanize']['polished_pages']} updated) · "
-                        f"Benchmark: {_bm_pipe['overall_score']}/100 ({_bm_pipe['grade']} — {_bm_pipe['grade_label']})"
-                    ),
-                    "elapsed": round(time.monotonic() - _t0, 2),
-                    "suggestions": [],
-                }
-                st.rerun()
+                help="Runs in a durable background thread visible in Threads & System Monitor — safe to switch tabs or refresh.",
+            ):
+                _trigger_studio_bg("all4")
 
-        # Individual Step Buttons (Iterate on any step until satisfied)
+        # Live Auto-Refreshing Background Progress Monitor (Zero Ghost Cards + Safe Tab Switching!)
+        if _studio_bg_active and _studio_bg_snap is not None and current_user is not None:
+            _live_sjid = str(_studio_bg_snap["job_id"])
+
+            @st.fragment(run_every="2s")
+            def _render_live_studio_bg_progress() -> None:
+                _cur_s = _studio_bg_runner.get_job(
+                    current_user.tenant_id, _live_sjid, user_id=current_user.user_id
+                )
+                if _cur_s is None:
+                    return
+                _cur_st = str(_cur_s.get("status") or "").lower()
+                if _cur_st in ("completed", "failed", "cancelled", "stopped"):
+                    st.rerun(scope="app")
+                    return
+                _frac = max(0.0, min(1.0, float(_cur_s.get("fraction") or 0.0)))
+                _el = float(_cur_s.get("elapsed_seconds") or 0.0)
+                _msg = str(_cur_s.get("message") or "Running Studio AI enhancement...")
+                with st.container(border=True):
+                    st.progress(_frac, text=f"🔄 {_msg} ({_frac * 100:.0f}% · {_el:.0f}s)")
+                    sc1, sc2, sc3 = st.columns([2.6, 1.0, 1.0])
+                    with sc1:
+                        st.caption(
+                            f"🧵 **Durable Background Thread `{_live_sjid}`** · Live in **🧵 Threads & System Monitor** — "
+                            "safe to switch tabs or refresh (`F5`)."
+                        )
+                    with sc2:
+                        if _cur_st == "paused":
+                            if st.button("▶️ Resume", key=f"studio_bg_res_{_live_sjid}", width="stretch", type="primary"):
+                                _studio_bg_runner.resume_job(current_user.tenant_id, _live_sjid, user_id=current_user.user_id)
+                                st.rerun()
+                        else:
+                            if st.button("⏸️ Pause", key=f"studio_bg_pause_{_live_sjid}", width="stretch"):
+                                _studio_bg_runner.pause_job(current_user.tenant_id, _live_sjid, user_id=current_user.user_id)
+                                st.rerun()
+                    with sc3:
+                        if st.button("⏹️ Stop", key=f"studio_bg_stop_{_live_sjid}", width="stretch"):
+                            _studio_bg_runner.cancel_job(current_user.tenant_id, _live_sjid, user_id=current_user.user_id)
+                            st.session_state.pop("active_studio_bg_job_id", None)
+                            st.rerun(scope="app")
+
+            _render_live_studio_bg_progress()
+
+        # Individual Step Buttons (All Durable Background Threads — Safe to Switch Tabs)
         st.caption("Or run / re-run any individual enhancement step across the entire book:")
         ba0, ba1, ba2, ba3, ba4 = st.columns(5)
         with ba0:
@@ -4884,125 +4960,45 @@ def _render_word_studio_tab(
                 "1. ✅ Fix Translation",
                 type="primary" if _scard["next_step_key"] == "translate" else "secondary",
                 width="stretch",
+                disabled=_studio_bg_active,
                 key=f"book_ai_trn_{_lk_top}",
             ):
-                _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text="Checking translation accuracy...")
-                _tres = correct_translation_entire_book(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
-                )
-                _pbar.progress(1.0, text="Translation check complete!")
-                _sync_bundle_state()
-                st.session_state["studio_book_ai_result"] = {
-                    "action": "1. ✅ Correct Translation (Entire Book)",
-                    "book": _bk_title_top,
-                    "pages": _tres["total_pages"],
-                    "detail": f"Verified all {_tres['total_pages']} page(s) against source · Refined {_tres['improved_pages']} page(s).",
-                    "elapsed": round(time.monotonic() - _t0, 2),
-                    "suggestions": [],
-                }
-                st.rerun()
+                _trigger_studio_bg("translate")
         with ba1:
             if st.button(
                 "2. ✍️ 100% Grammar",
                 type="primary" if _scard["next_step_key"] == "grammar" else "secondary",
                 width="stretch",
+                disabled=_studio_bg_active,
                 key=f"book_ai_gram_{_lk_top}",
             ):
-                _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text=f"Fixing grammar across {_bk_pg_cnt} page(s)...")
-                _gres = fix_grammar_entire_book(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
-                )
-                active_bundle["step_grammar_checked"] = True
-                _pbar.progress(1.0, text="Grammar check complete!")
-                _sync_bundle_state()
-                st.session_state["studio_book_ai_result"] = {
-                    "action": "2. ✍️ 100% Grammar Check (Entire Book)",
-                    "book": _bk_title_top,
-                    "pages": _gres["total_pages"],
-                    "detail": f"Updated {_gres['changed_pages']} of {_gres['total_pages']} page(s) · AI: {_gres['llm_pages']} pg, Offline Rules: {_gres['fallback_pages']} pg.",
-                    "elapsed": round(time.monotonic() - _t0, 2),
-                    "suggestions": [],
-                }
-                st.rerun()
+                _trigger_studio_bg("grammar")
         with ba2:
             if st.button(
                 "3. 📐 Match Alignment",
                 type="primary" if _scard["next_step_key"] == "align" else "secondary",
                 width="stretch",
+                disabled=_studio_bg_active,
                 key=f"book_ai_fmt_{_lk_top}",
             ):
-                _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text=f"Aligning & formatting {_bk_pg_cnt} page(s)...")
-                _fres = auto_format_and_align_entire_book(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
-                )
-                active_bundle["step_aligned_to_input"] = True
-                for _apg in active_bundle.get("pages", []):
-                    _apg["approved"] = True
-                _pbar.progress(1.0, text="Alignment complete!")
-                _sync_bundle_state()
-                st.session_state["studio_book_ai_result"] = {
-                    "action": "3. 📐 Input-Matched Alignment & Typography",
-                    "book": _bk_title_top,
-                    "pages": _fres["total_pages"],
-                    "detail": f"Aligned ({_fres['alignment_applied']}), formatted & approved all {_fres['total_pages']} page(s).",
-                    "elapsed": round(time.monotonic() - _t0, 2),
-                    "suggestions": [],
-                }
-                st.rerun()
+                _trigger_studio_bg("align")
         with ba3:
             if st.button(
                 "4. 🏆 Human Polish",
                 type="primary" if _scard["next_step_key"] == "humanize" else "secondary",
                 width="stretch",
+                disabled=_studio_bg_active,
                 key=f"book_ai_human_{_lk_top}",
             ):
-                _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text="Human-grade literary polish across entire book...")
-                _hres = humanize_literary_entire_book(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
-                )
-                _pbar.progress(1.0, text="Human-grade polish complete!")
-                _sync_bundle_state()
-                st.session_state["studio_book_ai_result"] = {
-                    "action": "4. 🏆 Human-Grade Literary Polish",
-                    "book": _bk_title_top,
-                    "pages": _hres["total_pages"],
-                    "detail": f"Polished {_hres['polished_pages']} of {_hres['total_pages']} page(s) into natural human prose (AI: {_hres['llm_pages']} pg).",
-                    "elapsed": round(time.monotonic() - _t0, 2),
-                    "suggestions": [],
-                }
-                st.rerun()
+                _trigger_studio_bg("humanize")
         with ba4:
-            if st.button("💡 Better Words", width="stretch", key=f"book_ai_sug_{_lk_top}"):
-                _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text=f"Scanning word choices across {_bk_pg_cnt} page(s)...")
-                _sres = suggest_word_improvements_entire_book(
-                    active_bundle,
-                    model_name=_chosen_ai_m,
-                    progress_cb=lambda c, t, m: _pbar.progress(min(1.0, c / max(1, t)), text=m),
-                )
-                _pbar.progress(1.0, text="Word scan complete!")
-                _sync_bundle_state()
-                st.session_state["studio_book_ai_result"] = {
-                    "action": "💡 Better Word Suggestions (Entire Book)",
-                    "book": _bk_title_top,
-                    "pages": _sres["total_pages"],
-                    "detail": f"Scanned {_sres['total_pages']} page(s) — found {_sres['suggestions_count']} better word choice(s).",
-                    "elapsed": round(time.monotonic() - _t0, 2),
-                    "suggestions": _sres["suggestions"][:30],
-                }
-                st.rerun()
+            if st.button(
+                "💡 Better Words",
+                width="stretch",
+                disabled=_studio_bg_active,
+                key=f"book_ai_sug_{_lk_top}",
+            ):
+                _trigger_studio_bg("suggestions")
         # Inline Book-Level Effect Summary
         _bk_ai_res = st.session_state.get("studio_book_ai_result")
         if isinstance(_bk_ai_res, dict):
