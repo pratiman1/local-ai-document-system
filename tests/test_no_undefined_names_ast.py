@@ -106,3 +106,63 @@ def test_zero_undefined_names_in_web_app_and_ui_modules() -> None:
         for ln, fn, name in _find_undefined_names_in_file(p):
             all_errors.append(f"{p.relative_to(ROOT)}:{ln} in {fn}(): undefined name '{name}'")
     assert not all_errors, "Undefined names found:\n" + "\n".join(all_errors)
+
+
+def test_zero_unbound_local_import_shadows_in_runtime_modules() -> None:
+    """
+    Prevents `UnboundLocalError: cannot access local variable X where it is not associated with a value`
+    caused by an inner-function `import X` shadowing a module-level symbol used earlier in that function.
+    """
+    dirs = ("web", "services", "exporters", "translation", "ocr")
+    files = [ROOT / "web_app.py"] + [p for d in dirs for p in sorted((ROOT / d).glob("*.py"))]
+    shadows: List[str] = []
+    for p in files:
+        if not p.is_file():
+            continue
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            imp_lines: dict = {}
+
+            def _walk_imports(n: ast.AST) -> None:
+                for ch in ast.iter_child_nodes(n):
+                    if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(ch, (ast.Import, ast.ImportFrom)):
+                        for alias in ch.names:
+                            nm = alias.asname or alias.name.split(".")[0]
+                            imp_lines[nm] = min(imp_lines.get(nm, 10**9), ch.lineno)
+                    _walk_imports(ch)
+
+            _walk_imports(node)
+            if not imp_lines:
+                continue
+
+            def _walk_loads(n: ast.AST) -> None:
+                for ch in ast.iter_child_nodes(n):
+                    if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(ch, ast.Name) and isinstance(ch.ctx, ast.Load):
+                        if ch.id in imp_lines and ch.lineno < imp_lines[ch.id]:
+                            shadows.append(
+                                f"{p.relative_to(ROOT)}:{ch.lineno} in {node.name}(): "
+                                f"'{ch.id}' used before local import at L{imp_lines[ch.id]}"
+                            )
+                    _walk_loads(ch)
+
+            _walk_loads(node)
+    assert not shadows, "UnboundLocalError import shadows found:\n" + "\n".join(sorted(set(shadows)))
+
+
+def test_zero_hard_violations_in_code_self_audit() -> None:
+    """Asserts 0 syntax errors, 0 broken service kwargs, 0 duplicate widget keys, and 0 desktop leaks."""
+    from services.code_self_audit import run_code_self_audit
+
+    sa = run_code_self_audit(ROOT)
+    assert sa["hard_violations_count"] == 0, (
+        f"Code self-audit found {sa['hard_violations_count']} hard violation(s): "
+        f"broken_service_calls={sa.get('broken_service_calls')} "
+        f"syntax_errors={sa.get('syntax_errors')} "
+        f"duplicate_widget_keys={sa.get('duplicate_widget_keys')}"
+    )

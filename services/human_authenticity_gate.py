@@ -259,14 +259,15 @@ def _call_active_humanizer_llm(
     try:
         from services.runtime_secrets import get_runtime_secrets_service
         rts = get_runtime_secrets_service()
+        do_cfg = rts.get_do_inference_config()
         call_res = rts.call_active_ai_polisher(
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            purpose="human_authenticity_polish",
+            prefer_do_inference=bool(do_cfg.get("configured")),
             temperature=0.25,
-            max_tokens=2200,
             timeout=35.0,
+            action_label="Blind Human-Translation Polish",
         )
         if call_res.get("ok") and str(call_res.get("text") or "").strip():
             return str(call_res["text"]).strip(), str(call_res.get("provider") or "active_llm")

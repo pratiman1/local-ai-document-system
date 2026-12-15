@@ -2409,7 +2409,6 @@ def run_multilang_processing_stages(
                     # Exact Same-Format Copy gets instant 0ms cache hits instead of re-translating!
                     if active_tm_cache is not None:
                         try:
-                            from translation.translation_memory import compute_tm_key, normalize_segment_text
                             _seed_pairs: List[Tuple[str, str]] = []
                             for _sp in aligned_pages:
                                 _s_paras = [x.strip() for x in str(_sp.get("original_text") or "").split("\n") if x.strip()]
@@ -10744,18 +10743,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 try:
                     _durable_store.save_final_artifact(
                         str(jrec["id"]),
-                        artifact_bytes=_rendered["bytes"],
+                        data=_rendered["bytes"],
                         filename=_rendered["filename"],
-                        final_output_path=str(_dest_path),
+                        mime="application/pdf",
                     )
                 except Exception:
-                    try:
-                        _durable_store.update_job_progress(
-                            str(jrec["id"]),
-                            final_output_path=str(_dest_path),
-                        )
-                    except Exception:
-                        pass
+                    pass
             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
             return {"final_output_path": str(_dest_path), "filename": _rendered["filename"]}
 
@@ -13357,7 +13350,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     atomic_write_bytes(_out_bl, _rend_bl["bytes"])
                                     if bg_runner.durable_store is not None:
                                         try:
-                                            bg_runner.durable_store.update_job_progress(jid, final_output_path=str(_out_bl))
+                                            bg_runner.durable_store.save_final_artifact(
+                                                jid,
+                                                data=_rend_bl["bytes"],
+                                                filename=_rend_bl["filename"],
+                                                mime="application/pdf",
+                                            )
                                         except Exception:
                                             pass
                                     st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
