@@ -10644,6 +10644,121 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _focus_worker_live = bool(
             bg_runner.has_live_worker(current_user.tenant_id, str(_focus_job.get("id") or ""))
         )
+        def _resolve_pages_for_job(jrec: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str, str, str]:
+            """Resolves saved translated pages for a job from memory, bg_runner, or disk `_editable.json`."""
+            _rj_id = str(jrec.get("id") or "")
+            _rj_fn = str(jrec.get("original_filename") or "document.pdf")
+            _rj_stem = Path(_rj_fn).stem or "document"
+            _rj_ckpt = dict(jrec.get("checkpoint_data") or {})
+            _rj_lang = str(
+                jrec.get("target_lang")
+                or (_rj_ckpt.get("target_langs") or ["hin"])[0]
+                or "hin"
+            ).strip().lower()
+            _rj_ctx = str(_rj_ckpt.get("book_context") or _rj_stem).strip() or _rj_stem
+
+            # 1. Live or partial bundle in bg_runner (includes PageQueueStore disk pages)
+            try:
+                _pb_bg = bg_runner.get_partial_editor_bundle(
+                    current_user.tenant_id, _rj_id, target_lang=_rj_lang, user_id=current_user.user_id
+                )
+                if isinstance(_pb_bg, dict) and _pb_bg.get("pages"):
+                    return list(_pb_bg["pages"]), _rj_lang, _rj_ctx, _rj_fn
+            except Exception:
+                pass
+
+            # 2. Current session processed_bundle if matching filename
+            _pb_ss = st.session_state.get("processed_bundle")
+            if isinstance(_pb_ss, dict) and _pb_ss.get("pages"):
+                if str(_pb_ss.get("original_filename") or "").strip().lower() == _rj_fn.strip().lower():
+                    return list(_pb_ss["pages"]), str(_pb_ss.get("target_lang") or _rj_lang), str(_pb_ss.get("book_context") or _rj_ctx), _rj_fn
+
+            # 3. Saved `*_editable.json` draft on disk inside tenant's books/ directory
+            if _ctx_hub is not None:
+                try:
+                    import json as _json_re
+                    _books_root = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books")
+                    if _books_root.is_dir():
+                        _cands = sorted(
+                            _books_root.rglob(f"*{_rj_stem}*_editable.json"),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        for _cp in _cands[:3]:
+                            _d = _json_re.loads(_cp.read_text(encoding="utf-8"))
+                            if isinstance(_d, dict) and _d.get("pages"):
+                                return (
+                                    list(_d["pages"]),
+                                    str(_d.get("target_lang") or _rj_lang),
+                                    str(_d.get("book_context") or _rj_ctx),
+                                    str(_d.get("original_filename") or _rj_fn),
+                                )
+                except Exception:
+                    pass
+            return [], _rj_lang, _rj_ctx, _rj_fn
+
+        def _hydrate_job_into_studio(jrec: Dict[str, Any]) -> None:
+            _pgs, _lg, _bctx, _fn = _resolve_pages_for_job(jrec)
+            if not _pgs:
+                return
+            _b_obj = {
+                "job_id": str(jrec.get("id") or ""),
+                "original_filename": _fn,
+                "doc_stem": Path(_fn).stem or "document",
+                "book_context": _bctx,
+                "source_lang": str(jrec.get("source_lang") or "eng"),
+                "target_lang": _lg,
+                "pages": _pgs,
+                "input_pdf_path": str(jrec.get("input_payload_path") or ""),
+            }
+            st.session_state["processed_bundle"] = _b_obj
+            st.session_state["multi_bundle"] = {
+                "original_filename": _fn,
+                "source_lang": _b_obj["source_lang"],
+                "target_langs": [_lg],
+                "languages": {_lg: _b_obj},
+            }
+            st.session_state.pop("word_active_page", None)
+
+        def _generate_and_save_final_outcome(jrec: Dict[str, Any], _skip_polish: bool = True) -> Dict[str, Any]:
+            _pgs, _lg, _bctx, _fn = _resolve_pages_for_job(jrec)
+            if not _pgs or _ctx_hub is None:
+                return {}
+            _stem = Path(_fn).stem or "document"
+            _src_in = str(jrec.get("input_payload_path") or "")
+            _rendered = render_structured_document(
+                _pgs,
+                output_format="pdf",
+                target_lang=_lg,
+                source_lang=str(jrec.get("source_lang") or "eng"),
+                doc_stem=_stem,
+                book_title=_bctx.replace("_", " "),
+                source_pdf_path=_src_in if (_src_in and Path(_src_in).is_file()) else None,
+            )
+            _clean_bctx = re.sub(r"[^A-Za-z0-9._-]+", "_", _bctx).strip("._") or "my_book"
+            _dest_dir = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books", _clean_bctx, _lg)
+            _dest_dir.mkdir(parents=True, exist_ok=True)
+            _dest_path = resolve_within(_dest_dir, _rendered["filename"])
+            atomic_write_bytes(_dest_path, _rendered["bytes"])
+            if _durable_store is not None and jrec.get("id"):
+                try:
+                    _durable_store.save_final_artifact(
+                        str(jrec["id"]),
+                        artifact_bytes=_rendered["bytes"],
+                        filename=_rendered["filename"],
+                        final_output_path=str(_dest_path),
+                    )
+                except Exception:
+                    try:
+                        _durable_store.update_job_progress(
+                            str(jrec["id"]),
+                            final_output_path=str(_dest_path),
+                        )
+                    except Exception:
+                        pass
+            st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+            return {"final_output_path": str(_dest_path), "filename": _rendered["filename"]}
+
         render_guided_outcome_workspace(
             st,
             job_record=_focus_job,
@@ -10658,6 +10773,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
             exact_ext=str(_fresh_hub.get("exact_ext") or ""),
             exact_mime=str(_fresh_hub.get("exact_mime") or ""),
             original_image_bytes=_fresh_hub.get("original_image_bytes"),
+            on_generate_final_artifacts=_generate_and_save_final_outcome,
+            on_open_in_studio=_hydrate_job_into_studio,
             on_resume_worker=_dock_resume_worker,
             on_resume_paused_job=_dock_resume_paused,
             on_pause_job=_dock_pause_job,
@@ -12311,6 +12428,38 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     request_tab_navigation(st.session_state, "translate")
                     st.rerun()
             else:
+                # ---- 🆕 Recently Converted Books Spotlight (Sorted Newest First + Clear Timestamps) ----
+                from services.book_library_spotlight import build_recent_converted_books_feed as _build_recent_feed
+                _recent_feed = _build_recent_feed(grouped_books or {}, limit=10)
+                if _recent_feed:
+                    with st.container(border=True):
+                        st.markdown("#### 🆕 Recently Converted Books (Newest First)")
+                        st.caption("Your latest translated deliverables sorted by exact conversion timestamp — download immediately in 1 click.")
+                        for _rf_idx, _rf in enumerate(_recent_feed[:6]):
+                            _rc1, _rc2, _rc3 = st.columns([2.6, 1.4, 1.1])
+                            with _rc1:
+                                _new_badge = "🆕 **NEW** · " if _rf["is_new"] else ""
+                                st.markdown(
+                                    f"{_new_badge}`{_rf['filename']}`  \n"
+                                    f"🕒 **{_rf['timestamp_label']}** · `{_rf['format_badge']}` · `{_rf['lang_label']}` · `{_rf['size_kb']} KB`"
+                                )
+                            with _rc2:
+                                st.caption(f"Folder: `{_rf['book_context']}`")
+                            with _rc3:
+                                try:
+                                    _rf_bytes = _rf["path"].read_bytes()
+                                    st.download_button(
+                                        "⬇️ Download",
+                                        data=_rf_bytes,
+                                        file_name=_rf["filename"],
+                                        mime=_mime_for_path(_rf["path"]),
+                                        type="primary" if _rf_idx == 0 else "secondary",
+                                        width="stretch",
+                                        key=f"lib_spotlight_dl_{_rf_idx}_{_rf['filename']}",
+                                    )
+                                except Exception:
+                                    st.caption("Unavailable")
+
                 # 1-Click Delete All Books toolbar (tenant-isolated, moves files to recoverable Trash + clears lineage)
                 with st.container(border=True):
                     da1, da2 = st.columns([2.4, 1.3])
@@ -13167,6 +13316,62 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             st.rerun()
                                         except Exception as _hs_exc:
                                             st.error(f"Could not open in Studio: {sanitize_error_message(_hs_exc)}")
+                        if st.button(
+                            "📚 Bring to Book Library",
+                            width="stretch",
+                            key=f"hist_bring_to_lib_{jid}",
+                            help="Generates/publishes the latest translated PDF from this job's saved pages directly into Book Library.",
+                        ):
+                            try:
+                                _ctx_bl = auth_db.mint_verified_context_for_session(session_token)
+                                _t_lg_bl = str(job.get("target_lang") or "hin")
+                                _pb_bl = bg_runner.get_partial_editor_bundle(
+                                    current_user.tenant_id, jid, target_lang=_t_lg_bl, user_id=current_user.user_id
+                                )
+                                _pgs_bl = list((_pb_bl or {}).get("pages") or [])
+                                if not _pgs_bl:
+                                    import json as _json_bl
+                                    _stem_bl = Path(str(job.get("original_filename") or "doc")).stem
+                                    _broot_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books")
+                                    if _broot_bl.is_dir():
+                                        for _ej in sorted(_broot_bl.rglob(f"*{_stem_bl}*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]:
+                                            _dj = _json_bl.loads(_ej.read_text(encoding="utf-8"))
+                                            if isinstance(_dj, dict) and _dj.get("pages"):
+                                                _pgs_bl = list(_dj["pages"])
+                                                break
+                                if _pgs_bl:
+                                    _stem_bl = Path(str(job.get("original_filename") or "document")).stem
+                                    _rend_bl = render_structured_document(
+                                        _pgs_bl,
+                                        output_format="pdf",
+                                        target_lang=_t_lg_bl,
+                                        source_lang=str(job.get("source_lang") or "eng"),
+                                        doc_stem=_stem_bl,
+                                        book_title=_stem_bl.replace("_", " "),
+                                        source_pdf_path=job.get("source_file_path") if (job.get("source_file_path") and Path(str(job.get("source_file_path"))).is_file()) else None,
+                                    )
+                                    _clean_bl = re.sub(r"[^A-Za-z0-9._-]+", "_", _stem_bl).strip("._") or "my_book"
+                                    _dir_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books", _clean_bl, _t_lg_bl)
+                                    _dir_bl.mkdir(parents=True, exist_ok=True)
+                                    _out_bl = resolve_within(_dir_bl, _rend_bl["filename"])
+                                    atomic_write_bytes(_out_bl, _rend_bl["bytes"])
+                                    if bg_runner.durable_store is not None:
+                                        try:
+                                            bg_runner.durable_store.update_job_progress(jid, final_output_path=str(_out_bl))
+                                        except Exception:
+                                            pass
+                                    st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "books",
+                                        notice=f"📚 Published `{_rend_bl['filename']}` to **Book Library → Recently Converted Books**!",
+                                        notice_level="success",
+                                    )
+                                    st.rerun()
+                                else:
+                                    st.warning("No translated pages were saved for this run yet — click Recover/Resume to translate it first.")
+                            except Exception as _bl_exc:
+                                st.error(f"Could not publish to Book Library: {sanitize_error_message(_bl_exc)}")
 
                     # ---- Failure Diagnostics, Remediation Plan & 1-Click Deterministic Recovery CTAs ----
                     if cst == "ACTION_REQUIRED" or diag.get("needs_recovery"):

@@ -258,7 +258,8 @@ def enrich_history_jobs(
     dur_by_id = {str(d.get("id") or ""): d for d in (durable_jobs or []) if d.get("id")}
     bg_by_id = {str(b.get("job_id") or ""): b for b in (bg_jobs or []) if b.get("job_id")}
 
-    # Merge any durable_jobs that are not yet present in auth_db jobs so active/recent 5-step runs never vanish
+    # Merge any durable_jobs AND bg_jobs that are not yet present in auth_db jobs
+    # so active, stopped, closed, or recent 5-step runs NEVER vanish from My History.
     merged_raw: List[Dict[str, Any]] = [dict(j) for j in (jobs or [])]
     seen_ids = {str(j.get("id") or "") for j in merged_raw}
     for dj in (durable_jobs or []):
@@ -274,8 +275,25 @@ def enrich_history_jobs(
                 "page_count": int(dj.get("total_units") or 0),
                 "mode": dj.get("job_type") or "offline",
                 "error_message": dj.get("error_details") or "",
-                "created_at": dj.get("created_at") or "",
+                "created_at": dj.get("updated_at") or dj.get("created_at") or "",
             })
+    for bj in (bg_jobs or []):
+        bjid = str(bj.get("job_id") or "")
+        if bjid and bjid not in seen_ids:
+            seen_ids.add(bjid)
+            t_langs = bj.get("target_langs") or ["hin"]
+            merged_raw.append({
+                "id": bjid,
+                "original_filename": bj.get("original_filename") or "document.pdf",
+                "status": str(bj.get("status") or "running").lower(),
+                "source_lang": bj.get("source_lang") or "eng",
+                "target_lang": str(t_langs[0]) if isinstance(t_langs, (list, tuple)) and t_langs else "hin",
+                "page_count": int(bj.get("total_pages") or bj.get("completed_pages_count") or 0),
+                "mode": "background",
+                "error_message": bj.get("error") or "",
+                "created_at": bj.get("updated_at") or bj.get("started_at") or "",
+            })
+    merged_raw.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
 
     enriched: List[Dict[str, Any]] = []
     for raw_job in merged_raw:

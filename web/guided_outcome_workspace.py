@@ -462,6 +462,7 @@ def render_guided_outcome_workspace(
     on_stop_job: Optional[Callable[[str], None]] = None,
     on_send_to_nyayaflow: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_start_new_translation: Optional[Callable[[], None]] = None,
+    on_open_in_studio: Optional[Callable[[Dict[str, Any]], None]] = None,
     attention_jobs: Optional[List[Dict[str, Any]]] = None,
     worker_is_live: Optional[bool] = None,
     key_prefix: str = "journey",
@@ -705,6 +706,11 @@ def render_guided_outcome_workspace(
                     width="stretch",
                     key=f"{key_prefix}_open_studio_{jid}",
                 ):
+                    if callable(on_open_in_studio):
+                        try:
+                            on_open_in_studio(job_record)
+                        except Exception:
+                            pass
                     request_tab_navigation(
                         st.session_state,
                         "word",
@@ -903,6 +909,27 @@ def render_guided_outcome_workspace(
                         width="stretch",
                         key=f"{key_prefix}_closed_dl_pdf_{jid}",
                     )
+                elif callable(on_generate_final_artifacts):
+                    if st.button(
+                        "⚡ Generate & Save to Book Library",
+                        type="primary",
+                        width="stretch",
+                        key=f"{key_prefix}_closed_gen_pdf_{jid}",
+                        help="Builds the final PDF from this job's saved pages and publishes it directly to Book Library for download.",
+                    ):
+                        try:
+                            on_generate_final_artifacts(job_record, True)
+                        except Exception:
+                            pass
+                        st.rerun()
+                else:
+                    if st.button(
+                        "📚 Open Book Library →",
+                        width="stretch",
+                        key=f"{key_prefix}_closed_open_lib_{jid}",
+                    ):
+                        request_tab_navigation(st.session_state, "books")
+                        st.rerun()
             with r2:
                 if st.button(
                     "✏️ Reopen for Edits",
