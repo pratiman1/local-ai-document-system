@@ -1691,6 +1691,7 @@ def run_multilang_processing_stages(
     translate_images: bool = False,
     quality_mode: str = "balanced_1b",
     tone_profile: str = "natural_book",
+    precompleted_pages_by_lang: Optional[Dict[str, Dict[int, str]]] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1926,6 +1927,19 @@ def run_multilang_processing_stages(
                     dup_pnum_to_key: Dict[int, str] = {}
                     pnum_to_tm_key: Dict[int, str] = {}
 
+                    precomp_for_lang: Dict[int, str] = {}
+                    if isinstance(precompleted_pages_by_lang, dict):
+                        _raw_pre = precompleted_pages_by_lang.get(tgt_lang) or {}
+                        if isinstance(_raw_pre, dict):
+                            for _pk, _pv in _raw_pre.items():
+                                try:
+                                    _pnum_i = int(_pk)
+                                    _ptxt_s = str(_pv or "").strip()
+                                    if _pnum_i > 0 and _ptxt_s:
+                                        precomp_for_lang[_pnum_i] = _ptxt_s
+                                except Exception:
+                                    continue
+
                     for p_idx_c, pg_item in enumerate(pages_copy, start=1):
                         pn_c = int(pg_item.get("page_number", p_idx_c))
                         src_raw = str(pg_item.get("cleaned_text") or pg_item.get("text") or "").strip()
@@ -1946,6 +1960,15 @@ def run_multilang_processing_stages(
                             text=normalize_segment_text(src_raw),
                         )
                         pnum_to_tm_key[pn_c] = t_key
+                        if pn_c in precomp_for_lang:
+                            tm_cache_hits += 1
+                            cached_by_pnum[pn_c] = {
+                                **pg_item,
+                                "page_number": pn_c,
+                                "original_text": src_raw,
+                                "translated_text": precomp_for_lang[pn_c],
+                            }
+                            continue
                         hit_txt = active_tm_cache.get(t_key)
                         if hit_txt is not None:
                             tm_cache_hits += 1
@@ -1961,6 +1984,17 @@ def run_multilang_processing_stages(
                         else:
                             seen_key_to_first_pnum[t_key] = pn_c
                             uncached_pages.append(pg_item)
+
+                    # Immediately emit checkpoint/TM-restored pages so UI jumps directly to the
+                    # resumed checkpoint (e.g. Page 72/274) before translating remaining pages.
+                    _pre_done_count = 0
+                    if cached_by_pnum:
+                        for _pn_pre in sorted(cached_by_pnum.keys()):
+                            _pre_done_count += 1
+                            _trans_prog(cached_by_pnum[_pn_pre], _pre_done_count, total_pages, 0.0)
+
+                    def _trans_prog_uncached(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
+                        _trans_prog(page_dict, min(total_pages, _pre_done_count + completed), total_pages, eta)
 
                     inferred_by_pnum: Dict[int, Dict[str, Any]] = {}
                     if uncached_pages:
@@ -1982,7 +2016,7 @@ def run_multilang_processing_stages(
                                 resume_from_recovery=False,
                                 tenant_context=lang_ctx,
                                 storage_manager=storage_manager,
-                                progress_cb=_trans_prog,
+                                progress_cb=_trans_prog_uncached,
                                 cancel_check=(controller.is_cancelled_fn if controller is not None else None),
                                 pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
                             )
@@ -2008,7 +2042,6 @@ def run_multilang_processing_stages(
                         pn_r = int(pg_item.get("page_number", p_idx_r))
                         if pn_r in cached_by_pnum:
                             tp_final = cached_by_pnum[pn_r]
-                            _trans_prog(tp_final, p_idx_r, total_pages, 0.0)
                         elif pn_r in inferred_by_pnum:
                             tp_final = inferred_by_pnum[pn_r]
                         elif pn_r in dup_pnum_to_key:
@@ -3878,7 +3911,12 @@ def _render_bg_tracker_body(
             # Phase C: Live Per-Language Throughput Matrix for multi-language jobs
             _t_langs_live = list(latest.get("target_langs") or [])
             if len(_t_langs_live) > 1 and status in ("running", "pausing", "paused", "resuming"):
-                _tot_pgs_live = max(1, int(latest.get("total_pages") or done_pgs or 1))
+                _tot_pgs_live = int(latest.get("total_pages") or latest.get("total_units") or 0)
+                if _tot_pgs_live <= 0:
+                    _m_tot = re.search(r"\bof\s+(\d+)\b", str(_pbar_msg))
+                    if _m_tot:
+                        _tot_pgs_live = int(_m_tot.group(1))
+                _tot_pgs_live = max(1, _tot_pgs_live, done_pgs)
                 _spd_live = float(latest.get("pages_per_min") or 0.0)
                 _m_cols = st.columns(min(4, len(_t_langs_live)))
                 for _mi, _mlg in enumerate(_t_langs_live[:4]):
@@ -10530,6 +10568,49 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 tgt_ls = list(ckpt_r.get("target_langs") or ([row.get("target_lang")] if row.get("target_lang") else target_langs) or ["hin"])
                 bk_ctx = str(ckpt_r.get("book_context") or Path(orig_fn_r).stem)
                 _safe_max_w = int(st.session_state.get("translate_convert_max_workers") or 2)
+                # Hydrate already-completed pages from prior checkpoint / PageQueueStore / disk drafts
+                # so Retry From Failed Point skips Pages 1..N and resumes directly at Failed Page N+1!
+                _precomp_by_lang: Dict[str, Dict[int, str]] = {}
+                _ckpt_pages_map = ckpt_r.get("completed_pages_by_lang")
+                if isinstance(_ckpt_pages_map, dict):
+                    for _clg, _cmap in _ckpt_pages_map.items():
+                        if isinstance(_cmap, dict):
+                            _precomp_by_lang[str(_clg)] = {
+                                int(_k): str(_v) for _k, _v in _cmap.items() if str(_v or "").strip()
+                            }
+                for _lg_p in tgt_ls:
+                    _lg_key = str(_lg_p).strip().lower()
+                    _lang_map = dict(_precomp_by_lang.get(_lg_key) or {})
+                    if not _lang_map:
+                        try:
+                            _pb = bg_runner.get_partial_editor_bundle(
+                                current_user.tenant_id,
+                                target_jid,
+                                target_lang=_lg_key,
+                                user_id=current_user.user_id,
+                            )
+                            if isinstance(_pb, dict):
+                                for _pp in (_pb.get("pages") or []):
+                                    _ppn = int(_pp.get("page_number") or 0)
+                                    _ptx = str(_pp.get("translated_text") or "").strip()
+                                    if _ppn > 0 and _ptx:
+                                        _lang_map[_ppn] = _ptx
+                        except Exception:
+                            pass
+                    if not _lang_map and _lg_key == str(tgt_ls[0]).strip().lower():
+                        # Fallback: scan PageQueueStore spillover on disk for target_jid directly
+                        try:
+                            _upper_scan = max(int(row.get("completed_units") or 0), int(row.get("total_units") or 0), 500)
+                            for _pn_s in range(1, min(_upper_scan, 2000) + 1):
+                                _dp = bg_runner._page_store.load_page(current_user.tenant_id, target_jid, _pn_s)
+                                if isinstance(_dp, dict):
+                                    _dtx = str(_dp.get("translated_text") or "").strip()
+                                    if _dtx:
+                                        _lang_map[_pn_s] = _dtx
+                        except Exception:
+                            pass
+                    if _lang_map:
+                        _precomp_by_lang[_lg_key] = _lang_map
                 new_id = bg_runner.start_job(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.user_id,
@@ -10560,6 +10641,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         "preferred_output_format": preferred_output_format,
                         "literary_polish_mode": False if fallback_mode in ("human_only", "skip_polish_raw") else literary_polish_mode,
                         "translate_images": False if fallback_mode == "skip_image_text" else bool(translate_images),
+                        "precompleted_pages_by_lang": _precomp_by_lang or None,
                     },
                     thread_registry=get_default_thread_registry(),
                     auth_db=auth_db,

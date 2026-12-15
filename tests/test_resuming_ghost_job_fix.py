@@ -222,3 +222,88 @@ def test_guided_workspace_shows_stalled_warning_when_worker_not_live(tmp_path: P
     assert any("No Live Worker Running" in w for w in fake_st.warnings)
     assert any("Re-Launch Worker Now" in b for b in fake_st.buttons)
     assert any("Stop & Clear Stalled Job" in b for b in fake_st.buttons)
+
+
+def test_retry_from_failed_point_skips_precompleted_pages_zero_duplicate_work(tmp_path: Path):
+    import fitz
+    import web_app
+    from services.tenant_context import TenantJobContext
+    from services.storage_manager import StorageManager
+
+    # Build a 3-page PDF in memory
+    doc = fitz.open()
+    for i in range(1, 4):
+        p = doc.new_page()
+        p.insert_text((72, 72), f"Page {i} unique strategic content about India chapter {i}.")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    translated_calls = []
+
+    from types import SimpleNamespace
+
+    class _CountingTranslator:
+        def get_name(self):
+            return "CountingTestTranslator"
+
+        def is_available(self):
+            return True
+
+        def is_pair_supported(self, source_lang, target_lang):
+            return True
+
+        def translate(self, text, source=None, target=None, **kwargs):
+            translated_calls.append(text)
+            return SimpleNamespace(translated_text="हिन्दी अनुवाद पेज तीन भारत की रणनीतिक सामग्री।")
+
+        def translate_batch(self, texts, source=None, target=None, **kwargs):
+            out = []
+            for t in texts:
+                translated_calls.append(t)
+                out.append(SimpleNamespace(translated_text="हिन्दी अनुवाद पेज तीन भारत की रणनीतिक सामग्री।"))
+            return out
+
+    ctx = TenantJobContext.from_verified_auth(
+        tenant_id="ten_ckpt_test",
+        user_id="usr_ckpt_test",
+        job_id="job_ckpt_resume_1",
+    )
+    sm = StorageManager(base_dir=tmp_path / "tenants")
+    progress_events = []
+
+    res = web_app.run_multilang_processing_stages(
+        file_bytes=pdf_bytes,
+        original_filename="strategic_test.pdf",
+        source_lang="eng",
+        target_langs=["hin"],
+        mode="offline",
+        book_context="strategic_test",
+        translator=_CountingTranslator(),
+        ctx=ctx,
+        storage_manager=sm,
+        literary_polish_mode="off",
+        precompleted_pages_by_lang={
+            "hin": {
+                1: "हिन्दी पहले से पूर्ण पेज 1",
+                2: "हिन्दी पहले से पूर्ण पेज 2",
+            }
+        },
+        event_cb=lambda ev: progress_events.append(ev),
+    )
+
+    hin_pages = res["languages"]["hin"]["pages"]
+    assert len(hin_pages) == 3
+    # Pages 1 and 2 must be preserved verbatim from checkpoint, NOT re-translated
+    assert hin_pages[0]["translated_text"] == "हिन्दी पहले से पूर्ण पेज 1"
+    assert hin_pages[1]["translated_text"] == "हिन्दी पहले से पूर्ण पेज 2"
+    # ONLY Page 3 should have been sent to the translator!
+    assert len(translated_calls) == 1
+    assert "Page 3" in translated_calls[0]
+    assert "हिन्दी अनुवाद पेज तीन" in hin_pages[2]["translated_text"]
+    # Early Stage 2 progress must immediately emit precompleted pages (1, 2) before Page 3
+    stage2_completed = [
+        int(getattr(ev, "completed_pages", getattr(ev, "completed", 0)) or 0)
+        for ev in progress_events
+        if int(getattr(ev, "stage_num", 0)) == 2
+    ]
+    assert 2 in stage2_completed and 3 in stage2_completed
