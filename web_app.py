@@ -9775,13 +9775,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
         coordinator=job_coordinator,
         bg_runner=bg_runner,
     )
-    # Only render legacy background banner if there is an actively running in-memory job
-    # (prevents old stopped jobs from stacking on top of the 5-Step Guided Outcome Journey)
+    # Standardization Rule (One-Job = One-Card):
+    # Only render `Live Conversion Workflow` for actual translation jobs (`module != "studio_proofread"`)
+    # AND only when the user is on the `translate` tab (other tabs use the compact Cross-Tab Dock;
+    # Page Editing Studio renders its own dedicated 7-Gate Rework progress card).
+    _cur_nav_for_banner = str(
+        st.session_state.get("_pending_main_tab")
+        or st.session_state.get("active_main_tab")
+        or "translate"
+    )
     _active_live_bg = [
         _bj for _bj in bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
         if str(_bj.get("status") or "").lower() in ("running", "queued", "pausing", "resuming")
+        and str(_bj.get("module") or "") != "studio_proofread"
+        and not str(_bj.get("job_type") or "").startswith("studio_")
     ]
-    if _active_live_bg:
+    if _active_live_bg and _cur_nav_for_banner == "translate":
         _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
 
     # Sidebar: KLINGUA AI brand (Stacked Logo + Circular Badge), Account info, Sign Out, Languages, Mode
@@ -10568,19 +10577,30 @@ def _render_app_core(settings: WebServerSettings) -> None:
             key_prefix="guided_ws",
         )
     elif _durable_store is not None and _all_attention_jobs and active_main_tab != "translate":
-        _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
-        render_cross_tab_job_dock(
-            st,
-            durable_store=_durable_store,
-            user_id=current_user.user_id,
-            tenant_id=current_user.tenant_id,
-            active_tab_key=active_main_tab,
-            on_resume_worker=_dock_resume_worker,
-            on_pause_job=_dock_pause_job,
-            on_stop_job=_dock_stop_job,
-            on_resume_paused_job=_dock_resume_paused,
-            live_job_ids=_dock_live_ids,
+        # Avoid duplicating the progress card when Page Editing Studio is already showing its own live 7-Gate Studio card
+        _focus_is_studio_on_word = (
+            active_main_tab == "word"
+            and _focus_job is not None
+            and (
+                str(_focus_job.get("module") or "") == "studio_proofread"
+                or str(_focus_job.get("job_type") or "").startswith("studio_")
+            )
+            and str(_focus_job.get("status") or "").upper() in ("RUNNING", "QUEUED", "PAUSING", "PAUSED", "RESUMING")
         )
+        if not _focus_is_studio_on_word:
+            _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
+            render_cross_tab_job_dock(
+                st,
+                durable_store=_durable_store,
+                user_id=current_user.user_id,
+                tenant_id=current_user.tenant_id,
+                active_tab_key=active_main_tab,
+                on_resume_worker=_dock_resume_worker,
+                on_pause_job=_dock_pause_job,
+                on_stop_job=_dock_stop_job,
+                on_resume_paused_job=_dock_resume_paused,
+                live_job_ids=_dock_live_ids,
+            )
     else:
         if _journey_hidden and _focus_job is not None:
             _rh1, _rh2 = st.columns([3.2, 1.2])
