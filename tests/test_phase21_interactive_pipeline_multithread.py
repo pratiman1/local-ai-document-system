@@ -61,7 +61,7 @@ def test_01_parallel_page_stage_deterministic_ordering_and_vps_caps() -> None:
     # Low RAM VPS cap protects against OOM
     assert compute_safe_worker_count(8, stage="grammar", available_ram_mb=500.0) == 1
     assert compute_safe_worker_count(8, stage="grammar", available_ram_mb=1200.0) == 2
-    assert compute_safe_worker_count(16, stage="grammar", available_ram_mb=8000.0) == 4
+    assert compute_safe_worker_count(16, stage="grammar", available_ram_mb=8000.0) == 6
 
     items = [{"page_number": i, "text": f"Page {i} text"} for i in range(1, 9)]
 

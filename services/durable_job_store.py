@@ -394,6 +394,26 @@ class DurableJobStore:
             ).fetchone()
             return self._row_to_dict(row) if row else None
 
+    def list_jobs_for_user(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        limit: int = 80,
+    ) -> List[Dict[str, Any]]:
+        """Lists durable jobs owned by `(user_id, tenant_id)` ordered newest-first."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM background_jobs
+                WHERE user_id = ? AND tenant_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (str(user_id).strip(), str(tenant_id).strip(), max(1, int(limit))),
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
+
     def get_active_and_recent_jobs(
         self,
         *,

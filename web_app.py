@@ -4835,15 +4835,17 @@ def _render_word_studio_tab(
         with hc1:
             st.info(f"**👉 Next Recommended Step:** {_scard['next_step_label']}")
         with hc2:
-            if st.button(
+            _run_all4_clicked = st.button(
                 f"🚀 Run Complete AI Pipeline (All 4 Steps · {_bk_pg_cnt} Pages)",
                 type="primary",
                 width="stretch",
                 key=f"book_ai_run_all4_{_lk_top}",
                 help="Automatically runs: 1. Correct Translation → 2. 100% Grammar → 3. Input Alignment → 4. Human-Grade Literary Polish.",
-            ):
+            )
+            _pipe_progress_slot = st.empty()
+            if _run_all4_clicked:
                 _t0 = time.monotonic()
-                _pbar = st.progress(0.0, text="Starting complete 4-stage AI book enhancement...")
+                _pbar = _pipe_progress_slot.progress(0.0, text="Starting complete 4-stage AI book enhancement...")
                 _all_res = run_complete_book_ai_pipeline(
                     active_bundle,
                     model_name=_chosen_ai_m,
@@ -6439,8 +6441,9 @@ def _render_word_studio_tab(
         with ai_c3:
             st.text_input(
                 f"{SUGGESTED_AI_MODELS[ai_prov]['display_name']} API Key",
+                value=st.session_state.get("online_api_key", ""),
                 type="password",
-                key="online_api_key",
+                key="word_ai_online_api_key",
                 help="Kept strictly in browser session memory; never written to disk, SQLite, or logs.",
             )
 
@@ -6455,7 +6458,7 @@ def _render_word_studio_tab(
             )
 
         if enhance_one or enhance_all:
-            api_key_val = st.session_state.get("online_api_key", "")
+            api_key_val = str(st.session_state.get("word_ai_online_api_key") or st.session_state.get("online_api_key") or "")
             if not api_key_val.strip():
                 st.error("Please enter your API key above before running AI enhancement.")
             else:
