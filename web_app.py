@@ -10470,30 +10470,76 @@ def _render_app_core(settings: WebServerSettings) -> None:
         )
         if row is None:
             return False
+        orig_fn_r = str(row.get("original_filename") or "document.pdf")
+        resolved_input_bytes: Optional[bytes] = None
         in_path_raw = str(row.get("input_payload_path") or "").strip()
-        has_cached_input = False
         if in_path_raw:
             try:
                 p_in = Path(in_path_raw).resolve()
-                has_cached_input = bool(
-                    _durable_store.artifacts_root.resolve() in p_in.parents and p_in.is_file()
-                )
+                if _durable_store.artifacts_root.resolve() in p_in.parents and p_in.is_file():
+                    resolved_input_bytes = p_in.read_bytes()
             except Exception:
-                has_cached_input = False
-        if has_cached_input:
+                resolved_input_bytes = None
+
+        # Fallback 1: Look up the exact original source book in BookLineageStore (`books/source/`)
+        if resolved_input_bytes is None:
+            try:
+                from services.book_lineage_store import get_book_lineage_store as _get_lin_respawn
+                _lin_sbs = _get_lin_respawn().list_source_books(current_user.tenant_id, limit=200)
+                _match_sb = next(
+                    (
+                        sb for sb in _lin_sbs
+                        if str(sb.get("original_filename") or "").strip().lower() == orig_fn_r.strip().lower()
+                        or Path(str(sb.get("original_filename") or "")).stem.lower() == Path(orig_fn_r).stem.lower()
+                    ),
+                    None,
+                )
+                if _match_sb and _match_sb.get("stored_path"):
+                    _sp_p = Path(str(_match_sb["stored_path"])).resolve()
+                    if _sp_p.is_file():
+                        resolved_input_bytes = _sp_p.read_bytes()
+            except Exception:
+                resolved_input_bytes = None
+
+        # Fallback 2: Look up uploaded file inside tenant storage (`uploads/` or `books/source/`)
+        if resolved_input_bytes is None:
+            try:
+                _ctx_lk = auth_db.mint_verified_context_for_session(session_token)
+                _t_root = storage_manager.get_tenant_root(_ctx_lk)
+                _stem_lk = Path(orig_fn_r).stem
+                for _sub_dir in ("uploads", "books"):
+                    _sd = _t_root / _sub_dir
+                    if _sd.is_dir():
+                        _cands = sorted(
+                            (p for p in _sd.rglob(f"*{_stem_lk}*{Path(orig_fn_r).suffix}") if p.is_file()),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        if _cands:
+                            resolved_input_bytes = _cands[0].read_bytes()
+                            break
+            except Exception:
+                resolved_input_bytes = None
+
+        if resolved_input_bytes:
             try:
                 ctx_respawn = auth_db.mint_verified_context_for_session(session_token)
                 ckpt_r = dict(row.get("checkpoint_data") or {})
-                src_l = str(ckpt_r.get("source_lang") or source_lang or "eng")
-                tgt_ls = list(ckpt_r.get("target_langs") or target_langs or ["hin"])
-                bk_ctx = str(ckpt_r.get("book_context") or Path(str(row.get("original_filename") or "document")).stem)
-                new_id = bg_runner.resume_job_from_checkpoint(
-                    user_id=current_user.user_id,
+                src_l = str(ckpt_r.get("source_lang") or row.get("source_lang") or source_lang or "eng")
+                tgt_ls = list(ckpt_r.get("target_langs") or ([row.get("target_lang")] if row.get("target_lang") else target_langs) or ["hin"])
+                bk_ctx = str(ckpt_r.get("book_context") or Path(orig_fn_r).stem)
+                new_id = bg_runner.start_job(
                     tenant_id=current_user.tenant_id,
-                    job_id=target_jid,
+                    user_id=current_user.user_id,
+                    job_id=ctx_respawn.job_id,
+                    original_filename=orig_fn_r,
+                    source_lang=src_l,
+                    target_langs=tgt_ls,
+                    book_context=bk_ctx,
                     runner_fn=run_multilang_processing_stages,
                     runner_kwargs={
-                        "original_filename": str(row.get("original_filename") or "document.pdf"),
+                        "file_bytes": resolved_input_bytes,
+                        "original_filename": orig_fn_r,
                         "source_lang": src_l,
                         "target_langs": tgt_ls,
                         "mode": mode_choice,
@@ -10516,6 +10562,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     thread_registry=get_default_thread_registry(),
                     auth_db=auth_db,
                     job_coordinator=get_default_job_coordinator(),
+                    module=str(row.get("module") or "translator"),
+                    job_type=str(row.get("job_type") or "document_translation"),
+                    input_bytes=resolved_input_bytes,
+                    total_units=int(row.get("total_units") or 0),
+                    queue_if_busy=True,
                 )
                 if new_id:
                     _durable_store.force_stop_job(
@@ -10536,12 +10587,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
         fc_honest = dict(row.get("failure_checkpoint") or {})
         fc_honest["failed_page"] = done_u + 1
         fc_honest["total_pages"] = total_u if total_u > 0 else 0
+        fc_honest["succeeded_count"] = done_u
+        fc_honest["succeeded_summary"] = (
+            f"Pages 1–{done_u} ({done_u} pages) are safely saved on disk."
+            if done_u > 0
+            else "No pages completed before this interruption; source file can be re-selected in Step 1."
+        )
         fc_honest["plain_reason"] = (
-            "Original upload file is not cached on disk for automatic re-launch "
-            "(the previous server session ended before this job started translating)."
+            "Original upload file was not found in Durable Storage or Book Library for automatic re-launch."
         )
         fc_honest["recommended_fix"] = (
-            "Click 'Stop & Clear' below, then re-select the book from Library (or upload again) in Step 1 to start a fresh live translation."
+            "Re-select the book from Step 1 Book Library (or upload again) to resume cleanly, or click 'Close With Partial Outcome' to keep completed pages."
         )
         _durable_store.update_job_progress(
             target_jid,
