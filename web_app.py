@@ -10434,7 +10434,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
             )
 
     def _dock_stop_job(target_jid: str) -> None:
-        bg_runner.cancel_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        _cur_snap = bg_runner.get_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        if _cur_snap and _cur_snap.get("status") == "stopping":
+            bg_runner.force_release_stopping_job(
+                current_user.tenant_id, target_jid, user_id=current_user.user_id, model_mgr=model_mgr
+            )
+        else:
+            bg_runner.cancel_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
         if _durable_store is not None:
             _durable_store.force_stop_job(
                 target_jid,

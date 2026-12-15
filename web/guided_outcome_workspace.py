@@ -642,7 +642,8 @@ def render_guided_outcome_workspace(
                         st.rerun()
             with r2:
                 if callable(on_stop_job):
-                    if st.button("⏹️ Stop & Keep Pages", width="stretch", key=f"{key_prefix}_live_stop_{jid}"):
+                    _stop_lbl = "⚡ Force Clear & Release" if st_code == "STOPPING" else "⏹️ Stop & Keep Pages"
+                    if st.button(_stop_lbl, width="stretch", key=f"{key_prefix}_live_stop_{jid}"):
                         on_stop_job(jid)
                         st.rerun()
             with r3:

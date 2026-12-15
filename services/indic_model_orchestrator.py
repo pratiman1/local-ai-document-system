@@ -87,8 +87,26 @@ def plan_indian_language_core_models(
     fallback_model: Optional[Dict[str, Any]] = None
     if ready_offline:
         by_id = {m["model_id"]: m for m in ready_offline}
+        # Guard: on CPU-only hosts with < 12 GB RAM, NEVER auto-select unquantized FP32
+        # `indictrans2_1b` (~5.65 GB RSS -> swap-lock & 5-15 min uninterruptible C++ calls).
+        _is_low_ram_cpu = False
+        try:
+            import psutil  # type: ignore
+            _tot_gb = float(psutil.virtual_memory().total) / (1024 ** 3)
+            _has_cuda = False
+            try:
+                import torch as _t_chk
+                _has_cuda = bool(_t_chk.cuda.is_available())
+            except Exception:
+                _has_cuda = False
+            _is_low_ram_cpu = (not _has_cuda) and (_tot_gb < 12.0)
+        except Exception:
+            _is_low_ram_cpu = False
+
         # Metadata-driven selection: long literary books prefer Sarvam-Translate if on disk, else IndicTrans2
-        if page_count >= 15 and domain == "literary_book" and "sarvam_translate" in by_id:
+        if _is_low_ram_cpu:
+            order = ["indictrans2_1b_ct2", "indictrans2", "vak_translate", "sarvam_translate", "indictrans2_1b"]
+        elif page_count >= 15 and domain == "literary_book" and "sarvam_translate" in by_id:
             order = ["sarvam_translate", "indictrans2_1b_ct2", "indictrans2_1b", "indictrans2", "vak_translate"]
         else:
             order = ["indictrans2_1b_ct2", "indictrans2_1b", "indictrans2", "sarvam_translate", "vak_translate"]
@@ -160,6 +178,7 @@ def run_indic_core_refinement_pass(
     max_llm_pages: Optional[int] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """
     Core Post-Translation Offline Indian-Language Refinement Pass:
@@ -230,6 +249,18 @@ def run_indic_core_refinement_pass(
                 progress_cb(min(1.0, base + span * c / max(1, t)), msg)
         return _inner
 
+    if callable(cancel_check) and cancel_check():
+        return {
+            "unloaded_translator": unloaded_model_id,
+            "cancelled": True,
+            "total_pages": total,
+            "grammar_changed": 0,
+            "humanized_pages": 0,
+            "alignment_applied": eff_align,
+            "benchmark_score": 0,
+            "benchmark_grade": "D",
+        }
+
     # 1. 100% Indic Grammar & Punctuation
     g_res = fix_grammar_entire_book(
         sub_bundle,
@@ -237,6 +268,17 @@ def run_indic_core_refinement_pass(
         progress_cb=_cb(0.0, 0.35),
         transport_fn=transport_fn,
     )
+    if callable(cancel_check) and cancel_check():
+        return {
+            "unloaded_translator": unloaded_model_id,
+            "cancelled": True,
+            "total_pages": total,
+            "grammar_changed": int(g_res.get("changed_pages", 0)),
+            "humanized_pages": 0,
+            "alignment_applied": eff_align,
+            "benchmark_score": 0,
+            "benchmark_grade": "D",
+        }
 
     # 2. Exact Input-Matched Alignment & Typography across ALL pages
     if progress_cb is not None:
@@ -250,6 +292,18 @@ def run_indic_core_refinement_pass(
     for pg in pages:
         pg["alignment"] = eff_align
         pg["approved"] = True
+
+    if callable(cancel_check) and cancel_check():
+        return {
+            "unloaded_translator": unloaded_model_id,
+            "cancelled": True,
+            "total_pages": total,
+            "grammar_changed": int(g_res.get("changed_pages", 0)),
+            "humanized_pages": 0,
+            "alignment_applied": eff_align,
+            "benchmark_score": 0,
+            "benchmark_grade": "D",
+        }
 
     # 3. Human-Like Literary SOV Prose Polish
     h_res = humanize_literary_entire_book(

@@ -646,7 +646,12 @@ class IndicTrans2Translator(Translator):
             num_beams = max(1, int(getattr(self, "_num_beams", 2)))
             final_translations = []
 
+            from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
+            cancel_fn = get_active_cancel_check()
+
             for i in range(0, len(sentences), batch_size):
+                if cancel_fn is not None and cancel_fn():
+                    raise JobCancelledByUser("Translation cancelled by user.")
                 chunk_slice = sentences[i : i + batch_size]
                 batch = self._ip.preprocess_batch(chunk_slice, src_lang=src_flores, tgt_lang=tgt_flores)
 
@@ -661,17 +666,33 @@ class IndicTrans2Translator(Translator):
                 )
                 inputs = {k: v.to(device=torch.device("cpu")) for k, v in inputs.items()}
 
-                # Generate with deterministic low-RAM decoding
+                gen_kwargs: Dict[str, Any] = {
+                    "use_cache": True,
+                    "do_sample": False,
+                    "min_length": 0,
+                    "max_length": 256,
+                    "num_beams": num_beams,
+                    "num_return_sequences": 1,
+                }
+                if cancel_fn is not None:
+                    try:
+                        from transformers import StoppingCriteria, StoppingCriteriaList
+
+                        class _SingleCancelStop(StoppingCriteria):
+                            def __call__(self, input_ids, scores, **kwargs) -> bool:
+                                return bool(cancel_fn())
+
+                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_SingleCancelStop()])
+                    except Exception:
+                        pass
+
+                # Generate with deterministic low-RAM decoding + mid-token cancellation
                 with torch.inference_mode():
-                    outputs = self._model.generate(
-                        **inputs,
-                        use_cache=True,
-                        do_sample=False,
-                        min_length=0,
-                        max_length=256,
-                        num_beams=num_beams,
-                        num_return_sequences=1,
-                    )
+                    outputs = self._model.generate(**inputs, **gen_kwargs)
+
+                if cancel_fn is not None and cancel_fn():
+                    del inputs, outputs
+                    raise JobCancelledByUser("Translation cancelled mid-generation.")
 
                 # Decode
                 decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
@@ -712,13 +733,26 @@ class IndicTrans2Translator(Translator):
             ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
             tokenized_inputs.append(list(self._tokenizer.convert_ids_to_tokens(ids)))
 
-        ct2_results = self._ct2_translator.translate_batch(
-            tokenized_inputs,
-            beam_size=max(1, int(num_beams)),
-            max_decoding_length=max_length,
-            repetition_penalty=1.12,
-            no_repeat_ngram_size=3,
-        )
+        from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
+        cancel_fn = get_active_cancel_check()
+        if cancel_fn is not None and cancel_fn():
+            raise JobCancelledByUser("CTranslate2 translation cancelled by user.")
+
+        ct2_kwargs: Dict[str, Any] = {
+            "beam_size": max(1, int(num_beams)),
+            "max_decoding_length": max_length,
+            "repetition_penalty": 1.12,
+            "no_repeat_ngram_size": 3,
+        }
+        if cancel_fn is not None:
+            ct2_kwargs["callback"] = lambda _step_res: bool(cancel_fn())
+        try:
+            ct2_results = self._ct2_translator.translate_batch(tokenized_inputs, **ct2_kwargs)
+        except TypeError:
+            ct2_kwargs.pop("callback", None)
+            ct2_results = self._ct2_translator.translate_batch(tokenized_inputs, **ct2_kwargs)
+        if cancel_fn is not None and cancel_fn():
+            raise JobCancelledByUser("CTranslate2 translation cancelled mid-generation.")
         decoded: List[str] = []
         for res in ct2_results:
             hyp_tokens = res.hypotheses[0] if getattr(res, "hypotheses", None) else []

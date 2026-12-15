@@ -686,7 +686,7 @@ class BackgroundJobRunner:
                 # + Auto-Heal Quality Gate + Post-Refinement Exact Artifact Rebuild & Scorecard
                 _core_ref_summary = ""
                 _ref_warning = ""
-                if enable_core_indic_refinement and isinstance(bundle, dict):
+                if enable_core_indic_refinement and isinstance(bundle, dict) and not controller.is_cancelled:
                     try:
                         from exporters.format_writers import render_structured_document
                         from services.first_time_right_gate import build_first_time_right_scorecard
@@ -715,7 +715,10 @@ class BackgroundJobRunner:
                                 grammar_model_name=grammar_model_name,
                                 dominant_alignment=dominant_alignment,
                                 progress_cb=_on_ref_progress,
+                                cancel_check=controller.is_cancelled_fn,
                             )
+                            if r_out.get("cancelled") or controller.is_cancelled:
+                                break
                             # Post-Refinement Exact Artifact Protection:
                             # NEVER overwrite an exact-layout / photo-preserving artifact (.pdf with images,
                             # .jpg/.png, .docx/.pptx/.xlsx/.epub) with text-only `render_structured_document`!
@@ -1201,6 +1204,7 @@ class BackgroundJobRunner:
             if rec.get("status") not in ("queued", "running", "pausing", "paused", "resuming"):
                 return False
             rec["status"] = "stopping"
+            rec["stopping_since_mono"] = time.monotonic()
             rec["is_paused"] = False
             rec["is_cancelled"] = True
             rec["updated_at"] = _iso_now()
@@ -1223,6 +1227,58 @@ class BackgroundJobRunner:
             except Exception:
                 pass
         return changed
+
+    def force_release_stopping_job(
+        self,
+        tenant_id: str,
+        job_id: str,
+        *,
+        user_id: Optional[str] = None,
+        model_mgr: Optional[Any] = None,
+    ) -> bool:
+        """
+        Immediately escalates a stuck `stopping` job to `cancelled` (`STOPPED`),
+        releases the JobCoordinator slot, and unloads any heavy ML model weights
+        so the user is never locked out while a C++ thread unwinds.
+        """
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        coord_ref = None
+        with self._lock:
+            rec = self._jobs.get(key)
+            if rec is None or not self._matches_user(rec, user_id):
+                return False
+            rec["status"] = "cancelled"
+            rec["is_cancelled"] = True
+            rec["is_paused"] = False
+            rec["finished_at"] = _iso_now()
+            rec["updated_at"] = rec["finished_at"]
+            rec["message"] = "Stopped & slot released by user."
+            coord_ref = self._coordinators.pop(key, None)
+            self._persist_manifest(rec)
+            self._mirror_durable_progress(
+                key[1],
+                status="STOPPED",
+                current_stage_label=rec["message"],
+                event_type="status",
+                event_message="Force-released stuck STOPPING slot",
+                event_payload={"status": "STOPPED", "force_released": True},
+            )
+        if coord_ref is not None:
+            try:
+                coord_ref.release_job_slot(key[1], key[0])
+            except Exception:
+                pass
+        if model_mgr is not None:
+            try:
+                if hasattr(model_mgr, "unload_active_model"):
+                    model_mgr.unload_active_model()
+                elif hasattr(model_mgr, "unload_active"):
+                    model_mgr.unload_active()
+            except Exception:
+                pass
+        import gc as _gc_rel
+        _gc_rel.collect()
+        return True
 
     def set_skip_grammar(self, tenant_id: str, job_id: str, skip: bool) -> bool:
         """Toggles skipping optional Stage 3 enhancement on an active job."""
@@ -1251,6 +1307,17 @@ class BackgroundJobRunner:
         if clean_tenant and clean_tenant not in self._rehydrated_tenants:
             self.rehydrate_tenant_jobs(clean_tenant)
         key = (clean_tenant, clean_job)
+        should_auto_release = False
+        with self._lock:
+            rec = self._jobs.get(key)
+            if rec is None or not self._matches_user(rec, user_id):
+                return None
+            if rec.get("status") == "stopping":
+                st_mono = float(rec.get("stopping_since_mono") or 0.0)
+                if st_mono > 0.0 and (time.monotonic() - st_mono) >= 15.0:
+                    should_auto_release = True
+        if should_auto_release:
+            self.force_release_stopping_job(clean_tenant, clean_job, user_id=user_id)
         with self._lock:
             rec = self._jobs.get(key)
             if rec is None or not self._matches_user(rec, user_id):
