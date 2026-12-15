@@ -641,6 +641,8 @@ def translate_image_bytes(
     ocr_boxes_fn: Optional[Callable[[Image.Image, str], List[Dict[str, Any]]]] = None,
     glossary: Optional[Dict[str, str]] = None,
     label_overrides: Optional[Dict[int, str]] = None,
+    vlm_escalate_fn: Optional[Callable[[bytes, List[Dict[str, Any]], str], Dict[int, str]]] = None,
+    vlm_conf_threshold: float = 75.0,
 ) -> Dict[str, Any]:
     """
     Translates text labels inside an embedded diagram or picture image in-place.
@@ -677,6 +679,13 @@ def translate_image_bytes(
                     "translated_count": 0,
                     "labels": [],
                 }
+            # Phase D: Preserve original alpha channel (SMask/RGBA/LA) for PNG/WEBP re-injection
+            # and normalize CMYK/palette images cleanly to RGB before OCR & inpainting.
+            orig_alpha: Optional[Image.Image] = None
+            if pil_img.mode in ("RGBA", "LA"):
+                orig_alpha = pil_img.getchannel("A").copy()
+            elif pil_img.mode == "P" and "transparency" in pil_img.info:
+                orig_alpha = pil_img.convert("RGBA").getchannel("A").copy()
             pil_rgb = _to_rgb_white_bg(pil_img)
     except Exception:
         return {
@@ -710,7 +719,36 @@ def translate_image_bytes(
             "label_count": 0,
             "translated_count": 0,
             "labels": [],
+            "vlm_escalated_count": 0,
+            "needs_human_review_count": 0,
         }
+
+    # Phase D: Low-confidence (< 75%) full-context VLM escalation (full image + bbox coords)
+    vlm_escalated_count = 0
+    needs_human_review_count = 0
+    low_conf_boxes: List[Dict[str, Any]] = []
+    for idx_g, g_item in enumerate(grouped_labels):
+        raw_c = float(g_item.get("avg_conf", g_item.get("conf", 100.0)))
+        norm_c = raw_c * 100.0 if 0.0 < raw_c <= 1.0 else raw_c
+        if norm_c < float(vlm_conf_threshold):
+            low_conf_boxes.append({"index": idx_g, "bbox": g_item.get("bbox"), "text": g_item.get("text", ""), "conf": norm_c})
+    if low_conf_boxes:
+        vlm_fixes: Dict[int, str] = {}
+        if callable(vlm_escalate_fn):
+            try:
+                vlm_fixes = dict(vlm_escalate_fn(image_bytes, low_conf_boxes, source_lang) or {})
+            except Exception:
+                vlm_fixes = {}
+        for lcb in low_conf_boxes:
+            g_i = int(lcb["index"])
+            fixed_txt = str(vlm_fixes.get(g_i) or "").strip()
+            if fixed_txt:
+                grouped_labels[g_i]["text"] = fixed_txt
+                grouped_labels[g_i]["vlm_escalated"] = True
+                vlm_escalated_count += 1
+            else:
+                grouped_labels[g_i]["needs_human_review"] = True
+                needs_human_review_count += 1
 
     source_texts = [item["text"] for item in grouped_labels]
     translated_texts = _translate_diagram_labels(
@@ -881,8 +919,14 @@ def translate_image_bytes(
     if orig_format in ("JPEG", "JPG"):
         out_img.save(out_buf, format="JPEG", quality=92)
     elif orig_format == "WEBP":
+        if orig_alpha is not None and orig_alpha.size == out_img.size:
+            out_img = out_img.convert("RGBA")
+            out_img.putalpha(orig_alpha)
         out_img.save(out_buf, format="WEBP", quality=92)
     else:
+        if orig_alpha is not None and orig_alpha.size == out_img.size:
+            out_img = out_img.convert("RGBA")
+            out_img.putalpha(orig_alpha)
         out_img.save(out_buf, format="PNG")
 
     return {
@@ -891,4 +935,7 @@ def translate_image_bytes(
         "label_count": len(label_records),
         "translated_count": translated_count,
         "labels": label_records,
+        "vlm_escalated_count": vlm_escalated_count,
+        "needs_human_review_count": needs_human_review_count,
+        "alpha_preserved": bool(orig_alpha is not None and orig_format not in ("JPEG", "JPG")),
     }

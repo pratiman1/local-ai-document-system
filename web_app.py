@@ -431,18 +431,6 @@ def load_server_settings() -> WebServerSettings:
     )
 
 
-def get_or_create_session_identity() -> Tuple[str, str]:
-    """
-    Creates a unique canonical lowercase `(tenant_id, user_id)` for each Streamlit
-    browser session so no two users share directories, caches, or artifacts.
-    """
-    if "tenant_id" not in st.session_state:
-        st.session_state["tenant_id"] = f"sess_{uuid.uuid4().hex[:16]}"
-    if "user_id" not in st.session_state:
-        st.session_state["user_id"] = f"usr_{uuid.uuid4().hex[:12]}"
-    return st.session_state["tenant_id"], st.session_state["user_id"]
-
-
 def mint_job_context(tenant_id: str, user_id: str, job_id: Optional[str] = None) -> TenantJobContext:
     """Mints a verified TenantJobContext for a single isolated web processing job."""
     clean_job_id = job_id or f"job_{uuid.uuid4().hex[:16]}"
@@ -3887,6 +3875,20 @@ def _render_bg_tracker_body(
                 _disp_frac,
                 text=f"{_pbar_msg} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
             )
+            # Phase C: Live Per-Language Throughput Matrix for multi-language jobs
+            _t_langs_live = list(latest.get("target_langs") or [])
+            if len(_t_langs_live) > 1 and status in ("running", "pausing", "paused", "resuming"):
+                _tot_pgs_live = max(1, int(latest.get("total_pages") or done_pgs or 1))
+                _spd_live = float(latest.get("pages_per_min") or 0.0)
+                _m_cols = st.columns(min(4, len(_t_langs_live)))
+                for _mi, _mlg in enumerate(_t_langs_live[:4]):
+                    _mlg_label = SUPPORTED_LANGUAGES[_mlg].name if _mlg in SUPPORTED_LANGUAGES else str(_mlg).upper()
+                    _is_cur = (_mi == 0) or (str(_mlg_label).lower() in str(_pbar_msg).lower())
+                    _m_cols[_mi].metric(
+                        f"🌐 {_mlg_label}",
+                        f"{done_pgs}/{_tot_pgs_live}" if _is_cur else "Queued",
+                        f"{_spd_live:.1f} pg/min" if (_is_cur and _spd_live > 0) else ("Active" if _is_cur else "Waiting"),
+                    )
             if status == "queued" and latest.get("queue_position"):
                 qpos = int(latest.get("queue_position") or 1)
                 st.info(
@@ -10725,15 +10727,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 return {}
             _stem = Path(_fn).stem or "document"
             _src_in = str(jrec.get("input_payload_path") or "")
-            _rendered = render_structured_document(
-                _pgs,
-                output_format="pdf",
-                target_lang=_lg,
-                source_lang=str(jrec.get("source_lang") or "eng"),
-                doc_stem=_stem,
-                book_title=_bctx.replace("_", " "),
-                source_pdf_path=_src_in if (_src_in and Path(_src_in).is_file()) else None,
-            )
+            _src_ok = bool(_src_in and Path(_src_in).is_file())
+            if _src_ok and Path(_fn).suffix.lower() not in (".txt", ".md"):
+                _rendered = build_universal_exact_copy(
+                    original_filename=_fn,
+                    original_file_bytes=Path(_src_in).read_bytes(),
+                    source_pdf_path=_src_in if Path(_src_in).suffix.lower() == ".pdf" else None,
+                    translated_pages=_pgs,
+                    source_lang=str(jrec.get("source_lang") or "eng"),
+                    target_lang=_lg,
+                    doc_stem=_stem,
+                    tenant_id=current_user.tenant_id,
+                    translate_images=False,
+                )
+            else:
+                _rendered = render_structured_document(
+                    _pgs,
+                    output_format="pdf",
+                    target_lang=_lg,
+                    source_lang=str(jrec.get("source_lang") or "eng"),
+                    doc_stem=_stem,
+                    book_title=_bctx.replace("_", " "),
+                    source_pdf_path=_src_in if _src_ok else None,
+                )
             _clean_bctx = re.sub(r"[^A-Za-z0-9._-]+", "_", _bctx).strip("._") or "my_book"
             _dest_dir = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books", _clean_bctx, _lg)
             _dest_dir.mkdir(parents=True, exist_ok=True)
@@ -13334,15 +13350,31 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                                 break
                                 if _pgs_bl:
                                     _stem_bl = Path(str(job.get("original_filename") or "document")).stem
-                                    _rend_bl = render_structured_document(
-                                        _pgs_bl,
-                                        output_format="pdf",
-                                        target_lang=_t_lg_bl,
-                                        source_lang=str(job.get("source_lang") or "eng"),
-                                        doc_stem=_stem_bl,
-                                        book_title=_stem_bl.replace("_", " "),
-                                        source_pdf_path=job.get("source_file_path") if (job.get("source_file_path") and Path(str(job.get("source_file_path"))).is_file()) else None,
-                                    )
+                                    _src_bl = str(job.get("source_file_path") or "")
+                                    _src_bl_ok = bool(_src_bl and Path(_src_bl).is_file())
+                                    _orig_fn_bl = str(job.get("original_filename") or "document.pdf")
+                                    if _src_bl_ok and Path(_orig_fn_bl).suffix.lower() not in (".txt", ".md"):
+                                        _rend_bl = build_universal_exact_copy(
+                                            original_filename=_orig_fn_bl,
+                                            original_file_bytes=Path(_src_bl).read_bytes(),
+                                            source_pdf_path=_src_bl if Path(_src_bl).suffix.lower() == ".pdf" else None,
+                                            translated_pages=_pgs_bl,
+                                            source_lang=str(job.get("source_lang") or "eng"),
+                                            target_lang=_t_lg_bl,
+                                            doc_stem=_stem_bl,
+                                            tenant_id=current_user.tenant_id,
+                                            translate_images=False,
+                                        )
+                                    else:
+                                        _rend_bl = render_structured_document(
+                                            _pgs_bl,
+                                            output_format="pdf",
+                                            target_lang=_t_lg_bl,
+                                            source_lang=str(job.get("source_lang") or "eng"),
+                                            doc_stem=_stem_bl,
+                                            book_title=_stem_bl.replace("_", " "),
+                                            source_pdf_path=_src_bl if _src_bl_ok else None,
+                                        )
                                     _clean_bl = re.sub(r"[^A-Za-z0-9._-]+", "_", _stem_bl).strip("._") or "my_book"
                                     _dir_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books", _clean_bl, _t_lg_bl)
                                     _dir_bl.mkdir(parents=True, exist_ok=True)

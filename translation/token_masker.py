@@ -33,6 +33,7 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
     ("EQUATION", re.compile(r"\b[A-Za-z]\s*=\s*[A-Za-z0-9\^/*+\-()]+(?:\s*[+\-/*^]\s*[A-Za-z0-9\^()]+)*")),
     ("CHEM", re.compile(r"\b(?:H2O|CO2|NaCl|H2SO4|O2|N2|CH4|NH3|C6H12O6)\b")),
+    ("GOV_ID", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
     ("NUMBER", re.compile(r"(?<![A-Za-z0-9_])[₹$€£]?\d+(?:[.,:/\-]\d+)*%?(?![A-Za-z0-9_])")),
 )
 
@@ -78,11 +79,30 @@ def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
         if key in out:
             out = out.replace(key, original)
             continue
-        # Tolerate translator-inserted spaces like `⟦ NT000 ⟧` or `[NT000]`
+        # Tolerate translator-inserted spaces/brackets like `⟦ NT000 ⟧`, `[NT000]`, `<NT000>`, or bare `NT000`
         code = key.strip("⟦⟧")
-        fuzzy = re.compile(r"[⟦\[\(]\s*" + re.escape(code) + r"\s*[⟧\]\)]")
+        fuzzy = re.compile(r"[⟦\[\(<]?\s*" + re.escape(code) + r"\s*[⟧\]\)>]?")
         out = fuzzy.sub(lambda _m, orig=original: orig, out)
     return out
+
+
+def verify_mask_survival(restored_text: str, token_map: Dict[str, str]) -> Dict[str, Any]:
+    """
+    Verifies that 100% of masked non-translatable tokens survived NMT/LLM processing
+    and were restored verbatim in `restored_text`.
+    """
+    if not token_map:
+        return {"all_survived": True, "missing_tokens": [], "total_masked": 0}
+    txt = str(restored_text or "")
+    missing: List[str] = []
+    for _key, orig in token_map.items():
+        if orig not in txt:
+            missing.append(orig)
+    return {
+        "all_survived": len(missing) == 0,
+        "missing_tokens": missing,
+        "total_masked": len(token_map),
+    }
 
 
 def _is_mid_sentence_break(prev_text: str, next_text: str) -> bool:

@@ -395,12 +395,23 @@ class IndicTrans2Translator(Translator):
                 self._tokenizer = AutoTokenizer.from_pretrained(str(dir_path), trust_remote_code=True)
                 ct2_device = "cuda" if device == "cuda" else "cpu"
                 ct2_compute = "float16" if ct2_device == "cuda" else "int8"
-                intra = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "2")))
+                phys_cores = max(1, int(os.cpu_count() or 2))
+                if ct2_device == "cpu":
+                    if "LOCALAI_CT2_INTER_THREADS" in os.environ:
+                        inter_t = max(1, int(os.environ["LOCALAI_CT2_INTER_THREADS"]))
+                    else:
+                        inter_t = 2 if phys_cores >= 4 else 1
+                    intra_t = max(1, min(phys_cores // inter_t, int(os.environ.get("LOCALAI_TORCH_THREADS", str(max(1, phys_cores // inter_t))))))
+                    os.environ.setdefault("OMP_NUM_THREADS", str(intra_t))
+                else:
+                    inter_t = 1
+                    intra_t = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "2")))
                 self._ct2_translator = ctranslate2.Translator(
                     str(dir_path),
                     device=ct2_device,
                     compute_type=ct2_compute,
-                    intra_threads=intra,
+                    inter_threads=inter_t,
+                    intra_threads=intra_t,
                 )
                 self._current_direction = direction
                 return
@@ -741,6 +752,8 @@ class IndicTrans2Translator(Translator):
         ct2_kwargs: Dict[str, Any] = {
             "beam_size": max(1, int(num_beams)),
             "max_decoding_length": max_length,
+            "batch_type": "tokens",
+            "return_scores": False,
             "repetition_penalty": 1.12,
             "no_repeat_ngram_size": 3,
         }
@@ -749,7 +762,8 @@ class IndicTrans2Translator(Translator):
         try:
             ct2_results = self._ct2_translator.translate_batch(tokenized_inputs, **ct2_kwargs)
         except TypeError:
-            ct2_kwargs.pop("callback", None)
+            for _opt_k in ("callback", "batch_type", "return_scores"):
+                ct2_kwargs.pop(_opt_k, None)
             ct2_results = self._ct2_translator.translate_batch(tokenized_inputs, **ct2_kwargs)
         if cancel_fn is not None and cancel_fn():
             raise JobCancelledByUser("CTranslate2 translation cancelled mid-generation.")

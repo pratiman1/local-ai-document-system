@@ -280,6 +280,10 @@ def _translate_unique_texts(
     newly_translated_pairs: List[Tuple[str, str]] = []
     step = max(1, int(batch_size))
     total_unique = len(unique_to_translate)
+    # Phase B: Sort unique regions by token length so batched inference minimizes <pad> waste
+    if total_unique > 1:
+        from translation.fast_batch_scheduler import estimate_subword_tokens
+        unique_to_translate.sort(key=lambda item: estimate_subword_tokens(item[1]))
     if callable(progress_cb):
         try:
             progress_cb(0, max(1, total_unique), f"TM cache hits: {tm_hits} · Remaining regions: {total_unique}")
@@ -300,15 +304,31 @@ def _translate_unique_texts(
                     pass
             break
         chunk = unique_to_translate[i : i + step]
-        src_batch = [item[1] for item in chunk]
+        from translation.token_masker import (
+            mask_non_translatable_tokens,
+            unmask_non_translatable_tokens,
+            verify_mask_survival,
+        )
+        masked_pairs = [mask_non_translatable_tokens(item[1]) for item in chunk]
+        src_batch = [mp[0] for mp in masked_pairs]
         out_batch = translate_texts_fn(src_batch)
         if len(out_batch) != len(src_batch):
             raise RuntimeError(
                 f"Batch translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
             )
-        for (tk, _src_norm), raw_tr in zip(chunk, out_batch):
-            cleaned = check_and_fix_language_grammar(str(raw_tr or ""), target_lang=target_lang)["corrected_text"]
-            final_tr = cleaned or str(raw_tr or "")
+        for (tk, _src_norm), (_m_src, t_map), raw_tr in zip(chunk, masked_pairs, out_batch):
+            restored = unmask_non_translatable_tokens(str(raw_tr or ""), t_map)
+            surv = verify_mask_survival(restored, t_map)
+            if not surv["all_survived"] and t_map:
+                # Re-try unmasked translation if NMT dropped a placeholder token
+                try:
+                    retry_out = translate_texts_fn([_src_norm])
+                    if retry_out and str(retry_out[0] or "").strip():
+                        restored = str(retry_out[0])
+                except Exception:
+                    pass
+            cleaned = check_and_fix_language_grammar(restored, target_lang=target_lang)["corrected_text"]
+            final_tr = cleaned or restored
             newly_translated_pairs.append((tk, final_tr))
             for orig_idx in key_to_indices[tk]:
                 results[orig_idx] = final_tr

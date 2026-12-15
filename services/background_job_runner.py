@@ -80,6 +80,34 @@ class BackgroundJobRunner:
                     return 0
             return 0
 
+    def create_resilient_executor(self, tenant_id: str, *, max_concurrent: int = 4) -> Any:
+        """Creates a tenant-scoped Phase B ResilientPageExecutor backed by SerializedWALCheckpointStore."""
+        from services.resilient_page_executor import ResilientPageExecutor, SerializedWALCheckpointStore
+        clean_t = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(tenant_id or "default")).strip("._") or "default"
+        db_p = self._manifest_root / clean_t / "resilient_page_checkpoints.db"
+        return ResilientPageExecutor(
+            checkpoint_store=SerializedWALCheckpointStore(db_p),
+            max_concurrent=max_concurrent,
+        )
+
+    def create_streaming_pipeline(
+        self,
+        tenant_id: str,
+        *,
+        queue_maxsize: int = 8,
+        max_concurrent_translate: int = 4,
+    ) -> Any:
+        """Creates a tenant-scoped Phase C StreamingBookPipeline (bounded Queue max=8 + WAL checkpoints)."""
+        from services.resilient_page_executor import SerializedWALCheckpointStore
+        from services.streaming_book_pipeline import StreamingBookPipeline
+        clean_t = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(tenant_id or "default")).strip("._") or "default"
+        db_p = self._manifest_root / clean_t / "resilient_page_checkpoints.db"
+        return StreamingBookPipeline(
+            checkpoint_store=SerializedWALCheckpointStore(db_p),
+            queue_maxsize=queue_maxsize,
+            max_concurrent_translate=max_concurrent_translate,
+        )
+
     def _mirror_durable_progress(self, job_id: str, **kwargs: Any) -> None:
         store = self._durable_store
         if store is None:

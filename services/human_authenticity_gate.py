@@ -300,6 +300,12 @@ def run_blind_human_authenticity_certification(
     reverted_pages = 0
     engines_used: List[str] = []
 
+    from translation.token_masker import (
+        mask_non_translatable_tokens,
+        unmask_non_translatable_tokens,
+        verify_mask_survival,
+    )
+
     llm_budget = max(0, int(max_llm_pages))
     for idx, pg in enumerate(updated_pages):
         p_num = int(pg.get("page_number", idx + 1))
@@ -309,6 +315,13 @@ def run_blind_human_authenticity_certification(
         rep_before = audit_page_human_authenticity(src, cur_tr, target_lang=target_lang, page_number=p_num)
         final_rep = rep_before
 
+        # Strictly honor `is_human_locked == True` — NEVER overwrite human-locked pages!
+        if bool(pg.get("is_human_locked")):
+            final_rep["score_before"] = rep_before["score"]
+            final_rep["human_locked"] = True
+            page_reports.append(final_rep)
+            continue
+
         if auto_polish and rep_before["score"] < int(target_score) and cur_tr.strip():
             # First apply fast deterministic anti-calque cleanup
             cleaned = _deterministic_anti_calque_cleanup(cur_tr, target_lang)
@@ -316,22 +329,31 @@ def run_blind_human_authenticity_certification(
 
             candidate_text = cleaned
             engine = "deterministic_rules"
+            token_map: Dict[str, str] = {}
             if rep_clean["score"] < int(target_score) and llm_budget > 0:
                 llm_budget -= 1
                 hint = "; ".join(it["detail"] for it in rep_clean["issues"][:4])
+                masked_draft, token_map = mask_non_translatable_tokens(cleaned)
                 llm_out, engine = _call_active_humanizer_llm(
                     src,
-                    cleaned,
+                    masked_draft,
                     target_lang=target_lang,
                     tone_profile=tone_profile,
                     issues_hint=hint,
                     llm_fn=llm_fn,
                 )
-                candidate_text = _deterministic_anti_calque_cleanup(llm_out, target_lang)
+                unmasked = unmask_non_translatable_tokens(llm_out, token_map)
+                candidate_text = _deterministic_anti_calque_cleanup(unmasked, target_lang)
 
-            # Zero-hallucination safety verification against original draft
+            # Mask-Survival + Zero-hallucination safety verification against original draft
+            surv = verify_mask_survival(candidate_text, token_map)
             chk = safety.check_safety(src, cur_tr, candidate_text, target_lang=target_lang)
-            if chk.get("is_valid", True) and not chk.get("is_flagged", False) and candidate_text.strip():
+            if (
+                surv["all_survived"]
+                and chk.get("is_valid", True)
+                and not chk.get("is_flagged", False)
+                and candidate_text.strip()
+            ):
                 rep_after = audit_page_human_authenticity(src, candidate_text, target_lang=target_lang, page_number=p_num)
                 if rep_after["score"] >= rep_before["score"]:
                     pg["translated_text"] = candidate_text
