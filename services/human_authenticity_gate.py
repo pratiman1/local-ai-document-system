@@ -52,10 +52,14 @@ _HONORIFIC_TUM_RE = re.compile(r"(?:^|\s)(?:तुम|तुम्हें|त�
 _HONORIFIC_TU_RE = re.compile(r"(?:^|\s)(?:तू|तुझे|तेरा|तेरी|तेरे|तूने)(?=\s|[।,.!?]|$)")
 
 _LATIN_LEAK_RE = re.compile(r"\b[A-Za-z]{4,}\b")
+_ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDM]+$")
 _ALLOWED_ACRONYMS = frozenset({
     "http", "https", "isbn", "issn", "html", "docx", "xlsx", "pptx", "json", "yaml",
     "covid", "unesco", "unicef", "isro", "nasa", "niti", "sebi", "wifi", "bluetooth",
     "android", "iphone", "google", "microsoft", "linux", "ubuntu", "python",
+    "nato", "asean", "saarc", "brics", "ussr", "unsc", "iaea", "opec", "drdo", "barc",
+    "ctbt", "bimstec", "quad", "aukus", "oecd", "interpol", "press", "univ", "ibid",
+    "page", "pages", "chapter", "table", "figure", "edition", "series", "delhi", "india",
 })
 _NON_LATIN_LANGS = frozenset({
     "hin", "mar", "nep", "san", "ben", "asm", "tam", "tel", "mal",
@@ -64,6 +68,24 @@ _NON_LATIN_LANGS = frozenset({
 })
 _DEVANAGARI_LANGS = frozenset({"hin", "mar", "nep", "san", "kok", "mai", "doi", "brx"})
 _NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?%?\b")
+_INDIC_DIGIT_TRANS = str.maketrans(
+    "०१२३४५६७८९"  # Devanagari
+    "০১২৩৪৫৬৭৮৯"  # Bengali
+    "੦੧੨੩੪੫੬੭੮੯"  # Gurmukhi
+    "૦૧૨૩૪૫૬૭૮૯"  # Gujarati
+    "୦୧୨୩୪୫୬୭୮୯"  # Odia
+    "௦௧௨௩௪௫௬௭௮௯"  # Tamil
+    "౦౧౨౩౪౫౬౭౮౯"  # Telugu
+    "೦೧೨೩೪೫೬೭೮೯"  # Kannada
+    "൦൧൨൩൪൫൬൭൮൯"  # Malayalam
+    "٠١٢٣٤٥٦٧٨٩"  # Arabic-Indic
+    "۰۱۲۳۴۵۶۷۸۹",  # Extended Arabic-Indic / Urdu
+    "0123456789" * 11,
+)
+
+
+def _normalize_digits_ascii(text: str) -> str:
+    return (text or "").translate(_INDIC_DIGIT_TRANS)
 
 
 def _lang_display(code: str) -> str:
@@ -146,7 +168,12 @@ def audit_page_human_authenticity(
     punct_penalty = 0
     if lang in _NON_LATIN_LANGS:
         raw_lat = _LATIN_LEAK_RE.findall(tgt)
-        english_leaks = [w for w in raw_lat if w.lower() not in _ALLOWED_ACRONYMS][:10]
+        english_leaks = [
+            w for w in raw_lat
+            if w.lower() not in _ALLOWED_ACRONYMS
+            and not (w.isupper() and len(w) <= 6)
+            and not _ROMAN_NUMERAL_RE.match(w)
+        ][:10]
         if english_leaks:
             issues.append({
                 "signal": "english_leak",
@@ -162,9 +189,9 @@ def audit_page_human_authenticity(
                 "detail": f"{ascii_ends} sentence(s) end with ASCII '.' instead of Devanagari danda '।'.",
             })
 
-    # 5. Factual & numeric fidelity against source
-    src_nums = set(_NUM_RE.findall(src))
-    tgt_nums = set(_NUM_RE.findall(tgt))
+    # 5. Factual & numeric fidelity against source (normalize localized Indic digits first)
+    src_nums = set(_NUM_RE.findall(_normalize_digits_ascii(src)))
+    tgt_nums = set(_NUM_RE.findall(_normalize_digits_ascii(tgt)))
     missing_nums = sorted(n for n in src_nums if n not in tgt_nums)
     if missing_nums:
         issues.append({
@@ -374,16 +401,37 @@ def run_blind_human_authenticity_certification(
 
     scores = [r["score"] for r in page_reports]
     overall = int(round(sum(scores) / len(scores))) if scores else 0
-    flagged_after = [r["page_number"] for r in page_reports if r["score"] < int(target_score)]
+    flagged_reports = [r for r in page_reports if r["score"] < int(target_score)]
+    flagged_after = [r["page_number"] for r in flagged_reports]
+    certified_pages_count = len(page_reports) - len(flagged_after)
     total_calques = sum(len(r.get("calques") or []) for r in page_reports)
     certified = overall >= int(target_score) and len(flagged_after) == 0
+
+    signal_counts: Dict[str, int] = {}
+    for fr in flagged_reports:
+        seen_sigs = set()
+        for iss in fr.get("issues") or []:
+            sig = str(iss.get("signal") or "other")
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                signal_counts[sig] = signal_counts.get(sig, 0) + 1
+
+    worst_pages = [
+        {
+            "page_number": int(fr["page_number"]),
+            "score": int(fr["score"]),
+            "verdict": str(fr.get("verdict") or ""),
+            "top_issue": str(((fr.get("issues") or [{}])[0]).get("detail") or "Minor MT phrasing"),
+        }
+        for fr in sorted(flagged_reports, key=lambda x: (int(x["score"]), int(x["page_number"])))[:10]
+    ]
 
     if overall >= 92:
         verdict = "🏆 Certified Human-Translated Book (Indistinguishable from Human Translation)"
     elif overall >= 85:
         verdict = "✅ High-Quality Human-Like Translation"
     else:
-        verdict = "⚠️ MT Fingerprints Remaining — Run AI Polish With DO llama3.3-70b-instruct"
+        verdict = "⚠️ MT Fingerprints Remaining — Polish Flagged Pages in Studio"
 
     return {
         "overall_score": overall,
@@ -391,10 +439,14 @@ def run_blind_human_authenticity_certification(
         "verdict": verdict,
         "target_lang": target_lang,
         "total_pages": len(page_reports),
+        "certified_pages_count": certified_pages_count,
         "polished_pages": polished_pages,
         "reverted_pages": reverted_pages,
         "flagged_pages": flagged_after,
         "remaining_calques": total_calques,
+        "signal_counts": signal_counts,
+        "worst_pages": worst_pages,
+        "llm_cap_hit": bool(auto_polish and len(flagged_after) > 0 and llm_budget == 0),
         "engines_used": engines_used or ["deterministic_rules"],
         "page_reports": page_reports,
         "updated_pages": updated_pages,

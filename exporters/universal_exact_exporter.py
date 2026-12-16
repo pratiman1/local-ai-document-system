@@ -244,7 +244,10 @@ def _translate_unique_texts(
     results: List[Optional[str]] = [None] * len(texts)
     key_to_indices: Dict[str, List[int]] = {}
     unique_to_translate: List[Tuple[str, str]] = []
+    poisoned_tm_keys: List[str] = []
     tm_hits = 0
+
+    from translation.script_guard import is_target_script_clean
 
     for idx, raw in enumerate(texts):
         s = str(raw or "")
@@ -262,14 +265,22 @@ def _translate_unique_texts(
         if tm_cache is not None:
             cached = tm_cache.get(t_key)
             if cached is not None:
-                results[idx] = cached
-                tm_hits += 1
-                continue
+                if is_target_script_clean(cached, target_lang):
+                    results[idx] = cached
+                    tm_hits += 1
+                    continue
+                poisoned_tm_keys.append(t_key)
         if t_key in key_to_indices:
             key_to_indices[t_key].append(idx)
         else:
             key_to_indices[t_key] = [idx]
             unique_to_translate.append((t_key, norm))
+
+    if poisoned_tm_keys and tm_cache is not None and hasattr(tm_cache, "delete_keys"):
+        try:
+            tm_cache.delete_keys(poisoned_tm_keys)
+        except Exception as _evict_exc:
+            logger.warning("Could not evict poisoned TM keys: %s", _evict_exc)
 
     if batch_size is None:
         try:
@@ -341,7 +352,12 @@ def _translate_unique_texts(
                 pass
 
     if tm_cache is not None and newly_translated_pairs:
-        tm_cache.put_many(tenant_id, newly_translated_pairs)
+        clean_tm_pairs = [
+            (tk, val) for tk, val in newly_translated_pairs
+            if is_target_script_clean(val, target_lang)
+        ]
+        if clean_tm_pairs:
+            tm_cache.put_many(tenant_id, clean_tm_pairs)
 
     return [r if r is not None else str(orig) for r, orig in zip(results, texts)]
 
@@ -680,6 +696,10 @@ def export_exact_pdf_copy(
     except Exception:
         pass
 
+    from translation.script_guard import audit_pdf_target_script
+
+    script_audit = audit_pdf_target_script(final_pdf_bytes, target_lang)
+
     return {
         "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="pdf"),
         "bytes": final_pdf_bytes,
@@ -694,6 +714,7 @@ def export_exact_pdf_copy(
         "translated_regions": region_map,
         "translated_images_count": translated_images_count,
         "translated_image_labels_count": translated_image_labels_count,
+        "script_audit": script_audit,
     }
 
 

@@ -1687,26 +1687,41 @@ _TARGET_SCRIPT_RANGES: Dict[str, Tuple[int, int]] = {
 
 def _text_matches_target_script(text: str, target_lang: str) -> bool:
     """
-    Guards against cross-language cache/checkpoint contamination (e.g. Hindi Devanagari
-    accidentally loaded as Tamil/Bengali/Telugu). Returns False only when text clearly
-    belongs to a DIFFERENT Indic/Arabic script with zero target-script characters.
+    Strict target-script purity guard against BOTH 100% wrong-language contamination
+    (e.g. Hindi Devanagari stored under Tamil) AND mixed-language contamination
+    (e.g. Hindi + Tamil mixed in the same page or region).
     """
-    norm_lg = str(target_lang or "").strip().lower()
-    rng = _TARGET_SCRIPT_RANGES.get(norm_lg)
-    if rng is None or not text:
-        return True
-    lo, hi = rng
-    tgt_hits = 0
-    other_indic_hits = 0
-    for ch in text:
-        cp = ord(ch)
-        if lo <= cp <= hi:
-            tgt_hits += 1
-        elif (0x0600 <= cp <= 0x06FF) or (0x0900 <= cp <= 0x0DFF):
-            other_indic_hits += 1
-    if other_indic_hits >= 10 and tgt_hits == 0:
-        return False
-    return True
+    from translation.script_guard import is_target_script_clean
+
+    return is_target_script_clean(text, target_lang, max_foreign_ratio=0.15)
+
+
+def _resolve_exact_artifact_bytes(eart: Optional[Dict[str, Any]]) -> Tuple[bytes, str]:
+    """
+    Returns verified downloadable bytes for an exact-copy artifact, falling back to
+    the persisted disk path if in-memory bytes are empty/evicted.
+    Returns `(bytes, error_reason)`.
+    """
+    if not isinstance(eart, dict):
+        return b"", "Artifact metadata unavailable."
+    raw = eart.get("bytes")
+    ext = str(eart.get("format_ext") or Path(str(eart.get("filename") or "")).suffix or "").lower()
+    if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+        b_out = bytes(raw)
+        if ext != ".pdf" or b_out[:4] == b"%PDF":
+            return b_out, ""
+    disk_p = str(eart.get("path") or "").strip()
+    if disk_p:
+        try:
+            p_obj = Path(disk_p)
+            if p_obj.is_file() and p_obj.stat().st_size > 0:
+                b_disk = p_obj.read_bytes()
+                if ext != ".pdf" or b_disk[:4] == b"%PDF":
+                    eart["bytes"] = b_disk
+                    return b_disk, ""
+        except Exception as _read_exc:
+            return b"", f"Could not read output file from disk: {sanitize_error_message(_read_exc)}"
+    return b"", "Output file bytes missing or unreadable on disk — open Book Library to rebuild."
 
 
 def run_multilang_processing_stages(
@@ -1989,6 +2004,7 @@ def run_multilang_processing_stages(
                                 except Exception:
                                     continue
 
+                    poisoned_stage2_tm_keys: List[str] = []
                     for p_idx_c, pg_item in enumerate(pages_copy, start=1):
                         pn_c = int(pg_item.get("page_number", p_idx_c))
                         src_raw = str(pg_item.get("cleaned_text") or pg_item.get("text") or "").strip()
@@ -2019,20 +2035,29 @@ def run_multilang_processing_stages(
                             }
                             continue
                         hit_txt = active_tm_cache.get(t_key)
-                        if hit_txt is not None and _text_matches_target_script(hit_txt, tgt_lang):
-                            tm_cache_hits += 1
-                            cached_by_pnum[pn_c] = {
-                                **pg_item,
-                                "page_number": pn_c,
-                                "original_text": src_raw,
-                                "translated_text": hit_txt,
-                            }
-                        elif t_key in seen_key_to_first_pnum:
+                        if hit_txt is not None:
+                            if _text_matches_target_script(hit_txt, tgt_lang):
+                                tm_cache_hits += 1
+                                cached_by_pnum[pn_c] = {
+                                    **pg_item,
+                                    "page_number": pn_c,
+                                    "original_text": src_raw,
+                                    "translated_text": hit_txt,
+                                }
+                                continue
+                            poisoned_stage2_tm_keys.append(t_key)
+                        if t_key in seen_key_to_first_pnum:
                             tm_dedup_hits += 1
                             dup_pnum_to_key[pn_c] = t_key
                         else:
                             seen_key_to_first_pnum[t_key] = pn_c
                             uncached_pages.append(pg_item)
+
+                    if poisoned_stage2_tm_keys and hasattr(active_tm_cache, "delete_keys"):
+                        try:
+                            active_tm_cache.delete_keys(poisoned_stage2_tm_keys)
+                        except Exception as _evict_exc:
+                            logger.warning("Could not evict poisoned Stage-2 TM keys: %s", _evict_exc)
 
                     # Immediately emit checkpoint/TM-restored pages so UI jumps directly to the
                     # resumed checkpoint (e.g. Page 72/274) before translating remaining pages.
@@ -2078,7 +2103,7 @@ def run_multilang_processing_stages(
                             tm_inferred_pages += 1
                             tk = pnum_to_tm_key.get(pn_t)
                             tr_val = str(tp.get("translated_text") or "").strip()
-                            if tk and tr_val:
+                            if tk and tr_val and _text_matches_target_script(tr_val, tgt_lang):
                                 new_tm_pairs.append((tk, tr_val))
                         if new_tm_pairs:
                             active_tm_cache.put_many(lang_ctx.tenant_id, new_tm_pairs)
@@ -2485,6 +2510,8 @@ def run_multilang_processing_stages(
                                 _t_paras = [x.strip() for x in str(_sp.get("translated_text") or "").split("\n") if x.strip()]
                                 if len(_s_paras) == len(_t_paras):
                                     for _so, _to in zip(_s_paras, _t_paras):
+                                        if not _text_matches_target_script(_to, tgt_lang):
+                                            continue
                                         _nk = compute_tm_key(
                                             tenant_id=lang_ctx.tenant_id,
                                             source_lang=source_lang,
@@ -3898,15 +3925,20 @@ def _render_bg_tracker_body(
     if unviewed:
         for u_job in unviewed[:3]:
             ujid = str(u_job.get("id") or "")
+            _u_lang = str(u_job.get("target_lang") or "").strip().lower()
+            _u_lang_lbl = SUPPORTED_LANGUAGES[_u_lang].name if _u_lang in SUPPORTED_LANGUAGES else (_u_lang.upper() if _u_lang else "Target")
+            _u_out_name = Path(str(u_job.get("final_output_path") or "")).name
             with st.container(border=True):
-                uc1, uc2, uc3 = st.columns([3.8, 1.4, 1.0])
+                uc1, uc2, uc3 = st.columns([3.8, 1.5, 1.0])
                 with uc1:
                     st.markdown(
                         f"#### 🎉 Completed While You Were Away — `{u_job.get('original_filename') or ujid}`\n"
-                        f"Module: `{u_job.get('module', 'translator')}` · "
+                        f"Language: **{_u_lang_lbl}** · Module: `{u_job.get('module', 'translator')}` · "
                         f"`{int(u_job.get('completed_units') or 0)}` unit(s) finished · "
                         f"Completed at `{str(u_job.get('completed_at') or '')[:19].replace('T', ' ')} UTC`"
                     )
+                    if _u_out_name:
+                        st.caption(f"Artifact: `{_u_out_name}`")
                 with uc2:
                     if u_job.get("final_output_path"):
                         prep_key = f"durable_art_ready_{ujid}"
@@ -3917,15 +3949,30 @@ def _render_bg_tracker_body(
                                 job_id=ujid,
                             )
                             if art_tup:
+                                _art_mb = len(art_tup[0]) / (1024.0 * 1024.0)
+                                _sz_txt = f"{_art_mb:.1f} MB" if _art_mb >= 1.0 else f"{max(1, len(art_tup[0]) // 1024)} KB"
                                 st.download_button(
-                                    "⬇️ Download Output",
+                                    f"⬇️ Download {_u_lang_lbl} ({_sz_txt})",
                                     data=art_tup[0],
                                     file_name=art_tup[1],
                                     mime=art_tup[2],
                                     key=f"durable_dl_{ujid}",
                                     type="primary",
+                                    on_click="ignore",
                                     width="stretch",
                                 )
+                                # Check PDF script purity across start/middle/end pages
+                                if _u_lang and str(art_tup[1]).lower().endswith(".pdf"):
+                                    _away_aud_k = f"_away_script_aud_{ujid}_{len(art_tup[0])}"
+                                    if _away_aud_k not in st.session_state:
+                                        from translation.script_guard import audit_pdf_target_script as _aud_pdf_away
+                                        st.session_state[_away_aud_k] = _aud_pdf_away(art_tup[0], _u_lang)
+                                    _away_aud = st.session_state[_away_aud_k]
+                                    if isinstance(_away_aud, dict) and not _away_aud.get("ok", True):
+                                        st.warning(
+                                            f"⚠️ Script warning: expected **{_away_aud.get('expected_script')}**, "
+                                            f"found **{_away_aud.get('detected_script')}**. Open Step 3 Preview to re-translate cleanly."
+                                        )
                         else:
                             if st.button("📦 Prepare Download", key=f"durable_prep_{ujid}", width="stretch"):
                                 st.session_state[prep_key] = True
@@ -9873,6 +9920,7 @@ def _render_predownload_viewer_and_hitl(
             file_name=filename,
             mime=mime,
             type="primary",
+            on_click="ignore",
             width="stretch",
             key=f"{key_prefix}_dl_validated_{filename}_{hist_obj.count}",
         )
@@ -10768,8 +10816,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if isinstance(_ckpt_pages_map, dict):
                     for _clg, _cmap in _ckpt_pages_map.items():
                         if isinstance(_cmap, dict):
-                            _precomp_by_lang[str(_clg)] = {
-                                int(_k): str(_v) for _k, _v in _cmap.items() if str(_v or "").strip()
+                            _clg_s = str(_clg).strip().lower()
+                            _precomp_by_lang[_clg_s] = {
+                                int(_k): str(_v)
+                                for _k, _v in _cmap.items()
+                                if str(_v or "").strip() and _text_matches_target_script(str(_v), _clg_s)
                             }
                 for _lg_p in tgt_ls:
                     _lg_key = str(_lg_p).strip().lower()
@@ -12223,16 +12274,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     ecols = st.columns(max(1, len(exact_ready_langs)))
                     for ecol, elg in zip(ecols, exact_ready_langs):
                         eart = multi_bundle["languages"][elg]["exact_copy_artifact"]
+                        _dl_bytes, _dl_err = _resolve_exact_artifact_bytes(eart)
                         with ecol:
-                            st.download_button(
-                                label=f"⬇️ Download {code_to_label.get(elg, elg)} ({eart['filename']})",
-                                data=eart["bytes"],
-                                file_name=eart["filename"],
-                                mime=eart["mime"],
-                                type="primary",
-                                key=f"instant_exact_dl_{elg}_{eart['filename']}",
-                                width="stretch",
-                            )
+                            if _dl_bytes:
+                                _sz_mb = len(_dl_bytes) / (1024.0 * 1024.0)
+                                _sz_lbl = f"{_sz_mb:.1f} MB" if _sz_mb >= 1.0 else f"{max(1, len(_dl_bytes) // 1024)} KB"
+                                st.download_button(
+                                    label=f"⬇️ Download {code_to_label.get(elg, elg)} ({_sz_lbl})",
+                                    data=_dl_bytes,
+                                    file_name=eart["filename"],
+                                    mime=eart["mime"],
+                                    type="primary",
+                                    on_click="ignore",
+                                    key=f"instant_exact_dl_{elg}_{eart['filename']}",
+                                    width="stretch",
+                                )
+                            else:
+                                st.button(
+                                    f"⚠️ {code_to_label.get(elg, elg)} Unavailable",
+                                    disabled=True,
+                                    help=_dl_err,
+                                    key=f"instant_exact_missing_{elg}_{eart.get('filename', 'file')}",
+                                    width="stretch",
+                                )
                             diag_txt = ""
                             if int(eart.get("translated_images_count", 0)) > 0:
                                 diag_txt = (
@@ -12240,24 +12304,33 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     f"({int(eart.get('translated_image_labels_count', 0))} labels)"
                                 )
                             st.caption(
-                                f"Format: `{eart['format_ext'].upper()}` · "
+                                f"`{eart.get('filename', '')}` · Format: `{eart['format_ext'].upper()}` · "
                                 f"Pictures preserved: **{eart.get('preserved_images', 0)}** · "
                                 f"Graphic collisions: **{eart.get('collision_count', 0)}**"
                                 f"{diag_txt}"
                             )
                     with st.expander("🕵️ Blind Human-Translation Certification Gate (Claude / ChatGPT Audit)", expanded=False):
                         st.caption(
-                            "Audits every page against the 6 signals Claude & ChatGPT use to detect machine translation "
+                            "Audits every page against the 6 signals human editors & LLMs use to spot machine translation "
                             "(calques, literal idioms, honorific drift, mechanical rhythm, English leaks, factual numbers) "
-                            "and automatically rewrites ONLY flagged pages using your active AI engine (DO llama3.3-70b-instruct → Ollama → Rules)."
+                            "and gives you clear next actions to reach publication-grade human quality."
                         )
-                        _auth_lg = exact_ready_langs[0]
+                        _auth_lg = (
+                            exact_ready_langs[0]
+                            if len(exact_ready_langs) == 1
+                            else st.selectbox(
+                                "Language to Audit",
+                                options=exact_ready_langs,
+                                format_func=lambda lg: code_to_label.get(lg, lg),
+                                key="step3_blind_audit_lang_sel",
+                            )
+                        )
                         _auth_bundle = multi_bundle["languages"][_auth_lg]
                         _auth_key = f"blind_human_cert_{_auth_lg}_{_auth_bundle.get('doc_stem', 'doc')}"
                         ac_b1, ac_b2 = st.columns([1.8, 1.4])
                         with ac_b1:
                             if st.button(
-                                "🕵️ Run Blind Human Audit & Auto-Polish Flagged Pages",
+                                f"🕵️ Run Blind Human Audit ({code_to_label.get(_auth_lg, _auth_lg)})",
                                 type="primary",
                                 width="stretch",
                                 key=f"run_blind_cert_btn_{_auth_lg}",
@@ -12265,7 +12338,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 from services.human_authenticity_gate import (
                                     run_blind_human_authenticity_certification as _run_blind_cert,
                                 )
-                                with st.spinner("Auditing all pages for MT fingerprints & polishing flagged sentences..."):
+                                with st.spinner(f"Auditing all {len(_auth_bundle.get('pages') or [])} pages of {code_to_label.get(_auth_lg, _auth_lg)}..."):
                                     _cert_res = _run_blind_cert(
                                         _auth_bundle.get("pages") or [],
                                         target_lang=_auth_lg,
@@ -12285,22 +12358,139 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 st.download_button(
                                     "⬇️ Download Authenticity Certificate (.md)",
                                     data=_cert_md.encode("utf-8"),
-                                    file_name=f"{_auth_bundle.get('doc_stem', 'book')}_HUMAN_CERTIFICATE.md",
+                                    file_name=f"{_auth_bundle.get('doc_stem', 'book')}_{_auth_lg}_HUMAN_CERTIFICATE.md",
                                     mime="text/markdown",
+                                    on_click="ignore",
                                     width="stretch",
                                     key=f"dl_blind_cert_btn_{_auth_lg}",
                                 )
-                            if _last_cert.get("overall_score", 0) >= 90:
+                            _tot_p = int(_last_cert.get("total_pages") or len(_auth_bundle.get("pages") or []))
+                            _flagged_list = list(_last_cert.get("flagged_pages") or [])
+                            _cert_p = int(_last_cert.get("certified_pages_count", max(0, _tot_p - len(_flagged_list))))
+                            _pol_p = int(_last_cert.get("polished_pages") or 0)
+                            _ov_sc = int(_last_cert.get("overall_score") or 0)
+
+                            ck1, ck2, ck3, ck4 = st.columns(4)
+                            ck1.metric("🏆 Authenticity Score", f"{_ov_sc} / 100")
+                            ck2.metric("✅ Human-Grade (≥90)", f"{_cert_p} / {_tot_p}")
+                            ck3.metric("🎯 Needs Polish", str(len(_flagged_list)))
+                            ck4.metric("✨ Polished This Run", str(_pol_p))
+
+                            if _ov_sc >= 90 and not _flagged_list:
                                 st.success(
-                                    f"{_last_cert['verdict']} · Score: **{_last_cert['overall_score']}/100** · "
-                                    f"Polished: **{_last_cert['polished_pages']}** page(s) · "
-                                    f"Remaining MT Calques: **{_last_cert['remaining_calques']}**"
+                                    f"{_last_cert['verdict']} · All **{_tot_p}** pages passed human-translation certification."
                                 )
                             else:
-                                st.warning(
-                                    f"{_last_cert['verdict']} · Score: **{_last_cert['overall_score']}/100** · "
-                                    f"Flagged pages: {_last_cert.get('flagged_pages') or []}"
+                                _sig_map = _last_cert.get("signal_counts") or {}
+                                _sig_labels = {
+                                    "calque": "Literal MT idioms/calques",
+                                    "mt_pattern": "Repetitive MT phrasing",
+                                    "english_leak": "Untranslated English words",
+                                    "punctuation": "Indic punctuation (`।`)",
+                                    "factual_numbers": "Number/date mismatch",
+                                    "honorific_drift": "Mixed honorifics",
+                                    "rhythm": "Mechanical sentence rhythm",
+                                }
+                                _reasons_txt = " · ".join(
+                                    f"**{_sig_labels.get(sk, sk)}:** {sv} pg"
+                                    for sk, sv in sorted(_sig_map.items(), key=lambda kv: kv[1], reverse=True)
                                 )
+                                _cap_note = (
+                                    " Quick inline audit polishes up to 25 pages; use **Page Editing Studio** below to polish all remaining pages in the background."
+                                    if _last_cert.get("llm_cap_hit")
+                                    else ""
+                                )
+                                st.warning(
+                                    f"**What This Means ({code_to_label.get(_auth_lg, _auth_lg)}):** "
+                                    f"**{len(_flagged_list)}** of **{_tot_p}** pages scored below 90/100."
+                                    + (f" Top reasons: {_reasons_txt}." if _reasons_txt else "")
+                                    + _cap_note
+                                )
+                                _worst = _last_cert.get("worst_pages") or []
+                                if _worst:
+                                    with st.expander(f"🔎 Inspect Top {len(_worst)} Lowest-Scoring Pages", expanded=False):
+                                        st.dataframe(
+                                            [
+                                                {
+                                                    "Page": wp["page_number"],
+                                                    "Score": f"{wp['score']}/100",
+                                                    "Primary Issue": wp["top_issue"],
+                                                }
+                                                for wp in _worst
+                                            ],
+                                            width="stretch",
+                                            hide_index=True,
+                                        )
+
+                            # Guided Next Actions
+                            st.markdown("**👉 Recommended Next Actions:**")
+                            _na_cols = st.columns(3 if _pol_p > 0 else 2)
+                            with _na_cols[0]:
+                                if st.button(
+                                    f"🚀 Polish All {len(_flagged_list) or _tot_p} Pages in Studio (Background)",
+                                    type="primary",
+                                    width="stretch",
+                                    key=f"blind_next_studio_all_{_auth_lg}",
+                                ):
+                                    st.session_state["processed_bundle"] = _auth_bundle
+                                    st.session_state["word_active_lang"] = _auth_lg
+                                    if _flagged_list:
+                                        st.session_state["word_active_page"] = int(_flagged_list[0])
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "word",
+                                        notice=f"Opened {code_to_label.get(_auth_lg, _auth_lg)} in Page Editing Studio — click 'Run Complete AI Pipeline' to polish all pages in the background.",
+                                    )
+                                    st.rerun()
+                            with _na_cols[1]:
+                                _first_fl = int(_flagged_list[0]) if _flagged_list else 1
+                                if st.button(
+                                    f"📝 Inspect Page {_first_fl} in Studio",
+                                    width="stretch",
+                                    key=f"blind_next_studio_pg_{_auth_lg}",
+                                ):
+                                    st.session_state["processed_bundle"] = _auth_bundle
+                                    st.session_state["word_active_lang"] = _auth_lg
+                                    st.session_state["word_active_page"] = _first_fl
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "word",
+                                        notice=f"Jumped to Page {_first_fl} of {code_to_label.get(_auth_lg, _auth_lg)} for manual/AI review.",
+                                    )
+                                    st.rerun()
+                            if _pol_p > 0 and len(_na_cols) >= 3:
+                                with _na_cols[2]:
+                                    if st.button(
+                                        f"🔄 Rebuild {code_to_label.get(_auth_lg, _auth_lg)} PDF ({_pol_p} polished)",
+                                        width="stretch",
+                                        key=f"blind_rebuild_pdf_{_auth_lg}",
+                                    ):
+                                        with st.spinner("Rebuilding downloadable PDF with newly polished pages..."):
+                                            _rb_pdf = render_structured_document(
+                                                _auth_bundle.get("pages") or [],
+                                                output_format="pdf",
+                                                target_lang=_auth_lg,
+                                                source_lang=str(multi_bundle.get("source_lang") or "eng"),
+                                                doc_stem=str(_auth_bundle.get("doc_stem") or "book"),
+                                                book_title=str(_auth_bundle.get("book_context") or "book").replace("_", " "),
+                                                source_pdf_path=_auth_bundle.get("input_pdf_path"),
+                                            )
+                                            if isinstance(_rb_pdf, dict) and _rb_pdf.get("bytes"):
+                                                _old_art = _auth_bundle.get("exact_copy_artifact") or {}
+                                                _old_p = str(_old_art.get("path") or "").strip()
+                                                if _old_p:
+                                                    try:
+                                                        atomic_write_bytes(Path(_old_p), _rb_pdf["bytes"])
+                                                    except Exception as _wb_exc:
+                                                        st.warning(f"Saved in session, but disk update failed: {sanitize_error_message(_wb_exc)}")
+                                                _auth_bundle["exact_copy_artifact"] = {
+                                                    **_old_art,
+                                                    "bytes": _rb_pdf["bytes"],
+                                                    "filename": _old_art.get("filename") or _rb_pdf["filename"],
+                                                    "mime": _rb_pdf.get("mime", "application/pdf"),
+                                                }
+                                        st.success("✅ Downloadable PDF updated with polished pages!")
+                                        st.rerun()
                     with st.expander("👁️ Preview & Validate Final Output (Human-in-the-Loop Prompt Correction)", expanded=False):
                         view_lg = (
                             exact_ready_langs[0]
@@ -12314,6 +12504,68 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         )
                         _s3_lang_bundle = multi_bundle["languages"][view_lg]
                         _s3_art = _s3_lang_bundle["exact_copy_artifact"]
+                        _s3_bytes, _s3_err = _resolve_exact_artifact_bytes(_s3_art)
+
+                        # Live script-purity check (catches stale Hindi-in-Tamil or Mixed Hindi+Tamil PDFs immediately)
+                        if _s3_bytes and str(_s3_art.get("format_ext") or "").lower() == ".pdf":
+                            _pv_aud_k = f"_s3_script_aud_{view_lg}_{len(_s3_bytes)}"
+                            if _pv_aud_k not in st.session_state:
+                                from translation.script_guard import audit_pdf_target_script as _aud_pdf_s3
+                                st.session_state[_pv_aud_k] = _aud_pdf_s3(_s3_bytes, view_lg)
+                            _pv_aud = st.session_state[_pv_aud_k]
+                            if isinstance(_pv_aud, dict) and not _pv_aud.get("ok", True):
+                                st.error(
+                                    f"🚨 **Language Script Mismatch Detected in {code_to_label.get(view_lg, view_lg)} PDF!** "
+                                    f"Expected **{_pv_aud.get('expected_script')}**, but sampled pages contain "
+                                    f"**{_pv_aud.get('detected_script')}** (pages: {_pv_aud.get('mismatched_pages')}). "
+                                    "This was caused by stale cross-language cache entries from an earlier run."
+                                )
+                                _src_pdf_p = str(_s3_lang_bundle.get("input_pdf_path") or "").strip()
+                                if _src_pdf_p and Path(_src_pdf_p).is_file():
+                                    if st.button(
+                                        f"🔄 Re-Translate {code_to_label.get(view_lg, view_lg)} Cleanly (Purge Stale Cache)",
+                                        type="primary",
+                                        key=f"step3_retranslate_clean_{view_lg}",
+                                    ):
+                                        _re_ctx = auth_db.mint_verified_context_for_session(session_token)
+                                        _re_bytes = Path(_src_pdf_p).read_bytes()
+                                        _re_fn = str(_s3_lang_bundle.get("original_filename") or multi_bundle.get("original_filename") or "document.pdf")
+                                        _re_jid = get_default_background_job_runner().start_job(
+                                            tenant_id=current_user.tenant_id,
+                                            user_id=current_user.user_id,
+                                            job_id=_re_ctx.job_id,
+                                            original_filename=_re_fn,
+                                            source_lang=str(multi_bundle.get("source_lang") or "eng"),
+                                            target_langs=[view_lg],
+                                            book_context=str(_s3_lang_bundle.get("book_context") or Path(_re_fn).stem),
+                                            runner_fn=run_multilang_processing_stages,
+                                            runner_kwargs={
+                                                "file_bytes": _re_bytes,
+                                                "original_filename": _re_fn,
+                                                "source_lang": str(multi_bundle.get("source_lang") or "eng"),
+                                                "target_langs": [view_lg],
+                                                "mode": str(st.session_state.get("mode_choice", "offline")),
+                                                "domain_profile": str(st.session_state.get("domain_profile", DEFAULT_DOMAIN_PROFILE)),
+                                                "book_context": str(_s3_lang_bundle.get("book_context") or Path(_re_fn).stem),
+                                                "ctx": _re_ctx,
+                                                "storage_manager": storage_manager,
+                                                "settings": settings,
+                                                "auth_db": auth_db,
+                                                "speed_mode": str(st.session_state.get("speed_mode", "balanced")),
+                                                "max_workers": int(st.session_state.get("translate_convert_max_workers") or 2),
+                                            },
+                                            thread_registry=get_default_thread_registry(),
+                                            auth_db=auth_db,
+                                            job_coordinator=get_default_job_coordinator(),
+                                            input_bytes=_re_bytes,
+                                            total_units=int(multi_bundle.get("page_count") or 0),
+                                            queue_if_busy=True,
+                                        )
+                                        if _re_jid:
+                                            st.session_state["active_bg_job_id"] = _re_jid
+                                            st.session_state["active_journey_job_id"] = _re_jid
+                                            st.session_state["pipeline_step"] = 2
+                                            st.rerun()
 
                         def _on_s3_rebuild(updated_pages: List[Dict[str, Any]], rebuilt_art: Dict[str, Any], _lg: str = view_lg) -> None:
                             multi_bundle["languages"][_lg]["pages"] = updated_pages
@@ -12326,18 +12578,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "preserved_images": int(rebuilt_art.get("preserved_images", 0)),
                             }
 
-                        _render_predownload_viewer_and_hitl(
-                            st,
-                            file_bytes=_s3_art["bytes"],
-                            filename=_s3_art["filename"],
-                            mime=_s3_art["mime"],
-                            target_lang=view_lg,
-                            key_prefix=f"step3_viewer_{view_lg}",
-                            pages=_s3_lang_bundle.get("pages"),
-                            source_pdf_path=_s3_lang_bundle.get("input_pdf_path"),
-                            exact_pdf_mode=(_s3_art.get("format_ext") == ".pdf"),
-                            on_accept_rebuild=_on_s3_rebuild,
-                        )
+                        if _s3_bytes:
+                            _render_predownload_viewer_and_hitl(
+                                st,
+                                file_bytes=_s3_bytes,
+                                filename=_s3_art["filename"],
+                                mime=_s3_art["mime"],
+                                target_lang=view_lg,
+                                key_prefix=f"step3_viewer_{view_lg}",
+                                pages=_s3_lang_bundle.get("pages"),
+                                source_pdf_path=_s3_lang_bundle.get("input_pdf_path"),
+                                exact_pdf_mode=(_s3_art.get("format_ext") == ".pdf"),
+                                on_accept_rebuild=_on_s3_rebuild,
+                            )
+                        else:
+                            st.warning(_s3_err or "Preview file unavailable.")
                     if nyayaflow_enabled:
                         with st.expander("📤 Send to NyayaFlow Case (Auto-Route to Legal Stage)", expanded=False):
                             try:
@@ -12477,6 +12732,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         data=_sr_rep["html_report"].encode("utf-8"),
                         file_name=f"{sanitize_stem(multi_bundle.get('doc_stem', 'book'))}_{_sr_lg}_signoff_report.html",
                         mime="text/html",
+                        on_click="ignore",
                         key=f"step3_dl_signoff_report_{_sr_lg}",
                     )
                     _vqa_orig_p = _sr_bundle.get("input_pdf_path")

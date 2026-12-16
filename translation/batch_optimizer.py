@@ -133,6 +133,25 @@ class TranslationMemoryCache:
                     [(k, tenant_id, v) for k, v in items],
                 )
 
+    def delete_keys(self, keys: Sequence[str]) -> int:
+        """Evicts poisoned or stale keys from both in-memory cache and SQLite WAL store."""
+        clean_keys = [str(k) for k in (keys or []) if k]
+        if not clean_keys:
+            return 0
+        removed = 0
+        for k in clean_keys:
+            if k in self._mem:
+                self._mem.pop(k, None)
+                removed += 1
+        if self.db_path is not None:
+            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+                cur = conn.executemany(
+                    "DELETE FROM translation_memory WHERE tm_key = ?",
+                    [(k,) for k in clean_keys],
+                )
+                removed = max(removed, int(cur.rowcount or 0))
+        return removed
+
 
 def pack_length_sorted_batches(
     unique_items: Sequence[Tuple[str, str]],

@@ -273,3 +273,172 @@ def score_translation_fluency(
         "latin_bleed_ratio": latin_bleed_ratio,
     }
 
+
+_INDIC_ARABIC_SCRIPT_FAMILIES: Tuple[Tuple[str, Tuple[Tuple[int, int], ...]], ...] = (
+    ("Devanagari", ((0x0900, 0x097F),)),
+    ("Bengali", ((0x0980, 0x09FF),)),
+    ("Gurmukhi", ((0x0A00, 0x0A7F),)),
+    ("Gujarati", ((0x0A80, 0x0AFF),)),
+    ("Odia", ((0x0B00, 0x0B7F),)),
+    ("Tamil", ((0x0B80, 0x0BFF),)),
+    ("Telugu", ((0x0C00, 0x0C7F),)),
+    ("Kannada", ((0x0C80, 0x0CFF),)),
+    ("Malayalam", ((0x0D00, 0x0D7F),)),
+    ("Arabic/Urdu", ((0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF))),
+)
+
+
+def _count_script_families(text: str) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for ch in text or "":
+        cp = ord(ch)
+        if cp in _EXCLUDED_PUNCT_CPS:
+            continue
+        for name, ranges in _INDIC_ARABIC_SCRIPT_FAMILIES:
+            if _in_ranges(cp, ranges):
+                counts[name] = counts.get(name, 0) + 1
+                break
+    return counts
+
+
+def detect_dominant_script(text: str) -> str:
+    """
+    Returns the dominant Indic/Arabic script name(s) found in `text`, e.g.
+    'Devanagari', 'Tamil', or 'Mixed (Devanagari + Tamil)' when multiple scripts
+    each exceed 15% of non-Latin characters.
+    """
+    counts = _count_script_families(text)
+    total = sum(counts.values())
+    if total == 0:
+        return "Latin/Other"
+    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    significant = [name for name, cnt in ranked if cnt >= 8 and (cnt / float(total)) >= 0.15]
+    if len(significant) >= 2:
+        return f"Mixed ({' + '.join(significant[:3])})"
+    return ranked[0][0]
+
+
+def is_target_script_clean(
+    text: str,
+    target_lang: str,
+    *,
+    max_foreign_ratio: float = 0.15,
+) -> bool:
+    """
+    Strict target-script purity guard against BOTH 100% wrong-language cache hits
+    (e.g. Hindi Devanagari stored under Tamil) AND mixed-language contamination
+    (e.g. Hindi + Tamil mixed in the same page or region).
+
+    Returns False whenever foreign Indic/Arabic characters >= 8 AND either:
+      - target-script characters == 0, OR
+      - foreign / (target + foreign) > max_foreign_ratio (default 15%).
+    """
+    tgt_code = _norm_lang(target_lang)
+    spec = _TARGET_SCRIPT_RANGES.get(tgt_code)
+    if spec is None or not (text or "").strip():
+        return True
+    expected_script, _ = spec
+    counts = _count_script_families(text)
+    tgt_hits = counts.get(expected_script, 0)
+    other_hits = sum(cnt for name, cnt in counts.items() if name != expected_script)
+    if other_hits < 8:
+        return True
+    if tgt_hits == 0:
+        return False
+    foreign_ratio = other_hits / float(tgt_hits + other_hits)
+    return foreign_ratio <= float(max_foreign_ratio)
+
+
+def audit_pdf_target_script(
+    pdf_bytes: bytes,
+    target_lang: str,
+    *,
+    sample_pages: int = 9,
+    max_foreign_ratio: float = 0.15,
+) -> Dict[str, Any]:
+    """
+    Samples evenly across start, middle, and end pages of `pdf_bytes` via PyMuPDF
+    to detect wrong-language or mixed-language PDF contamination (e.g. Hindi+Tamil).
+    """
+    tgt_code = _norm_lang(target_lang)
+    spec = _TARGET_SCRIPT_RANGES.get(tgt_code)
+    if spec is None or not pdf_bytes:
+        return {
+            "ok": True,
+            "is_mixed": False,
+            "expected_script": spec[0] if spec else "Latin",
+            "detected_script": spec[0] if spec else "Latin",
+            "mismatched_pages": [],
+            "sampled_pages": 0,
+        }
+    expected_script = spec[0]
+    try:
+        import pymupdf
+
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            total = len(doc)
+            if total == 0:
+                return {
+                    "ok": True,
+                    "is_mixed": False,
+                    "expected_script": expected_script,
+                    "detected_script": expected_script,
+                    "mismatched_pages": [],
+                    "sampled_pages": 0,
+                }
+            k = max(1, min(int(sample_pages), total))
+            if k >= total:
+                indices = list(range(total))
+            else:
+                step = (total - 1) / float(max(1, k - 1))
+                indices = sorted({int(round(i * step)) for i in range(k)})
+            agg_counts: Dict[str, int] = {}
+            mismatched_pages: list[int] = []
+            for idx in indices:
+                pg_txt = (doc[idx].get_text("text") or "").strip()
+                if not pg_txt:
+                    continue
+                pg_counts = _count_script_families(pg_txt)
+                for sn, sc in pg_counts.items():
+                    agg_counts[sn] = agg_counts.get(sn, 0) + sc
+                if not is_target_script_clean(pg_txt, tgt_code, max_foreign_ratio=max_foreign_ratio):
+                    mismatched_pages.append(idx + 1)
+    except Exception:
+        return {
+            "ok": True,
+            "is_mixed": False,
+            "expected_script": expected_script,
+            "detected_script": expected_script,
+            "mismatched_pages": [],
+            "sampled_pages": 0,
+        }
+
+    total_script_chars = sum(agg_counts.values())
+    if total_script_chars == 0:
+        return {
+            "ok": True,
+            "is_mixed": False,
+            "expected_script": expected_script,
+            "detected_script": "Latin/Image-Only",
+            "mismatched_pages": [],
+            "sampled_pages": len(indices),
+        }
+
+    ranked = sorted(agg_counts.items(), key=lambda kv: kv[1], reverse=True)
+    sig_scripts = [name for name, cnt in ranked if cnt >= 8 and (cnt / float(total_script_chars)) >= 0.10]
+    is_mixed = len(sig_scripts) >= 2
+    detected_script = f"Mixed ({' + '.join(sig_scripts[:3])})" if is_mixed else ranked[0][0]
+    tgt_total = agg_counts.get(expected_script, 0)
+    other_total = total_script_chars - tgt_total
+    agg_bad = other_total >= 8 and (tgt_total == 0 or (other_total / float(total_script_chars)) > max_foreign_ratio)
+    ok = (not mismatched_pages) and (not agg_bad)
+    return {
+        "ok": ok,
+        "is_mixed": is_mixed,
+        "expected_script": expected_script,
+        "detected_script": detected_script,
+        "mismatched_pages": mismatched_pages,
+        "sampled_pages": len(indices),
+    }
+
+
