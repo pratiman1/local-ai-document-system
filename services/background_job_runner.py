@@ -647,6 +647,15 @@ class BackgroundJobRunner:
                             for _pg in _lg_pages.values()
                             if str(_pg.get("translated_text") or "").strip()
                         )
+                        st_rec["completed_counts_by_lang"] = {
+                            str(_lg_k): len(_lg_v)
+                            for _lg_k, _lg_v in st_rec["completed_pages_by_lang"].items()
+                        }
+                        if int(st_rec.get("total_count") or 0) > 0:
+                            st_rec["book_total_pages"] = max(
+                                int(st_rec.get("book_total_pages") or 0),
+                                int(st_rec.get("total_count") or 0),
+                            )
                         try:
                             self._page_store.save_page(clean_tenant, clean_job_id, p_int, existing)
                             self._persist_manifest(st_rec)
@@ -1073,8 +1082,19 @@ class BackgroundJobRunner:
         comp_keys = sorted(comp_keys_set)
         snap["completed_page_numbers"] = comp_keys
         snap["completed_pages_count"] = len(comp_keys)
+        _by_lang_raw = rec.get("completed_pages_by_lang") or {}
+        snap["completed_counts_by_lang"] = {
+            str(_lk): len(_lv) for _lk, _lv in _by_lang_raw.items() if isinstance(_lv, dict)
+        }
+        snap["book_total_pages"] = max(
+            int(rec.get("book_total_pages") or 0),
+            int(rec.get("total_count") or 0),
+            max(snap["completed_counts_by_lang"].values(), default=0),
+        )
+        snap["released_languages"] = copy.deepcopy(rec.get("released_languages") or {})
         if include_page_bodies:
             snap["completed_pages"] = copy.deepcopy(rec["completed_pages"])
+            snap["completed_pages_by_lang"] = copy.deepcopy(_by_lang_raw)
             snap["page_states"] = copy.deepcopy(rec.get("page_states") or {})
         else:
             snap["completed_pages"] = {}
@@ -1586,13 +1606,28 @@ class BackgroundJobRunner:
             if "pages" in res:
                 return res
 
-        # Otherwise build a live partial bundle from completed_pages so far (including disk spillover)
-        comp_pages = dict(snap.get("completed_pages") or {})
-        if not comp_pages:
-            for pn in (snap.get("completed_page_numbers") or []):
-                loaded_p = self.get_completed_page(tenant_id, job_id, int(pn))
-                if loaded_p:
-                    comp_pages[int(pn)] = loaded_p
+        # Otherwise build a live partial bundle STRICTLY scoped to the requested target_lang
+        # so multi-language jobs NEVER leak Hindi pages into Tamil / Bengali / Telugu!
+        norm_req_lang = str(target_lang or "").strip().lower()
+        job_langs = [str(x).strip().lower() for x in (snap.get("target_langs") or []) if str(x).strip()]
+        by_lang_map = snap.get("completed_pages_by_lang") or {}
+        if norm_req_lang:
+            comp_pages = dict(by_lang_map.get(norm_req_lang) or {})
+            # Only fall back to flat completed_pages if this is a single-language job matching norm_req_lang
+            if not comp_pages and (len(job_langs) <= 1 and (not job_langs or job_langs[0] == norm_req_lang)):
+                comp_pages = dict(snap.get("completed_pages") or {})
+                if not comp_pages:
+                    for pn in (snap.get("completed_page_numbers") or []):
+                        loaded_p = self.get_completed_page(tenant_id, job_id, int(pn))
+                        if loaded_p:
+                            comp_pages[int(pn)] = loaded_p
+        else:
+            comp_pages = dict(snap.get("completed_pages") or {})
+            if not comp_pages:
+                for pn in (snap.get("completed_page_numbers") or []):
+                    loaded_p = self.get_completed_page(tenant_id, job_id, int(pn))
+                    if loaded_p:
+                        comp_pages[int(pn)] = loaded_p
         if not comp_pages:
             return None
 
@@ -1628,6 +1663,39 @@ class BackgroundJobRunner:
             "is_partial_live": True,
             "background_status": snap["status"],
         }
+
+    def record_released_language(
+        self,
+        tenant_id: str,
+        job_id: str,
+        target_lang: str,
+        artifact_info: Dict[str, Any],
+    ) -> None:
+        """
+        Records a completed language edition immediately inside a multi-language job so the
+        user can open, review, or download it right away without waiting for remaining languages.
+        """
+        key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        norm_lg = str(target_lang or "").strip().lower()
+        if not key[0] or not key[1] or not norm_lg:
+            return
+        with self._lock:
+            rec = self._jobs.get(key)
+            if rec is None:
+                return
+            rel = rec.setdefault("released_languages", {})
+            rel[norm_lg] = dict(artifact_info or {})
+            try:
+                self._persist_manifest(rec)
+            except Exception:
+                pass
+            released_copy = copy.deepcopy(rel)
+        self._mirror_durable_progress(
+            key[1],
+            checkpoint_data={"released_languages": released_copy},
+            event_type="language_released",
+            event_message=f"Released completed {norm_lg.upper()} edition: {artifact_info.get('filename', '')}",
+        )
 
     def wait_for_job(self, tenant_id: str, job_id: str, timeout: float = 10.0) -> bool:
         """Waits for a background job's thread to finish (primarily for tests)."""

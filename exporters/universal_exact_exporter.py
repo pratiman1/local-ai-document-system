@@ -138,7 +138,8 @@ def _translate_embedded_pdf_images_detailed(
 
         if not any_modified:
             return pdf_bytes, 0, 0, set()
-        return doc.tobytes(deflate=True), translated_images, translated_labels, translated_pages
+        from exporters.layout_math import finalize_pdf_bytes_compact
+        return finalize_pdf_bytes_compact(doc), translated_images, translated_labels, translated_pages
     finally:
         doc.close()
 

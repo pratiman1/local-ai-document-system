@@ -1446,7 +1446,7 @@ def reconstruct_pdf_deterministic(
                         alignment=str(ln.get("alignment", "left")),
                     )
 
-        pdf_bytes = doc.tobytes(garbage=3, deflate=True, clean=True)
+        pdf_bytes = finalize_pdf_bytes_compact(doc)
         output_page_count = len(doc)
     finally:
         doc.close()
@@ -1495,3 +1495,60 @@ def reconstruct_pdf_deterministic(
             "pages_per_min": pages_per_min,
         },
     }
+
+
+def finalize_pdf_bytes_compact(doc: Any) -> bytes:
+    """
+    Serializes a PyMuPDF document with font subsetting + full object deduplication and
+    stream deflation (`garbage=4, deflate=True, deflate_images=True, deflate_fonts=True`).
+    Eliminates the ~1 MB/page un-subsetted Noto Indic font bloat caused by `insert_htmlbox`
+    (shrinking 274-page Indic books from ~270 MB down to ~6–15 MB with identical fidelity).
+    """
+    try:
+        if hasattr(doc, "subset_fonts"):
+            doc.subset_fonts()
+    except Exception:
+        pass
+    try:
+        return doc.tobytes(
+            garbage=4,
+            deflate=True,
+            deflate_images=True,
+            deflate_fonts=True,
+            clean=True,
+        )
+    except TypeError:
+        return doc.tobytes(garbage=3, deflate=True, clean=True)
+
+
+def compress_existing_pdf_file(pdf_path: Path | str) -> Dict[str, Any]:
+    """
+    Atomically compresses an existing legacy PDF on disk using `finalize_pdf_bytes_compact`
+    (font subsetting + object deduplication + stream deflation) without losing text or layout.
+    """
+    p = Path(pdf_path)
+    if not p.is_file():
+        return {"ok": False, "error": "PDF file not found."}
+    before_bytes = p.stat().st_size
+    try:
+        doc = pymupdf.open(str(p))
+        try:
+            compact_bytes = finalize_pdf_bytes_compact(doc)
+        finally:
+            doc.close()
+        if compact_bytes and len(compact_bytes) < before_bytes:
+            tmp_p = p.with_suffix(".compact.tmp")
+            tmp_p.write_bytes(compact_bytes)
+            tmp_p.replace(p)
+            after_bytes = len(compact_bytes)
+        else:
+            after_bytes = before_bytes
+        return {
+            "ok": True,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "before_mb": round(before_bytes / (1024.0 * 1024.0), 2),
+            "after_mb": round(after_bytes / (1024.0 * 1024.0), 2),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}

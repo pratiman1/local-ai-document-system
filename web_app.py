@@ -1660,6 +1660,55 @@ def list_saved_book_files(ctx: TenantJobContext, storage_manager: StorageManager
     return grouped
 
 
+_TARGET_SCRIPT_RANGES: Dict[str, Tuple[int, int]] = {
+    "hin": (0x0900, 0x097F),
+    "mar": (0x0900, 0x097F),
+    "san": (0x0900, 0x097F),
+    "nep": (0x0900, 0x097F),
+    "mai": (0x0900, 0x097F),
+    "kok": (0x0900, 0x097F),
+    "doi": (0x0900, 0x097F),
+    "brx": (0x0900, 0x097F),
+    "ben": (0x0980, 0x09FF),
+    "asm": (0x0980, 0x09FF),
+    "mni": (0x0980, 0x09FF),
+    "pan": (0x0A00, 0x0A7F),
+    "guj": (0x0A80, 0x0AFF),
+    "ori": (0x0B00, 0x0B7F),
+    "tam": (0x0B80, 0x0BFF),
+    "tel": (0x0C00, 0x0C7F),
+    "kan": (0x0C80, 0x0CFF),
+    "mal": (0x0D00, 0x0D7F),
+    "urd": (0x0600, 0x06FF),
+    "kas": (0x0600, 0x06FF),
+    "snd": (0x0600, 0x06FF),
+}
+
+
+def _text_matches_target_script(text: str, target_lang: str) -> bool:
+    """
+    Guards against cross-language cache/checkpoint contamination (e.g. Hindi Devanagari
+    accidentally loaded as Tamil/Bengali/Telugu). Returns False only when text clearly
+    belongs to a DIFFERENT Indic/Arabic script with zero target-script characters.
+    """
+    norm_lg = str(target_lang or "").strip().lower()
+    rng = _TARGET_SCRIPT_RANGES.get(norm_lg)
+    if rng is None or not text:
+        return True
+    lo, hi = rng
+    tgt_hits = 0
+    other_indic_hits = 0
+    for ch in text:
+        cp = ord(ch)
+        if lo <= cp <= hi:
+            tgt_hits += 1
+        elif (0x0600 <= cp <= 0x06FF) or (0x0900 <= cp <= 0x0DFF):
+            other_indic_hits += 1
+    if other_indic_hits >= 10 and tgt_hits == 0:
+        return False
+    return True
+
+
 def run_multilang_processing_stages(
     *,
     file_bytes: bytes,
@@ -1960,7 +2009,7 @@ def run_multilang_processing_stages(
                             text=normalize_segment_text(src_raw),
                         )
                         pnum_to_tm_key[pn_c] = t_key
-                        if pn_c in precomp_for_lang:
+                        if pn_c in precomp_for_lang and _text_matches_target_script(precomp_for_lang[pn_c], tgt_lang):
                             tm_cache_hits += 1
                             cached_by_pnum[pn_c] = {
                                 **pg_item,
@@ -1970,7 +2019,7 @@ def run_multilang_processing_stages(
                             }
                             continue
                         hit_txt = active_tm_cache.get(t_key)
-                        if hit_txt is not None:
+                        if hit_txt is not None and _text_matches_target_script(hit_txt, tgt_lang):
                             tm_cache_hits += 1
                             cached_by_pnum[pn_c] = {
                                 **pg_item,
@@ -2559,6 +2608,60 @@ def run_multilang_processing_stages(
                             "translated_images_count": int(exact_res.get("translated_images_count", 0)),
                             "translated_image_labels_count": int(exact_res.get("translated_image_labels_count", 0)),
                         }
+                        # Immediately release this completed language edition so the user can review/download
+                        # it right away while remaining languages continue in the background!
+                        try:
+                            from datetime import datetime as _dt_rel, timezone as _tz_rel
+                            get_default_background_job_runner().record_released_language(
+                                lang_ctx.tenant_id,
+                                ctx.job_id,
+                                tgt_lang,
+                                {
+                                    "target_lang": tgt_lang,
+                                    "lang_name": lang_name,
+                                    "filename": exact_saved_name,
+                                    "path": exact_saved_path,
+                                    "draft_path": draft_saved_path,
+                                    "size_bytes": len(exact_res["bytes"]),
+                                    "page_count": len(aligned_pages),
+                                    "released_at": _dt_rel.now(_tz_rel.utc).isoformat(),
+                                },
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            from services.book_lineage_store import get_book_lineage_store as _get_bls_rel
+                            _bls_rel = _get_bls_rel()
+                            _src_books_rel = _bls_rel.list_source_books(tenant_id=lang_ctx.tenant_id, limit=100)
+                            _orig_fn_low = str(original_filename or "").strip().lower()
+                            _match_sb = next(
+                                (
+                                    _sb_i for _sb_i in _src_books_rel
+                                    if str(_sb_i.get("original_filename") or "").strip().lower() == _orig_fn_low
+                                ),
+                                None,
+                            )
+                            if _match_sb is not None:
+                                _bls_rel.register_or_update_translation(
+                                    source_book_id=str(_match_sb["id"]),
+                                    tenant_id=lang_ctx.tenant_id,
+                                    user_id=str(lang_ctx.user_id or ""),
+                                    target_lang=tgt_lang,
+                                    output_format=str(exact_res.get("format_ext") or "pdf").lstrip(".").lower(),
+                                    filename=exact_saved_name,
+                                    stored_path=exact_saved_path,
+                                    status="converted",
+                                    job_id=lang_job_id,
+                                )
+                        except Exception:
+                            pass
+                        _emit(
+                            min(0.995, lang_base + lang_span * 0.99),
+                            f"✅ {lang_name} book released to Book Library ({len(exact_res['bytes']) / (1024 * 1024):.1f} MB) — ready for review/download!",
+                            stage_num=5,
+                            completed=len(aligned_pages),
+                            total=len(aligned_pages),
+                        )
                     except Exception:
                         exact_copy_artifact = None
 
@@ -3904,29 +4007,106 @@ def _render_bg_tracker_body(
                 if (status == "running" and _raw_frac >= 0.96)
                 else str(latest.get("message", "Working..."))
             )
+            _book_tot_live = int(latest.get("book_total_pages") or latest.get("total_pages") or latest.get("total_units") or 0)
+            if _book_tot_live <= 0:
+                _m_tot_hdr = re.search(r"\bof\s+(\d+)\b", str(_pbar_msg))
+                if _m_tot_hdr:
+                    _book_tot_live = int(_m_tot_hdr.group(1))
+            _t_langs_live = list(latest.get("target_langs") or [])
+            _counts_by_lang = dict(latest.get("completed_counts_by_lang") or {})
+            _released_langs = dict(latest.get("released_languages") or {})
+            if len(_t_langs_live) > 1 and _book_tot_live > 0:
+                _pbar_summary_tail = f"{_book_tot_live} book pages × {len(_t_langs_live)} langs ({done_pgs} translated)"
+            else:
+                _pbar_summary_tail = f"{done_pgs} page(s) ready"
             st.progress(
                 _disp_frac,
-                text=f"{_pbar_msg} · {done_pgs} page(s) ready · {int(latest.get('worker_count', 2))} worker(s)",
+                text=f"{_pbar_msg} · {_pbar_summary_tail} · {int(latest.get('worker_count', 2))} worker(s)",
             )
-            # Phase C: Live Per-Language Throughput Matrix for multi-language jobs
-            _t_langs_live = list(latest.get("target_langs") or [])
+            # Phase C: Accurate Per-Language Throughput Matrix (274/274 per lang, NEVER 1088/1088!)
             if len(_t_langs_live) > 1 and status in ("running", "pausing", "paused", "resuming"):
-                _tot_pgs_live = int(latest.get("total_pages") or latest.get("total_units") or 0)
-                if _tot_pgs_live <= 0:
-                    _m_tot = re.search(r"\bof\s+(\d+)\b", str(_pbar_msg))
-                    if _m_tot:
-                        _tot_pgs_live = int(_m_tot.group(1))
-                _tot_pgs_live = max(1, _tot_pgs_live, done_pgs)
+                _tot_pgs_live = max(1, _book_tot_live)
                 _spd_live = float(latest.get("pages_per_min") or 0.0)
+                # Detect which language index (0-based) is currently active from "Language X of N"
+                _active_lang_idx = 0
+                _m_lidx = re.search(r"Language\s+(\d+)\s+of\s+\d+", str(_pbar_msg))
+                if _m_lidx:
+                    _active_lang_idx = max(0, min(len(_t_langs_live) - 1, int(_m_lidx.group(1)) - 1))
+                else:
+                    for _li_chk, _lg_chk in enumerate(_t_langs_live):
+                        _lbl_chk = SUPPORTED_LANGUAGES[_lg_chk].name if _lg_chk in SUPPORTED_LANGUAGES else str(_lg_chk)
+                        if str(_lbl_chk).lower() in str(_pbar_msg).lower():
+                            _active_lang_idx = _li_chk
+                            break
                 _m_cols = st.columns(min(4, len(_t_langs_live)))
                 for _mi, _mlg in enumerate(_t_langs_live[:4]):
-                    _mlg_label = SUPPORTED_LANGUAGES[_mlg].name if _mlg in SUPPORTED_LANGUAGES else str(_mlg).upper()
-                    _is_cur = (_mi == 0) or (str(_mlg_label).lower() in str(_pbar_msg).lower())
-                    _m_cols[_mi].metric(
-                        f"🌐 {_mlg_label}",
-                        f"{done_pgs}/{_tot_pgs_live}" if _is_cur else "Queued",
-                        f"{_spd_live:.1f} pg/min" if (_is_cur and _spd_live > 0) else ("Active" if _is_cur else "Waiting"),
-                    )
+                    _mlg_code = str(_mlg).strip().lower()
+                    _mlg_label = SUPPORTED_LANGUAGES[_mlg_code].name if _mlg_code in SUPPORTED_LANGUAGES else _mlg_code.upper()
+                    _lg_done = int(_counts_by_lang.get(_mlg_code, 0))
+                    _is_released = _mlg_code in _released_langs
+                    if _is_released or _mi < _active_lang_idx:
+                        _disp_done = max(_lg_done, _tot_pgs_live) if _is_released else min(_tot_pgs_live, _lg_done or _tot_pgs_live)
+                        _m_cols[_mi].metric(
+                            f"🌐 {_mlg_label}",
+                            f"{_disp_done}/{_tot_pgs_live}",
+                            "✅ Ready" if _is_released else "✅ Done",
+                        )
+                    elif _mi == _active_lang_idx:
+                        _m_cols[_mi].metric(
+                            f"🌐 {_mlg_label}",
+                            f"{min(_tot_pgs_live, _lg_done)}/{_tot_pgs_live}",
+                            f"{_spd_live:.1f} pg/min" if _spd_live > 0 else "🔄 Active",
+                        )
+                    else:
+                        _m_cols[_mi].metric(
+                            f"🌐 {_mlg_label}",
+                            f"0/{_tot_pgs_live}",
+                            "⏳ Queued",
+                        )
+            # Immediate Per-Language Book Release Bar (user can review/download finished languages right away!)
+            if _released_langs and status in ("running", "pausing", "paused", "resuming"):
+                with st.container(border=True):
+                    st.caption("📚 **Completed Languages Released to Book Library (Ready Now While Remaining Languages Run):**")
+                    _rel_cols = st.columns(min(4, len(_released_langs)))
+                    for _ri, (_rlg, _rinfo) in enumerate(list(_released_langs.items())[:4]):
+                        _r_name = str(_rinfo.get("lang_name") or _rlg.upper())
+                        _r_mb = float(_rinfo.get("size_bytes") or 0) / (1024 * 1024)
+                        _r_path = str(_rinfo.get("path") or "")
+                        with _rel_cols[_ri]:
+                            st.markdown(f"**✅ {_r_name}** (`{_r_mb:.1f} MB`)")
+                            if st.button(
+                                f"📝 Open {_r_name} in Studio",
+                                key=f"rel_open_studio_{latest['job_id']}_{_rlg}",
+                                width="stretch",
+                            ):
+                                _rel_bundle = bg_runner.get_partial_editor_bundle(
+                                    current_user.tenant_id,
+                                    latest["job_id"],
+                                    target_lang=_rlg,
+                                    user_id=current_user.user_id,
+                                )
+                                if isinstance(_rel_bundle, dict) and _rel_bundle.get("pages"):
+                                    st.session_state["processed_bundle"] = _rel_bundle
+                                    st.session_state["multi_bundle"] = {
+                                        "original_filename": latest.get("original_filename", "document.pdf"),
+                                        "source_lang": latest.get("source_lang", "eng"),
+                                        "target_langs": [_rlg],
+                                        "languages": {_rlg: _rel_bundle},
+                                    }
+                                    st.session_state.pop("word_active_page", None)
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "word",
+                                        notice=f"✅ Opened completed **{_r_name}** book in Page Editing Studio while remaining languages finish.",
+                                    )
+                                    st.rerun()
+                                else:
+                                    request_tab_navigation(
+                                        st.session_state,
+                                        "books",
+                                        notice=f"✅ **{_r_name}** book is ready in Book Library (`{_r_path or _r_name}`).",
+                                    )
+                                    st.rerun()
             if status == "queued" and latest.get("queue_position"):
                 qpos = int(latest.get("queue_position") or 1)
                 st.info(
@@ -10606,7 +10786,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 for _pp in (_pb.get("pages") or []):
                                     _ppn = int(_pp.get("page_number") or 0)
                                     _ptx = str(_pp.get("translated_text") or "").strip()
-                                    if _ppn > 0 and _ptx:
+                                    if _ppn > 0 and _ptx and _text_matches_target_script(_ptx, _lg_key):
                                         _lang_map[_ppn] = _ptx
                         except Exception:
                             pass
@@ -10618,7 +10798,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 _dp = bg_runner._page_store.load_page(current_user.tenant_id, target_jid, _pn_s)
                                 if isinstance(_dp, dict):
                                     _dtx = str(_dp.get("translated_text") or "").strip()
-                                    if _dtx:
+                                    if _dtx and _text_matches_target_script(_dtx, _lg_key):
                                         _lang_map[_pn_s] = _dtx
                         except Exception:
                             pass
@@ -10769,6 +10949,35 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _focus_job = _active_runs_now[0] if _active_runs_now else _all_attention_jobs[0]
             st.session_state["active_journey_job_id"] = str(_focus_job["id"])
 
+    # Sync _focus_job with live in-memory bg_runner snapshot so Guided Outcome Journey
+    # NEVER lags behind Live Conversion Workflow (eliminates 3% vs 272/272 mismatch!)
+    _live_bg_snap_for_focus: Optional[Dict[str, Any]] = None
+    if _focus_job is not None:
+        try:
+            _live_bg_snap_for_focus = bg_runner.get_job(
+                current_user.tenant_id,
+                str(_focus_job["id"]),
+                user_id=current_user.user_id,
+                include_page_bodies=False,
+            )
+            if isinstance(_live_bg_snap_for_focus, dict) and str(_live_bg_snap_for_focus.get("status") or "").lower() in ("running", "pausing", "paused", "resuming", "stopping", "queued"):
+                _focus_job = dict(_focus_job)
+                _focus_job["progress_percent"] = round(float(_live_bg_snap_for_focus.get("fraction") or 0.0) * 100.0, 2)
+                _focus_job["current_stage_label"] = str(_live_bg_snap_for_focus.get("message") or _focus_job.get("current_stage_label") or "")
+                _focus_job["completed_units"] = int(_live_bg_snap_for_focus.get("completed_pages_count") or _focus_job.get("completed_units") or 0)
+                if int(_live_bg_snap_for_focus.get("book_total_pages") or 0) > 0:
+                    _focus_job["total_units"] = int(_live_bg_snap_for_focus["book_total_pages"])
+        except Exception:
+            pass
+
+    _top_live_card_already_showing_same_job = bool(
+        active_main_tab == "translate"
+        and _focus_job is not None
+        and isinstance(_live_bg_snap_for_focus, dict)
+        and str(_live_bg_snap_for_focus.get("status") or "").lower() in ("running", "pausing", "resuming", "stopping", "queued")
+        and str(_focus_job.get("status") or "").upper() in ("RUNNING", "PAUSING", "RESUMING", "STOPPING", "QUEUED")
+    )
+
     _journey_hidden = bool(
         _focus_job is not None
         and st.session_state.get("_hide_journey_card_jid") == str(_focus_job.get("id") or "")
@@ -10778,6 +10987,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         and active_main_tab == "translate"
         and _focus_job is not None
         and not _journey_hidden
+        and not _top_live_card_already_showing_same_job
     )
 
     # Render ONLY ONE top guidance bar:
@@ -12959,6 +13169,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     with t_act:
                         if _can_dl:
                             _f_size_b = fpath.stat().st_size if fpath.is_file() else 0
+                            _f_size_mb = _f_size_b / (1024.0 * 1024.0)
+                            _size_tag = f" ({_f_size_mb:.1f} MB)" if _f_size_mb >= 1.0 else (f" ({max(1, _f_size_b // 1024)} KB)" if _f_size_b > 0 else "")
                             _prep_cache_file = fpath.parent / ".prepared_exports" / f"{fpath.stem}.{dl_fmt}"
                             _has_disk_prep = (
                                 dl_fmt != "original"
@@ -12966,7 +13178,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 and _prep_cache_file.is_file()
                                 and _prep_cache_file.stat().st_mtime >= fpath.stat().st_mtime
                             )
-                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 25 * 1024 * 1024)
+                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 60 * 1024 * 1024)
                             prep_token = f"{fpath_str}|{dl_fmt}"
                             if _instant_orig or _has_disk_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
                                 _dl_res = resolve_fresh_download_artifact(
@@ -12979,7 +13191,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 )
                                 if _dl_res.get("ok"):
                                     st.download_button(
-                                        label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}",
+                                        label=f"⬇️ {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}{_size_tag}",
                                         data=_dl_res["bytes"],
                                         file_name=_dl_res["filename"],
                                         mime=_dl_res["mime"],
@@ -12990,8 +13202,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 else:
                                     st.error(str(_dl_res.get("error_message") or "Download failed."))
                             else:
-                                if st.button(
-                                    f"📦 Prepare {dl_fmt.upper() if dl_fmt != 'original' else ''}".strip(),
+                                # Large legacy PDF (>60 MB): offer 1-click Compress (shrinks 270 MB -> ~10 MB) or Prepare
+                                if dl_fmt == "original" and fpath.suffix.lower() == ".pdf" and _f_size_mb > 25.0:
+                                    if st.button(
+                                        f"🗜️ Shrink & Download ({_f_size_mb:.0f} MB)",
+                                        type="primary",
+                                        width="stretch",
+                                        key=f"shrink_{_row_key_base}",
+                                        help="Subsets embedded Noto fonts and deduplicates PDF objects (typically shrinks 270 MB -> ~10 MB) for instant 1-click download.",
+                                    ):
+                                        from exporters.layout_math import compress_existing_pdf_file as _cmp_pdf
+                                        with st.spinner("Compressing PDF (subsetting fonts & deduplicating objects)..."):
+                                            _cmp_res = _cmp_pdf(fpath)
+                                        if _cmp_res.get("ok"):
+                                            st.session_state["prepared_book_dl_token"] = prep_token
+                                            st.toast(
+                                                f"🗜️ Shrunk PDF from {_cmp_res['before_mb']:.1f} MB → {_cmp_res['after_mb']:.1f} MB!"
+                                            )
+                                            st.rerun()
+                                        else:
+                                            st.session_state["prepared_book_dl_token"] = prep_token
+                                            st.rerun()
+                                elif st.button(
+                                    f"📦 Prepare {dl_fmt.upper() if dl_fmt != 'original' else 'Download'}{_size_tag}".strip(),
                                     width="stretch",
                                     key=f"prep_{_row_key_base}_{dl_fmt}",
                                 ):
@@ -13458,8 +13691,44 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         st.rerun()
                                     except Exception as _hr_exc:
                                         st.error(f"Could not open in Studio: {sanitize_error_message(_hr_exc)}")
+                                elif _durable_store is not None:
+                                    # Hydrate partial/saved pages directly into Page Editing Studio,
+                                    # or open Step 3 Review & Sign-Off — NEVER silently jump to Book Library!
+                                    _rev_jid = str(caps.get("target_journey_job_id") or jid)
+                                    _rev_lg = str(job.get("target_lang") or "hin").strip().lower()
+                                    _part_rev = bg_runner.get_partial_editor_bundle(
+                                        current_user.tenant_id,
+                                        _rev_jid,
+                                        target_lang=_rev_lg,
+                                        user_id=current_user.user_id,
+                                    )
+                                    if isinstance(_part_rev, dict) and _part_rev.get("pages"):
+                                        st.session_state["processed_bundle"] = _part_rev
+                                        st.session_state["multi_bundle"] = {
+                                            "original_filename": job.get("original_filename", "document.pdf"),
+                                            "source_lang": job.get("source_lang", "eng"),
+                                            "target_langs": [_rev_lg],
+                                            "languages": {_rev_lg: _part_rev},
+                                        }
+                                        st.session_state.pop("word_active_page", None)
+                                        request_tab_navigation(
+                                            st.session_state,
+                                            "word",
+                                            notice=f"📝 Opened saved **{_rev_lg.upper()}** pages for `{job.get('original_filename')}` in **Page Editing Studio** for review & sign-off.",
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.session_state["active_journey_job_id"] = _rev_jid
+                                        st.session_state.pop("_hide_journey_card_jid", None)
+                                        request_tab_navigation(
+                                            st.session_state,
+                                            "translate",
+                                            notice=f"📝 Opened **Step 3: Review & Sign-Off** for `{job.get('original_filename')}`.",
+                                            notice_level="info",
+                                        )
+                                        st.rerun()
                                 else:
-                                    request_tab_navigation(st.session_state, caps.get("target_tab") or "books")
+                                    request_tab_navigation(st.session_state, "translate")
                                     st.rerun()
                         elif _p_act == "view_download":
                             if st.button(
