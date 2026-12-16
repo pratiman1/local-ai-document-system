@@ -10460,6 +10460,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
         label_visibility="collapsed",
     )
     write_url_nav_filters(st.query_params, tab=active_main_tab)
+    if active_main_tab != "history":
+        st.session_state.pop("history_focus_book", None)
 
     if _nav_notice is not None:
         _n_lvl, _n_msg = _nav_notice
@@ -13222,7 +13224,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 request_tab_navigation(st.session_state, "translate")
                 st.rerun()
         else:
-            # Consume pending History filters / focus-book handoffs BEFORE widgets render
+            # Consume pending History filters / focus-book handoffs BEFORE widgets render.
+            # Never resurrect a stale ?book=... URL filter on normal tab open or page refresh.
             _hist_url_f = read_url_nav_filters(st.query_params, valid_tab_keys)
             if st.session_state.pop("_pending_hist_reset_filters", False):
                 st.session_state["history_search_q"] = ""
@@ -13231,8 +13234,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
             else:
                 if "_pending_hist_focus_book" in st.session_state:
                     st.session_state["history_focus_book"] = str(st.session_state.pop("_pending_hist_focus_book") or "")
-                elif "history_focus_book" not in st.session_state and _hist_url_f.get("book"):
-                    st.session_state["history_focus_book"] = _hist_url_f["book"]
+                elif "history_focus_book" not in st.session_state:
+                    st.session_state["history_focus_book"] = ""
                 if "history_search_q" not in st.session_state and _hist_url_f.get("q"):
                     st.session_state["history_search_q"] = _hist_url_f["q"]
                 if "history_filter_mode" not in st.session_state and _hist_url_f.get("status") in ("all", "recovery", "review", "ready", "active"):
@@ -13318,7 +13321,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 tab="history",
                 q=_h_q,
                 status=_h_filter,
-                book=_h_focus_book,
+                book="",
             )
 
             _hq_low = (_h_q or "").strip().lower()
