@@ -323,6 +323,9 @@ class OfflineEnhancer:
                     return "।"
                 return "."
 
+            # Re-attach detached sentence periods after a Devanagari word ("है ." -> "है.") so the
+            # abbreviation-safe converter below still sees the preceding word.
+            cleaned = re.sub(r"([\u0900-\u097F])[ \t]+\.(?=\s|$)", r"\1.", cleaned)
             cleaned = re.sub(r"(?<!\d)\.(?=\s|$)", _safe_period_to_danda, cleaned)
             # Normalize double danda spacing
             cleaned = re.sub(r"।\s*।", "॥", cleaned)

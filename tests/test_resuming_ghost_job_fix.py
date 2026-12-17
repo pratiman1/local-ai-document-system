@@ -301,7 +301,8 @@ def test_retry_from_failed_point_skips_precompleted_pages_zero_duplicate_work(tm
     assert hin_pages[1]["translated_text"] == "हिन्दी पहले से पूर्ण पेज 2"
     # ONLY Page 3 should have been sent to the translator!
     assert len(translated_calls) == 1
-    assert "Page 3" in translated_calls[0]
+    # (numbers like "3" are masked as ⟦#NNN#⟧ placeholders before reaching the model, by design)
+    assert "unique strategic content" in translated_calls[0]
     assert "हिन्दी अनुवाद पेज तीन" in hin_pages[2]["translated_text"]
     # Early Stage 2 progress must immediately emit precompleted pages (1, 2) before Page 3
     stage2_completed = [

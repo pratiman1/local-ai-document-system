@@ -10083,6 +10083,54 @@ def _render_predownload_viewer_and_hitl(
     )
 
 
+def render_job_final_pdf_from_pages(
+    job: Dict[str, Any],
+    pages: List[Dict[str, Any]],
+    *,
+    target_lang: str,
+    tenant_id: str,
+    book_title: str = "",
+    translate_images: bool = True,
+) -> Dict[str, Any]:
+    """
+    SINGLE shared door for rebuilding a job's final PDF from its saved translated pages
+    (Step 4/5 Outcome Hub + My History -> Bring to Book Library). Resolves the original source
+    from EVERY known job key (`input_payload_path` for durable jobs, `source_file_path` for
+    recovered history rows, `local_file_path`) so both buttons always produce the same
+    layout-identical exact copy instead of silently falling back to a plain re-typeset PDF.
+    """
+    src_path = ""
+    for _k in ("input_payload_path", "source_file_path", "local_file_path"):
+        _cand = str(job.get(_k) or "")
+        if _cand and Path(_cand).is_file():
+            src_path = _cand
+            break
+    orig_fn = str(job.get("original_filename") or (Path(src_path).name if src_path else "document.pdf"))
+    stem = Path(orig_fn).stem or "document"
+    src_lang = str(job.get("source_lang") or "eng")
+    if src_path and Path(orig_fn).suffix.lower() not in (".txt", ".md"):
+        return build_universal_exact_copy(
+            original_filename=orig_fn,
+            original_file_bytes=Path(src_path).read_bytes(),
+            source_pdf_path=src_path if Path(src_path).suffix.lower() == ".pdf" else None,
+            translated_pages=pages,
+            source_lang=src_lang,
+            target_lang=target_lang,
+            doc_stem=stem,
+            tenant_id=tenant_id,
+            translate_images=bool(translate_images),
+        )
+    return render_structured_document(
+        pages,
+        output_format="pdf",
+        target_lang=target_lang,
+        source_lang=src_lang,
+        doc_stem=stem,
+        book_title=(book_title or stem).replace("_", " "),
+        source_pdf_path=src_path or None,
+    )
+
+
 def render_app() -> None:
     """Top-level Streamlit entrypoint protected by the Phase 14 startup self-healer & error boundary."""
     settings = load_server_settings()
@@ -11328,31 +11376,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _pgs, _lg, _bctx, _fn = _resolve_pages_for_job(jrec)
             if not _pgs or _ctx_hub is None:
                 return {}
-            _stem = Path(_fn).stem or "document"
-            _src_in = str(jrec.get("input_payload_path") or "")
-            _src_ok = bool(_src_in and Path(_src_in).is_file())
-            if _src_ok and Path(_fn).suffix.lower() not in (".txt", ".md"):
-                _rendered = build_universal_exact_copy(
-                    original_filename=_fn,
-                    original_file_bytes=Path(_src_in).read_bytes(),
-                    source_pdf_path=_src_in if Path(_src_in).suffix.lower() == ".pdf" else None,
-                    translated_pages=_pgs,
-                    source_lang=str(jrec.get("source_lang") or "eng"),
-                    target_lang=_lg,
-                    doc_stem=_stem,
-                    tenant_id=current_user.tenant_id,
-                    translate_images=bool(st.session_state.get("translate_images", True)),
-                )
-            else:
-                _rendered = render_structured_document(
-                    _pgs,
-                    output_format="pdf",
-                    target_lang=_lg,
-                    source_lang=str(jrec.get("source_lang") or "eng"),
-                    doc_stem=_stem,
-                    book_title=_bctx.replace("_", " "),
-                    source_pdf_path=_src_in if _src_ok else None,
-                )
+            _rendered = render_job_final_pdf_from_pages(
+                {**jrec, "original_filename": _fn},
+                _pgs,
+                target_lang=_lg,
+                tenant_id=current_user.tenant_id,
+                book_title=_bctx,
+                translate_images=bool(st.session_state.get("translate_images", True)),
+            )
             _clean_bctx = re.sub(r"[^A-Za-z0-9._-]+", "_", _bctx).strip("._") or "my_book"
             _dest_dir = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books", _clean_bctx, _lg)
             _dest_dir.mkdir(parents=True, exist_ok=True)
@@ -14438,31 +14469,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                                 break
                                 if _pgs_bl:
                                     _stem_bl = Path(str(job.get("original_filename") or "document")).stem
-                                    _src_bl = str(job.get("source_file_path") or "")
-                                    _src_bl_ok = bool(_src_bl and Path(_src_bl).is_file())
-                                    _orig_fn_bl = str(job.get("original_filename") or "document.pdf")
-                                    if _src_bl_ok and Path(_orig_fn_bl).suffix.lower() not in (".txt", ".md"):
-                                        _rend_bl = build_universal_exact_copy(
-                                            original_filename=_orig_fn_bl,
-                                            original_file_bytes=Path(_src_bl).read_bytes(),
-                                            source_pdf_path=_src_bl if Path(_src_bl).suffix.lower() == ".pdf" else None,
-                                            translated_pages=_pgs_bl,
-                                            source_lang=str(job.get("source_lang") or "eng"),
-                                            target_lang=_t_lg_bl,
-                                            doc_stem=_stem_bl,
-                                            tenant_id=current_user.tenant_id,
-                                            translate_images=bool(st.session_state.get("translate_images", True)),
-                                        )
-                                    else:
-                                        _rend_bl = render_structured_document(
-                                            _pgs_bl,
-                                            output_format="pdf",
-                                            target_lang=_t_lg_bl,
-                                            source_lang=str(job.get("source_lang") or "eng"),
-                                            doc_stem=_stem_bl,
-                                            book_title=_stem_bl.replace("_", " "),
-                                            source_pdf_path=_src_bl if _src_bl_ok else None,
-                                        )
+                                    _rend_bl = render_job_final_pdf_from_pages(
+                                        job,
+                                        _pgs_bl,
+                                        target_lang=_t_lg_bl,
+                                        tenant_id=current_user.tenant_id,
+                                        book_title=_stem_bl,
+                                        translate_images=bool(st.session_state.get("translate_images", True)),
+                                    )
                                     _clean_bl = re.sub(r"[^A-Za-z0-9._-]+", "_", _stem_bl).strip("._") or "my_book"
                                     _dir_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books", _clean_bl, _t_lg_bl)
                                     _dir_bl.mkdir(parents=True, exist_ok=True)
