@@ -27,6 +27,7 @@ from services.pdf_splitter import (
     PdfSplitError,
     auto_select_sample_pages,
     build_range_slug,
+    detect_blank_pdf,
     parse_page_selection,
     render_page_thumbnails,
     split_pdf_lossless,
@@ -249,3 +250,20 @@ def test_durable_job_store_records_split_metadata_and_pipeline_maps_original_pag
     assert hin_pages[0]["original_book_page"] == 5
     assert hin_pages[1]["original_book_page"] == 8
     assert res["languages"]["hin"]["page_number_map"] == {1: 5, 2: 8}
+
+
+def test_detect_blank_pdf_flags_blank_and_accepts_content():
+    blank_doc = pymupdf.open()
+    for _ in range(5):
+        blank_doc.new_page(width=595, height=842)
+    blank_bytes = blank_doc.tobytes()
+    blank_doc.close()
+
+    res_blank = detect_blank_pdf(blank_bytes)
+    assert res_blank["is_blank"] is True
+    assert res_blank["total_words"] == 0
+
+    real_bytes = _build_realistic_book_pdf(12)
+    res_real = detect_blank_pdf(real_bytes)
+    assert res_real["is_blank"] is False
+    assert res_real["total_words"] > 50

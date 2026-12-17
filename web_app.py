@@ -11893,6 +11893,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         model_mgr=model_mgr,
                         batch_books=_batch_books_meta,
                         available_lang_codes=lang_codes,
+                        pdf_bytes=uploaded_file.getvalue() if Path(uploaded_file.name).suffix.lower() == ".pdf" else None,
                     )
 
             auto_check_deps = st.checkbox(
@@ -12092,6 +12093,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     selected_max_workers = int(st.session_state["_preflight_max_workers"])
                 if st.session_state.get("_preflight_output_format"):
                     preferred_output_format = str(st.session_state["_preflight_output_format"])
+                if st.session_state.get("_preflight_split_mode") in ("full", "manual_slice", "auto_sample"):
+                    _split_mode_selected = str(st.session_state.pop("_preflight_split_mode"))
+                    _split_selected_pages = list(st.session_state.pop("_preflight_split_pages", []) or [])
+                    _split_save_remainder = bool(st.session_state.pop("_preflight_split_save_remainder", True))
 
             if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""

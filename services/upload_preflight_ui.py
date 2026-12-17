@@ -60,6 +60,7 @@ def show_upload_preflight_dialog(
     model_mgr: Optional[Any] = None,
     batch_books: Optional[Sequence[Dict[str, Any]]] = None,
     available_lang_codes: Optional[Sequence[str]] = None,
+    pdf_bytes: Optional[bytes] = None,
 ) -> None:
     """Interactive modal pop-up for Pipeline Settings, Capacity Advisor, Model Chain & Launch."""
     lbl = lambda c: (code_to_label or {}).get(c, str(c).upper())
@@ -132,6 +133,88 @@ def show_upload_preflight_dialog(
         )
         st.session_state["_preflight_enable_core_indic_refinement"] = _enable_core_ref
 
+        # Smart PDF Split-and-Process Selector + Blank-PDF Preflight Guard (inside modal!)
+        _pf_split_mode = "full"
+        _pf_split_pages: List[int] = []
+        _pf_split_save_rem = True
+        _pf_split_err = ""
+        _pf_blank_info: Dict[str, Any] = {}
+        _is_single_pdf_pf = bool(
+            num_books == 1
+            and str(plan.get("format") or "").strip().lower().lstrip(".") == "pdf"
+            and pdf_bytes
+        )
+        if _is_single_pdf_pf:
+            from services.pdf_splitter import (
+                PdfSplitError as _PfSplitErr,
+                auto_select_sample_pages as _pf_auto_sel,
+                detect_blank_pdf as _pf_detect_blank,
+                parse_page_selection as _pf_parse_sel,
+            )
+            if st.session_state.get("_pf_blank_sig") != upload_sig:
+                try:
+                    _pf_blank_info = _pf_detect_blank(pdf_bytes)
+                except Exception:
+                    _pf_blank_info = {"is_blank": False}
+                st.session_state["_pf_blank_sig"] = upload_sig
+                st.session_state["_pf_blank_info"] = _pf_blank_info
+            else:
+                _pf_blank_info = dict(st.session_state.get("_pf_blank_info") or {})
+
+            if total_batch_pages > 2 and not _pf_blank_info.get("is_blank"):
+                st.markdown(f"**✂️ Smart PDF Split-and-Process** (`{total_batch_pages}` pages — untouched original is always preserved)")
+                _pf_split_mode = st.radio(
+                    "Pages to Process (Modal)",
+                    options=["full", "manual_slice", "auto_sample"],
+                    format_func=lambda m: {
+                        "full": f"📚 Full Book (all {total_batch_pages} pages)",
+                        "manual_slice": "✂️ Specific Pages (e.g. 45-46 or 12, 87)",
+                        "auto_sample": "✨ Auto-Pick 2 Best Sample Pages (Fast ~20s Check)",
+                    }[m],
+                    horizontal=True,
+                    key="pf_dlg_split_mode",
+                    label_visibility="collapsed",
+                )
+                if _pf_split_mode == "manual_slice":
+                    _sp_c1, _sp_c2 = st.columns([2.0, 2.0])
+                    with _sp_c1:
+                        _pf_spec = st.text_input(
+                            "Page Numbers / Range",
+                            value=str(st.session_state.get("pf_dlg_page_spec", "1-2")),
+                            placeholder="e.g. 45-46 or 12, 87",
+                            key="pf_dlg_page_spec",
+                        )
+                    with _sp_c2:
+                        _pf_split_save_rem = st.checkbox(
+                            "Also save remaining pages as separate PDF part",
+                            value=True,
+                            key="pf_dlg_split_save_rem_m",
+                        )
+                    try:
+                        _pf_split_pages = _pf_parse_sel(_pf_spec, total_pages=total_batch_pages)
+                        st.caption(f"✅ Extracting **{len(_pf_split_pages)} page(s)**: `{', '.join(str(p) for p in _pf_split_pages[:10])}`")
+                    except _PfSplitErr as _pe:
+                        _pf_split_err = str(_pe)
+                        st.error(f"⚠️ {_pf_split_err}")
+                elif _pf_split_mode == "auto_sample":
+                    if st.session_state.get("_pf_auto_sig") != upload_sig:
+                        try:
+                            _pf_ap = _pf_auto_sel(pdf_bytes, target_count=2)
+                        except Exception as _ape:
+                            _pf_ap = {"selected_pages": [1, 2], "picks": [], "error": str(_ape)}
+                        st.session_state["_pf_auto_sig"] = upload_sig
+                        st.session_state["_pf_auto_res"] = _pf_ap
+                    _pf_ap = dict(st.session_state.get("_pf_auto_res") or {})
+                    _pf_split_pages = list(_pf_ap.get("selected_pages") or [])
+                    _pf_split_save_rem = st.checkbox(
+                        "Also save remaining pages as separate PDF part",
+                        value=True,
+                        key="pf_dlg_split_save_rem_a",
+                    )
+                    if _pf_ap.get("picks"):
+                        _pick_txt = " · ".join(f"**Page {pk['page']}** ({pk.get('reason', '')})" for pk in _pf_ap["picks"])
+                        st.caption(f"✨ Auto-Selected: {_pick_txt}")
+
         if num_books > 1:
             st.markdown(f"**📚 Multi-Book Batch Loaded ({num_books} Books · {total_batch_pages} Total Pages):**")
             st.dataframe(
@@ -141,9 +224,14 @@ def show_upload_preflight_dialog(
             )
 
     # ---- Section 2: Live Effect Demonstration & Server Capacity Recommendation ----
+    effective_batch_pages = (
+        len(_pf_split_pages)
+        if (_pf_split_mode in ("manual_slice", "auto_sample") and _pf_split_pages)
+        else total_batch_pages
+    )
     live_cap = compute_system_capacity_recommendation(
         num_books=num_books,
-        total_pages=total_batch_pages,
+        total_pages=effective_batch_pages,
         num_languages=max(1, len(chosen_target_langs)),
         quality_mode=chosen_quality,
         max_workers=chosen_workers,
@@ -286,6 +374,12 @@ def show_upload_preflight_dialog(
 
     # ---- Blocking Issues ----
     blocking = list(plan.get("blocking_issues") or [])
+    if _pf_blank_info.get("is_blank"):
+        blocking = [
+            f"Blank / Empty PDF detected (`0` readable words and `{_pf_blank_info.get('max_ink_pct', 0.0)}%` ink across {_pf_blank_info.get('sampled_pages', 0)} sampled pages). Please upload a valid non-blank book PDF."
+        ] + blocking
+    if _pf_split_err:
+        blocking = [f"Invalid page selection: {_pf_split_err}"] + blocking
     if not chosen_target_langs:
         blocking = ["Select at least 1 target language above."] + blocking
     if blocking:
@@ -318,6 +412,9 @@ def show_upload_preflight_dialog(
             st.session_state["_preflight_output_format"] = chosen_output_fmt
             st.session_state["_preflight_grammar_model_name"] = str(_icp.get("grammar_model_name") or "qwen2.5:3b-instruct")
             st.session_state["_preflight_dominant_alignment"] = str(_icp.get("dominant_alignment") or "justify")
+            st.session_state["_preflight_split_mode"] = _pf_split_mode
+            st.session_state["_preflight_split_pages"] = list(_pf_split_pages)
+            st.session_state["_preflight_split_save_remainder"] = bool(_pf_split_save_rem)
             st.session_state["_preflight_modal_open"] = False
             st.session_state["_preflight_trigger_launch"] = True
             st.rerun()

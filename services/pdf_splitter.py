@@ -186,6 +186,51 @@ def _estimate_scanned_page_ink(page: Any) -> Tuple[float, float]:
         return 0.0, 0.0
 
 
+def detect_blank_pdf(
+    pdf_source: bytes | str | Path,
+    *,
+    max_sample_pages: int = 6,
+) -> Dict[str, Any]:
+    """
+    Fast (< 0.2s) blank-PDF preflight check: samples up to `max_sample_pages` evenly spaced
+    pages and inspects BOTH text layer word count and low-DPI grayscale ink density.
+    Flags `is_blank = True` when 0 readable words AND < 0.3% ink appear across all sampled pages.
+    """
+    doc = (
+        pymupdf.open(stream=pdf_source, filetype="pdf")
+        if isinstance(pdf_source, (bytes, bytearray))
+        else pymupdf.open(str(pdf_source))
+    )
+    try:
+        total = len(doc)
+        if total == 0:
+            return {"is_blank": True, "total_pages": 0, "sampled_pages": 0, "total_words": 0, "max_ink_pct": 0.0}
+        step = max(1, total // max(1, int(max_sample_pages)))
+        indices = sorted(set(range(0, total, step)) | {0, total // 2, total - 1})[: max(1, int(max_sample_pages))]
+        total_words = 0
+        max_ink = 0.0
+        for idx in indices:
+            pg = doc[idx]
+            wc = len((pg.get_text("text") or "").split())
+            total_words += wc
+            if wc < 5:
+                ink, _ = _estimate_scanned_page_ink(pg)
+                if ink > max_ink:
+                    max_ink = ink
+            else:
+                max_ink = max(max_ink, 0.05)
+        is_blank = (total_words == 0 and max_ink < 0.003)
+        return {
+            "is_blank": is_blank,
+            "total_pages": total,
+            "sampled_pages": len(indices),
+            "total_words": total_words,
+            "max_ink_pct": round(max_ink * 100.0, 2),
+        }
+    finally:
+        doc.close()
+
+
 def auto_select_sample_pages(
     pdf_source: bytes | str | Path,
     *,
