@@ -38,6 +38,9 @@ class _FakeCol:
     def button(self, label: str, **kwargs):
         return self._p.button(label, **kwargs)
 
+    def metric(self, *args, **kwargs):
+        return None
+
     def caption(self, text: str):
         self._p.captions.append(text)
 
@@ -307,3 +310,55 @@ def test_retry_from_failed_point_skips_precompleted_pages_zero_duplicate_work(tm
         if int(getattr(ev, "stage_num", 0)) == 2
     ]
     assert 2 in stage2_completed and 3 in stage2_completed
+
+
+def test_approve_and_close_review_advances_to_outcome_ready_and_persists(tmp_path: Path):
+    store = DurableJobStore(db_path=tmp_path / "jobs.db", artifacts_root=tmp_path / "artifacts")
+    store.create_or_get_job(
+        user_id="admin",
+        tenant_id="ten_1",
+        original_filename="India's Strategic Interests.pdf",
+        job_id="job_approve_test",
+        total_units=274,
+    )
+    job = store.update_job_progress("job_approve_test", status="COMPLETED", completed_units=274, total_units=274)
+
+    class _ClickApproveSt(_FakeSt):
+        def __init__(self):
+            super().__init__()
+            self.reran = False
+
+        def button(self, label, *args, **kwargs):
+            self.buttons.append(label)
+            return "Approve & Close Review" in str(label)
+
+        def checkbox(self, label, value=False, **kwargs):
+            return value
+
+        def rerun(self):
+            self.reran = True
+
+    fake_st = _ClickApproveSt()
+    called_gen = []
+
+    def _fast_reuse(jrec, skip_polish):
+        called_gen.append((jrec["id"], skip_polish))
+        return {"final_output_path": str(tmp_path / "existing.pdf"), "filename": "existing.pdf", "reused_existing": True}
+
+    render_guided_outcome_workspace(
+        fake_st,
+        job_record=job,
+        durable_store=store,
+        user_id="admin",
+        tenant_id="ten_1",
+        on_generate_final_artifacts=_fast_reuse,
+    )
+
+    assert len(called_gen) == 1
+    assert fake_st.reran is True
+    # Reload from SQLite (simulates F5 refresh) -> MUST be OUTCOME_READY (Step 4)
+    reloaded = store.get_job(job_id="job_approve_test", user_id="admin", tenant_id="ten_1")
+    assert reloaded is not None
+    assert reloaded["status"] == "OUTCOME_READY"
+    assert int(reloaded["journey_step"]) == 4
+    assert reloaded["outcome_artifacts"].get("reused_existing") is True

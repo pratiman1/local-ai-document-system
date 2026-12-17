@@ -696,10 +696,15 @@ def render_guided_outcome_workspace(
                     artifacts_meta: Dict[str, Any] = {"partial_outcome": is_partial}
                     if callable(on_generate_final_artifacts):
                         try:
-                            gen = on_generate_final_artifacts(job_record, skip_polish) or {}
+                            if hasattr(st, "spinner"):
+                                with st.spinner("Finalizing outcome and linking saved book..."):
+                                    gen = on_generate_final_artifacts(job_record, skip_polish) or {}
+                            else:
+                                gen = on_generate_final_artifacts(job_record, skip_polish) or {}
                             artifacts_meta.update(gen)
-                        except Exception:
-                            pass
+                        except Exception as _gen_exc:
+                            if hasattr(st, "warning"):
+                                st.warning(f"Finalizing used saved output ({type(_gen_exc).__name__}).")
                     durable_store.approve_review_and_set_outcome(
                         jid,
                         approved_by=user_id,
@@ -925,9 +930,14 @@ def render_guided_outcome_workspace(
                         help="Builds the final PDF from this job's saved pages and publishes it directly to Book Library for download.",
                     ):
                         try:
-                            on_generate_final_artifacts(job_record, True)
-                        except Exception:
-                            pass
+                            if hasattr(st, "spinner"):
+                                with st.spinner("Preparing final document..."):
+                                    on_generate_final_artifacts(job_record, True)
+                            else:
+                                on_generate_final_artifacts(job_record, True)
+                        except Exception as _regen_exc:
+                            if hasattr(st, "warning"):
+                                st.warning(f"Could not regenerate artifact ({type(_regen_exc).__name__}).")
                         st.rerun()
                 else:
                     if st.button(
