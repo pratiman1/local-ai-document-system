@@ -117,7 +117,7 @@ class IndicTrans2Translator(Translator):
         except ValueError:
             self._num_beams = 2
         try:
-            self._batch_size: int = max(1, min(8, int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "2"))))
+            self._batch_size: int = max(1, min(64, int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "2"))))
         except ValueError:
             self._batch_size = 2
 

@@ -359,7 +359,7 @@ def _translate_unique_texts(
     if batch_size is None:
         try:
             env_bs = int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "4"))
-            batch_size = max(1, min(16, env_bs))
+            batch_size = max(1, min(64, env_bs))
         except ValueError:
             batch_size = 4
 
