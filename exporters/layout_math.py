@@ -133,7 +133,7 @@ def _stamp_htmlbox_with_exact_unicode(
     css: str,
     plain_text: str,
     *,
-    scale_low: float = 0.35,
+    scale_low: float = 0.72,
     dpi: int = 220,
     first_line_indent_pt: float = 0.0,
 ) -> bool:
@@ -679,7 +679,7 @@ def fit_text_in_region_avoiding_obstacles(
     *,
     orig_font_size: float = 11.0,
     target_lang: str = "eng",
-    s_min: float = 6.0,
+    s_min: float = 8.0,
     delta: float = 4.0,
     min_segment_width: float = 20.0,
     alignment: str = "left",
@@ -752,14 +752,18 @@ def fit_text_in_region_avoiding_obstacles(
             hi = mid
 
     if not best_fits:
-        # Try minimum font size strictly, and if still overflowing, shrink down to 4.0 pt floor
-        for fallback_fs in (float(s_min), max(4.0, float(s_min) * 0.75), 4.0):
+        # Tighten line-height before shrinking below s_min; never shrink body text to microscopic 4pt!
+        min_readable = max(7.0, float(s_min) * 0.88)
+        for fallback_fs, fb_mult in (
+            (float(s_min), max(1.08, line_mult * 0.85)),
+            (min_readable, max(1.06, line_mult * 0.82)),
+        ):
             fits_fb, lines_fb = _layout_text_at_font_size(
                 text,
                 bbox,
                 obstacles,
                 font_size=fallback_fs,
-                line_height_mult=line_mult,
+                line_height_mult=fb_mult,
                 delta=delta,
                 min_segment_width=min_segment_width,
                 alignment=alignment,
@@ -1128,7 +1132,7 @@ def solve_text_fit_3tier(
     *,
     orig_font_size: float = 11.0,
     target_lang: str = "eng",
-    s_min: float = 6.0,
+    s_min: float = 8.0,
     delta: float = 4.0,
     alignment: str = "left",
     first_line_indents_em: Optional[Sequence[float]] = None,

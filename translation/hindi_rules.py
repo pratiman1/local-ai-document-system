@@ -71,6 +71,52 @@ def apply_pre_editor_hindi_rules(
     # GENERAL HINDI SYNTACTIC & FORMATTING RULES (safe for all Hindi documents)
     # =========================================================================
 
+    # 0a. Strip hallucinated '[नोट]: ...' prefixes when source has no [Note]:
+    if not re.search(r"\[?\s*note\s*\]?\s*:", src, re.IGNORECASE):
+        res = re.sub(r'^\s*\[\s*नोट\s*\]\s*:\s*"?([^"\n]+?)"?\s*$', r"\1", res, flags=re.MULTILINE)
+        res = re.sub(r"\[\s*नोट\s*\]\s*:\s*", "", res)
+
+    # 0b. Repair Urdu/Perso-Arabic script leaks inside Hindi (STRICTLY target_lang == 'hin'!)
+    if re.search(r"[\u0600-\u06FF]", res):
+        _URDU_TO_HI_WORDS = {
+            "تھا": "था", "تھی": "थी", "تھے": "थे", "تھیں": "थीं",
+            "کے": "के", "کی": "की", "کا": "का", "کو": "को",
+            "میں": "में", "سے": "से", "پر": "پر", "نے": "ने",
+            "ہے": "है", "ہیں": "हैं", "ہو": "हो", "ہوا": "हुआ", "ہوئی": "हुई", "ہوئے": "हुए",
+            "اور": "और", "یا": "या", "نہیں": "नहीं", "بھی": "भी",
+            "یہ": "यह", "وہ": "वह", "اس": "इस", "ان": "इन", "جو": "जो",
+            "گیا": "गया", "گئی": "गई", "گئے": "गए", "کر": "कर", "کرتا": "करता", "کرتے": "करते",
+            "ساتھ": "साथ", "لیے": "लिए", "بعد": "बाद", "پہلے": "पहले", "تک": "तक",
+        }
+        _URDU_TO_HI_WORDS["پر"] = "पर"
+        _URDU_CHAR_MAP = {
+            "ا": "अ", "آ": "आ", "ب": "ब", "پ": "प", "ت": "त", "ٹ": "ट", "ث": "स",
+            "ج": "ज", "چ": "च", "ح": "ह", "خ": "ख", "د": "द", "ڈ": "ड", "ذ": "ज़",
+            "ر": "र", "ڑ": "ड़", "ز": "ज़", "ژ": "झ", "س": "स", "ش": "श", "ص": "स",
+            "ض": "ज़", "ط": "त", "ظ": "ज़", "ع": "अ", "غ": "ग़", "ف": "फ़", "ق": "क़",
+            "ک": "क", "گ": "ग", "ل": "ल", "م": "म", "ن": "न", "ں": "ं", "و": "व",
+            "ہ": "ह", "ھ": "ह", "ء": "", "ی": "य", "ے": "े",
+        }
+
+        def _fix_urdu_seq(m: re.Match) -> str:
+            tok = m.group(0)
+            if tok in _URDU_TO_HI_WORDS:
+                return _URDU_TO_HI_WORDS[tok]
+            return "".join(_URDU_CHAR_MAP.get(ch, "") for ch in tok)
+
+        res = re.sub(r"[\u0600-\u06FF]+", _fix_urdu_seq, res)
+
+    # 0c. High-frequency Hindi book lexical, calque & gender-agreement repairs
+    if re.search(r"\bAcknowledgements?\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}मान्यताएँ{DEV_RB}", "आभार", res)
+    res = re.sub(rf"{DEV_LB}ए\s+कैम्परेटिव{DEV_RB}", "एक तुलनात्मक", res)
+    res = re.sub(rf"{DEV_LB}बढ़ता(\s+[\u0900-\u097F]+)?\s+कट्टरता{DEV_RB}", r"बढ़ती\1 कट्टरता", res)
+    # Collapse spurious mid-sentence '?' split when English source has only 1 '?'
+    if src.count("?") == 1 and res.count("?") > 1:
+        parts_q = [pq.strip() for pq in res.split("?") if pq.strip()]
+        if len(parts_q) >= 2:
+            res = " ".join(parts_q) + "?"
+
     # Repeated word pattern "X के लिए X" (e.g. "जवाबदेही के लिए जवाबदेही") -> single "X"
     res = re.sub(
         rf"{DEV_LB}([\u0900-\u0963\u0970-\u097F\w]+)\s+के\s+(?:लिए|लिये)\s+\1{DEV_RB}",

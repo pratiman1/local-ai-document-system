@@ -273,42 +273,94 @@ def translate_units_batch(
             for i in range(0, len(unit_indices_to_translate), max(1, batch_size))
         ]
 
+    # Scholarly Latin endnote/footnote citation passthrough (prevents NMT/LLM hallucinating
+    # '[नोट]: "37. गलत।"' or '"43. अस्पष्ट।"' on ultra-short '37. Ibid.' / '43. Op. cit.' lines)
+    _SCHOLARLY_CITE_RE = re.compile(
+        r"^\s*(\d{1,4})\.\s*(Ibid\.?|Op\.?\s*cit\.?|Loc\.?\s*cit\.?)(.*)$",
+        re.IGNORECASE,
+    )
+
+    def _translate_scholarly_citation_deterministic(src_line: str) -> Optional[str]:
+        m = _SCHOLARLY_CITE_RE.match(src_line or "")
+        if not m:
+            return None
+        num, marker, tail = m.group(1), m.group(2).strip().lower(), (m.group(3) or "").strip()
+        if is_hindi_target:
+            hi_marker = "वही" if marker.startswith("ibid") else "पूर्वोक्त"
+            if tail:
+                hi_tail = re.sub(r"\bpp?\.\s*", "पृ. ", tail, flags=re.IGNORECASE)
+                return f"{num}. {hi_marker}, {hi_tail}"
+            return f"{num}. {hi_marker}।"
+        return src_line
+
     for batch_slice_indices in batch_index_groups:
         slice_units = [translated_units[idx] for idx in batch_slice_indices]
 
-        # 1. Mask domain terms & acronyms
+        # 1. Detach fused footnote refs (e.g. 'diversity.1' -> 'diversity. 1'),
+        #    mask URLs/emails/ISBNs/numbers (token_masker), and mask domain terms & acronyms
+        from translation.token_masker import (
+            detach_fused_footnote_refs,
+            mask_non_translatable_tokens,
+            repair_spaced_urls,
+            unmask_non_translatable_tokens,
+        )
+
         masked_batch = []
         maps_batch = []
-        for u in slice_units:
-            m_txt, t_map = mask_terms_for_unit(u["english_text"])
+        nt_maps_batch = []
+        cite_overrides: Dict[int, str] = {}
+        for s_i, u in enumerate(slice_units):
+            cite_hit = _translate_scholarly_citation_deterministic(u["english_text"])
+            if cite_hit is not None:
+                cite_overrides[s_i] = cite_hit
+                masked_batch.append(u["english_text"])
+                maps_batch.append({})
+                nt_maps_batch.append({})
+                continue
+            detached_src = detach_fused_footnote_refs(u["english_text"])
+            nt_masked, nt_map = mask_non_translatable_tokens(detached_src)
+            m_txt, t_map = mask_terms_for_unit(nt_masked)
             masked_batch.append(m_txt)
             maps_batch.append(t_map)
+            nt_maps_batch.append(nt_map)
 
-        # 2. Batch translate
-        try:
-            if hasattr(translator, "translate_batch"):
-                batch_outputs = translator.translate_batch(masked_batch, source=norm_src, target=norm_tgt, max_length=256)
-                raw_translations = [out.translated_text for out in batch_outputs]
-            else:
-                raw_translations = [
-                    translator.translate(m_txt, norm_src, norm_tgt).translated_text
-                    for m_txt in masked_batch
-                ]
-        except (TenantIsolationError, TranslationJobError):
-            raise
-        except Exception as e:
-            log_human_review_flag(page_number, "Batch Translation Failed", str(e))
-            raise TranslationJobError(
-                f"Translation failed on page {page_number} ({norm_src} -> {norm_tgt}) "
-                f"using {translator.get_name()}: {e}",
-                "Verify the selected translation model weights are installed or switch to another ready model in the sidebar.",
-            ) from e
+        # 2. Batch translate (skipping deterministic scholarly citations)
+        non_cite_indices = [s_i for s_i in range(len(slice_units)) if s_i not in cite_overrides]
+        raw_translations = [""] * len(slice_units)
+        for s_i, c_txt in cite_overrides.items():
+            raw_translations[s_i] = c_txt
+        if non_cite_indices:
+            sub_masked = [masked_batch[s_i] for s_i in non_cite_indices]
+            try:
+                if hasattr(translator, "translate_batch"):
+                    batch_outputs = translator.translate_batch(sub_masked, source=norm_src, target=norm_tgt, max_length=256)
+                    sub_raw = [out.translated_text for out in batch_outputs]
+                else:
+                    sub_raw = [
+                        translator.translate(m_txt, norm_src, norm_tgt).translated_text
+                        for m_txt in sub_masked
+                    ]
+                for idx_pos, s_i in enumerate(non_cite_indices):
+                    raw_translations[s_i] = sub_raw[idx_pos] if idx_pos < len(sub_raw) else ""
+            except (TenantIsolationError, TranslationJobError):
+                raise
+            except Exception as e:
+                log_human_review_flag(page_number, "Batch Translation Failed", str(e))
+                raise TranslationJobError(
+                    f"Translation failed on page {page_number} ({norm_src} -> {norm_tgt}) "
+                    f"using {translator.get_name()}: {e}",
+                    "Verify the selected translation model weights are installed or switch to another ready model in the sidebar.",
+                ) from e
 
-        # 3. Restore and verify placeholders
+        # 3. Restore and verify placeholders (domain terms + non-translatable tokens + URL repair)
         for j, u in enumerate(slice_units):
             raw_t = raw_translations[j] if j < len(raw_translations) else ""
             t_map = maps_batch[j]
+            nt_map = nt_maps_batch[j]
             restored_t, all_found = restore_terms(raw_t, t_map)
+            if nt_map:
+                restored_t = unmask_non_translatable_tokens(restored_t, nt_map)
+            restored_t = repair_spaced_urls(restored_t)
 
             # Retry single unit if any placeholder was lost
             if not all_found:
@@ -351,10 +403,16 @@ def translate_units_batch(
                 restored_t = postprocess_english_translation(restored_t, return_records=False)
 
             # 6. Language-aware quality & fluency validation (Phase 24: detects bleed-through & stutter loops)
+            # Strip masked non-translatable tokens (URLs/emails/ISBNs) before Latin-ratio check so
+            # short Hindi lines containing URLs never falsely trigger an unmasked retry!
+            _check_t = restored_t
+            if nt_map:
+                for _nt_orig in nt_map.values():
+                    _check_t = _check_t.replace(_nt_orig, " ")
             is_empty = not restored_t.strip()
             is_too_short = (len(restored_t.strip()) < len(u["english_text"].strip()) * 0.3) if len(u["english_text"].strip()) > 15 else False
-            is_mostly_latin = _is_wrong_latin_output(restored_t)
-            fluency_chk = score_translation_fluency(u["english_text"], restored_t, norm_src, norm_tgt)
+            is_mostly_latin = _is_wrong_latin_output(_check_t)
+            fluency_chk = score_translation_fluency(u["english_text"], _check_t, norm_src, norm_tgt)
             fluency_retry = bool(fluency_chk.get("needs_retry"))
 
             if is_empty or is_too_short or is_mostly_latin or fluency_retry:

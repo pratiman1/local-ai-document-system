@@ -21,7 +21,14 @@ from typing import Any, Dict, List, Sequence, Tuple
 # Ordered longest/most-specific first so compound tokens are never partially split
 _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("LATEX_DISPLAY", re.compile(r"\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]")),
-    ("URL", re.compile(r"https?://[^\s<>\"'\)\]]+|www\.[^\s<>\"'\)\]]+")),
+    (
+        "URL",
+        re.compile(
+            r"https?://[^\s<>\"'\)\]]+|www\.[^\s<>\"'\)\]]+"
+            r"|\b[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.(?:com|org|net|gov|edu|int|mil|in|co\.in|ac\.in|gov\.in|org\.in|nic\.in|uk|co\.uk)(?:/[^\s<>\"'\)\]]*)?\b",
+            re.IGNORECASE,
+        ),
+    ),
     ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")),
     ("ISBN", re.compile(r"\bISBN(?:-1[03])?:?\s*[0-9X][0-9\-X]{8,16}[0-9X]\b|\b97[89]-[0-9\-]{9,14}[0-9X]\b")),
     (
@@ -83,6 +90,48 @@ def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
         code = key.strip("⟦⟧")
         fuzzy = re.compile(r"[⟦\[\(<]?\s*" + re.escape(code) + r"\s*[⟧\]\)>]?")
         out = fuzzy.sub(lambda _m, orig=original: orig, out)
+    return out
+
+
+_FUSED_FOOTNOTE_RE = re.compile(r"\b([A-Za-z]{3,})([.,;:])(\d{1,3})\b")
+_SPACED_SCHEME_RE = re.compile(r"\b(https?)\s*:\s*/\s*/\s*", re.IGNORECASE)
+_SPACED_WWW_RE = re.compile(r"\bwww\s*\.\s*([A-Za-z0-9\-]+(?:\s*\.\s*[A-Za-z0-9\-]+)+(?:\s*/\s*[^\s,;\"'\)\]]*)?)", re.IGNORECASE)
+
+
+def detach_fused_footnote_refs(text: str) -> str:
+    """
+    Detaches PDF superscript footnote numbers fused to English words
+    (e.g., `diversity.1` -> `diversity. 1`, `policy,2` -> `policy, 2`)
+    while avoiding URLs, decimals, and version numbers.
+    """
+    if not text:
+        return ""
+
+    def _sub(m: re.Match[str]) -> str:
+        word, punct, num = m.group(1), m.group(2), m.group(3)
+        # Do not touch common file/domain/version prefixes
+        if word.lower() in ("http", "https", "www", "ver", "fig", "sec", "vol", "no", "pp"):
+            return m.group(0)
+        return f"{word}{punct} {num}"
+
+    return _FUSED_FOOTNOTE_RE.sub(_sub, str(text))
+
+
+def repair_spaced_urls(text: str) -> str:
+    """
+    Collapses accidental whitespace injected inside URLs by NMT/OCR
+    (e.g., `http: // www. example. com / path` -> `http://www.example.com/path`).
+    """
+    if not text:
+        return ""
+    out = _SPACED_SCHEME_RE.sub(lambda m: f"{m.group(1).lower()}://", str(text))
+    # Collapse spaces after http(s):// inside domain/path segments
+    out = re.sub(
+        r"(https?://)([A-Za-z0-9\-]+(?:\s*\.\s*[A-Za-z0-9\-]+)+(?:\s*/\s*[A-Za-z0-9_\-\.%~]+)*)",
+        lambda m: m.group(1) + re.sub(r"\s+", "", m.group(2)),
+        out,
+    )
+    out = _SPACED_WWW_RE.sub(lambda m: "www." + re.sub(r"\s+", "", m.group(1)), out)
     return out
 
 
