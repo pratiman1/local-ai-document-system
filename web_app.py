@@ -2546,7 +2546,7 @@ def run_multilang_processing_stages(
                         active_tr_obj = translator
                         if active_tr_obj is None:
                             try:
-                                active_tr_obj = get_translator(source_lang, tgt_lang)
+                                active_tr_obj = get_translator("indictrans2")
                             except Exception:
                                 active_tr_obj = None
 
