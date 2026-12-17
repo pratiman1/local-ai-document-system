@@ -932,9 +932,16 @@ def render_guided_outcome_workspace(
                         try:
                             if hasattr(st, "spinner"):
                                 with st.spinner("Preparing final document..."):
-                                    on_generate_final_artifacts(job_record, True)
+                                    _gen_res = on_generate_final_artifacts(job_record, True) or {}
                             else:
-                                on_generate_final_artifacts(job_record, True)
+                                _gen_res = on_generate_final_artifacts(job_record, True) or {}
+                            if isinstance(_gen_res, dict) and _gen_res.get("final_output_path"):
+                                durable_store.update_job_progress(
+                                    jid,
+                                    checkpoint_data={"final_output_path": str(_gen_res["final_output_path"])},
+                                    event_type="artifact",
+                                    event_message=f"Linked final output: {_gen_res.get('filename') or Path(str(_gen_res['final_output_path'])).name}",
+                                )
                         except Exception as _regen_exc:
                             if hasattr(st, "warning"):
                                 st.warning(f"Could not regenerate artifact ({type(_regen_exc).__name__}).")

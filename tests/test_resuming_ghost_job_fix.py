@@ -362,3 +362,32 @@ def test_approve_and_close_review_advances_to_outcome_ready_and_persists(tmp_pat
     assert reloaded["status"] == "OUTCOME_READY"
     assert int(reloaded["journey_step"]) == 4
     assert reloaded["outcome_artifacts"].get("reused_existing") is True
+
+
+def test_resolve_job_download_bytes_reads_outcome_artifacts_and_closed_step5_persists(tmp_path: Path):
+    from services.library_history_orchestrator import resolve_job_download_bytes
+
+    pdf_path = tmp_path / "India_Strategic_HI_FINAL.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n")
+
+    store = DurableJobStore(db_path=tmp_path / "jobs.db", artifacts_root=tmp_path / "artifacts")
+    store.create_or_get_job(
+        user_id="admin",
+        tenant_id="ten_1",
+        original_filename="India's Strategic Interests.pdf",
+        job_id="job_closed_dl_1",
+        total_units=274,
+    )
+    store.approve_review_and_set_outcome(
+        "job_closed_dl_1",
+        approved_by="admin",
+        outcome_artifacts={"final_output_path": str(pdf_path), "filename": pdf_path.name},
+    )
+    closed_job = store.close_job("job_closed_dl_1", closed_by="admin")
+    assert closed_job is not None
+    assert not closed_job.get("final_output_path")  # Top-level column is empty after approve_review_and_set_outcome!
+
+    # Must resolve pdf_bytes cleanly from outcome_artifacts["final_output_path"] (zero loop!)
+    resolved = resolve_job_download_bytes(closed_job)
+    assert resolved["pdf_bytes"] is not None
+    assert resolved["pdf_bytes"].startswith(b"%PDF-1.4")

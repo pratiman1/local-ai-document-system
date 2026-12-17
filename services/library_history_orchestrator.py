@@ -603,7 +603,23 @@ def resolve_job_download_bytes(
         ".epub": "application/epub+zip",
     }
 
-    final_p_str = str(job_record.get("final_output_path") or "").strip()
+    _oa_dict = job_record.get("outcome_artifacts") if isinstance(job_record.get("outcome_artifacts"), dict) else {}
+    _ck_dict = job_record.get("checkpoint_data") if isinstance(job_record.get("checkpoint_data"), dict) else {}
+    _rel_map = _ck_dict.get("released_languages") if isinstance(_ck_dict.get("released_languages"), dict) else {}
+    _rel_first_path = ""
+    if _rel_map:
+        _tgt_l = str(job_record.get("target_lang") or "").strip().lower()
+        _rel_item = _rel_map.get(_tgt_l) or next(iter(_rel_map.values()), None)
+        if isinstance(_rel_item, dict):
+            _rel_first_path = str(_rel_item.get("path") or "").strip()
+
+    final_p_str = (
+        str(job_record.get("final_output_path") or "").strip()
+        or str(_oa_dict.get("final_output_path") or "").strip()
+        or str(job_record.get("output_artifact_path") or "").strip()
+        or str(_ck_dict.get("final_output_path") or "").strip()
+        or _rel_first_path
+    )
     if final_p_str:
         fp = Path(final_p_str)
         ext = fp.suffix.lower()
