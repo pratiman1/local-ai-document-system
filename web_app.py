@@ -13426,16 +13426,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 st.caption(f"Folder: `{_rf['book_context']}`")
                             with _rc3:
                                 try:
-                                    _rf_bytes = _rf["path"].read_bytes()
-                                    st.download_button(
-                                        "⬇️ Download",
-                                        data=_rf_bytes,
-                                        file_name=_rf["filename"],
-                                        mime=_mime_for_path(_rf["path"]),
-                                        type="primary" if _rf_idx == 0 else "secondary",
-                                        width="stretch",
-                                        key=f"lib_spotlight_dl_{_rf_idx}_{_rf['filename']}",
-                                    )
+                                    _rf_path = Path(_rf["path"])
+                                    _rf_sz = _rf_path.stat().st_size if _rf_path.is_file() else 0
+                                    _rf_mb = _rf_sz / (1024.0 * 1024.0)
+                                    _rf_tok = f"spot|{str(_rf_path)}"
+                                    if _rf_sz <= 25 * 1024 * 1024 or st.session_state.get("_spotlight_prep_tok") == _rf_tok:
+                                        _rf_bytes = _rf_path.read_bytes()
+                                        st.download_button(
+                                            f"⬇️ Download ({_rf_mb:.1f} MB)" if _rf_mb >= 1.0 else "⬇️ Download",
+                                            data=_rf_bytes,
+                                            file_name=_rf["filename"],
+                                            mime=_mime_for_path(_rf_path),
+                                            type="primary" if _rf_idx == 0 else "secondary",
+                                            width="stretch",
+                                            key=f"lib_spotlight_dl_{_rf_idx}_{_rf['filename']}",
+                                        )
+                                    else:
+                                        if st.button(
+                                            f"📦 Prepare ({_rf_mb:.0f} MB)",
+                                            width="stretch",
+                                            key=f"lib_spotlight_prep_{_rf_idx}_{_rf['filename']}",
+                                        ):
+                                            st.session_state["_spotlight_prep_tok"] = _rf_tok
+                                            st.rerun()
                                 except Exception:
                                     st.caption("Unavailable")
 
@@ -13451,21 +13464,51 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     with da2:
                         if st.button(
                             "🗑️ Delete All Books",
+                            type="primary" if _confirm_del_all_books else "secondary",
                             width="stretch",
                             disabled=not _confirm_del_all_books,
                             key="book_lib_delete_all_btn",
                         ):
+                            _paths_to_del: List[Path] = []
+                            _seen_del: set = set()
+                            for _bk_node in (grouped_books or {}).values():
+                                if isinstance(_bk_node, dict):
+                                    for _bucket_k in ("sources", "converted"):
+                                        for _item_d in (_bk_node.get(_bucket_k) or []):
+                                            _p_raw = str(_item_d.get("path") or "") if isinstance(_item_d, dict) else str(_item_d or "")
+                                            if _p_raw and _p_raw not in _seen_del:
+                                                _seen_del.add(_p_raw)
+                                                _paths_to_del.append(Path(_p_raw))
+                                elif isinstance(_bk_node, (list, tuple)):
+                                    for _item_d in _bk_node:
+                                        _p_raw = str(_item_d.get("path") or "") if isinstance(_item_d, dict) else str(_item_d or "")
+                                        if _p_raw and _p_raw not in _seen_del:
+                                            _seen_del.add(_p_raw)
+                                            _paths_to_del.append(Path(_p_raw))
+                            for _sb_del in (_lineage_store.list_source_books(current_user.tenant_id, limit=500) or []):
+                                _sp_raw = str(_sb_del.get("stored_path") or "")
+                                if _sp_raw and _sp_raw not in _seen_del:
+                                    _seen_del.add(_sp_raw)
+                                    _paths_to_del.append(Path(_sp_raw))
+
                             _del_files_cnt = 0
-                            for _bk_files in (grouped_books or {}).values():
-                                for _fp in (_bk_files or []):
-                                    try:
-                                        soft_delete_book_file(ctx_books, storage_manager, _fp)
-                                        _del_files_cnt += 1
-                                    except Exception:
-                                        pass
+                            _del_errs: List[str] = []
+                            for _fp_real in _paths_to_del:
+                                if not _fp_real.is_file():
+                                    continue
+                                try:
+                                    soft_delete_book_file(ctx_books, storage_manager, _fp_real)
+                                    _del_files_cnt += 1
+                                except Exception as _del_e:
+                                    _del_errs.append(f"{_fp_real.name}: {type(_del_e).__name__}")
                             _del_lin_cnt = _lineage_store.delete_all_books_for_tenant(current_user.tenant_id)
+                            st.session_state.pop("active_source_book_id", None)
+                            st.session_state.pop("_spotlight_prep_tok", None)
                             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
-                            st.success(f"🗑️ Deleted all books ({_del_files_cnt} file(s) moved to Trash, {_del_lin_cnt} catalog record(s) cleared).")
+                            if _del_errs:
+                                st.warning(f"Deleted {_del_files_cnt} file(s), {_del_lin_cnt} catalog record(s). Skipped {len(_del_errs)}: {', '.join(_del_errs[:3])}")
+                            else:
+                                st.success(f"🗑️ Deleted all books ({_del_files_cnt} file(s) moved to Trash, {_del_lin_cnt} catalog record(s) cleared).")
                             st.rerun()
 
                 if grouped_books:
