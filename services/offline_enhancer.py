@@ -291,9 +291,39 @@ class OfflineEnhancer:
 
         # 4. Devanagari punctuation normalization for Hindi / Marathi:
         if target_lang.lower() in ("hin", "hi", "mar"):
-            # Replace period followed by space or newline with Devanagari danda '।'
-            # (only when not part of an acronym/number like 1.2 or U.S.)
-            cleaned = re.sub(r"(?<!\d)\.(?=\s|$)", "।", cleaned)
+            # Replace sentence-ending period followed by space or newline with Devanagari danda '।'
+            # while STRICTLY protecting abbreviations (डॉ., प्रो., श्री., पृ., सं., single-aksara initials
+            # like डी. के., आई.एस.बी.एन., एन.टी., and Latin abbreviations like Prof., Dr., U.S., 1.2).
+            _ABBREV_STEMS = (
+                "डॉ", "प्रो", "श्री", "श्रीमती", "सुश्री", "पृ", "सं", "स्व", "ई", "पू",
+                "अ", "आ", "इ", "ई", "उ", "ऊ", "ए", "ऐ", "ओ", "औ", "आई",
+                "क", "ख", "ग", "घ", "च", "छ", "ज", "झ", "ट", "ठ", "ड", "ढ", "त", "थ", "द", "ध", "न",
+                "प", "फ", "ब", "भ", "म", "य", "र", "ल", "व", "श", "ष", "स", "ह",
+                "डी", "के", "बी", "सी", "जी", "पी", "टी", "वी", "एस", "एन", "एम", "आर", "एल", "लि", "प्रा",
+            )
+            _abbrev_set = set(_ABBREV_STEMS)
+
+            def _safe_period_to_danda(m: re.Match) -> str:
+                pos = m.start()
+                # Inspect preceding token before '.'
+                prefix = cleaned[max(0, pos - 24):pos]
+                tok_m = re.search(r"([^\s\(\[\{\"']+)$", prefix)
+                tok = tok_m.group(1) if tok_m else ""
+                if not tok:
+                    return "."
+                # Protect Latin words/acronyms/numbers (e.g. Prof., Dr., U.S., DS450.A783153, 1.2)
+                if re.search(r"[A-Za-z0-9]$", tok):
+                    return "."
+                # Protect multi-dot Devanagari acronyms (आई.एस.बी.एन.) or known abbreviations (डॉ., डी., के.)
+                if "." in tok or tok in _abbrev_set:
+                    return "."
+                # Only convert to danda after a Devanagari word of >= 2 characters
+                dev_chars = [c for c in tok if "\u0900" <= c <= "\u097F"]
+                if len(dev_chars) >= 2:
+                    return "।"
+                return "."
+
+            cleaned = re.sub(r"(?<!\d)\.(?=\s|$)", _safe_period_to_danda, cleaned)
             # Normalize double danda spacing
             cleaned = re.sub(r"।\s*।", "॥", cleaned)
 

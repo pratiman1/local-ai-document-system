@@ -190,6 +190,41 @@ def _default_ollama_post(
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def strip_duplicated_prev_context(candidate: str, prev_context: str, *, threshold: float = 0.55) -> str:
+    """
+    Removes leading sentence(s)/paragraph(s) from `candidate` that duplicate the closing
+    sentence(s) of `prev_context` (prevents Page 5 -> Page 6 cross-page context bleed).
+    """
+    cand = (candidate or "").strip()
+    prev = (prev_context or "").strip()
+    if not cand or not prev:
+        return cand
+
+    def _toks(s: str) -> set:
+        return {w for w in re.findall(r"[\u0900-\u097F\u0600-\u06FF\w]{2,}", s.lower())}
+
+    prev_toks = _toks(prev)
+    if len(prev_toks) < 5:
+        return cand
+
+    parts = re.split(r"(?<=[.!?।॥])\s+|\n+", cand)
+    kept: List[str] = []
+    stripping = True
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        if stripping:
+            pt = _toks(p)
+            if len(pt) >= 5:
+                overlap = len(pt & prev_toks) / max(1, len(pt))
+                if overlap >= threshold:
+                    continue
+            stripping = False
+        kept.append(p)
+    return " ".join(kept).strip()
+
+
 def humanize_translation_paragraph(
     *,
     source_text: str,
@@ -243,8 +278,8 @@ def humanize_translation_paragraph(
         f"You are a senior native {tgt_name} literary editor post-editing a machine translation from {src_name}.\n"
         f"Style directive: {tone_spec['instruction']}\n"
         "STRICT RULES:\n"
-        "1. Preserve 100% of factual meaning, numbers, dates, currency amounts, and proper nouns.\n"
-        "2. Do NOT add explanations, notes, quotes, or markdown formatting.\n"
+        f"1. Preserve 100% of factual meaning, numbers, dates, and currency amounts. Transliterate/translate all proper names, places, and Title-Case words into native {tgt_name} script — NEVER copy English words into {tgt_name} (keep Latin ONLY for URLs, emails, ISBNs, and catalog codes).\n"
+        "2. Do NOT add explanations, [नोट]/[Note] prefixes, quotes, or markdown formatting. NEVER repeat the previous context.\n"
         f"3. Output ONLY the polished {tgt_name} paragraph in native script."
     )
     user_prompt = (
@@ -285,6 +320,16 @@ def humanize_translation_paragraph(
             "changed": False,
             "reverted": True,
             "reason": "Local LLM returned empty output; kept Pass-1 draft.",
+        }
+
+    # Guard 0: Strip cross-page context bleed (LLM repeating previous page's closing sentence)
+    candidate = strip_duplicated_prev_context(candidate, prev_context)
+    if not candidate:
+        return {
+            "text": draft_translation,
+            "changed": False,
+            "reverted": True,
+            "reason": "Candidate consisted only of repeated previous context; reverted to Pass-1 draft.",
         }
 
     # Guard 1: Length-ratio anti-hallucination / anti-truncation check

@@ -248,7 +248,14 @@ def translate_units_batch(
         is_trans = u_copy.get("is_translatable", True)
         txt = u_copy.get("english_text", "").strip()
         u_type = u_copy.get("block_type")
-        if not is_trans or not txt or u_type in ("header", "page_number", "footer"):
+        # Translate textual running headers (e.g. "VI INDIA'S STRATEGIC INTERESTS..."),
+        # while still skipping pure page numbers or bare Roman numerals.
+        _is_textual_header = (
+            u_type == "header"
+            and bool(re.search(r"[A-Za-z]{3,}", txt))
+            and not bool(re.fullmatch(r"[\sIVXLCDMivxlcdm0-9\-–—.]+", txt))
+        )
+        if (not is_trans and not _is_textual_header) or not txt or u_type in ("page_number", "footer") or (u_type == "header" and not _is_textual_header):
             passthrough = u_copy.get("english_text", "")
             u_copy["translated_text"] = passthrough
             u_copy["hindi_text"] = passthrough

@@ -18,18 +18,20 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Sequence, Tuple
 
-# Ordered longest/most-specific first so compound tokens are never partially split
+# Ordered longest/most-specific first so compound tokens are never partially split.
+# EMAIL MUST precede URL so `info@domain.com` is masked as ONE indivisible span
+# (never splitting `info@` from `domain.com` and translating `info` -> `जानकारी`).
 _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("LATEX_DISPLAY", re.compile(r"\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]")),
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")),
     (
         "URL",
         re.compile(
             r"https?://[^\s<>\"'\)\]]+|www\.[^\s<>\"'\)\]]+"
-            r"|\b[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.(?:com|org|net|gov|edu|int|mil|in|co\.in|ac\.in|gov\.in|org\.in|nic\.in|uk|co\.uk)(?:/[^\s<>\"'\)\]]*)?\b",
+            r"|(?<![@\w])[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.(?:com|org|net|gov|edu|int|mil|in|co\.in|ac\.in|gov\.in|org\.in|nic\.in|uk|co\.uk)(?:/[^\s<>\"'\)\]]*)?\b",
             re.IGNORECASE,
         ),
     ),
-    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")),
     ("ISBN", re.compile(r"\bISBN(?:-1[03])?:?\s*[0-9X][0-9\-X]{8,16}[0-9X]\b|\b97[89]-[0-9\-]{9,14}[0-9X]\b")),
     (
         "STATUTE",
@@ -41,7 +43,7 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("EQUATION", re.compile(r"\b[A-Za-z]\s*=\s*[A-Za-z0-9\^/*+\-()]+(?:\s*[+\-/*^]\s*[A-Za-z0-9\^()]+)*")),
     ("CHEM", re.compile(r"\b(?:H2O|CO2|NaCl|H2SO4|O2|N2|CH4|NH3|C6H12O6)\b")),
     ("GOV_ID", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
-    ("NUMBER", re.compile(r"(?<![A-Za-z0-9_])[₹$€£]?\d+(?:[.,:/\-]\d+)*%?(?![A-Za-z0-9_])")),
+    ("NUMBER", re.compile(r"(?<![A-Za-z0-9_#])[₹$€£]?\d+(?:[.,:/\-]\d+)*%?(?![A-Za-z0-9_#])")),
 )
 
 _TERMINAL_PUNCT = frozenset(".!?।॥۔:;")
@@ -49,8 +51,9 @@ _TERMINAL_PUNCT = frozenset(".!?।॥۔:;")
 
 def mask_non_translatable_tokens(text: str) -> Tuple[str, Dict[str, str]]:
     """
-    Replaces non-translatable tokens in `text` with immutable placeholders `⟦NT000⟧`.
-    Returns `(masked_text, token_map)`.
+    Replaces non-translatable tokens in `text` with transliteration-proof numeric
+    placeholders `⟦#000#⟧` (no Latin letters like `NT` that NMT could transliterate
+    into Devanagari `एन.टी. 000`). Returns `(masked_text, token_map)`.
     """
     if not text:
         return "", {}
@@ -62,9 +65,9 @@ def mask_non_translatable_tokens(text: str) -> Tuple[str, Dict[str, str]]:
         def _repl(match: re.Match[str]) -> str:
             nonlocal counter
             raw_tok = match.group(0)
-            if "⟦NT" in raw_tok:
+            if "⟦#" in raw_tok or "⟦NT" in raw_tok:
                 return raw_tok
-            key = f"⟦NT{counter:03d}⟧"
+            key = f"⟦#{counter:03d}#⟧"
             counter += 1
             token_map[key] = raw_tok
             return key
@@ -76,8 +79,8 @@ def mask_non_translatable_tokens(text: str) -> Tuple[str, Dict[str, str]]:
 
 def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
     """
-    Restores all `⟦NT000⟧` placeholders verbatim (tolerating stray whitespace
-    injected around brackets by NMT/LLM engines).
+    Restores all `⟦#000#⟧` (and legacy `⟦NT000⟧`) placeholders verbatim, tolerating
+    stray whitespace, bracket changes, or Devanagari transliteration (`एन.टी. 000` / `एनटी000`).
     """
     if not text or not token_map:
         return text or ""
@@ -86,10 +89,25 @@ def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
         if key in out:
             out = out.replace(key, original)
             continue
-        # Tolerate translator-inserted spaces/brackets like `⟦ NT000 ⟧`, `[NT000]`, `<NT000>`, or bare `NT000`
         code = key.strip("⟦⟧")
-        fuzzy = re.compile(r"[⟦\[\(<]?\s*" + re.escape(code) + r"\s*[⟧\]\)>]?")
-        out = fuzzy.sub(lambda _m, orig=original: orig, out)
+        digits_m = re.search(r"(\d{3})", code)
+        digits = digits_m.group(1) if digits_m else ""
+        if code.startswith("#") and digits:
+            fuzzy = re.compile(r"[⟦\[\(<]?\s*#\s*" + re.escape(digits) + r"\s*#?\s*[⟧\]\)>]?")
+            out_new = fuzzy.sub(lambda _m, orig=original: orig, out)
+            if out_new != out:
+                out = out_new
+                continue
+        # Tolerate legacy NT000 or Devanagari transliterations ('एन.टी। 000', 'एनटी000', 'एन.टी.000')
+        if digits:
+            legacy_fuzzy = re.compile(
+                r"[⟦\[\(<]?\s*(?:NT|एन\.?\s*टी\.?[।.]?)\s*" + re.escape(digits) + r"\s*[⟧\]\)>]?",
+                re.IGNORECASE,
+            )
+            out = legacy_fuzzy.sub(lambda _m, orig=original: orig, out)
+        else:
+            fuzzy = re.compile(r"[⟦\[\(<]?\s*" + re.escape(code) + r"\s*[⟧\]\)>]?")
+            out = fuzzy.sub(lambda _m, orig=original: orig, out)
     return out
 
 

@@ -266,7 +266,7 @@ def _call_active_humanizer_llm(
         f"1. Eliminate all literal English-order calques and robotic transitions; use natural {lang_name} SOV cadence and varied sentence rhythm.\n"
         f"2. Localize idioms naturally into authentic {lang_name} expressions.\n"
         f"3. Keep honorifics/register consistent throughout ({tone_profile}).\n"
-        f"4. NEVER alter numbers, dates, proper names, or factual meaning. NEVER add commentary or explanations.\n"
+        f"4. NEVER alter numbers, dates, or factual meaning. Transliterate/translate all proper names, places, and Title-Case words into native {lang_name} script — NEVER copy English words into {lang_name} (keep Latin ONLY for URLs, emails, ISBNs, and catalog codes). NEVER add [नोट]/[Note] prefixes or explanations.\n"
         f"5. Return ONLY the polished {lang_name} text."
     )
     user_prompt = (
@@ -433,6 +433,9 @@ def run_blind_human_authenticity_certification(
     else:
         verdict = "⚠️ MT Fingerprints Remaining — Polish Flagged Pages in Studio"
 
+    if str(target_lang or "hin").strip().lower() in ("hin", "hi"):
+        enforce_canonical_name_consistency(updated_pages, target_lang=target_lang)
+
     return {
         "overall_score": overall,
         "certified": certified,
@@ -474,3 +477,78 @@ def format_authenticity_certificate_markdown(report: Dict[str, Any], book_title:
             f"**{pr.get('score')}** | {pr.get('verdict', '')} | {iss} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def enforce_canonical_name_consistency(
+    pages: Sequence[Dict[str, Any]],
+    *,
+    target_lang: str = "hin",
+) -> Dict[str, str]:
+    """
+    Unifies inconsistent Devanagari transliterations of the same recurring personal name
+    across pages (e.g. `जगनेश्वर सेठी`, `जज्ञेश्वर सेठी`, `ज्ञानेश्वर सेठी`, `जजनेश्वर सेठी`)
+    by locking onto the first/majority spelling sharing the same surname and >= 0.62
+    SequenceMatcher ratio on the given name. Strictly skips `is_human_locked == True` pages.
+    Returns a dict mapping replaced variants -> canonical spelling.
+    """
+    if str(target_lang or "").strip().lower() not in ("hin", "hi"):
+        return {}
+    from collections import Counter
+    from difflib import SequenceMatcher
+
+    _SURNAME_SKIP = frozenset({
+        "का", "के", "की", "को", "से", "में", "पर", "ने", "है", "हैं", "था", "थी", "थे",
+        "और", "या", "एक", "यह", "वह", "इस", "उस", "भी", "ही", "नहीं", "किया", "कहा",
+        "गया", "गई", "गए", "होता", "होती", "होते", "द्वारा", "लिए", "साथ", "बाद",
+        "एशिया", "भारत", "रूस", "चीन", "देश", "देशों", "राज्य", "क्षेत्र", "संघ", "नीति",
+    })
+    pair_counts: Counter[Tuple[str, str]] = Counter()
+    pair_first_seen: Dict[Tuple[str, str], int] = {}
+    name_pat = re.compile(r"([\u0900-\u0963\u0970-\u097F]{4,})\s+([\u0900-\u0963\u0970-\u097F]{3,})")
+
+    for idx, pg in enumerate(pages or []):
+        txt = str(pg.get("translated_text") or pg.get("edited_text") or "")
+        for m in name_pat.finditer(txt):
+            first, last = m.group(1), m.group(2)
+            if first in _SURNAME_SKIP or last in _SURNAME_SKIP:
+                continue
+            pair = (first, last)
+            pair_counts[pair] += 1
+            if pair not in pair_first_seen:
+                pair_first_seen[pair] = idx
+
+    # Group by surname; find close spelling variants of the same given name
+    by_surname: Dict[str, List[Tuple[str, int, int]]] = {}
+    for (first, last), cnt in pair_counts.items():
+        by_surname.setdefault(last, []).append((first, cnt, pair_first_seen[(first, last)]))
+
+    replacements: Dict[str, str] = {}
+    for last, entries in by_surname.items():
+        if len(entries) < 2:
+            continue
+        # Sort by highest frequency, then earliest appearance
+        entries.sort(key=lambda x: (-x[1], x[2]))
+        canon_first = entries[0][0]
+        for other_first, _cnt, _seen in entries[1:]:
+            if other_first == canon_first:
+                continue
+            sim = SequenceMatcher(None, canon_first, other_first).ratio()
+            # Must share first consonant cluster or high phonetic similarity (>= 0.60)
+            if sim >= 0.60 and (canon_first[0] == other_first[0] or sim >= 0.72):
+                replacements[f"{other_first} {last}"] = f"{canon_first} {last}"
+
+    if not replacements:
+        return {}
+
+    for pg in pages or []:
+        if bool(pg.get("is_human_locked")):
+            continue
+        for field_k in ("translated_text", "edited_text"):
+            val = pg.get(field_k)
+            if isinstance(val, str) and val:
+                new_val = val
+                for bad, good in replacements.items():
+                    if bad in new_val:
+                        new_val = new_val.replace(bad, good)
+                pg[field_k] = new_val
+    return replacements

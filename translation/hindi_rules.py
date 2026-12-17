@@ -71,10 +71,34 @@ def apply_pre_editor_hindi_rules(
     # GENERAL HINDI SYNTACTIC & FORMATTING RULES (safe for all Hindi documents)
     # =========================================================================
 
-    # 0a. Strip hallucinated '[नोट]: ...' prefixes when source has no [Note]:
+    # 0a. Strip hallucinated '[नोट]: ...' / '[नोट (Note)]: ...' / '[Note]: ...' prefixes
+    # when source has no [Note]:
     if not re.search(r"\[?\s*note\s*\]?\s*:", src, re.IGNORECASE):
-        res = re.sub(r'^\s*\[\s*नोट\s*\]\s*:\s*"?([^"\n]+?)"?\s*$', r"\1", res, flags=re.MULTILINE)
-        res = re.sub(r"\[\s*नोट\s*\]\s*:\s*", "", res)
+        res = re.sub(
+            r'^\s*\[\s*(?:नोट(?:\s*\(\s*Note\s*\))?|Note)\s*\]\s*:\s*"?([^"\n]+?)"?\s*$',
+            r"\1",
+            res,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
+        res = re.sub(r"\[\s*(?:नोट(?:\s*\(\s*Note\s*\))?|Note)\s*\]\s*:\s*", "", res, flags=re.IGNORECASE)
+
+    # 0a2. Repair residual Title-Case English leaks inside Hindi sentences (Page 6 defect)
+    # Only replaces known English prose/institutional words; preserves URLs, emails, ISBNs, LCC codes.
+    _HI_LATIN_LEAK_MAP = (
+        (r"\bRepublic\s+of\s+India\b", "भारत गणराज्य"),
+        (r"\bCentral\s+Asian\b", "मध्य एशियाई"),
+        (r"\bCentral\s+Asia\b", "मध्य एशिया"),
+        (r"\bSoviet\s+Union\b", "सोवियत संघ"),
+        (r"\bTajikistan\b", "ताजिकिस्तान"),
+        (r"\bProf\.", "प्रो."),
+        (r"\bDr\.", "डॉ."),
+        (r"\bBoth\s+(?=[\u0900-\u097F])", "दोनों "),
+        (r"\bForeign\s+(?=[\u0900-\u097F])", "विदेशी "),
+        (r"\bLtd\.?\b", "लि."),
+        (r"\bPvt\.?\b", "प्रा."),
+    )
+    for _lpat, _lrep in _HI_LATIN_LEAK_MAP:
+        res = re.sub(_lpat, _lrep, res)
 
     # 0b. Repair Urdu/Perso-Arabic script leaks inside Hindi (STRICTLY target_lang == 'hin'!)
     if re.search(r"[\u0600-\u06FF]", res):
