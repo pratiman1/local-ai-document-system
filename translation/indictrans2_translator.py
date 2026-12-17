@@ -281,22 +281,29 @@ class IndicTrans2Translator(Translator):
         # 2. attn mask stub (ensuring CPU and float32)
         if "transformers.modeling_attn_mask_utils" not in sys.modules:
             m = types.ModuleType("transformers.modeling_attn_mask_utils")
+            def _mask_dev_dtype(dev, dtype):
+                # CPU keeps the original float32 behaviour; CUDA/MPS stays on the model's device & dtype
+                if dev is None or dev.type == "cpu":
+                    return torch.device("cpu"), torch.float32
+                return dev, (dtype if isinstance(dtype, torch.dtype) and dtype.is_floating_point else torch.float32)
+
             def _prepare_4d_attention_mask(mask, dtype, tgt_len=None):
                 if mask is None:
                     return None
+                dev, dt = _mask_dev_dtype(mask.device, dtype)
                 if mask.dim() == 4:
-                    return mask.to(device=torch.device("cpu"), dtype=torch.float32)
+                    return mask.to(device=dev, dtype=dt)
                 bsz, src_len = mask.size()
                 tgt_len = tgt_len if tgt_len is not None else src_len
-                expanded = mask[:, None, None, :].expand(bsz, 1, tgt_len, src_len).to(device=torch.device("cpu"), dtype=torch.float32)
+                expanded = mask[:, None, None, :].expand(bsz, 1, tgt_len, src_len).to(device=dev, dtype=dt)
                 inverted = 1.0 - expanded
-                return inverted.masked_fill(inverted.to(torch.bool), torch.finfo(torch.float32).min)
+                return inverted.masked_fill(inverted.to(torch.bool), torch.finfo(dt).min)
 
             def _prepare_4d_causal_attention_mask(mask, input_shape, inputs_embeds, past_len, sliding=None):
                 bsz, tgt_len = input_shape
                 src_len = tgt_len + past_len
-                dev = torch.device("cpu")
-                dt = torch.float32
+                _ref_dev = getattr(inputs_embeds, "device", None) if inputs_embeds is not None else (mask.device if mask is not None else None)
+                dev, dt = _mask_dev_dtype(_ref_dev, getattr(inputs_embeds, "dtype", None))
                 causal = torch.full((tgt_len, src_len), torch.finfo(dt).min, device=dev, dtype=dt)
                 cond = torch.arange(src_len, device=dev)
                 causal.masked_fill_(cond < (torch.arange(tgt_len, device=dev) + 1 + past_len).view(-1, 1), 0)
@@ -666,7 +673,7 @@ class IndicTrans2Translator(Translator):
                 chunk_slice = sentences[i : i + batch_size]
                 batch = self._ip.preprocess_batch(chunk_slice, src_lang=src_flores, tgt_lang=tgt_flores)
 
-                # Tokenize & explicitly ensure all input tensors are on CPU
+                # Tokenize & move input tensors onto the SAME device as the model (CPU or CUDA GPU)
                 inputs = self._tokenizer(
                     batch,
                     src_lang=src_flores,
@@ -675,7 +682,11 @@ class IndicTrans2Translator(Translator):
                     truncation=True,
                     max_length=256,
                 )
-                inputs = {k: v.to(device=torch.device("cpu")) for k, v in inputs.items()}
+                try:
+                    _model_dev = next(self._model.parameters()).device
+                except Exception:
+                    _model_dev = torch.device("cpu")
+                inputs = {k: v.to(device=_model_dev) for k, v in inputs.items()}
 
                 gen_kwargs: Dict[str, Any] = {
                     "use_cache": True,
