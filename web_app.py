@@ -9398,6 +9398,7 @@ def _render_admin_governance_tab(
                     dl_res = download_model_to_disk(
                         dl_mid,
                         allow_download=True,
+                        direction="all",
                         models_root=PROJECT_ROOT / "models",
                         auth_db=auth_db,
                         actor_user_id=current_user.user_id,

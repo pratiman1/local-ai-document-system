@@ -882,6 +882,35 @@ def download_model_to_disk(
         )
 
     spec = MODEL_CATALOG[mid]
+
+    # `direction="all"`: IndicTrans2 needs THREE separate weight folders (en-indic, indic-en,
+    # indic-indic). Downloading only `en-indic` made the model look "downloaded" while Indian->English
+    # and Indian->Indian jobs were blocked as "Not Installed". Fetch every direction in one call.
+    if direction == "all" and isinstance(spec.get("hf_repos"), dict) and "en-indic" in spec["hf_repos"]:
+        per_dir: List[Dict[str, Any]] = []
+        for _dir in ("en-indic", "indic-en", "indic-indic"):
+            if _dir not in spec["hf_repos"]:
+                continue
+            per_dir.append(
+                download_model_to_disk(
+                    mid,
+                    allow_download=allow_download,
+                    direction=_dir,
+                    models_root=models_root,
+                    progress_cb=progress_cb,
+                    auth_db=auth_db,
+                    actor_user_id=actor_user_id,
+                    hf_downloader=hf_downloader,
+                    subprocess_runner=subprocess_runner,
+                    ct2_converter=ct2_converter,
+                )
+            )
+        _ok = ("downloaded_on_disk", "already_downloaded", "downloaded")
+        _bad = [r for r in per_dir if str(r.get("status") or "") not in _ok]
+        _agg = dict(_bad[0] if _bad else per_dir[-1])
+        _agg["directions"] = {d: str(r.get("status") or "") for d, r in zip(("en-indic", "indic-en", "indic-indic"), per_dir)}
+        _agg["message"] = " · ".join(f"{d}: {s}" for d, s in _agg["directions"].items())
+        return _agg
     env_allow = os.environ.get("LOCALAI_AUTO_DOWNLOAD_MODELS", "0").strip().lower() in ("1", "true", "yes")
     if not (allow_download or env_allow):
         return {
@@ -1132,6 +1161,7 @@ def download_all_missing_models_background(
                 res = download_model_to_disk(
                     mid,
                     allow_download=True,
+                    direction="all",
                     models_root=base,
                     auth_db=auth_db,
                     actor_user_id=actor_user_id,
