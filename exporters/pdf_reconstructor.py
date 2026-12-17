@@ -624,14 +624,14 @@ class PDFReconstructor:
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=False)
 
         sidebox_label_map = {
-            "important": "महत्वपूर्ण (Important)",
-            "tips": "सुझाव (Tips)",
-            "hint": "संकेत (Hint)",
-            "note": "नोट (Note)",
-            "do you know?": "क्या आप जानते हैं? (Do You Know?)",
-            "did you know?": "क्या आप जानते हैं? (Did You Know?)",
-            "caution": "सावधानी (Caution)",
-            "warning": "चेतावनी (Warning)"
+            "important": "महत्वपूर्ण",
+            "tips": "सुझाव",
+            "hint": "संकेत",
+            "note": "नोट",
+            "do you know?": "क्या आप जानते हैं?",
+            "did you know?": "क्या आप जानते हैं?",
+            "caution": "सावधानी",
+            "warning": "चेतावनी"
         }
 
         run_in_bold_patterns = [

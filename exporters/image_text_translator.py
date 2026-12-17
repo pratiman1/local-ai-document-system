@@ -245,10 +245,50 @@ def extract_diagram_word_boxes(
         except (OSError, subprocess.SubprocessError):
             return []
 
-        if rc != 0 or not out:
-            return []
+        words = (
+            _parse_tesseract_tsv(out, scale_x=scale_x, scale_y=scale_y, min_conf=min_conf)
+            if rc == 0 and out
+            else []
+        )
 
-        return _parse_tesseract_tsv(out, scale_x=scale_x, scale_y=scale_y, min_conf=min_conf)
+        # Second pass on a high-contrast black/white copy: dark labels printed on coloured
+        # bands (yellow/orange pyramid tiers, shaded table rows) are often invisible to
+        # Tesseract in colour. Only confident, non-overlapping real words are merged in.
+        try:
+            from PIL import ImageOps
+
+            bw_img = ImageOps.autocontrast(ocr_img.convert("L")).point(lambda p: 0 if p < 120 else 255)
+            tmp_bw = os.path.join(tmp_dir, "diagram_bw.png")
+            bw_img.save(tmp_bw, format="PNG")
+            proc_bw = subprocess.run(
+                [tesseract_bin, tmp_bw, "stdout", "-l", tess_lang, "--psm", "11", "tsv"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+                shell=False,
+            )
+            if proc_bw.returncode == 0 and proc_bw.stdout:
+                bw_words = _parse_tesseract_tsv(
+                    proc_bw.stdout, scale_x=scale_x, scale_y=scale_y, min_conf=max(min_conf, 70.0)
+                )
+
+                def _overlaps(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+                    ix = max(0.0, min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]))
+                    iy = max(0.0, min(a["y1"], b["y1"]) - max(a["y0"], b["y0"]))
+                    inter = ix * iy
+                    area_a = max(1.0, (a["x1"] - a["x0"]) * (a["y1"] - a["y0"]))
+                    return inter >= 0.3 * area_a
+
+                for bw in bw_words:
+                    if sum(1 for ch in str(bw.get("text") or "") if ch.isalpha()) < 2:
+                        continue
+                    if not any(_overlaps(bw, wa) for wa in words):
+                        words.append(bw)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+        return words
 
 
 def group_ocr_words_into_labels(

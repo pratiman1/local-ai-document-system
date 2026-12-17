@@ -2561,10 +2561,14 @@ def run_multilang_processing_stages(
 
                             batch_cb_exact = _batch_cb_exact
 
+                        # Scale the exact-copy time budget with book size (180 s + 4 s/page) so long books
+                        # are not cut off mid-way and left in English; explicit env override still wins.
+                        _exact_default_s = 180.0 + 4.0 * float(len(aligned_pages or []))
                         try:
-                            _exact_timeout_s = max(30.0, float(os.environ.get("LOCALAI_EXACT_COPY_TIMEOUT_SECONDS", "180")))
+                            _exact_env = os.environ.get("LOCALAI_EXACT_COPY_TIMEOUT_SECONDS")
+                            _exact_timeout_s = max(30.0, float(_exact_env)) if _exact_env else _exact_default_s
                         except ValueError:
-                            _exact_timeout_s = 180.0
+                            _exact_timeout_s = _exact_default_s
                         _exact_deadline = time.monotonic() + _exact_timeout_s
 
                         def _exact_prog_cb(sub_frac: float, sub_msg: str) -> None:

@@ -270,6 +270,24 @@ def _is_translatable_text(text: str) -> bool:
     return any(ch.isalpha() for ch in clean)
 
 
+def _apply_target_domain_rules(src_text: str, out_text: str, target_lang: str, domain: str) -> str:
+    """
+    Applies the SAME deterministic target-language domain rules used by the page pipeline
+    (`translation/hindi_rules.py`, e.g. Front Office -> फ्रंट ऑफिस) to region-level exact-copy
+    translations. 100% no-op for non-Hindi targets; never raises.
+    """
+    if not out_text:
+        return out_text
+    try:
+        from translation.hindi_rules import apply_pre_editor_hindi_rules
+
+        return apply_pre_editor_hindi_rules(
+            src_text or "", out_text, 1, target_lang=target_lang, domain_profile=domain or "general"
+        ) or out_text
+    except Exception:
+        return out_text
+
+
 def _translate_unique_texts(
     texts: Sequence[str],
     translate_texts_fn: Callable[[List[str]], List[str]],
@@ -322,7 +340,7 @@ def _translate_unique_texts(
             cached = tm_cache.get(t_key)
             if cached is not None:
                 if is_target_script_clean(cached, target_lang):
-                    results[idx] = cached
+                    results[idx] = _apply_target_domain_rules(norm, cached, target_lang, domain)
                     tm_hits += 1
                     continue
                 poisoned_tm_keys.append(t_key)
@@ -396,7 +414,7 @@ def _translate_unique_texts(
                 except Exception:
                     pass
             cleaned = check_and_fix_language_grammar(restored, target_lang=target_lang)["corrected_text"]
-            final_tr = cleaned or restored
+            final_tr = _apply_target_domain_rules(_src_norm, cleaned or restored, target_lang, domain)
             newly_translated_pairs.append((tk, final_tr))
             for orig_idx in key_to_indices[tk]:
                 results[orig_idx] = final_tr

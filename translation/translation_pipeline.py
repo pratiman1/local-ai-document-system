@@ -638,14 +638,14 @@ def translate_page(
     page_units = page_data.get("units")
     if page_units:
         sidebox_label_map = {
-            "important": "महत्वपूर्ण (Important)",
-            "tips": "सुझाव (Tips)",
-            "hint": "संकेत (Hint)",
-            "note": "नोट (Note)",
-            "do you know?": "क्या आप जानते हैं? (Do You Know?)",
+            "important": "महत्वपूर्ण",
+            "tips": "सुझाव",
+            "hint": "संकेत",
+            "note": "नोट",
+            "do you know?": "क्या आप जानते हैं?",
             "did you know?": "क्या आप जानते हैं?",
-            "caution": "सावधानी (Caution)",
-            "warning": "चेतावनी (Warning)"
+            "caution": "सावधानी",
+            "warning": "चेतावनी"
         }
         translated_units = translate_units_batch(
             units=page_units,
@@ -667,9 +667,10 @@ def translate_page(
                 continue
             u_type = u.get("block_type")
             if u_type == "side_box":
-                lbl = u.get("label", "Note")
-                out_lbl = sidebox_label_map.get(lbl.lower(), f"नोट ({lbl})") if is_hindi_target else lbl
-                page_parts.append(f"[{out_lbl}]:\n\"{u_text}\"")
+                # The side-box label ("Important", "Tips", ...) is its own source text block / badge,
+                # so emit ONLY the translated body (never a synthetic `[label]: "..."` wrapper that
+                # leaks into the exact-copy PDF box next to the original badge).
+                page_parts.append(u_text)
             elif u_type == "bullet_item":
                 b_char = u.get("bullet_char", "•")
                 page_parts.append(f"{b_char} {u_text}")
@@ -736,14 +737,14 @@ def translate_page(
         pivot_notice = ""
 
         sidebox_label_map = {
-            "important": "महत्वपूर्ण (Important)",
-            "tips": "सुझाव (Tips)",
-            "hint": "संकेत (Hint)",
-            "note": "नोट (Note)",
-            "do you know?": "क्या आप जानते हैं? (Do You Know?)",
+            "important": "महत्वपूर्ण",
+            "tips": "सुझाव",
+            "hint": "संकेत",
+            "note": "नोट",
+            "do you know?": "क्या आप जानते हैं?",
             "did you know?": "क्या आप जानते हैं?",
-            "caution": "सावधानी (Caution)",
-            "warning": "चेतावनी (Warning)"
+            "caution": "सावधानी",
+            "warning": "चेतावनी"
         }
 
         def _polish_block_text(src_txt: str, out_txt: str, block_type: str) -> str:
