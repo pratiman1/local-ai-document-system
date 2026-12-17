@@ -13489,6 +13489,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 # 1-Click Delete All Books toolbar (tenant-isolated, moves files to recoverable Trash + clears lineage)
                 with st.container(border=True):
+                    _da_msg = st.session_state.pop("_book_lib_delete_all_msg", None)
+                    if _da_msg:
+                        (st.warning if _da_msg[0] == "warning" else st.success)(_da_msg[1])
                     da1, da2 = st.columns([2.4, 1.3])
                     with da1:
                         _confirm_del_all_books = st.checkbox(
@@ -13532,7 +13535,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 if not _fp_real.is_file():
                                     continue
                                 try:
-                                    soft_delete_book_file(ctx_books, storage_manager, _fp_real)
+                                    soft_delete_book_file(_fp_real, ctx=ctx_books, storage_manager=storage_manager)
                                     _del_files_cnt += 1
                                 except Exception as _del_e:
                                     _del_errs.append(f"{_fp_real.name}: {type(_del_e).__name__}")
@@ -13540,10 +13543,18 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             st.session_state.pop("active_source_book_id", None)
                             st.session_state.pop("_spotlight_prep_tok", None)
                             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                            # Keep the result visible AFTER st.rerun() (previously it was wiped instantly)
                             if _del_errs:
-                                st.warning(f"Deleted {_del_files_cnt} file(s), {_del_lin_cnt} catalog record(s). Skipped {len(_del_errs)}: {', '.join(_del_errs[:3])}")
+                                st.session_state["_book_lib_delete_all_msg"] = (
+                                    "warning",
+                                    f"Deleted {_del_files_cnt} file(s), {_del_lin_cnt} catalog record(s). Skipped {len(_del_errs)}: {', '.join(_del_errs[:3])}",
+                                )
                             else:
-                                st.success(f"🗑️ Deleted all books ({_del_files_cnt} file(s) moved to Trash, {_del_lin_cnt} catalog record(s) cleared).")
+                                st.session_state["_book_lib_delete_all_msg"] = (
+                                    "success",
+                                    f"🗑️ Deleted all books ({_del_files_cnt} file(s) moved to 7-day recoverable Trash, {_del_lin_cnt} catalog record(s) cleared).",
+                                )
+                            st.session_state.pop("book_lib_confirm_delete_all", None)
                             st.rerun()
 
                 if grouped_books:
