@@ -22,6 +22,9 @@ pytesseract>=0.3.10
 torch>=2.1.0
 transformers>=4.38.0
 sentencepiece>=0.1.99
+IndicTransToolkit==1.1.1
+sacremoses>=0.1.1
+ctranslate2>=4.5
 requests>=2.31.0
 
 # Optional Auth & Desktop GUI
