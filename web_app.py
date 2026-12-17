@@ -1756,6 +1756,7 @@ def run_multilang_processing_stages(
     quality_mode: str = "balanced_1b",
     tone_profile: str = "natural_book",
     precompleted_pages_by_lang: Optional[Dict[str, Dict[int, str]]] = None,
+    page_number_map: Optional[Dict[int, int]] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -2057,7 +2058,8 @@ def run_multilang_processing_stages(
                         try:
                             active_tm_cache.delete_keys(poisoned_stage2_tm_keys)
                         except Exception as _evict_exc:
-                            logger.warning("Could not evict poisoned Stage-2 TM keys: %s", _evict_exc)
+                            import logging as _log_tm
+                            _log_tm.getLogger(__name__).warning("Could not evict poisoned Stage-2 TM keys: %s", _evict_exc)
 
                     # Immediately emit checkpoint/TM-restored pages so UI jumps directly to the
                     # resumed checkpoint (e.g. Page 72/274) before translating remaining pages.
@@ -2135,6 +2137,9 @@ def run_multilang_processing_stages(
                                 "original_text": str(pg_item.get("cleaned_text") or pg_item.get("text") or ""),
                                 "translated_text": "",
                             }
+                        if isinstance(page_number_map, dict) and page_number_map:
+                            _orig_bk_pg = page_number_map.get(pn_r, page_number_map.get(str(pn_r), pn_r))
+                            tp_final = {**tp_final, "original_book_page": int(_orig_bk_pg)}
                         translated_pages.append(tp_final)
 
                     # Stage 3 of 5: Grammar Check — Parallel Safety-Gated Pass + Live Diffs (50% -> 75% of lang_span)
@@ -2707,6 +2712,13 @@ def run_multilang_processing_stages(
                         except Exception:
                             pass
 
+                    if isinstance(page_number_map, dict) and page_number_map:
+                        for _ap_i, _ap_d in enumerate(aligned_pages, start=1):
+                            _ap_pn = int(_ap_d.get("page_number", _ap_i))
+                            _ap_d["original_book_page"] = int(
+                                page_number_map.get(_ap_pn, page_number_map.get(str(_ap_pn), _ap_pn))
+                            )
+
                     languages_out[tgt_lang] = {
                         "job_id": lang_job_id,
                         "tenant_id": lang_ctx.tenant_id,
@@ -2730,6 +2742,7 @@ def run_multilang_processing_stages(
                         "suggestions": all_suggestions,
                         "publishing_quality": publishing_quality_summary,
                         "book_bible_entities": book_bible_entities,
+                        "page_number_map": dict(page_number_map or {}),
                         "proofreading_complete": False,
                     }
             except Exception as exc:
@@ -11803,6 +11816,87 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     "enforce `verify_target_script` + `EnhanceSafetyChecker` (numbers/dates/URLs), and keep local IndicTrans2 serialized (1 slot)."
                 )
 
+            # Smart PDF Split-and-Process Selector (Save Original + Lossless Slice + Auto-Pick)
+            _split_mode_selected = "full"
+            _split_selected_pages: List[int] = []
+            _split_save_remainder = True
+            _split_validation_err = ""
+            _up_is_pdf = bool(uploaded_file is not None and Path(uploaded_file.name).suffix.lower() == ".pdf")
+            _up_total_pgs = int((doc_profile or {}).get("page_count") or 0)
+            if _up_is_pdf and _up_total_pgs > 2:
+                with st.container(border=True):
+                    st.markdown(f"**✂️ Smart PDF Split-and-Process** (`{_up_total_pgs}` pages detected — original full book is always preserved untouched)")
+                    _split_mode_selected = st.radio(
+                        "Pages to Process",
+                        options=["full", "manual_slice", "auto_sample"],
+                        format_func=lambda m: {
+                            "full": f"📚 Full Book (all {_up_total_pgs} pages)",
+                            "manual_slice": "✂️ Extract Specific Pages (e.g. 45-46 or 12, 87)",
+                            "auto_sample": "✨ Auto-Pick 2 Best Sample Pages (Prose + Visual)",
+                        }[m],
+                        horizontal=True,
+                        key="step1_smart_split_mode",
+                        label_visibility="collapsed",
+                    )
+                    if _split_mode_selected == "manual_slice":
+                        from services.pdf_splitter import parse_page_selection as _parse_pg_sel, PdfSplitError as _PdfSplitErr
+                        sp1, sp2 = st.columns([2.2, 1.8])
+                        with sp1:
+                            _pg_spec_raw = st.text_input(
+                                "Page Numbers / Range",
+                                value=st.session_state.get("step1_manual_page_spec", "1-2"),
+                                placeholder="e.g. 45-46 or 12, 87",
+                                key="step1_manual_page_spec",
+                            )
+                        with sp2:
+                            _split_save_remainder = st.checkbox(
+                                "Also save remaining pages as separate PDF part",
+                                value=True,
+                                key="step1_split_save_rem_manual",
+                            )
+                        try:
+                            _split_selected_pages = _parse_pg_sel(_pg_spec_raw, total_pages=_up_total_pgs)
+                            st.caption(
+                                f"✅ Will extract **{len(_split_selected_pages)} page(s)**: `{', '.join(str(p) for p in _split_selected_pages[:12])}`"
+                                + (f" (+{len(_split_selected_pages) - 12} more)" if len(_split_selected_pages) > 12 else "")
+                                + f" · Untouched {_up_total_pgs}-page master stays saved in Book Library."
+                            )
+                        except _PdfSplitErr as _pse:
+                            _split_validation_err = str(_pse)
+                            st.error(f"⚠️ {_split_validation_err}")
+                    elif _split_mode_selected == "auto_sample":
+                        from services.pdf_splitter import (
+                            auto_select_sample_pages as _auto_sel_pgs,
+                            render_page_thumbnails as _render_pg_thumbs,
+                        )
+                        _ap_cache_key = (uploaded_file.name, uploaded_file.size)
+                        if st.session_state.get("_auto_pick_cache_key") != _ap_cache_key:
+                            try:
+                                _ap_res = _auto_sel_pgs(uploaded_file.getvalue(), target_count=2)
+                                _ap_thumbs = _render_pg_thumbs(uploaded_file.getvalue(), _ap_res["selected_pages"], width_px=260)
+                                st.session_state["_auto_pick_cache_key"] = _ap_cache_key
+                                st.session_state["_auto_pick_result"] = _ap_res
+                                st.session_state["_auto_pick_thumbs"] = _ap_thumbs
+                            except Exception as _ap_exc:
+                                _split_validation_err = f"Auto-Pick failed: {sanitize_error_message(_ap_exc)}"
+                                st.error(_split_validation_err)
+                        _ap_res = st.session_state.get("_auto_pick_result") or {}
+                        _ap_thumbs = st.session_state.get("_auto_pick_thumbs") or {}
+                        _split_selected_pages = list(_ap_res.get("selected_pages") or [])
+                        _split_save_remainder = st.checkbox(
+                            "Also save remaining pages as separate PDF part",
+                            value=True,
+                            key="step1_split_save_rem_auto",
+                        )
+                        if _ap_res.get("picks"):
+                            _th_cols = st.columns(len(_ap_res["picks"]))
+                            for _ti, _pk in enumerate(_ap_res["picks"]):
+                                _pno = int(_pk["page"])
+                                with _th_cols[_ti]:
+                                    st.markdown(f"**Page {_pno}** — {_pk.get('reason', '')}")
+                                    if _pno in _ap_thumbs:
+                                        st.image(_ap_thumbs[_pno], caption=f"Original Page {_pno}", width=220)
+
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 _bg_btn_lbl = (
@@ -11814,7 +11908,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _bg_btn_lbl,
                     type="primary",
                     key="step2_start_bg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not preflight_ok),
+                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err)),
                     help="Runs in Solo Full-Capacity Turbo mode when idle, or enters the FIFO Auto-Queue if another user is running.",
                 )
             with btn_col2:
@@ -11948,9 +12042,33 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             quality_mode=_bg_q_mode,
                         )
                         raw_bg_bytes = uploaded_file.getvalue()
+                        _split_meta_for_job: Optional[Dict[str, Any]] = None
+                        _page_num_map_bg: Optional[Dict[int, int]] = None
+                        if _up_is_pdf and _split_mode_selected in ("manual_slice", "auto_sample") and _split_selected_pages:
+                            from services.pdf_splitter import split_pdf_lossless as _split_pdf_fn
+                            _sp_cl_split = None
+                            try:
+                                from services.runtime_secrets import get_runtime_secrets_service as _get_rts_sp
+                                _sp_cl_split = _get_rts_sp().get_spaces_client()
+                            except Exception:
+                                _sp_cl_split = None
+                            _split_meta_for_job = _split_pdf_fn(
+                                pdf_bytes=raw_bg_bytes,
+                                original_filename=uploaded_file.name,
+                                tenant_root=storage_manager.get_tenant_root(ctx_bg),
+                                book_id=str(st.session_state.get("active_source_book_id") or sanitize_stem(Path(uploaded_file.name).stem)),
+                                job_id=ctx_bg.job_id,
+                                selected_pages=_split_selected_pages,
+                                save_remainder_part=bool(_split_save_remainder),
+                                slice_mode=_split_mode_selected,
+                                spaces_client=_sp_cl_split,
+                                tenant_id=current_user.tenant_id,
+                            )
+                            raw_bg_bytes = _split_meta_for_job["slice_bytes"]
+                            _page_num_map_bg = dict(_split_meta_for_job["page_number_map"])
                         req_sig = (
                             f"{current_user.user_id}|{uploaded_file.name}|{len(raw_bg_bytes)}|"
-                            f"{','.join(target_langs)}|{mode_choice}|{int(time.time() // 10)}"
+                            f"{','.join(target_langs)}|{mode_choice}|{_split_mode_selected}|{int(time.time() // 10)}"
                         )
                         client_req_id = hashlib.sha256(req_sig.encode("utf-8")).hexdigest()[:24]
                         _extra_books_payload = [
@@ -12011,6 +12129,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "translate_images": bool(translate_images),
                                 "quality_mode": _bg_q_mode,
                                 "tone_profile": _bg_tone,
+                                "page_number_map": _page_num_map_bg,
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
@@ -12034,12 +12153,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             ),
                             model_mgr=model_mgr,
                             total_units=int(
-                                (scanned_book_meta or {}).get("page_count")
-                                or (st.session_state.get("doc_profile") or {}).get("page_count")
-                                or 0
+                                len(_split_meta_for_job["selected_pages"])
+                                if isinstance(_split_meta_for_job, dict) and _split_meta_for_job.get("selected_pages")
+                                else (
+                                    (scanned_book_meta or {}).get("page_count")
+                                    or (st.session_state.get("doc_profile") or {}).get("page_count")
+                                    or 0
+                                )
                             ),
                             queue_if_busy=True,
                         )
+                        if isinstance(_split_meta_for_job, dict) and _durable_store is not None:
+                            try:
+                                _durable_store.record_split_metadata(
+                                    bg_job_id,
+                                    master_pdf_path=str(_split_meta_for_job.get("master_pdf_path") or ""),
+                                    slice_pdf_path=str(_split_meta_for_job.get("slice_pdf_path") or ""),
+                                    remainder_pdf_path=str(_split_meta_for_job.get("remainder_pdf_path") or ""),
+                                    selected_pages=list(_split_meta_for_job.get("selected_pages") or []),
+                                    page_number_map=dict(_split_meta_for_job.get("page_number_map") or {}),
+                                    slice_mode=str(_split_meta_for_job.get("slice_mode") or "full"),
+                                )
+                            except Exception:
+                                pass
                         st.session_state["active_journey_job_id"] = bg_job_id
                         st.session_state.pop("_hide_journey_card_jid", None)
                         st.success(

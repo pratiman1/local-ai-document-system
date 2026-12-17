@@ -161,6 +161,12 @@ class DurableJobStore:
                 ("review_signoff_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("outcome_artifacts_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("closed_at", "TEXT NOT NULL DEFAULT ''"),
+                ("master_pdf_path", "TEXT NOT NULL DEFAULT ''"),
+                ("slice_pdf_path", "TEXT NOT NULL DEFAULT ''"),
+                ("remainder_pdf_path", "TEXT NOT NULL DEFAULT ''"),
+                ("selected_pages_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("page_number_map_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("slice_mode", "TEXT NOT NULL DEFAULT 'full'"),
             )
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -187,14 +193,59 @@ class DurableJobStore:
             ("failure_checkpoint_json", "failure_checkpoint"),
             ("review_signoff_json", "review_signoff"),
             ("outcome_artifacts_json", "outcome_artifacts"),
+            ("page_number_map_json", "page_number_map"),
         ):
             try:
                 d[out_key] = json.loads(d.get(jcol) or "{}")
             except Exception:
                 d[out_key] = {}
+        try:
+            d["selected_pages"] = json.loads(d.get("selected_pages_json") or "[]")
+        except Exception:
+            d["selected_pages"] = []
         st = str(d.get("status") or "QUEUED").upper()
         d["journey_step"] = int(d.get("journey_step") or JOURNEY_STEP_FOR_STATUS.get(st, 1))
         return d
+
+    def record_split_metadata(
+        self,
+        job_id: str,
+        *,
+        master_pdf_path: str = "",
+        slice_pdf_path: str = "",
+        remainder_pdf_path: str = "",
+        selected_pages: Optional[List[int]] = None,
+        page_number_map: Optional[Dict[Any, Any]] = None,
+        slice_mode: str = "full",
+    ) -> None:
+        """Persists Smart PDF Split master/slice/remainder paths and page_number_map atomically."""
+        now = _iso_now()
+        sel_json = json.dumps([int(p) for p in (selected_pages or [])])
+        map_json = json.dumps({str(k): int(v) for k, v in (page_number_map or {}).items()})
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE background_jobs
+                SET master_pdf_path = ?,
+                    slice_pdf_path = ?,
+                    remainder_pdf_path = ?,
+                    selected_pages_json = ?,
+                    page_number_map_json = ?,
+                    slice_mode = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(master_pdf_path or ""),
+                    str(slice_pdf_path or ""),
+                    str(remainder_pdf_path or ""),
+                    sel_json,
+                    map_json,
+                    str(slice_mode or "full"),
+                    now,
+                    str(job_id),
+                ),
+            )
 
     def create_or_get_job(
         self,
