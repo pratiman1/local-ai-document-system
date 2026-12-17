@@ -11282,6 +11282,45 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.session_state.pop("word_active_page", None)
 
         def _generate_and_save_final_outcome(jrec: Dict[str, Any], _skip_polish: bool = True) -> Dict[str, Any]:
+            # Fast-path: reuse already-built PDF on disk (prevents 2–6 min synchronous re-render hang on 200+ page books!)
+            _rj_ckpt = dict(jrec.get("checkpoint_data") or {})
+            _rj_lang = str(
+                jrec.get("target_lang")
+                or (_rj_ckpt.get("target_langs") or ["hin"])[0]
+                or "hin"
+            ).strip().lower()
+            _rj_fn = str(jrec.get("original_filename") or "document.pdf")
+            _rj_bctx = str(_rj_ckpt.get("book_context") or Path(_rj_fn).stem or "my_book").strip() or "my_book"
+            _clean_bctx = re.sub(r"[^A-Za-z0-9._-]+", "_", _rj_bctx).strip("._") or "my_book"
+            _existing_candidates: List[Path] = []
+            _out_art_p = str(jrec.get("output_artifact_path") or "").strip()
+            if _out_art_p:
+                _existing_candidates.append(Path(_out_art_p))
+            _rel_map = _rj_ckpt.get("released_languages") or {}
+            if isinstance(_rel_map, dict):
+                _rel_entry = _rel_map.get(_rj_lang) or (next(iter(_rel_map.values()), None) if _rel_map else None)
+                if isinstance(_rel_entry, dict) and _rel_entry.get("path"):
+                    _existing_candidates.append(Path(str(_rel_entry["path"])))
+            if _ctx_hub is not None:
+                try:
+                    _lang_dir_fast = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books", _clean_bctx, _rj_lang)
+                    if _lang_dir_fast.is_dir():
+                        _pdfs_found = sorted(
+                            (p for p in _lang_dir_fast.glob("*.pdf") if p.is_file() and p.stat().st_size > 200),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )
+                        _existing_candidates.extend(_pdfs_found[:2])
+                except Exception:
+                    pass
+            for _cand_p in _existing_candidates:
+                try:
+                    if _cand_p.is_file() and _cand_p.stat().st_size > 200:
+                        st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                        return {"final_output_path": str(_cand_p), "filename": _cand_p.name, "reused_existing": True}
+                except Exception:
+                    continue
+
             _pgs, _lg, _bctx, _fn = _resolve_pages_for_job(jrec)
             if not _pgs or _ctx_hub is None:
                 return {}
