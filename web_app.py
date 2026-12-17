@@ -11698,46 +11698,62 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         scanned_book_meta = st.session_state.get("_step1_scan_meta")
 
                     if scanned_book_meta:
-                        _dup_src = _lineage_s1.find_duplicate_source_book(
-                            tenant_id=current_user.tenant_id,
-                            sha256_hash=scanned_book_meta["sha256_hash"],
-                            text_fingerprint=scanned_book_meta.get("text_fingerprint", ""),
-                        )
-                        if _dup_src is not None:
-                            active_source_book = _dup_src
-                            st.session_state["active_source_book_id"] = _dup_src["id"]
-                            _ex_trns = ", ".join(
-                                f"{t['target_lang']} ({t['status']})" for t in (_dup_src.get("translations") or [])
-                            ) or "None yet"
-                            st.warning(
-                                f"📚 **Duplicate Upload Prevented:** `{uploaded_file.name}` already exists in your Book Library as "
-                                f"**`{_dup_src['title'] or _dup_src['original_filename']}`** (`{_dup_src['id']}` · Match: `{_dup_src.get('duplicate_match_reason')}`).  \n"
-                                f"Existing translations: `{_ex_trns}`. **Strict lineage active:** reusing your existing Library Source Book without saving a duplicate."
-                            )
-                        else:
+                        _up_pdf_corrupt_reason = ""
+                        if Path(uploaded_file.name).suffix.lower() == ".pdf":
                             try:
-                                _ctx_reg = auth_db.mint_verified_context_for_session(session_token)
-                                _reg_rec, _was_dup = _lineage_s1.register_source_book(
-                                    tenant_id=current_user.tenant_id,
-                                    user_id=current_user.user_id,
-                                    book_context=sanitize_stem(Path(uploaded_file.name).stem),
-                                    filename=uploaded_file.name,
-                                    file_bytes=_raw_up_b,
-                                    ctx=_ctx_reg,
-                                    storage_manager=storage_manager,
-                                    scanned_meta=scanned_book_meta,
+                                from services.pdf_splitter import detect_blank_pdf as _det_blank_up
+                                _blk_up = _det_blank_up(_raw_up_b)
+                                if _blk_up.get("is_blank"):
+                                    _up_pdf_corrupt_reason = (
+                                        f"Corrupted / Visually Blank PDF ({_blk_up.get('max_ink_pct', 0.0)}% visible ink across "
+                                        f"{_blk_up.get('sampled_pages', 0)} sampled pages) — Not fit for translation."
+                                    )
+                            except Exception as _blk_exc:
+                                _up_pdf_corrupt_reason = f"Corrupted / unreadable PDF ({type(_blk_exc).__name__}) — Not fit for translation."
+                        st.session_state["_step1_corrupt_pdf_reason"] = _up_pdf_corrupt_reason
+                        if _up_pdf_corrupt_reason:
+                            st.error(f"🚫 **File Rejected — {_up_pdf_corrupt_reason}** This file was NOT saved to Book Library; please upload the original non-blank PDF.")
+                        else:
+                            _dup_src = _lineage_s1.find_duplicate_source_book(
+                                tenant_id=current_user.tenant_id,
+                                sha256_hash=scanned_book_meta["sha256_hash"],
+                                text_fingerprint=scanned_book_meta.get("text_fingerprint", ""),
+                            )
+                            if _dup_src is not None:
+                                active_source_book = _dup_src
+                                st.session_state["active_source_book_id"] = _dup_src["id"]
+                                _ex_trns = ", ".join(
+                                    f"{t['target_lang']} ({t['status']})" for t in (_dup_src.get("translations") or [])
+                                ) or "None yet"
+                                st.warning(
+                                    f"📚 **Duplicate Upload Prevented:** `{uploaded_file.name}` already exists in your Book Library as "
+                                    f"**`{_dup_src['title'] or _dup_src['original_filename']}`** (`{_dup_src['id']}` · Match: `{_dup_src.get('duplicate_match_reason')}`).  \n"
+                                    f"Existing translations: `{_ex_trns}`. **Strict lineage active:** reusing your existing Library Source Book without saving a duplicate."
                                 )
-                                active_source_book = _reg_rec
-                                st.session_state["active_source_book_id"] = _reg_rec["id"]
-                                st.success(
-                                    f"✅ **Scanned & Saved to Book Library (`source/`):** `{_reg_rec['title']}` "
-                                    f"· Author: `{_reg_rec['author'] or 'Unknown'}` · `{_reg_rec['doc_type']}` · "
-                                    f"`{_reg_rec['page_count']}` pg · `{_reg_rec['word_count']}` words · "
-                                    f"`{_reg_rec['image_count']}` img"
-                                    + (f" · ISBN: `{_reg_rec['isbn']}`" if _reg_rec.get("isbn") else "")
-                                )
-                            except Exception as _reg_exc:
-                                st.caption(f"Lineage registration skipped: {sanitize_error_message(_reg_exc)}")
+                            else:
+                                try:
+                                    _ctx_reg = auth_db.mint_verified_context_for_session(session_token)
+                                    _reg_rec, _was_dup = _lineage_s1.register_source_book(
+                                        tenant_id=current_user.tenant_id,
+                                        user_id=current_user.user_id,
+                                        book_context=sanitize_stem(Path(uploaded_file.name).stem),
+                                        filename=uploaded_file.name,
+                                        file_bytes=_raw_up_b,
+                                        ctx=_ctx_reg,
+                                        storage_manager=storage_manager,
+                                        scanned_meta=scanned_book_meta,
+                                    )
+                                    active_source_book = _reg_rec
+                                    st.session_state["active_source_book_id"] = _reg_rec["id"]
+                                    st.success(
+                                        f"✅ **Scanned & Saved to Book Library (`source/`):** `{_reg_rec['title']}` "
+                                        f"· Author: `{_reg_rec['author'] or 'Unknown'}` · `{_reg_rec['doc_type']}` · "
+                                        f"`{_reg_rec['page_count']}` pg · `{_reg_rec['word_count']}` words · "
+                                        f"`{_reg_rec['image_count']}` img"
+                                        + (f" · ISBN: `{_reg_rec['isbn']}`" if _reg_rec.get("isbn") else "")
+                                    )
+                                except Exception as _reg_exc:
+                                    st.caption(f"Lineage registration skipped: {sanitize_error_message(_reg_exc)}")
 
             doc_profile: Optional[Dict[str, Any]] = None
             if uploaded_file is not None:
@@ -12062,6 +12078,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     if _pno in _ap_thumbs:
                                         st.image(_ap_thumbs[_pno], caption=f"Original Page {_pno}", width=220)
 
+            _step1_corrupt_block = bool(
+                uploaded_file is not None
+                and Path(uploaded_file.name).suffix.lower() == ".pdf"
+                and str(st.session_state.get("_step1_corrupt_pdf_reason") or "").strip()
+            )
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 _bg_btn_lbl = (
@@ -12073,14 +12094,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _bg_btn_lbl,
                     type="primary",
                     key="step2_start_bg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err)),
+                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err) or _step1_corrupt_block),
                     help="Runs in Solo Full-Capacity Turbo mode when idle, or enters the FIFO Auto-Queue if another user is running.",
                 )
             with btn_col2:
                 run_clicked = st.button(
                     "▶ Run Live Foreground Pipeline (Watch Page-by-Page)",
                     key="step2_start_fg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok),
+                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok or _step1_corrupt_block),
                 )
 
             _preflight_launch_now = bool(st.session_state.pop("_preflight_trigger_launch", False))

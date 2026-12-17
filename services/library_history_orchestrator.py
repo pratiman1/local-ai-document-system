@@ -333,6 +333,8 @@ def build_unified_book_shelf(
         elif bnode["sources"]:
             src_path = str(bnode["sources"][0]["path"])
         source_avail = bool(src_path and Path(src_path).is_file())
+        from services.pdf_splitter import check_pdf_health_cached as _chk_pdf_health
+        src_health = _chk_pdf_health(src_path) if (source_avail and str(src_path).lower().endswith(".pdf")) else {"healthy": True, "reason": ""}
 
         editions: List[Dict[str, Any]] = []
         for c_item in bnode["converted"]:
@@ -347,6 +349,17 @@ def build_unified_book_shelf(
                 spaces_available=spaces_available,
                 source_available=source_avail,
             )
+            ed_health = _chk_pdf_health(fp) if fp.suffix.lower() == ".pdf" else {"healthy": True, "reason": ""}
+            item_status_lbl = str(c_item.get("status") or "")
+            if not ed_health["healthy"]:
+                item_status_lbl = "🚫 Corrupted / Blank — Not Fit for Translation"
+                caps = {
+                    **caps,
+                    "canonical_status": "ACTION_REQUIRED",
+                    "can_download_original": False,
+                    "can_view_preview": False,
+                    "disabled_reason": ed_health["reason"],
+                }
             tot_editions += 1
             if caps["canonical_status"] in ("OUTCOME_READY", "CLOSED"):
                 tot_ready += 1
@@ -354,6 +367,9 @@ def build_unified_book_shelf(
                 tot_review += 1
             editions.append({
                 **c_item,
+                "status": item_status_lbl,
+                "is_corrupted": not ed_health["healthy"],
+                "corruption_reason": ed_health["reason"],
                 "durable_row": dur_match,
                 "available_actions": caps,
             })
@@ -387,10 +403,12 @@ def build_unified_book_shelf(
             "source_book": sb,
             "source_file_path": src_path,
             "source_available": source_avail,
+            "is_corrupted": not src_health["healthy"],
+            "corruption_reason": src_health["reason"],
             "sources": bnode["sources"],
             "editions": editions,
-            "status": bnode["status"],
-            "status_bucket": book_bucket,
+            "status": "🚫 Corrupted / Blank — Not Fit for Translation" if not src_health["healthy"] else bnode["status"],
+            "status_bucket": "recovery" if not src_health["healthy"] else book_bucket,
             "pipeline_gate": gate,
             "total_files": bnode["total_files"],
             "run_count": max(len(matching_runs), len(matching_dur)),
@@ -403,6 +421,8 @@ def build_unified_book_shelf(
             continue
         sp = str(sb.get("stored_path") or "")
         s_avail = bool(sp and Path(sp).is_file())
+        from services.pdf_splitter import check_pdf_health_cached as _chk_pdf_health_sb
+        sb_health = _chk_pdf_health_sb(sp) if (s_avail and sp.lower().endswith(".pdf")) else {"healthy": True, "reason": ""}
         shelf_books.append({
             "book_name": bc,
             "book_slug": bc,
@@ -417,10 +437,12 @@ def build_unified_book_shelf(
             "source_book": sb,
             "source_file_path": sp if s_avail else "",
             "source_available": s_avail,
+            "is_corrupted": not sb_health["healthy"],
+            "corruption_reason": sb_health["reason"],
             "sources": [],
             "editions": [],
-            "status": "📄 Source Only",
-            "status_bucket": "source_only",
+            "status": "🚫 Corrupted / Blank — Not Fit for Translation" if not sb_health["healthy"] else "📄 Source Only",
+            "status_bucket": "recovery" if not sb_health["healthy"] else "source_only",
             "pipeline_gate": {
                 "stage_index": 1,
                 "stage_label": "Step 1/4: Needs Translation",

@@ -230,6 +230,58 @@ def detect_blank_pdf(
         doc.close()
 
 
+_PDF_HEALTH_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+
+
+def check_pdf_health_cached(pdf_path: Path | str) -> Dict[str, Any]:
+    """
+    Fast, mtime+size-cached PDF integrity & blank-page health check for any PDF on disk.
+    Flags 0-byte files, unreadable/corrupt/encrypted PDFs, and visually blank PDFs (< 0.2% ink)
+    as `healthy = False` ("🚫 Corrupted / Blank — Not Fit for Translation").
+    """
+    p = Path(pdf_path)
+    if p.suffix.lower() != ".pdf":
+        return {"healthy": True, "reason": "", "max_ink_pct": 100.0}
+    if not p.is_file():
+        return {"healthy": False, "reason": "File missing on disk.", "max_ink_pct": 0.0}
+    try:
+        st_info = p.stat()
+        fsize = int(st_info.st_size)
+        mtime_ns = int(st_info.st_mtime_ns)
+    except Exception:
+        return {"healthy": False, "reason": "Cannot read file metadata.", "max_ink_pct": 0.0}
+    if fsize < 100:
+        return {"healthy": False, "reason": "Corrupted / empty PDF file (< 100 bytes).", "max_ink_pct": 0.0}
+    cache_key = (str(p.resolve()), mtime_ns, fsize)
+    cached = _PDF_HEALTH_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    try:
+        info = detect_blank_pdf(p)
+        if info.get("is_blank"):
+            res = {
+                "healthy": False,
+                "reason": f"Corrupted / Visually Blank PDF ({info.get('max_ink_pct', 0.0)}% visible ink across {info.get('sampled_pages', 0)} sampled pages) — Not fit for translation.",
+                "max_ink_pct": float(info.get("max_ink_pct") or 0.0),
+            }
+        else:
+            res = {
+                "healthy": True,
+                "reason": "",
+                "max_ink_pct": float(info.get("max_ink_pct") or 0.0),
+            }
+    except Exception as exc:
+        res = {
+            "healthy": False,
+            "reason": f"Corrupted / unreadable PDF ({type(exc).__name__}) — Not fit for translation.",
+            "max_ink_pct": 0.0,
+        }
+    if len(_PDF_HEALTH_CACHE) > 2000:
+        _PDF_HEALTH_CACHE.clear()
+    _PDF_HEALTH_CACHE[cache_key] = res
+    return dict(res)
+
+
 def auto_select_sample_pages(
     pdf_source: bytes | str | Path,
     *,

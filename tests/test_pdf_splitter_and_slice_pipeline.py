@@ -278,3 +278,50 @@ def test_detect_blank_pdf_flags_blank_and_accepts_content():
     res_real = detect_blank_pdf(real_bytes)
     assert res_real["is_blank"] is False
     assert res_real["total_words"] > 50
+
+
+def test_check_pdf_health_cached_and_book_library_marks_corrupted_blank_pdfs(tmp_path: Path):
+    from services.library_history_orchestrator import build_unified_book_shelf
+    from services.pdf_splitter import check_pdf_health_cached
+
+    blank_pdf = tmp_path / "blank_book.pdf"
+    bdoc = pymupdf.open()
+    bdoc.new_page(width=595, height=842)
+    blank_pdf.write_bytes(bdoc.tobytes())
+    bdoc.close()
+
+    corrupt_pdf = tmp_path / "corrupt_book.pdf"
+    corrupt_pdf.write_bytes(b"NOT_A_VALID_PDF_STREAM_" * 10)
+
+    good_pdf = tmp_path / "good_book.pdf"
+    good_pdf.write_bytes(_build_realistic_book_pdf(6))
+
+    assert check_pdf_health_cached(blank_pdf)["healthy"] is False
+    assert check_pdf_health_cached(corrupt_pdf)["healthy"] is False
+    assert check_pdf_health_cached(good_pdf)["healthy"] is True
+
+    shelf = build_unified_book_shelf(
+        grouped_books={},
+        source_books=[
+            {
+                "id": "src_blank_1",
+                "book_context": "blank_book",
+                "original_filename": "blank_book.pdf",
+                "title": "Blank Book",
+                "stored_path": str(blank_pdf),
+                "page_count": 1,
+            },
+            {
+                "id": "src_good_1",
+                "book_context": "good_book",
+                "original_filename": "good_book.pdf",
+                "title": "Good Book",
+                "stored_path": str(good_pdf),
+                "page_count": 6,
+            },
+        ],
+    )
+    by_slug = {b["book_slug"]: b for b in shelf["books"]}
+    assert by_slug["blank_book"]["is_corrupted"] is True
+    assert "Corrupted / Blank" in by_slug["blank_book"]["status"]
+    assert by_slug["good_book"]["is_corrupted"] is False
