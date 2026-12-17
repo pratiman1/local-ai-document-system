@@ -478,27 +478,41 @@ def run_book_deliverable_benchmark(
 
     total_critical = sum(len(r["critical_issues"]) for r in page_reports)
     untranslated_pages = sum(1 for r in page_reports if r["tgt_words"] == 0 and r["src_words"] > 0)
+    translated_pages_count = max(0, total_pages - untranslated_pages)
+    coverage_ratio = round(translated_pages_count / float(max(1, total_pages)), 4)
+    total_input_words = sum(r["src_words"] for r in page_reports)
+    total_output_words = sum(r["tgt_words"] for r in page_reports)
     flagged_pages = [int(r["page_number"]) for r in page_reports if r["needs_fix"]]
+
+    is_catastrophic_empty = bool(
+        (total_input_words >= 50 and total_output_words == 0)
+        or (total_pages >= 3 and coverage_ratio < 0.15)
+        or (overall_score < 20 and untranslated_pages >= max(3, int(total_pages * 0.70)))
+    )
 
     all_4_steps = bool(
         bundle.get("step_translation_checked")
         and bundle.get("step_grammar_checked")
         and bundle.get("step_aligned_to_input")
         and bundle.get("step_human_polished")
-    )
+    ) and not is_catastrophic_empty
 
     deliverables = [
         {
             "key": "pipeline_4_steps",
             "label": "All 4 AI Enhancement Sequences Completed",
             "passed": all_4_steps,
-            "detail": "Translation → Grammar → Alignment → Human Polish",
+            "detail": (
+                "Blocked — output is empty/corrupted (0 translated words); delete this job instead of polishing."
+                if is_catastrophic_empty
+                else "Translation → Grammar → Alignment → Human Polish"
+            ),
         },
         {
             "key": "zero_empty_pages",
             "label": "100% Page Translation Coverage (Zero Missing Pages)",
             "passed": untranslated_pages == 0,
-            "detail": f"{total_pages - untranslated_pages}/{total_pages} pages translated",
+            "detail": f"{translated_pages_count}/{total_pages} pages translated",
         },
         {
             "key": "zero_critical_errors",
@@ -510,7 +524,7 @@ def run_book_deliverable_benchmark(
             "key": "word_readability",
             "label": f"Word-by-Word Human Readability (>= {BENCHMARK_READABILITY_MIN}/100)",
             "passed": avg_readability >= BENCHMARK_READABILITY_MIN,
-            "detail": f"{avg_readability}/100 across {sum(r['tgt_words'] for r in page_reports)} words",
+            "detail": f"{avg_readability}/100 across {total_output_words} words",
         },
         {
             "key": "human_naturalness",
@@ -527,11 +541,22 @@ def run_book_deliverable_benchmark(
     ]
 
     passed = (
-        overall_score >= pass_threshold
+        not is_catastrophic_empty
+        and overall_score >= pass_threshold
         and untranslated_pages == 0
         and total_critical == 0
         and avg_readability >= BENCHMARK_READABILITY_MIN
     )
+
+    if is_catastrophic_empty:
+        triage_status = "CATASTROPHIC_EMPTY"
+        recommended_action = "delete_and_move_next"
+    elif passed:
+        triage_status = "PASS_READY"
+        recommended_action = "deliver_to_library"
+    else:
+        triage_status = "POLISH_RECOVERABLE"
+        recommended_action = "auto_fix_flagged"
 
     if progress_cb is not None:
         progress_cb(1.0, f"Benchmark complete: {overall_score}/100 ({grade})")
@@ -541,10 +566,14 @@ def run_book_deliverable_benchmark(
         "grade": grade,
         "grade_label": grade_label,
         "passed": passed,
+        "triage_status": triage_status,
+        "recommended_action": recommended_action,
+        "coverage_ratio": coverage_ratio,
+        "translated_pages_count": translated_pages_count,
         "pass_threshold": pass_threshold,
         "total_pages": total_pages,
-        "total_input_words": sum(r["src_words"] for r in page_reports),
-        "total_output_words": sum(r["tgt_words"] for r in page_reports),
+        "total_input_words": total_input_words,
+        "total_output_words": total_output_words,
         "pillars": {
             "completeness": avg_completeness,
             "factual_integrity": avg_factual,
@@ -561,6 +590,62 @@ def run_book_deliverable_benchmark(
     }
     bundle["benchmark_report"] = report
     return report
+
+
+def classify_bundle_empty_triage(bundle: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Fast pre-benchmark check detecting catastrophically empty / corrupted book bundles
+    (e.g. 0 translated words or <15% page coverage on a multi-page book) so Studio and
+    Editorial Studio can immediately recommend deleting the broken job instead of polishing.
+    """
+    if not isinstance(bundle, dict):
+        return {
+            "is_catastrophic_empty": False,
+            "total_pages": 0,
+            "translated_pages": 0,
+            "input_words": 0,
+            "output_words": 0,
+            "coverage_ratio": 1.0,
+        }
+    pages = bundle.get("pages") or []
+    total_pages = len(pages)
+    if total_pages == 0:
+        return {
+            "is_catastrophic_empty": False,
+            "total_pages": 0,
+            "translated_pages": 0,
+            "input_words": 0,
+            "output_words": 0,
+            "coverage_ratio": 0.0,
+        }
+    in_words = 0
+    out_words = 0
+    tr_pages = 0
+    for pg in pages:
+        src = str(pg.get("original_text") or pg.get("source_text") or "").strip()
+        tgt = str(pg.get("translated_text") or pg.get("edited_text") or "").strip()
+        sw = len(src.split()) if src else 0
+        tw = len(tgt.split()) if tgt else 0
+        in_words += sw
+        out_words += tw
+        if tw > 0 or sw == 0:
+            tr_pages += 1
+    cov = round(tr_pages / float(max(1, total_pages)), 4)
+    bm = bundle.get("benchmark_report")
+    bm_cat = isinstance(bm, dict) and bm.get("triage_status") == "CATASTROPHIC_EMPTY"
+    is_cat = bool(
+        bm_cat
+        or (in_words >= 50 and out_words == 0)
+        or (total_pages >= 3 and cov < 0.15 and in_words >= 50)
+    )
+    return {
+        "is_catastrophic_empty": is_cat,
+        "total_pages": total_pages,
+        "translated_pages": tr_pages,
+        "input_words": in_words,
+        "output_words": out_words,
+        "coverage_ratio": cov,
+    }
 
 
 def auto_fix_flagged_benchmark_pages(

@@ -4146,6 +4146,7 @@ def _render_bg_tracker_body(
                                     user_id=current_user.user_id,
                                 )
                                 if isinstance(_rel_bundle, dict) and _rel_bundle.get("pages"):
+                                    _rel_bundle["origin_route"] = "Translate & Convert (Step 2 — Released Edition)"
                                     st.session_state["processed_bundle"] = _rel_bundle
                                     st.session_state["multi_bundle"] = {
                                         "original_filename": latest.get("original_filename", "document.pdf"),
@@ -4905,6 +4906,7 @@ def _render_word_studio_tab(
     current_user: Optional[AuthenticatedUser] = None,
     bg_runner: Optional[BackgroundJobRunner] = None,
     allow_online_ai: bool = True,
+    ai_corr_studio_enabled: bool = False,
 ) -> None:
     """
     Renders the Phase 8 MS Word–style Live Proofreading Studio:
@@ -5155,6 +5157,117 @@ def _render_word_studio_tab(
         _bk_lang_top = str(active_bundle.get("target_lang") or "hin")
         _bk_pg_cnt = len(active_bundle.get("pages") or [])
         _lk_top = active_lang or _bk_lang_top
+        from services.book_quality_benchmark import classify_bundle_empty_triage as _classify_empty_triage
+        _empty_triage = _classify_empty_triage(active_bundle)
+        _is_catastrophic_empty = bool(_empty_triage.get("is_catastrophic_empty"))
+        _origin_route_lbl = str(
+            active_bundle.get("origin_route")
+            or ("Local Book Folder File" if editing_local_file else "Active Translation Job")
+        )
+        _jid_short = str(active_bundle.get("job_id") or "")[:12] or "local-draft"
+        st.caption(
+            f"📍 **Route:** `{_origin_route_lbl}` → **Page Editing Studio** · "
+            f"**Job ID:** `{_jid_short}` · **Language:** `{lang_label(_lk_top)}` · "
+            f"**Coverage:** `{_empty_triage.get('translated_pages', 0)}/{_bk_pg_cnt}` page(s) "
+            f"(`{_empty_triage.get('output_words', 0):,}` translated words)"
+        )
+
+        if _is_catastrophic_empty:
+            st.error(
+                f"🚨 **BROKEN / EMPTY TRANSLATION DETECTED — RECOMMENDED: DELETE PERMANENTLY & MOVE TO NEXT JOB**\n\n"
+                f"Input has **{_empty_triage.get('input_words', 0):,} words**, but output has only "
+                f"**{_empty_triage.get('output_words', 0):,} translated words** "
+                f"(`{_empty_triage.get('translated_pages', 0)}/{_bk_pg_cnt}` pages). "
+                "AI polishing or Auto-Fix cannot repair an empty translation. "
+                "Your original **Source Book PDF** will remain safe in Book Library."
+            )
+            _del_confirm_k = f"_confirm_perm_del_broken_{_jid_short}_{_lk_top}"
+            _tc1, _tc2 = st.columns([1.8, 1.4])
+            with _tc1:
+                if not st.session_state.get(_del_confirm_k):
+                    if st.button(
+                        "🗑️ Permanently Delete Broken Job & Move to Next Job",
+                        type="primary",
+                        width="stretch",
+                        key=f"studio_perm_del_init_{_jid_short}_{_lk_top}",
+                    ):
+                        st.session_state[_del_confirm_k] = True
+                        st.rerun()
+                else:
+                    _dc1, _dc2 = st.columns(2)
+                    with _dc1:
+                        if st.button(
+                            "✅ Confirm Permanent Delete",
+                            type="primary",
+                            width="stretch",
+                            key=f"studio_perm_del_confirm_{_jid_short}_{_lk_top}",
+                        ):
+                            from services.book_lineage_store import get_book_lineage_store as _get_bls_del
+                            from services.durable_job_store import get_default_durable_job_store as _get_djs_del
+                            from services.job_recovery import permanently_delete_broken_job_and_artifacts as _perm_del_broken
+                            _del_res = _perm_del_broken(
+                                active_bundle,
+                                tenant_id=current_user.tenant_id if current_user else "default",
+                                user_id=current_user.user_id if current_user else "anonymous",
+                                durable_store=_get_djs_del(),
+                                auth_db=auth_db,
+                                lineage_store=_get_bls_del(),
+                                bg_runner=bg_runner if bg_runner is not None else _get_cached_background_job_runner(),
+                            )
+                            st.session_state.pop(_del_confirm_k, None)
+                            for _clr_k in (
+                                "processed_bundle",
+                                "multi_bundle",
+                                "studio_local_bundle",
+                                "active_bg_job_id",
+                                "active_journey_job_id",
+                                "segments",
+                                "studio_full_book_viewer_open",
+                            ):
+                                st.session_state.pop(_clr_k, None)
+                            st.session_state["_pending_books_reset_filters"] = True
+                            request_tab_navigation(
+                                st.session_state,
+                                "books",
+                                notice=(
+                                    f"🗑️ Permanently deleted broken job (`{_bk_title_top}` · "
+                                    f"{len(_del_res.get('deleted_files') or [])} broken artifact(s) removed). "
+                                    "Original Source Book is preserved — select your next job below."
+                                ),
+                            )
+                            st.rerun()
+                    with _dc2:
+                        if st.button("Cancel", width="stretch", key=f"studio_perm_del_cancel_{_jid_short}_{_lk_top}"):
+                            st.session_state.pop(_del_confirm_k, None)
+                            st.rerun()
+            with _tc2:
+                if st.button(
+                    "🔄 Discard Draft & Re-Translate Fresh",
+                    width="stretch",
+                    key=f"studio_discard_retranslate_{_jid_short}_{_lk_top}",
+                ):
+                    from services.book_lineage_store import get_book_lineage_store as _get_bls_rt
+                    from services.durable_job_store import get_default_durable_job_store as _get_djs_rt
+                    from services.job_recovery import permanently_delete_broken_job_and_artifacts as _perm_del_rt
+                    _perm_del_rt(
+                        active_bundle,
+                        tenant_id=current_user.tenant_id if current_user else "default",
+                        user_id=current_user.user_id if current_user else "anonymous",
+                        durable_store=_get_djs_rt(),
+                        auth_db=auth_db,
+                        lineage_store=_get_bls_rt(),
+                        bg_runner=bg_runner if bg_runner is not None else _get_cached_background_job_runner(),
+                    )
+                    for _clr_k in ("processed_bundle", "multi_bundle", "studio_local_bundle", "active_bg_job_id"):
+                        st.session_state.pop(_clr_k, None)
+                    request_tab_navigation(
+                        st.session_state,
+                        "translate",
+                        notice=f"🔄 Discarded empty draft for `{_bk_title_top}`. Select your Source Book from Library to start a clean fresh translation.",
+                    )
+                    st.rerun()
+            return
+
         _scard = compute_book_quality_scorecard(active_bundle)
         _sd = _scard["steps_done"]
         _steps_done_n = sum(1 for v in _sd.values() if v)
@@ -5494,7 +5607,8 @@ def _render_word_studio_tab(
                     st.rerun()
             with _bm_ctrl3:
                 _flagged_pgs = list(_bm_rep.get("flagged_page_numbers") or []) if isinstance(_bm_rep, dict) else []
-                if isinstance(_bm_rep, dict) and _flagged_pgs:
+                _bm_is_cat = isinstance(_bm_rep, dict) and _bm_rep.get("triage_status") == "CATASTROPHIC_EMPTY"
+                if isinstance(_bm_rep, dict) and _flagged_pgs and not _bm_is_cat:
                     if st.button(
                         f"⚡ Auto-Fix {len(_flagged_pgs)} Flagged Page(s)",
                         type="primary",
@@ -5617,6 +5731,13 @@ def _render_word_studio_tab(
 
                 if _bm_passed:
                     _viewer_unlocked = True
+                elif _bm_rep.get("triage_status") == "CATASTROPHIC_EMPTY":
+                    _viewer_unlocked = False
+                    st.session_state["studio_full_book_viewer_open"] = False
+                    st.error(
+                        "🚫 **Final Viewer Locked:** Output is empty/corrupted (`0` translated words). "
+                        "Use **🗑️ Permanently Delete Broken Job & Move to Next Job** above instead of exporting a blank file."
+                    )
                 else:
                     _viewer_unlocked = st.checkbox(
                         "⚠️ Unlock Final Output Viewer anyway (recommended: click ⚡ Auto-Fix Flagged Pages first)",
@@ -5846,26 +5967,28 @@ def _render_word_studio_tab(
             key=f"studio_manual_page_toggle_{active_bundle.get('job_id', 'cur')}",
         )
     with _opt_c2:
-        if st.button(
-            "✍️ Hand Off to Editorial Studio →",
-            width="stretch",
-            key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
-        ):
-            from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
-            chs_h = build_chapters_from_bundle(active_bundle)
-            st.session_state["segments"] = segment_chapters_to_records(chs_h)
-            st.session_state["editorial_book_title"] = str(
-                active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
-            )
-            st.session_state["editorial_chapter_reviews"] = {}
-            st.session_state["ed_active_stage"] = "setup"
-            st.session_state["_pending_ai_corr_mode"] = "editorial"
-            request_tab_navigation(
-                st.session_state,
-                "ai_corr",
-                notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio** ({len(st.session_state['segments'])} segments).",
-            )
-            st.rerun()
+        if ai_corr_studio_enabled and not _is_catastrophic_empty:
+            if st.button(
+                "✍️ Hand Off to Editorial Studio →",
+                width="stretch",
+                key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
+            ):
+                from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+                chs_h = build_chapters_from_bundle(active_bundle)
+                st.session_state["segments"] = segment_chapters_to_records(chs_h)
+                st.session_state["editorial_book_title"] = str(
+                    active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
+                )
+                st.session_state["editorial_origin_route"] = f"Page Editing Studio ({lang_label(_lk_top)})"
+                st.session_state["editorial_chapter_reviews"] = {}
+                st.session_state["ed_active_stage"] = "setup"
+                st.session_state["_pending_ai_corr_mode"] = "editorial"
+                request_tab_navigation(
+                    st.session_state,
+                    "ai_corr",
+                    notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio** ({len(st.session_state['segments'])} segments).",
+                )
+                st.rerun()
     if not _open_page_editor:
         st.caption(
             "1-Click Entire-Book mode is active above. Turn on the toggle only if you want to edit a specific page manually."
@@ -11147,6 +11270,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 "target_lang": _lg,
                 "pages": _pgs,
                 "input_pdf_path": str(jrec.get("input_payload_path") or ""),
+                "origin_route": "Guided Outcome Journey / My History",
             }
             st.session_state["processed_bundle"] = _b_obj
             st.session_state["multi_bundle"] = {
@@ -11411,6 +11535,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 current_user=current_user,
                 bg_runner=bg_runner,
                 allow_online_ai=effective_allow_online_ai,
+                ai_corr_studio_enabled=ai_corr_studio_enabled,
             ),
         )
 
@@ -12933,28 +13058,30 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 request_tab_navigation(st.session_state, "word")
                                 st.rerun()
                         with nh2:
-                            if st.button(
-                                "➡️ Send Book to ✍️ Editorial Studio (Glossary, Human Review & EPUB 3)",
-                                width="stretch",
-                                key="step3_handoff_to_editorial_btn",
-                            ):
-                                from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
-                                _s3_b = st.session_state.get("processed_bundle")
-                                if not (_s3_b and _s3_b.get("pages")) and isinstance(st.session_state.get("multi_bundle"), dict):
-                                    _s3_lgs = st.session_state["multi_bundle"].get("languages") or {}
-                                    _s3_b = next(iter(_s3_lgs.values()), None)
-                                if isinstance(_s3_b, dict) and _s3_b.get("pages"):
-                                    st.session_state["segments"] = segment_chapters_to_records(build_chapters_from_bundle(_s3_b))
-                                    st.session_state["editorial_book_title"] = str(_s3_b.get("book_context") or _s3_b.get("original_filename") or "KLINGUA AI Book")
-                                    st.session_state["editorial_chapter_reviews"] = {}
-                                    st.session_state["ed_active_stage"] = "editor"
-                                    st.session_state["_pending_ai_corr_mode"] = "editorial"
-                                    request_tab_navigation(
-                                        st.session_state,
-                                        "ai_corr",
-                                        notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio**.",
-                                    )
-                                    st.rerun()
+                            if ai_corr_studio_enabled:
+                                if st.button(
+                                    "➡️ Send Book to ✍️ Editorial Studio (Glossary, Human Review & EPUB 3)",
+                                    width="stretch",
+                                    key="step3_handoff_to_editorial_btn",
+                                ):
+                                    from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+                                    _s3_b = st.session_state.get("processed_bundle")
+                                    if not (_s3_b and _s3_b.get("pages")) and isinstance(st.session_state.get("multi_bundle"), dict):
+                                        _s3_lgs = st.session_state["multi_bundle"].get("languages") or {}
+                                        _s3_b = next(iter(_s3_lgs.values()), None)
+                                    if isinstance(_s3_b, dict) and _s3_b.get("pages"):
+                                        st.session_state["segments"] = segment_chapters_to_records(build_chapters_from_bundle(_s3_b))
+                                        st.session_state["editorial_book_title"] = str(_s3_b.get("book_context") or _s3_b.get("original_filename") or "KLINGUA AI Book")
+                                        st.session_state["editorial_origin_route"] = "Translate & Convert (Step 3)"
+                                        st.session_state["editorial_chapter_reviews"] = {}
+                                        st.session_state["ed_active_stage"] = "editor"
+                                        st.session_state["_pending_ai_corr_mode"] = "editorial"
+                                        request_tab_navigation(
+                                            st.session_state,
+                                            "ai_corr",
+                                            notice=f"➡️ Opened '{st.session_state['editorial_book_title']}' in **✍️ Editorial Studio**.",
+                                        )
+                                        st.rerun()
 
                     st.subheader("Step 4 — Save & Publish Proofread Documents")
                     col_fmt, col_save = st.columns(2)
@@ -13648,6 +13775,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         ctx=ctx_books,
                                         storage_manager=storage_manager,
                                     )
+                                    _ld_row["origin_route"] = f"Book Library ({fpath.name})"
+                                    _ld_row["local_file_path"] = str(fpath)
                                     st.session_state["studio_local_bundle"] = _ld_row
                                     st.session_state["_pending_studio_source_mode"] = "local_file"
                                     st.session_state.pop("word_active_page", None)

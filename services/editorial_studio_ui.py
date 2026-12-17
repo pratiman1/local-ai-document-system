@@ -340,6 +340,26 @@ def render_editorial_book_studio(
     """Renders the Decision-Centric 6-Stage DigitalOcean AI Editorial Book Studio."""
     st.subheader("✍️ Editorial Book Studio — DigitalOcean AI Human-Grade Pipeline")
 
+    _ed_route = str(st.session_state.get("editorial_origin_route") or "Direct Editorial Studio")
+    _ed_bk_lbl = str(
+        st.session_state.get("editorial_book_title")
+        or (active_bundle.get("original_filename") if isinstance(active_bundle, dict) else "")
+        or "No book loaded"
+    )
+    st.caption(f"📍 **Route:** `{_ed_route}` → **Editorial Studio** · **Book:** `{_ed_bk_lbl}`")
+
+    if isinstance(active_bundle, dict) and active_bundle.get("pages"):
+        from services.book_quality_benchmark import classify_bundle_empty_triage as _ed_empty_triage
+        _ed_tr = _ed_empty_triage(active_bundle)
+        if _ed_tr.get("is_catastrophic_empty"):
+            st.error(
+                f"🚨 **Empty / Broken Translation Bundle Detected** "
+                f"(`{_ed_tr.get('output_words', 0):,}` translated words across "
+                f"`{_ed_tr.get('translated_pages', 0)}/{_ed_tr.get('total_pages', 0)}` pages). "
+                "Do not spend DigitalOcean AI credits polishing an empty draft — open **Page Editing Studio** "
+                "or **Book Library** to permanently delete this broken job and move to your next book."
+            )
+
     # Tenant-isolated refresh-safe draft path & persistent SQLite RAG glossary handle
     _draft_path: Optional[Path] = None
     _rag_engine: Optional[Any] = None

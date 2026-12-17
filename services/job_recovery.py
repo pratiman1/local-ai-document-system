@@ -11,6 +11,7 @@ Recoverable Soft Delete (Trash) for tenant book files.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import uuid
@@ -21,6 +22,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 from services.storage_manager import PathTraversalError, StorageManager, resolve_within
 from services.tenant_context import TenantJobContext, tenant_job_scope
 from services.thread_manager import sanitize_error_message
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -274,3 +277,101 @@ def restore_trashed_book_file(
         shutil.move(str(trashed_file), str(dest_path))
         shutil.rmtree(entry_dir, ignore_errors=True)
         return dest_path
+
+
+def permanently_delete_broken_job_and_artifacts(
+    bundle: Dict[str, Any],
+    *,
+    tenant_id: str,
+    user_id: str,
+    durable_store: Optional[Any] = None,
+    auth_db: Optional[Any] = None,
+    lineage_store: Optional[Any] = None,
+    bg_runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically deletes a broken/empty translation job and its corrupted draft/output
+    artifacts across DurableJobStore, AuthDatabase, BookLineageStore, and disk while
+    STRICTLY PRESERVING the original Source Book PDF (`input_pdf_path` / `source_books/`).
+    """
+    job_id = str(bundle.get("job_id") or "").strip()
+    source_pdf = str(bundle.get("input_pdf_path") or "").strip()
+    source_resolved: Optional[Path] = None
+    if source_pdf:
+        try:
+            source_resolved = Path(source_pdf).resolve()
+        except Exception:
+            source_resolved = None
+
+    deleted_job = False
+    if job_id:
+        if bg_runner is not None:
+            try:
+                bg_runner.cancel_job(tenant_id, job_id, user_id=user_id)
+            except Exception as exc:
+                logger.warning("Could not cancel broken job %s: %s", job_id, exc)
+        if durable_store is not None and hasattr(durable_store, "delete_job"):
+            try:
+                if durable_store.delete_job(job_id, user_id=user_id, tenant_id=tenant_id):
+                    deleted_job = True
+            except Exception as exc:
+                logger.warning("DurableJobStore.delete_job failed for %s: %s", job_id, exc)
+        if auth_db is not None and hasattr(auth_db, "delete_job_for_tenant"):
+            try:
+                if auth_db.delete_job_for_tenant(tenant_id, job_id):
+                    deleted_job = True
+            except Exception as exc:
+                logger.warning("AuthDatabase.delete_job_for_tenant failed for %s: %s", job_id, exc)
+
+    candidate_paths: List[str] = []
+    for k in ("editable_draft_path", "source_file_path", "local_file_path"):
+        v = str(bundle.get(k) or "").strip()
+        if v:
+            candidate_paths.append(v)
+    art = bundle.get("exact_copy_artifact")
+    if isinstance(art, dict) and str(art.get("path") or "").strip():
+        candidate_paths.append(str(art["path"]).strip())
+
+    deleted_files: List[str] = []
+    seen_resolved: set[str] = set()
+    for raw_p in candidate_paths:
+        try:
+            p_obj = Path(raw_p).resolve()
+        except Exception:
+            continue
+        p_key = str(p_obj)
+        if p_key in seen_resolved:
+            continue
+        seen_resolved.add(p_key)
+        # NEVER delete the original Source Book PDF or anything inside source_books/ or uploads/
+        if source_resolved is not None and p_obj == source_resolved:
+            continue
+        parts_lower = {part.lower() for part in p_obj.parts}
+        if "source_books" in parts_lower or "uploads" in parts_lower:
+            continue
+        if p_obj.is_file():
+            try:
+                p_obj.unlink()
+                deleted_files.append(p_key)
+            except Exception as exc:
+                logger.warning("Could not unlink broken artifact %s: %s", p_key, exc)
+        if lineage_store is not None and hasattr(lineage_store, "mark_translation_deleted"):
+            try:
+                lineage_store.mark_translation_deleted(tenant_id, p_key)
+            except Exception as exc:
+                logger.warning("mark_translation_deleted failed for %s: %s", p_key, exc)
+
+    if auth_db is not None and hasattr(auth_db, "clear_studio_draft"):
+        doc_stem = str(bundle.get("doc_stem") or "").strip()
+        tgt_lang = str(bundle.get("target_lang") or "").strip()
+        if doc_stem and tgt_lang:
+            try:
+                auth_db.clear_studio_draft(tenant_id=tenant_id, doc_key=f"{doc_stem}_{tgt_lang}", page_number=None)
+            except Exception as exc:
+                logger.warning("clear_studio_draft failed for %s: %s", doc_stem, exc)
+
+    return {
+        "deleted_job": deleted_job,
+        "deleted_files": deleted_files,
+        "preserved_source_pdf": source_pdf,
+    }
