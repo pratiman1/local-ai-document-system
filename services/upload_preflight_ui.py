@@ -152,10 +152,17 @@ def show_upload_preflight_dialog(
                 parse_page_selection as _pf_parse_sel,
             )
             if st.session_state.get("_pf_blank_sig") != upload_sig:
-                try:
-                    _pf_blank_info = _pf_detect_blank(pdf_bytes)
-                except Exception:
-                    _pf_blank_info = {"is_blank": False}
+                _s1_cached_blk = st.session_state.get("_step1_blank_info")
+                if (
+                    isinstance(_s1_cached_blk, dict)
+                    and st.session_state.get("_step1_scan_key") == (plan.get("filename"), len(pdf_bytes))
+                ):
+                    _pf_blank_info = dict(_s1_cached_blk)
+                else:
+                    try:
+                        _pf_blank_info = _pf_detect_blank(pdf_bytes)
+                    except Exception:
+                        _pf_blank_info = {"is_blank": False}
                 st.session_state["_pf_blank_sig"] = upload_sig
                 st.session_state["_pf_blank_info"] = _pf_blank_info
             else:

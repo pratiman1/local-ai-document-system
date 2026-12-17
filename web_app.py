@@ -11619,13 +11619,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
             )
 
             class _LibFileProxy:
-                def __init__(self, fname: str, payload: bytes) -> None:
+                def __init__(self, fname: str, payload: Optional[bytes] = None, *, file_path: Optional[Path] = None) -> None:
                     self.name = fname
                     self._payload = payload
-                    self.size = len(payload)
+                    self._file_path = file_path
+                    if payload is not None:
+                        self.size = len(payload)
+                    elif file_path is not None and file_path.is_file():
+                        self.size = int(file_path.stat().st_size)
+                    else:
+                        self.size = 0
 
                 def getvalue(self) -> bytes:
-                    return self._payload
+                    if self._payload is None and self._file_path is not None and self._file_path.is_file():
+                        self._payload = self._file_path.read_bytes()
+                        self.size = len(self._payload)
+                    return self._payload or b""
 
             uploaded_file = None
             uploaded_files_batch: List[Any] = []
@@ -11667,7 +11676,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             _ctx_ls1 = auth_db.mint_verified_context_for_session(session_token)
                             _src_p = storage_manager.verify_path_ownership(_chosen_src["stored_path"], context=_ctx_ls1, require_job=False)
                             if _src_p.is_file():
-                                uploaded_file = _LibFileProxy(_chosen_src["original_filename"], _src_p.read_bytes())
+                                uploaded_file = _LibFileProxy(_chosen_src["original_filename"], file_path=_src_p)
                                 active_source_book = _chosen_src
                                 st.session_state["active_source_book_id"] = _chosen_src["id"]
                                 st.success(
@@ -11688,29 +11697,34 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     uploaded_files_batch = list(_up_multi or [])
                     uploaded_file = uploaded_files_batch[0] if uploaded_files_batch else None
                 if uploaded_file is not None:
-                    _raw_up_b = uploaded_file.getvalue()
-                    _scan_key = (uploaded_file.name, len(_raw_up_b))
+                    _scan_key = (uploaded_file.name, int(uploaded_file.size))
                     if st.session_state.get("_step1_scan_key") != _scan_key:
+                        _raw_up_b = uploaded_file.getvalue()
                         scanned_book_meta = _scan_book_meta(_raw_up_b, uploaded_file.name)
                         st.session_state["_step1_scan_meta"] = scanned_book_meta
-                        st.session_state["_step1_scan_key"] = _scan_key
-                    else:
-                        scanned_book_meta = st.session_state.get("_step1_scan_meta")
-
-                    if scanned_book_meta:
                         _up_pdf_corrupt_reason = ""
+                        _blk_up_cached: Dict[str, Any] = {"is_blank": False}
                         if Path(uploaded_file.name).suffix.lower() == ".pdf":
                             try:
                                 from services.pdf_splitter import detect_blank_pdf as _det_blank_up
-                                _blk_up = _det_blank_up(_raw_up_b)
-                                if _blk_up.get("is_blank"):
+                                _blk_up_cached = _det_blank_up(_raw_up_b)
+                                if _blk_up_cached.get("is_blank"):
                                     _up_pdf_corrupt_reason = (
-                                        f"Corrupted / Visually Blank PDF ({_blk_up.get('max_ink_pct', 0.0)}% visible ink across "
-                                        f"{_blk_up.get('sampled_pages', 0)} sampled pages) — Not fit for translation."
+                                        f"Corrupted / Visually Blank PDF ({_blk_up_cached.get('max_ink_pct', 0.0)}% visible ink across "
+                                        f"{_blk_up_cached.get('sampled_pages', 0)} sampled pages) — Not fit for translation."
                                     )
                             except Exception as _blk_exc:
                                 _up_pdf_corrupt_reason = f"Corrupted / unreadable PDF ({type(_blk_exc).__name__}) — Not fit for translation."
+                                _blk_up_cached = {"is_blank": True, "max_ink_pct": 0.0, "sampled_pages": 0}
                         st.session_state["_step1_corrupt_pdf_reason"] = _up_pdf_corrupt_reason
+                        st.session_state["_step1_blank_info"] = _blk_up_cached
+                        st.session_state["_step1_scan_key"] = _scan_key
+                    else:
+                        scanned_book_meta = st.session_state.get("_step1_scan_meta")
+                        _raw_up_b = None
+
+                    if scanned_book_meta:
+                        _up_pdf_corrupt_reason = str(st.session_state.get("_step1_corrupt_pdf_reason") or "")
                         if _up_pdf_corrupt_reason:
                             st.error(f"🚫 **File Rejected — {_up_pdf_corrupt_reason}** This file was NOT saved to Book Library; please upload the original non-blank PDF.")
                         else:
@@ -11738,7 +11752,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         user_id=current_user.user_id,
                                         book_context=sanitize_stem(Path(uploaded_file.name).stem),
                                         filename=uploaded_file.name,
-                                        file_bytes=_raw_up_b,
+                                        file_bytes=_raw_up_b if _raw_up_b is not None else uploaded_file.getvalue(),
                                         ctx=_ctx_reg,
                                         storage_manager=storage_manager,
                                         scanned_meta=scanned_book_meta,
