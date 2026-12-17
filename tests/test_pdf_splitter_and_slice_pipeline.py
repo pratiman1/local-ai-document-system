@@ -263,6 +263,17 @@ def test_detect_blank_pdf_flags_blank_and_accepts_content():
     assert res_blank["is_blank"] is True
     assert res_blank["total_words"] == 0
 
+    # Visually blank PDF with white/invisible text layer MUST also be flagged as blank!
+    invis_doc = pymupdf.open()
+    for i in range(5):
+        pg = invis_doc.new_page(width=595, height=842)
+        pg.insert_text((72, 72), f"Invisible white text page {i + 1} should still be caught as blank", color=(1, 1, 1))
+    invis_bytes = invis_doc.tobytes()
+    invis_doc.close()
+    res_invis = detect_blank_pdf(invis_bytes)
+    assert res_invis["total_words"] > 0
+    assert res_invis["is_blank"] is True
+
     real_bytes = _build_realistic_book_pdf(12)
     res_real = detect_blank_pdf(real_bytes)
     assert res_real["is_blank"] is False

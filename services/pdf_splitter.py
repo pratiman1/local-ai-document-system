@@ -213,13 +213,12 @@ def detect_blank_pdf(
             pg = doc[idx]
             wc = len((pg.get_text("text") or "").split())
             total_words += wc
-            if wc < 5:
-                ink, _ = _estimate_scanned_page_ink(pg)
-                if ink > max_ink:
-                    max_ink = ink
-            else:
-                max_ink = max(max_ink, 0.05)
-        is_blank = (total_words == 0 and max_ink < 0.003)
+            # ALWAYS measure actual rendered visual ink (catches white-on-white or broken-font
+            # invisible text layers where get_text() returns words but the page renders 0% ink!)
+            ink, _ = _estimate_scanned_page_ink(pg)
+            if ink > max_ink:
+                max_ink = ink
+        is_blank = (max_ink < 0.002)
         return {
             "is_blank": is_blank,
             "total_pages": total,

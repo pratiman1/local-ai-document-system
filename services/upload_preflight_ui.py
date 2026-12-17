@@ -161,6 +161,13 @@ def show_upload_preflight_dialog(
             else:
                 _pf_blank_info = dict(st.session_state.get("_pf_blank_info") or {})
 
+            if _pf_blank_info.get("is_blank"):
+                st.error(
+                    f"🚫 **Blank / Visually Empty PDF Detected (`{_pf_blank_info.get('max_ink_pct', 0.0)}%` visible ink across "
+                    f"`{_pf_blank_info.get('sampled_pages', 0)}` sampled pages)** — This file renders blank pages "
+                    "(even if hidden/invisible text exists). Launch is blocked; please upload the original non-blank PDF."
+                )
+
             if total_batch_pages > 2 and not _pf_blank_info.get("is_blank"):
                 st.markdown(f"**✂️ Smart PDF Split-and-Process** (`{total_batch_pages}` pages — untouched original is always preserved)")
                 _pf_split_mode = st.radio(
