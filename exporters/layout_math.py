@@ -1317,10 +1317,14 @@ def reconstruct_pdf_deterministic(
             # Pass 1: True text-only redaction for native digital text (deletes old source glyphs
             # without touching underlying photos, banners, or table borders), and tight local
             # background-RGB fill ONLY for rasterized OCR text regions.
+            # NEVER redact or white-out a region if we have NO non-empty replacement text for it!
             region_bg_colors: Dict[str, Tuple[float, float, float]] = {}
             has_vector_redactions = False
             for reg in ordered_regions:
                 rid = str(reg.get("region_id", ""))
+                _rep_txt_chk = str(translated_texts_by_region.get(rid, reg.get("text", "")) or "").strip()
+                if not _rep_txt_chk:
+                    continue
                 bbox = _as_rect(reg["bbox"])
                 bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
                 region_bg_colors[rid] = bg_rgb
@@ -1356,22 +1360,36 @@ def reconstruct_pdf_deterministic(
                     pass
 
             # Pass 2: Deterministic obstacle-aware fitting & rendering
+            _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
             for reg in ordered_regions:
                 rid = str(reg.get("region_id", ""))
                 t_text = translated_texts_by_region.get(rid, reg.get("text", ""))
+                if not str(t_text or "").strip():
+                    continue
                 rb = _as_rect(reg["bbox"])
-                # A vector_graphic that completely encloses this text region is a background
-                # banner / shaded callout / table cell behind the text — not a blocking obstacle.
+                # Exclude enclosing background banners/table cells AND full-page scanned background images
+                # (>= 70% of page area) so obstacle avoidance NEVER blocks text from rendering on scanned books!
                 reg_obstacles = [
                     obs
                     for obs in obstacles
                     if not (
-                        obs.get("kind") == "vector_graphic"
-                        and obs.get("bbox")
-                        and float(obs["bbox"][0]) <= rb[0] + 2.0
-                        and float(obs["bbox"][1]) <= rb[1] + 2.0
-                        and float(obs["bbox"][2]) >= rb[2] - 2.0
-                        and float(obs["bbox"][3]) >= rb[3] - 2.0
+                        obs.get("bbox")
+                        and (
+                            (
+                                obs.get("kind") == "vector_graphic"
+                                and float(obs["bbox"][0]) <= rb[0] + 2.0
+                                and float(obs["bbox"][1]) <= rb[1] + 2.0
+                                and float(obs["bbox"][2]) >= rb[2] - 2.0
+                                and float(obs["bbox"][3]) >= rb[3] - 2.0
+                            )
+                            or (
+                                obs.get("kind") == "image"
+                                and (
+                                    max(0.0, float(obs["bbox"][2]) - float(obs["bbox"][0]))
+                                    * max(0.0, float(obs["bbox"][3]) - float(obs["bbox"][1]))
+                                ) / _pg_area_p2 >= 0.70
+                            )
+                        )
                     )
                 ]
                 src_paras = reg.get("paragraphs") or None
@@ -1426,7 +1444,25 @@ def reconstruct_pdf_deterministic(
 
                 color_rgb = reg.get("color_rgb", [0.0, 0.0, 0.0])
                 bold = bool(reg.get("bold", False))
-                for ln in fit["placed_lines"]:
+                placed_lines = list(fit.get("placed_lines") or [])
+                if not placed_lines and str(t_text or "").strip():
+                    # Hard anti-blank guard: if obstacle solver returned 0 lines for non-empty
+                    # translated text, render directly into reg["bbox"] via HarfBuzz HTML box!
+                    if _render_region_as_html_paragraphs(
+                        page,
+                        reg["bbox"],
+                        t_text,
+                        source_paragraphs=None,
+                        font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
+                        bold=bold,
+                        color_rgb=color_rgb,
+                        target_lang=target_lang,
+                        alignment=str(reg.get("alignment", "left")),
+                        s_min=s_min,
+                    ):
+                        paragraph_mode_regions += 1
+                        continue
+                for ln in placed_lines:
                     ln_record = {
                         **ln,
                         "page_number": p_num,
@@ -1499,16 +1535,11 @@ def reconstruct_pdf_deterministic(
 
 def finalize_pdf_bytes_compact(doc: Any) -> bytes:
     """
-    Serializes a PyMuPDF document with font subsetting + full object deduplication and
-    stream deflation (`garbage=4, deflate=True, deflate_images=True, deflate_fonts=True`).
-    Eliminates the ~1 MB/page un-subsetted Noto Indic font bloat caused by `insert_htmlbox`
-    (shrinking 274-page Indic books from ~270 MB down to ~6–15 MB with identical fidelity).
+    Serializes a PyMuPDF document with full object deduplication (`garbage=4`) and
+    stream/image/font deflation (`deflate=True, deflate_images=True, deflate_fonts=True`).
+    Intentionally avoids `doc.subset_fonts()` on `insert_htmlbox` Indic fonts because
+    MuPDF's font subsetter can produce blank/invisible Indic glyphs in Chrome PDFium / Preview.
     """
-    try:
-        if hasattr(doc, "subset_fonts"):
-            doc.subset_fonts()
-    except Exception:
-        pass
     try:
         return doc.tobytes(
             garbage=4,

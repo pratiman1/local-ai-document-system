@@ -563,7 +563,11 @@ def export_exact_pdf_copy(
                     )
                 ]
                 pl["text_regions"] = ocr_regs
-            elif not has_embedded_photo:
+            elif (not has_embedded_photo) or (
+                translate_texts_fn is None
+                and len(page_layouts) > 1
+                and bool(text_by_page.get(p_num, "").strip())
+            ):
                 page_txt = text_by_page.get(p_num, "")
                 ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
             # If has_embedded_photo and 0 OCR blocks: leave photo 100% intact (never paint a white box over it!)
