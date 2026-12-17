@@ -98,11 +98,17 @@ def _translate_embedded_pdf_images_detailed(
             if only_pages is not None and p_idx not in only_pages:
                 continue
             infos = page.get_image_info(xrefs=True)
+            covered_img_rects: List[pymupdf.Rect] = []
             for info in infos:
                 xref = int(info.get("xref") or 0)
                 bbox = info.get("bbox")
                 if xref <= 0 or not bbox or len(bbox) != 4:
                     continue
+                rect = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                # Skip tiny decorative icons/bullets so they never consume diagram budget
+                if rect.width < 70.0 or rect.height < 40.0:
+                    continue
+                covered_img_rects.append(rect)
                 if xref not in xref_cache:
                     if len(xref_cache) >= max_unique_diagrams:
                         continue
@@ -128,13 +134,63 @@ def _translate_embedded_pdf_images_detailed(
                         )
                 res = xref_cache[xref]
                 if res.get("changed") and res.get("bytes"):
-                    rect = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-                    if rect.width >= 10.0 and rect.height >= 10.0:
-                        page.insert_image(rect, stream=res["bytes"], overlay=True)
-                        translated_images += 1
-                        translated_labels += int(res.get("translated_count") or 0)
-                        translated_pages.add(p_idx)
-                        any_modified = True
+                    page.insert_image(rect, stream=res["bytes"], overlay=True)
+                    translated_images += 1
+                    translated_labels += int(res.get("translated_count") or 0)
+                    translated_pages.add(p_idx)
+                    any_modified = True
+
+            # Vector-diagram fallback (PyMuPDF cluster_drawings): catches outlined-text vector
+            # diagrams (e.g. InDesign/CorelDraw pyramids & flowcharts with 0 raster xrefs and
+            # 0 native text blocks inside the diagram bbox). Pure text-free decorative shapes
+            # return changed=False and remain 100% untouched.
+            if hasattr(page, "cluster_drawings") and translated_images < max_unique_diagrams:
+                try:
+                    clusters = list(page.cluster_drawings() or [])
+                except Exception:
+                    clusters = []
+                if clusters:
+                    pg_area = max(1.0, float(page.rect.width) * float(page.rect.height))
+                    native_text_rects = [
+                        pymupdf.Rect(b[0], b[1], b[2], b[3])
+                        for b in (page.get_text("blocks") or [])
+                        if len(b) >= 5 and str(b[4] or "").strip()
+                    ]
+                    for cl in clusters:
+                        cr = pymupdf.Rect(cl)
+                        if cr.width < 120.0 or cr.height < 70.0:
+                            continue
+                        # Skip full-page decorative borders/frames
+                        if (cr.width * cr.height) / pg_area >= 0.80:
+                            continue
+                        # Skip clusters already covered by a raster image
+                        if any((cr & ir).get_area() >= 0.5 * cr.get_area() for ir in covered_img_rects):
+                            continue
+                        # Skip clusters that already contain native PDF text (already translated in Pass 2)
+                        if any((cr & tr).get_area() >= 0.35 * tr.get_area() for tr in native_text_rects):
+                            continue
+                        try:
+                            crop_pix = page.get_pixmap(clip=cr, dpi=200, alpha=False)
+                            crop_png = crop_pix.tobytes("png")
+                            vres = translate_image_bytes(
+                                crop_png,
+                                translate_texts_fn=translate_texts_fn,
+                                source_lang=source_lang,
+                                target_lang=target_lang,
+                                domain=domain,
+                                tenant_id=tenant_id,
+                                tm_cache=tm_cache,
+                                output_format="PNG",
+                                ocr_boxes_fn=ocr_boxes_fn,
+                            )
+                            if vres.get("changed") and vres.get("bytes"):
+                                page.insert_image(cr, stream=vres["bytes"], overlay=True)
+                                translated_images += 1
+                                translated_labels += int(vres.get("translated_count") or 0)
+                                translated_pages.add(p_idx)
+                                any_modified = True
+                        except Exception:
+                            continue
 
         if not any_modified:
             return pdf_bytes, 0, 0, set()
@@ -619,11 +675,24 @@ def export_exact_pdf_copy(
                 deadline_monotonic=deadline_monotonic,
             )
             for rid, slots in region_unit_slots.items():
-                region_map[rid] = "\n".join(
-                    translated_units[i].strip() for i in slots if translated_units[i].strip()
-                )
-    else:
-        # Fallback mapping from pre-translated page text when no live translator callback is supplied
+                orig_joined = "\n".join(unit_texts[i].strip() for i in slots if unit_texts[i].strip())
+                tr_joined = "\n".join(translated_units[i].strip() for i in slots if translated_units[i].strip())
+                # If deadline expired before this region was translated (returned raw source verbatim)
+                # and we have pre-translated page text, defer to the text_by_page fallback below!
+                if (
+                    tr_joined
+                    and orig_joined
+                    and tr_joined == orig_joined
+                    and _is_translatable_text(orig_joined)
+                    and source_lang != target_lang
+                    and text_by_page
+                ):
+                    continue
+                region_map[rid] = tr_joined
+
+    # Fallback mapping from pre-translated page text for any region not yet translated
+    # (either no live translator callback was supplied, or Step B hit its time budget)
+    if text_by_page:
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
@@ -635,8 +704,19 @@ def export_exact_pdf_copy(
                 region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
             else:
                 paras = [pr.strip() for pr in page_txt.split("\n\n") if pr.strip()]
-                if not paras:
-                    paras = [pr.strip() for pr in page_txt.splitlines() if pr.strip()]
+                if len(paras) < len(regs):
+                    lines_alt = [pr.strip() for pr in page_txt.splitlines() if pr.strip()]
+                    if len(lines_alt) > len(paras):
+                        paras = lines_alt
+                if len(paras) < len(regs) and page_txt.strip():
+                    # Distribute sentences proportionally so trailing regions NEVER stay empty/English
+                    sents = [s.strip() for s in re.split(r"(?<=[.!?।॥])\s+", page_txt.strip()) if s.strip()]
+                    if len(sents) >= len(regs):
+                        chunk = max(1, len(sents) // len(regs))
+                        paras = [
+                            " ".join(sents[i * chunk : (i + 1) * chunk if i < len(regs) - 1 else len(sents)])
+                            for i in range(len(regs))
+                        ]
                 for r_idx, reg in enumerate(regs):
                     rid = str(reg["region_id"])
                     if rid in region_map:
@@ -661,9 +741,9 @@ def export_exact_pdf_copy(
         target_lang=target_lang,
     )
     final_pdf_bytes = rec["pdf_bytes"]
-    # Step C: Translate embedded diagrams/pictures on remaining digital pages (if within deadline)
-    _within_deadline = deadline_monotonic is None or time.monotonic() < float(deadline_monotonic)
-    if translate_images and translate_texts_fn is not None and _within_deadline:
+    # Step C: Translate embedded raster & vector diagrams on remaining digital pages
+    # (never skip diagrams just because Step B used up its text-region deadline!)
+    if translate_images and translate_texts_fn is not None:
         if callable(cancel_check) and cancel_check():
             raise InterruptedError("Exact-copy finalization cancelled by user.")
         remaining_pages = {

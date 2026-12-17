@@ -11337,7 +11337,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     target_lang=_lg,
                     doc_stem=_stem,
                     tenant_id=current_user.tenant_id,
-                    translate_images=False,
+                    translate_images=bool(st.session_state.get("translate_images", True)),
                 )
             else:
                 _rendered = render_structured_document(
@@ -14447,7 +14447,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             target_lang=_t_lg_bl,
                                             doc_stem=_stem_bl,
                                             tenant_id=current_user.tenant_id,
-                                            translate_images=False,
+                                            translate_images=bool(st.session_state.get("translate_images", True)),
                                         )
                                     else:
                                         _rend_bl = render_structured_document(
