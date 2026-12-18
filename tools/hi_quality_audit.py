@@ -82,17 +82,34 @@ _TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)\s*$")
 _ACRONYM_DANDA_RE = re.compile(r"(?:[\u0900-\u097F]{1,3}।\s*){2,}")
 # Glued sentence joins like `clay.These` or `water.However`
 _GLUED_JOIN_RE = re.compile(r"[A-Za-z\u0900-\u097F]{2,}[.!?।][A-Za-z\u0900-\u097F]{2,}")
+# Extra 2: Latin<->Devanagari glued joins like `DNAनुकसान` or `कोशिकाDNA`
+_GLUED_LATIN_DEV_RE = re.compile(r"(?:[A-Za-z][\u0900-\u097F]|[\u0900-\u097F][A-Za-z])")
+# Extra 3: Standalone Devanagari acronym spellings (DNA/RNA/mRNA/ATP/mtDNA/etc.)
+_DEV_ACRONYM_RE = re.compile(
+    r"(?<![\u0900-\u097F])(?:एमटीडीएनए|एमआरएनए|टीआरएनए|आरआरएनए|सीडीएनए|डीएनए|आरएनए|एटीपी|एडीपी|जीटीपी|पीसीआर)(?![\u0900-\u097F])"
+)
+# Extra 1: Glossary consistency checks (source English term -> candidate Hindi renderings to check for drift)
+_GLOSSARY_CONSISTENCY_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "senescence": ("सेनेसेंस", "सेनेसेन्स", "संवेदना", "संवेदन", "वृद्धावस्था"),
+    "quiescence": ("क्वाइएसेंस", "शांति", "शांतता"),
+}
 # Detached bullet alone on a line
 _DETACHED_BULLET_RE = re.compile(r"^\s*[•●▪◦■◆–—\-]\s*$")
 
 
 def is_protected_latin_token(token: str) -> bool:
     """Returns True if `token` is a legitimate protected scientific/technical Latin token."""
-    clean = token.strip(".,;:!?()[]{}\"'`’“”")
+    # Fix 3: Strip trailing hyphen (e.g. `RNA-` from `RNA-dependent` / `RNA-निर्भर`) without weakening other checks
+    clean = token.strip(".,;:!?()[]{}\"'`’“”-")
     if not clean or len(clean) <= 1:
         return True
     if clean in PROTECTED_EXACT_TERMS or clean.upper() in _PROTECTED_UPPER:
         return True
+    # Also treat protected-term + hyphen + Hindi/Latin suffix where prefix is protected
+    if "-" in clean:
+        head = clean.split("-", 1)[0]
+        if head in PROTECTED_EXACT_TERMS or head.upper() in _PROTECTED_UPPER:
+            return True
     for pat in _PROTECTED_TOKEN_PATTERNS:
         if pat.match(clean):
             return True
@@ -140,8 +157,20 @@ def audit_page_texts(en_text: str, hi_text: str, page_number: int) -> Dict[str, 
     # Acronym inner-danda patterns (e.g. `ए। टी। पी।`, `डी। एन। ए।`)
     acronym_danda_hits = _ACRONYM_DANDA_RE.findall(hi_clean)
 
-    # Glued joins (e.g. `clay.These`)
+    # Glued joins (e.g. `clay.These`) + Latin<->Devanagari glued joins (`DNAनुकसान`)
     glued_joins = _GLUED_JOIN_RE.findall(hi_clean)
+    glued_latin_dev = _GLUED_LATIN_DEV_RE.findall(hi_clean)
+
+    # Extra 3: Devanagari acronym spellings (`डीएनए`, `आरएनए`, `एटीपी`, `एमआरएनए`, `एमटीडीएनए`)
+    dev_acronyms = _DEV_ACRONYM_RE.findall(hi_clean)
+
+    # Extra 1: Glossary rendering consistency per page
+    glossary_variants: Dict[str, List[str]] = {}
+    for g_en, variants in _GLOSSARY_CONSISTENCY_GROUPS.items():
+        if re.search(rf"\b{re.escape(g_en)}\b", en_clean, re.IGNORECASE):
+            found_v = [v for v in variants if re.search(rf"(?<![\u0900-\u097F]){re.escape(v)}(?![\u0900-\u097F])", hi_clean)]
+            if found_v:
+                glossary_variants[g_en] = found_v
 
     # Detached bullets
     detached_bullets = sum(1 for ln in hi_lines if _DETACHED_BULLET_RE.match(ln))
@@ -163,6 +192,10 @@ def audit_page_texts(en_text: str, hi_text: str, page_number: int) -> Dict[str, 
         "acronym_danda_count": len(acronym_danda_hits),
         "acronym_danda_sample": [h.strip() for h in acronym_danda_hits[:5]],
         "glued_joins_count": len(glued_joins),
+        "glued_latin_dev_count": len(glued_latin_dev),
+        "dev_acronym_count": len(dev_acronyms),
+        "dev_acronym_sample": dev_acronyms[:6],
+        "glossary_variants": glossary_variants,
         "detached_bullets": detached_bullets,
         "en_digit_count": len(en_digits),
         "missing_digits_count": len(missing_digits),
@@ -196,13 +229,23 @@ def audit_pdfs(
 
     non_empty_ratios = [r["ratio"] for r in rows if r["en_words"] >= 20]
     median_ratio = round(statistics.median(non_empty_ratios), 3) if non_empty_ratios else 1.0
+    min_ratio = round(min(non_empty_ratios), 3) if non_empty_ratios else 1.0
     under_60_pages = [r["page"] for r in rows if r["en_words"] >= 40 and r["ratio"] < 0.60]
     total_ellipses = sum(r["trailing_ellipses"] for r in rows)
     total_leftover_latin = sum(r["leftover_latin_count"] for r in rows)
     total_acronym_dandas = sum(r["acronym_danda_count"] for r in rows)
     total_glued = sum(r["glued_joins_count"] for r in rows)
+    total_glued_latin_dev = sum(r["glued_latin_dev_count"] for r in rows)
+    total_dev_acronyms = sum(r["dev_acronym_count"] for r in rows)
     total_detached_bullets = sum(r["detached_bullets"] for r in rows)
     pages_missing_digits = [r["page"] for r in rows if not r["all_digits_preserved"]]
+
+    # Aggregate document-wide glossary consistency
+    doc_gloss: Dict[str, Set[str]] = {}
+    for r in rows:
+        for k_g, vals in (r.get("glossary_variants") or {}).items():
+            doc_gloss.setdefault(k_g, set()).update(vals)
+    inconsistent_glossary = {k_g: sorted(vs) for k_g, vs in doc_gloss.items() if len(vs) > 1}
 
     targets = {
         "median_ratio_ge_0_90": median_ratio >= 0.90,
@@ -212,6 +255,9 @@ def audit_pdfs(
         "zero_leftover_latin": total_leftover_latin == 0,
         "all_digits_preserved": len(pages_missing_digits) == 0,
         "zero_detached_bullets": total_detached_bullets == 0,
+        "zero_glued_joins": (total_glued + total_glued_latin_dev) == 0,
+        "zero_dev_acronyms": total_dev_acronyms == 0,
+        "glossary_consistent": len(inconsistent_glossary) == 0,
     }
     return {
         "source_pdf": str(en_pdf_path),
@@ -219,11 +265,15 @@ def audit_pdfs(
         "audited_pages": len(rows),
         "summary": {
             "median_ratio": median_ratio,
+            "min_ratio": min_ratio,
             "pages_under_0_60": under_60_pages,
             "total_trailing_ellipses": total_ellipses,
             "total_leftover_latin": total_leftover_latin,
             "total_acronym_dandas": total_acronym_dandas,
             "total_glued_joins": total_glued,
+            "total_glued_latin_dev": total_glued_latin_dev,
+            "total_dev_acronyms": total_dev_acronyms,
+            "inconsistent_glossary": inconsistent_glossary,
             "total_detached_bullets": total_detached_bullets,
             "pages_missing_digits": pages_missing_digits,
             "targets": targets,
@@ -234,24 +284,28 @@ def audit_pdfs(
 
 
 def _print_table(report: Dict[str, Any]) -> None:
-    hdr = f"{'Page':>4} | {'EN_W':>5} | {'HI_W':>5} | {'Ratio':>5} | {'Ellip':>5} | {'Latin':>5} | {'Acr।':>4} | {'Glued':>5} | {'Bull':>4} | {'DigitsOK':>8}"
+    hdr = f"{'Page':>4} | {'EN_W':>5} | {'HI_W':>5} | {'Ratio':>5} | {'Ellip':>5} | {'Latin':>5} | {'Acr।':>4} | {'Glued':>5} | {'GLatD':>5} | {'DevAc':>5} | {'Bull':>4} | {'DigitsOK':>8}"
     print(hdr)
     print("-" * len(hdr))
     for r in report["pages"]:
         print(
             f"{r['page']:>4} | {r['en_words']:>5} | {r['hi_words']:>5} | {r['ratio']:>5.2f} | "
             f"{r['trailing_ellipses']:>5} | {r['leftover_latin_count']:>5} | {r['acronym_danda_count']:>4} | "
-            f"{r['glued_joins_count']:>5} | {r['detached_bullets']:>4} | {'YES' if r['all_digits_preserved'] else 'NO':>8}"
+            f"{r['glued_joins_count']:>5} | {r['glued_latin_dev_count']:>5} | {r['dev_acronym_count']:>5} | "
+            f"{r['detached_bullets']:>4} | {'YES' if r['all_digits_preserved'] else 'NO':>8}"
         )
     s = report["summary"]
     print("\n=== SUMMARY ===")
     print(f"Audited pages          : {report['audited_pages']}")
-    print(f"Median HI/EN word ratio: {s['median_ratio']:.3f}  (target >= 0.90)")
+    print(f"Median HI/EN word ratio: {s['median_ratio']:.3f}  (min={s['min_ratio']:.3f}, target >= 0.90)")
     print(f"Pages < 0.60 ratio     : {len(s['pages_under_0_60'])}  {s['pages_under_0_60'][:15]}")
     print(f"Trailing ellipses      : {s['total_trailing_ellipses']}  (target == 0)")
     print(f"Leftover Latin words   : {s['total_leftover_latin']}  (target == 0)")
     print(f"Acronym inner dandas   : {s['total_acronym_dandas']}  (target == 0)")
-    print(f"Glued joins            : {s['total_glued_joins']}  (target == 0)")
+    print(f"Glued joins (punct)    : {s['total_glued_joins']}  (target == 0)")
+    print(f"Glued joins (Lat<->Dev): {s['total_glued_latin_dev']}  (target == 0)")
+    print(f"Devanagari acronyms    : {s['total_dev_acronyms']}  (target == 0)")
+    print(f"Glossary drift terms   : {len(s['inconsistent_glossary'])}  {s['inconsistent_glossary']}")
     print(f"Detached bullets       : {s['total_detached_bullets']}  (target == 0)")
     print(f"Pages missing digits   : {len(s['pages_missing_digits'])}  {s['pages_missing_digits'][:15]}")
     print(f"ALL TARGETS PASSED     : {'YES' if s['all_targets_passed'] else 'NO'}")
