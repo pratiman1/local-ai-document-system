@@ -109,9 +109,18 @@ def test_nested_retries_stage_deducts_exclusive_time_and_tracks_counters(tmp_pat
     assert rep["counters"]["stage2_primary_gpu_calls"] == 5
     assert rep["counters"]["retry_gpu_calls"] == 3
 
-    # Verify job log persistence via StorageManager
+    # Verify job log persistence via StorageManager with verified AuthDatabase context
+    from services.auth_db import AuthDatabase
+
     sm = StorageManager(base_dir=tmp_path / "storage")
-    ctx = TenantJobContext(tenant_id="ten_a", user_id="usr_a", job_id="job_test_prof_1")
+    adb = AuthDatabase(tmp_path / "auth.db")
+    u = adb.register_user(
+        username="prof_u",
+        email="prof@example.com",
+        password="StrongPass123!Aa",
+        full_name="Prof User",
+    )
+    ctx = adb.mint_verified_context_for_session(adb.create_session(u)).with_job("job_test_prof_1")
     out_json = prof.write_to_job_log(storage_manager=sm, ctx=ctx)
     assert out_json is not None and out_json.is_file()
     saved = json.loads(out_json.read_text(encoding="utf-8"))
@@ -140,4 +149,83 @@ def test_benchmark_slice_pdf_pages_lossless(tmp_path: Path):
     with pymupdf.open(str(out_slice)) as d_out:
         assert len(d_out) == 3
         assert "Page 2" in d_out[0].get_text()
+
+
+def test_run_benchmark_end_to_end_with_verified_auth_context(tmp_path: Path, monkeypatch):
+    import pymupdf
+
+    import web_app
+    from tools.benchmark_h100_pipeline import run_benchmark
+    from translation.base_translator import TranslationOutput, Translator
+
+    class _StubTranslator(Translator):
+        _device_str = "cpu"
+        _active_backend = "stub"
+        _batch_size = 4
+        _num_beams = 2
+
+        def get_name(self) -> str:
+            return "stub"
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_pair_supported(self, source: str, target: str) -> bool:
+            return True
+
+        def supported_pairs(self):
+            return [("eng", "hin")]
+
+        def get_installation_instructions(self, pair=None) -> str:
+            return ""
+
+        def translate(self, text: str, source: str, target: str, **kwargs) -> TranslationOutput:
+            return TranslationOutput(
+                translated_text=f"कोशिका आनुवंशिक विश्लेषण {text}",
+                source_language=source,
+                target_language=target,
+            )
+
+        def translate_batch(self, texts, source: str, target: str, **kwargs):
+            return [self.translate(t, source, target) for t in texts]
+
+    monkeypatch.setenv("LOCALAI_EXECUTION_MODE", "server")
+    monkeypatch.setattr(web_app, "_resolve_selected_translator", lambda *a, **kw: _StubTranslator())
+
+    src_pdf = tmp_path / "mini.pdf"
+    doc = pymupdf.open()
+    for i in range(1, 3):
+        pg = doc.new_page()
+        pg.insert_text((72, 72), f"Chapter {i}. Genetic analysis studies chromosomes and cells.")
+    doc.save(str(src_pdf))
+    doc.close()
+
+    out_json = tmp_path / "bench_out.json"
+    out_pdf = tmp_path / "bench_out.pdf"
+    rep = run_benchmark(
+        pdf_path=src_pdf,
+        slice_out=tmp_path / "slice.pdf",
+        pages_spec="1-2",
+        source_lang="eng",
+        target_lang="hin",
+        model_id_override="indictrans2",
+        literary_polish_mode="off",
+        quality_mode="balanced_1b",
+        speed_mode="balanced",
+        translate_images=False,
+        out_json=out_json,
+        out_pdf=out_pdf,
+    )
+    assert out_json.is_file()
+    assert out_pdf.is_file()
+    assert rep["page_count"] == 2
+    assert "stages" in rep["gpu_stage_telemetry"]
+    assert set(rep["gpu_stage_telemetry"]["stages"].keys()) >= {
+        "ocr",
+        "translate",
+        "retries",
+        "polish",
+        "pdf_build",
+    }
+
 

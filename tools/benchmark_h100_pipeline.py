@@ -70,9 +70,9 @@ def run_benchmark(
     import pymupdf
 
     import web_app
+    from services.auth_db import AuthDatabase
     from services.smart_model_selector import select_optimal_model_for_book_and_infra
     from services.storage_manager import StorageManager
-    from services.tenant_context import TenantJobContext
     from services.translation_models import list_available_translation_models
     from translation.batch_optimizer import TranslationMemoryCache
 
@@ -122,13 +122,16 @@ def run_benchmark(
     with tempfile.TemporaryDirectory(prefix="klingua_h100_bench_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         sm = StorageManager(base_dir=tmp_root / "storage")
-        fresh_tm = TranslationMemoryCache(db_path=tmp_root / "fresh_tm.db")
-        job_id = f"bench_{uuid.uuid4().hex[:12]}"
-        ctx = TenantJobContext(
-            tenant_id="ten_bench_h100",
-            user_id="usr_bench_h100",
-            job_id=job_id,
+        auth_db = AuthDatabase(tmp_root / "auth.db")
+        bench_user = auth_db.register_user(
+            username="h100_bench",
+            email="bench@example.com",
+            password=f"Bench-{uuid.uuid4().hex[:12]}!Aa1",
+            full_name="H100 Benchmark Runner",
         )
+        tok = auth_db.create_session(bench_user)
+        ctx = auth_db.mint_verified_context_for_session(tok)
+        fresh_tm = TranslationMemoryCache(db_path=tmp_root / "fresh_tm.db")
 
         res = web_app.run_multilang_processing_stages(
             file_bytes=pdf_bytes,
