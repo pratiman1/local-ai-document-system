@@ -51,6 +51,7 @@ PROTECTED_EXACT_TERMS: Set[str] = {
     "coli", "cerevisiae", "melanogaster", "elegans", "thaliana", "musculus", "sapiens",
     "subtilis", "pneumoniae", "aureus", "typhimurium", "pombe", "Escherichia", "Saccharomyces",
     "Drosophila", "Caenorhabditis", "Arabidopsis", "Bacillus", "Streptococcus", "Salmonella",
+    "dC", "tC", "tCO", "Affymetrix",
 }
 
 _PROTECTED_UPPER: Set[str] = {t.upper() for t in PROTECTED_EXACT_TERMS}
@@ -78,20 +79,24 @@ _EN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['\-][A-Za-z0-9]+)*")
 _HI_WORD_RE = re.compile(r"[\u0900-\u097F]+|[A-Za-z0-9]+(?:[\-.][A-Za-z0-9]+)*")
 _DIGIT_SEQ_RE = re.compile(r"\d+(?:[.,\-/]\d+)*%?")
 _TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)\s*$")
-# Letter-by-letter transliterated acronyms with inner dandas (e.g. `ए। टी। पी।`, `डी। एन। ए।`, `आर। एन। ए।`)
-_ACRONYM_DANDA_RE = re.compile(r"(?:[\u0900-\u097F]{1,3}।\s*){2,}")
+# Item 4: Letter-by-letter transliterated acronyms with dandas OR periods in any mix (`ए। टी। पी।`, `3-एम। आई.`, `एम.आर.एनए`)
+_ACRONYM_DANDA_RE = re.compile(r"(?:[\u0900-\u097F]{1,3}[।.]\s*){2,}")
 # Glued sentence joins like `clay.These` or `water.However`
 _GLUED_JOIN_RE = re.compile(r"[A-Za-z\u0900-\u097F]{2,}[.!?।][A-Za-z\u0900-\u097F]{2,}")
 # Extra 2: Latin<->Devanagari glued joins like `DNAनुकसान` or `कोशिकाDNA`
 _GLUED_LATIN_DEV_RE = re.compile(r"(?:[A-Za-z][\u0900-\u097F]|[\u0900-\u097F][A-Za-z])")
-# Extra 3: Standalone Devanagari acronym spellings (DNA/RNA/mRNA/ATP/mtDNA/etc.)
+# Extra 3 + Item 4: Standalone Devanagari acronym spellings AND transliterated base-analogue labels
 _DEV_ACRONYM_RE = re.compile(
-    r"(?<![\u0900-\u097F])(?:एमटीडीएनए|एमआरएनए|टीआरएनए|आरआरएनए|सीडीएनए|डीएनए|आरएनए|एटीपी|एडीपी|जीटीपी|पीसीआर)(?![\u0900-\u097F])"
+    r"(?<![\u0900-\u097F])(?:एमटीडीएनए|एमआरएनए|टीआरएनए|आरआरएनए|सीडीएनए|डीएनए|आरएनए|एटीपी|एडीपी|जीटीपी|पीसीआर"
+    r"|3-एम[।.]?\s*आई|6-मी|6-एमएपी|पायर?रोलो-?(?:डीसी|dC)|एफिमेट्रिक्स)(?![\u0900-\u097F])"
 )
-# Extra 1: Glossary consistency checks (source English term -> candidate Hindi renderings to check for drift)
+# Extra 1 + Item 6: Glossary consistency checks (source English term -> candidate Hindi renderings)
 _GLOSSARY_CONSISTENCY_GROUPS: Dict[str, Tuple[str, ...]] = {
     "senescence": ("सेनेसेंस", "सेनेसेन्स", "संवेदना", "संवेदन", "वृद्धावस्था"),
     "quiescence": ("क्वाइएसेंस", "शांति", "शांतता"),
+    "damage": ("क्षति", "नुकसान", "हानि"),
+    "mutation": ("उत्परिवर्तन", "परिवर्तन"),
+    "induction": ("प्रेरण", "शामिल करना"),
 }
 # Detached bullet alone on a line
 _DETACHED_BULLET_RE = re.compile(r"^\s*[•●▪◦■◆–—\-]\s*$")
