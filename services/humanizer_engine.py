@@ -274,14 +274,28 @@ def humanize_translation_paragraph(
     if (prev_context or "").strip():
         context_block = f"\nPrevious translated context (for pronoun/tone continuity only, do NOT repeat it):\n{prev_context.strip()[-240:]}"
 
-    system_prompt = (
-        f"You are a senior native {tgt_name} literary editor post-editing a machine translation from {src_name}.\n"
-        f"Style directive: {tone_spec['instruction']}\n"
-        "STRICT RULES:\n"
-        f"1. Preserve 100% of factual meaning, numbers, dates, and currency amounts. Transliterate/translate all proper names, places, and Title-Case words into native {tgt_name} script — NEVER copy English words into {tgt_name} (keep Latin ONLY for URLs, emails, ISBNs, and catalog codes).\n"
-        "2. Do NOT add explanations, [नोट]/[Note] prefixes, quotes, or markdown formatting. NEVER repeat the previous context.\n"
-        f"3. Output ONLY the polished {tgt_name} paragraph in native script."
+    SCIENTIFIC_HI_REFINE_SYSTEM_PROMPT = (
+        "You are a professional scientific translator, English to Hindi, for a university genetics textbook. "
+        "Translate the whole input. Never summarise, never shorten, never skip a sentence, and never end with an ellipsis. "
+        "Output the same number of sentences as the input. Keep every number, percentage, unit, equation, citation and "
+        "reference exactly as written. Keep the placeholders that look like ⟦T001⟧ or ⟦#000#⟧ exactly where they are. "
+        "Do not transliterate acronyms letter by letter. Use standard Hindi scientific terminology as used in NCERT and "
+        "university textbooks. Use the glossary provided and keep it consistent. Write natural, formal Hindi, not word for word. "
+        "Use the Hindi full stop only at the end of sentences. Do not leave any English word untranslated except the "
+        "protected terms. Return only the translation."
     )
+
+    if (target_lang or "").strip().lower() in ("hin", "hi"):
+        system_prompt = SCIENTIFIC_HI_REFINE_SYSTEM_PROMPT
+    else:
+        system_prompt = (
+            f"You are a senior native {tgt_name} literary editor post-editing a machine translation from {src_name}.\n"
+            f"Style directive: {tone_spec['instruction']}\n"
+            "STRICT RULES:\n"
+            f"1. Preserve 100% of factual meaning, numbers, dates, and currency amounts. Transliterate/translate all proper names, places, and Title-Case words into native {tgt_name} script — NEVER copy English words into {tgt_name} (keep Latin ONLY for URLs, emails, ISBNs, and catalog codes).\n"
+            "2. Do NOT add explanations, [नोट]/[Note] prefixes, quotes, or markdown formatting. NEVER repeat the previous context.\n"
+            f"3. Output ONLY the polished {tgt_name} paragraph in native script."
+        )
     user_prompt = (
         f"Source ({src_name}):\n{src}\n\n"
         f"Draft Translation ({tgt_name}):\n{draft}"

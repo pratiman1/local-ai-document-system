@@ -801,11 +801,25 @@ class IndicTrans2Translator(Translator):
         clean = (text or "").strip()
         if not clean or len(clean) <= max_chars:
             return [clean] if clean else []
-        # Split on sentence-ending punctuation followed by whitespace + uppercase/Devanagari/digit/quote
-        raw_sents = re.split(
-            r"(?<!\bFig)(?<!\bEq)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bProf)(?<!\bRef)(?<!\bVol)(?<!\bNo)(?<!\bpp)(?<!\bal)(?<!\betc)(?<!\bvs)(?<!\be\.g)(?<!\bi\.e)(?<!\b[A-Z])(?<=[.!?।॥])\s+(?=[A-Z\u0900-\u097F\"'“‘(\[\d])",
-            clean,
-        )
+        # Split on sentence-ending punctuation followed by whitespace, then merge back any
+        # split that landed on a known abbreviation (Fig., Dr., E. coli, et al., e.g., i.e.).
+        _ABBREV_ENDINGS = frozenset({
+            "fig.", "figs.", "eq.", "eqs.", "dr.", "mr.", "mrs.", "ms.", "prof.", "ref.",
+            "vol.", "no.", "pp.", "al.", "etc.", "vs.", "e.g.", "i.e.", "ca.",
+            "e.", "s.", "d.", "c.", "a.", "m.", "h.", "b.",
+        })
+        raw_parts = re.split(r"(?<=[.!?।॥])\s+(?=[A-Z\u0900-\u097F\"'“‘(\[\d])", clean)
+        raw_sents: List[str] = []
+        for part in raw_parts:
+            p_clean = part.strip()
+            if not p_clean:
+                continue
+            if raw_sents:
+                prev_last = raw_sents[-1].split()[-1].lower().lstrip("([\"'“‘")
+                if prev_last in _ABBREV_ENDINGS:
+                    raw_sents[-1] = f"{raw_sents[-1]} {p_clean}"
+                    continue
+            raw_sents.append(p_clean)
         chunks: List[str] = []
         cur = ""
         for sent in raw_sents:

@@ -324,6 +324,50 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "alignment": align,
         })
 
+    # Step 4 (Bullet-Block Integrity): merge detached bullet-only glyphs (`•`, `●`, `▪`, `–`, `-`)
+    # with the immediately adjacent text block on the same baseline so bullets NEVER detach!
+    _BULLET_GLYPHS = frozenset({"•", "●", "▪", "◦", "■", "◆", "–", "—", "-", "*", "▪"})
+    merged_regions: List[Dict[str, Any]] = []
+    consumed: set = set()
+    for i, reg in enumerate(text_regions):
+        if i in consumed:
+            continue
+        rtxt = (reg.get("text") or "").strip()
+        if rtxt in _BULLET_GLYPHS:
+            rb = reg["bbox"]
+            best_j = -1
+            best_dx = 9999.0
+            for j, cand in enumerate(text_regions):
+                if j == i or j in consumed:
+                    continue
+                cb = cand["bbox"]
+                rb_ymid = 0.5 * (float(rb[1]) + float(rb[3]))
+                cb_y_top = float(cb[1])
+                cb_first_line_bot = min(float(cb[3]), cb_y_top + max(14.0, float(cand.get("font_size", 11.0)) * 1.6))
+                same_line = (abs(cb_y_top - float(rb[1])) <= 12.0) or (cb_y_top - 4.0 <= rb_ymid <= cb_first_line_bot + 4.0)
+                if same_line and float(cb[0]) >= float(rb[0]) - 2.0:
+                    dx = float(cb[0]) - float(rb[2])
+                    if -6.0 <= dx <= 42.0 and dx < best_dx:
+                        best_dx = dx
+                        best_j = j
+            if best_j >= 0:
+                consumed.add(best_j)
+                target = dict(text_regions[best_j])
+                tb = target["bbox"]
+                target["bbox"] = [
+                    round(min(float(rb[0]), float(tb[0])), 2),
+                    round(min(float(rb[1]), float(tb[1])), 2),
+                    round(max(float(rb[2]), float(tb[2])), 2),
+                    round(max(float(rb[3]), float(tb[3])), 2),
+                ]
+                t_clean = (target.get("text") or "").lstrip()
+                if not t_clean.startswith(rtxt):
+                    target["text"] = f"{rtxt} {t_clean}".strip()
+                merged_regions.append(target)
+                continue
+        merged_regions.append(reg)
+    text_regions = merged_regions
+
     graphics = _extract_graphic_obstacles(page) + formula_obstacles
     graphics.sort(key=lambda g: (g["bbox"][1], g["bbox"][0], g["bbox"][3], g["bbox"][2]))
     return {

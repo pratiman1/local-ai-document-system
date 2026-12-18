@@ -12,6 +12,7 @@ Unicode letters in the expected target script range (excluding punctuation like 
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Tuple
 
 # Unicode letter ranges for non-Latin target scripts: (script_name, ((lo, hi), ...))
