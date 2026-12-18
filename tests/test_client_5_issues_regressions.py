@@ -296,7 +296,7 @@ def test_issue4_pdf_indic_text_extracts_clean_unicode_without_actualtext() -> No
         assert bad_ch not in extracted, f"Mojibake {bad_ch!r} leaked into /ToUnicode stream: {extracted!r}"
     assert "ఫ్యూజన్" in extracted
     assert "ఉత్పరివర్తనలు" in extracted
-    assert "DNA" in extracted
+    assert " మరియు DNA cancer." in " ".join(extracted.split())
     assert "Fluorescence" in extracted
 
 

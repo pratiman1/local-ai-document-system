@@ -278,18 +278,45 @@ def _stamp_htmlbox_with_exact_unicode(
         if script_font is not None and not is_rtl_language(target_lang):
             tw = pymupdf.TextWriter(page.rect)
             wrote_any = False
-            for ax, ay, eff_fs, ltxt in line_specs:
+            for ax, ay, base_fs, ltxt in line_specs:
                 if not ltxt:
                     continue
-                cur_x = ax
-                for seg in re.findall(r"[\x20-\x7E]+|[^\x20-\x7E]+", ltxt):
-                    is_asc = all(ord(c) < 128 for c in seg)
+                tokens = re.findall(r"\s+|[\x21-\x7E]+|[^\s\x21-\x7E]+", ltxt)
+                if not tokens:
+                    continue
+                avail_w = max(12.0, float(rect.x1) - float(ax) - 2.0)
+                raw_w = 0.0
+                for tok in tokens:
+                    if tok.isspace():
+                        raw_w += max(base_fs * 0.45, float(ascii_font.text_length(" ", fontsize=base_fs)) * len(tok))
+                    elif all(ord(c) < 128 for c in tok):
+                        raw_w += max(0.5, float(ascii_font.text_length(tok, fontsize=base_fs)))
+                    else:
+                        raw_w += max(0.5, float(script_font.text_length(tok, fontsize=base_fs))) + base_fs * 0.05
+                eff_fs = (
+                    max(1.2, base_fs * (avail_w / raw_w) * 0.96)
+                    if raw_w > avail_w and raw_w > 0.0
+                    else base_fs
+                )
+                cur_x = float(ax)
+                for tok in tokens:
+                    if tok.isspace():
+                        sp_str = " " * max(1, len(tok))
+                        sp_adv = max(eff_fs * 0.45, float(ascii_font.text_length(sp_str, fontsize=eff_fs)))
+                        try:
+                            tw.append(pymupdf.Point(cur_x, ay), sp_str, font=ascii_font, fontsize=eff_fs)
+                            wrote_any = True
+                        except Exception:
+                            pass
+                        cur_x += sp_adv
+                        continue
+                    is_asc = all(ord(c) < 128 for c in tok)
                     use_f = ascii_font if is_asc else script_font
                     try:
-                        tw.append(pymupdf.Point(cur_x, ay), seg, font=use_f, fontsize=eff_fs)
+                        tw.append(pymupdf.Point(cur_x, ay), tok, font=use_f, fontsize=eff_fs)
                         wrote_any = True
-                        adv = float(use_f.text_length(seg, fontsize=eff_fs))
-                        cur_x = min(rect.x1 - 2.0, cur_x + max(0.5, adv))
+                        adv = float(use_f.text_length(tok, fontsize=eff_fs))
+                        cur_x += max(0.5, adv) + (0.0 if is_asc else eff_fs * 0.05)
                     except Exception:
                         continue
             if wrote_any:
