@@ -408,7 +408,8 @@ class IndicTrans2Translator(Translator):
             try:
                 import ctranslate2
                 from transformers import AutoTokenizer
-                self._tokenizer = AutoTokenizer.from_pretrained(str(dir_path), trust_remote_code=True)
+                tok_dir = dir_path / "hf_tokenizer" if (dir_path / "hf_tokenizer").is_dir() else dir_path
+                self._tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
                 ct2_device = "cuda" if device == "cuda" else "cpu"
                 ct2_compute = "float16" if ct2_device == "cuda" else "int8"
                 phys_cores = max(1, int(os.cpu_count() or 2))

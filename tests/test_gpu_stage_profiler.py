@@ -500,6 +500,42 @@ def test_phase4_ct2_cuda_token_batching_and_single_translate_path(tmp_path: Path
     assert single_out.translated_text == "कोशिका विश्लेषण।"
 
 
+def test_phase4_ct2_converter_preserves_ct2_config_and_skips_unpopulated_dirs(tmp_path: Path):
+    from tools.convert_indictrans2_ct2 import convert_all_directions, copy_tokenizer_and_config_assets
+
+    src_dir = tmp_path / "src_hf" / "en-indic"
+    src_dir.mkdir(parents=True)
+    (src_dir / "config.json").write_text('{"model_type": "IndicTrans", "prefix": null}', encoding="utf-8")
+    (src_dir / "tokenizer_config.json").write_text('{"tokenizer_class": "IndicTransTokenizer"}', encoding="utf-8")
+    (src_dir / "model.safetensors").write_bytes(b"huge_weights")
+
+    dst_dir = tmp_path / "dst_ct2" / "en-indic"
+    dst_dir.mkdir(parents=True)
+    ct2_cfg = '{"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>", "decoder_start_token": "</s>"}'
+    (dst_dir / "config.json").write_text(ct2_cfg, encoding="utf-8")
+    (dst_dir / "model.bin").write_bytes(b"ct2_weights")
+
+    copy_tokenizer_and_config_assets(src_dir, dst_dir)
+
+    # Top-level config.json MUST remain CTranslate2's config.json, while hf_tokenizer/ holds HF's config.json
+    assert (dst_dir / "config.json").read_text(encoding="utf-8") == ct2_cfg
+    assert '"model_type": "IndicTrans"' in (dst_dir / "hf_tokenizer" / "config.json").read_text(encoding="utf-8")
+    assert (dst_dir / "tokenizer_config.json").is_file()
+    assert not (dst_dir / "model.safetensors").exists()
+
+    # Unpopulated sibling folders (like indic-en with only README.md) are skipped cleanly
+    empty_sibling = tmp_path / "src_hf" / "indic-en"
+    empty_sibling.mkdir(parents=True)
+    (empty_sibling / "README.md").write_text("placeholder", encoding="utf-8")
+    reps = convert_all_directions(
+        source_root=tmp_path / "src_hf",
+        output_root=tmp_path / "dst_ct2",
+        directions=("indic-en",),
+    )
+    assert reps == []
+
+
+
 
 
 
