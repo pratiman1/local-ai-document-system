@@ -61,6 +61,25 @@ def register_indictrans_ct2_loader() -> None:
         def set_position_encodings(self, spec: Any, module: Any) -> None:
             spec.encodings = module.weights[module.offset :]
 
+        def set_common_layers(self, spec: Any, module: Any) -> None:
+            import math
+
+            if not hasattr(module, "embed_scale"):
+                d_mod = getattr(module.config, "d_model", getattr(module.config, "encoder_embed_dim", 1024))
+                embed_scale = math.sqrt(d_mod) if getattr(module.config, "scale_embedding", True) else 1.0
+            else:
+                embed_scale = module.embed_scale
+            spec.scale_embeddings = embed_scale
+            self.set_position_encodings(spec.position_encodings, module.embed_positions)
+            self.set_embeddings(
+                spec.embeddings[0] if isinstance(spec.embeddings, list) else spec.embeddings,
+                module.embed_tokens,
+            )
+            if getattr(module, "layer_norm", None) is not None:
+                self.set_layer_norm(spec.layer_norm, module.layer_norm)
+            if getattr(module, "layernorm_embedding", None) is not None:
+                self.set_layer_norm(spec.layernorm_embedding, module.layernorm_embedding)
+
         def get_vocabulary(self, model: Any, tokenizer: Any) -> Tuple[List[str], List[str]]:
             src_size = int(getattr(model.config, "encoder_vocab_size", len(tokenizer.src_decoder)))
             tgt_size = int(getattr(model.config, "decoder_vocab_size", len(tokenizer.tgt_decoder)))
