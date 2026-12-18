@@ -1375,16 +1375,16 @@ class ModelMemoryManager:
             })
 
         by_id = {m["model_id"]: m for m in checklist}
-        # Recommendation heuristic (prefers highest human-quality downloaded commercial-safe models)
-        if page_count >= 15 and by_id.get("sarvam_translate", {}).get("downloaded"):
-            rec_id = "sarvam_translate"
-            rec_reason = f"Sarvam-Translate is downloaded on disk and ideal for long-form {page_count}-page books."
-        elif by_id.get("indictrans2_1b_ct2", {}).get("downloaded"):
+        # Recommendation heuristic (prefers fast batched IndicTrans2 1B flagship first)
+        if by_id.get("indictrans2_1b_ct2", {}).get("downloaded"):
             rec_id = "indictrans2_1b_ct2"
-            rec_reason = f"IndicTrans2 1B INT8 (CTranslate2) is downloaded — flagship 1B quality at low RAM."
+            rec_reason = "IndicTrans2 1B (CTranslate2) is downloaded — flagship 1B quality at maximum speed."
         elif by_id.get("indictrans2_1b", {}).get("downloaded"):
             rec_id = "indictrans2_1b"
             rec_reason = f"IndicTrans2 1B Flagship ({by_id['indictrans2_1b'].get('direction', 'en-indic')}) is downloaded on disk."
+        elif page_count >= 15 and by_id.get("sarvam_translate", {}).get("downloaded"):
+            rec_id = "sarvam_translate"
+            rec_reason = f"Sarvam-Translate is downloaded on disk and ideal for long-form {page_count}-page books."
         elif by_id.get("indictrans2", {}).get("downloaded"):
             rec_id = "indictrans2"
             rec_reason = f"IndicTrans2 200M ({by_id['indictrans2'].get('direction', 'en-indic')}) is downloaded on disk — fast specialized default."
@@ -1553,7 +1553,8 @@ def build_translator_for_selection(
         from translation.indictrans2_translator import IndicTrans2Translator
         spec = MODEL_CATALOG[mid]
         tr = IndicTrans2Translator(models_root=base / spec["local_subdir"])
-        tr.configure_decoding(num_beams=4, batch_size=2)
+        if "LOCALAI_INDICTRANS_NUM_BEAMS" not in os.environ:
+            tr.configure_decoding(num_beams=4)
         return tr
     if mid in ("sarvam_translate", "vak_translate"):
         spec = MODEL_CATALOG[mid]

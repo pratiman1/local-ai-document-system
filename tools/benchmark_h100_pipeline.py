@@ -159,6 +159,14 @@ def run_benchmark(
             out_pdf.write_bytes(saved_pdf_bytes)
             saved_out_pdf = str(out_pdf)
 
+        _resolved_dev = getattr(translator, "_device", None) or getattr(translator, "_device_str", None) or "unknown"
+        if getattr(translator, "_ct2_translator", None) is not None:
+            _resolved_backend = "ctranslate2"
+        elif getattr(translator, "_model", None) is not None:
+            _resolved_backend = "hf_transformers"
+        else:
+            _resolved_backend = getattr(translator, "_active_backend", "unknown")
+
         telemetry = res.get("gpu_stage_telemetry") or {}
         report = {
             "input_pdf": str(active_pdf),
@@ -170,8 +178,8 @@ def run_benchmark(
             "smart_selector_pick": smart_pick,
             "effective_model_id": effective_model_id,
             "translator_engine": translator.get_name() if hasattr(translator, "get_name") else str(type(translator)),
-            "translator_device": getattr(translator, "_device_str", "unknown"),
-            "translator_backend": getattr(translator, "_active_backend", "unknown"),
+            "translator_device": str(_resolved_dev),
+            "translator_backend": str(_resolved_backend),
             "translator_batch_size": getattr(translator, "_batch_size", None),
             "translator_num_beams": getattr(translator, "_num_beams", None),
             "literary_polish_mode": literary_polish_mode,

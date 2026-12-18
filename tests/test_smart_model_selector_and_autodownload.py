@@ -61,7 +61,9 @@ def test_cpu_vps_prefers_zero_ram_do_serverless_for_long_book_when_ready() -> No
     assert res["est_ram_gb"] == 0.0
 
 
-def test_gpu_host_selects_sarvam_for_long_literary_book() -> None:
+def test_gpu_host_selects_indictrans2_1b_first_and_sarvam_fallback(monkeypatch) -> None:
+    from services import hardware_accelerator, smart_model_selector
+
     cat = _sample_catalog({"indictrans2", "indictrans2_1b", "sarvam_translate"})
     res = select_optimal_model_for_book_and_infra(
         source_lang="hin",
@@ -70,8 +72,30 @@ def test_gpu_host_selects_sarvam_for_long_literary_book() -> None:
         doc_profile={"page_count": 80},
         infra={"total_ram_gb": 32.0, "available_ram_gb": 24.0, "cpu_cores": 8, "gpu_available": True, "gpu_kind": "cuda", "gpu_vram_gb": 24.0},
     )
-    assert res["selected_model_id"] == "sarvam_translate"
+    assert res["selected_model_id"] == "indictrans2_1b"
     assert res["skipped_for_ram"] == []
+
+    # Fallback to sarvam_translate on GPU when 1B is not yet downloaded
+    cat_no_1b = _sample_catalog({"indictrans2", "sarvam_translate"})
+    res_fb = select_optimal_model_for_book_and_infra(
+        source_lang="hin",
+        target_lang="mal",
+        model_catalog=cat_no_1b,
+        doc_profile={"page_count": 80},
+        infra={"total_ram_gb": 32.0, "available_ram_gb": 24.0, "cpu_cores": 8, "gpu_available": True, "gpu_kind": "cuda", "gpu_vram_gb": 24.0},
+    )
+    assert res_fb["selected_model_id"] == "sarvam_translate"
+
+    # Verify probe_infra_capacity reads real `device` and `vram_total_gb` keys from detect_hardware_profile()
+    monkeypatch.setattr(
+        hardware_accelerator,
+        "detect_hardware_profile",
+        lambda: {"device": "cuda", "vram_total_gb": 79.65},
+    )
+    hw = smart_model_selector.probe_infra_capacity()
+    assert hw["gpu_available"] is True
+    assert hw["gpu_kind"] == "cuda"
+    assert hw["gpu_vram_gb"] == 79.65
 
 
 def test_disk_only_check_never_loads_model_into_ram(tmp_path: Path) -> None:

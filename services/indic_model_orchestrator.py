@@ -103,13 +103,11 @@ def plan_indian_language_core_models(
         except Exception:
             _is_low_ram_cpu = False
 
-        # Metadata-driven selection: long literary books prefer Sarvam-Translate if on disk, else IndicTrans2
+        # Metadata-driven selection: GPU and high-RAM servers prefer batched IndicTrans2 1B flagship
         if _is_low_ram_cpu:
             order = ["indictrans2_1b_ct2", "indictrans2", "vak_translate", "sarvam_translate", "indictrans2_1b"]
-        elif page_count >= 15 and domain == "literary_book" and "sarvam_translate" in by_id:
-            order = ["sarvam_translate", "indictrans2_1b_ct2", "indictrans2_1b", "indictrans2", "vak_translate"]
         else:
-            order = ["indictrans2_1b_ct2", "indictrans2_1b", "indictrans2", "sarvam_translate", "vak_translate"]
+            order = ["indictrans2_1b_ct2", "indictrans2_1b", "sarvam_translate", "indictrans2", "vak_translate"]
         ordered_ready = [by_id[mid] for mid in order if mid in by_id] + [
             m for m in ready_offline if m["model_id"] not in order
         ]

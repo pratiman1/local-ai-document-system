@@ -58,11 +58,15 @@ def probe_infra_capacity() -> Dict[str, Any]:
     try:
         from services.hardware_accelerator import detect_hardware_profile
         hp = detect_hardware_profile()
-        dev = str(hp.get("resolved_device") or "cpu").lower()
+        dev = str(hp.get("device") or hp.get("resolved_device") or "cpu").lower()
         if dev in ("cuda", "mps"):
             gpu_available = True
             gpu_kind = dev
-            gpu_vram_gb = float(hp.get("vram_gb") or (total_ram_gb * 0.6 if dev == "mps" else 16.0))
+            gpu_vram_gb = float(
+                hp.get("vram_total_gb")
+                or hp.get("vram_gb")
+                or (total_ram_gb * 0.6 if dev == "mps" else 16.0)
+            )
     except Exception:
         pass
 
@@ -156,10 +160,16 @@ def select_optimal_model_for_book_and_infra(
 
     # Priority order adapts cleanly to GPU vs CPU VPS and long-form book vs fast draft
     if gpu_ok and gpu_vram >= 10.0:
-        if book["is_long_book"] or book["domain"] in ("literary_book", "legal_statute"):
-            priority = ["sarvam_translate", "indictrans2_1b", "do_serverless", "indictrans2_1b_ct2", "indictrans2", "vak_translate", "tiny_aya_ollama", "online_ai"]
-        else:
-            priority = ["indictrans2_1b", "sarvam_translate", "indictrans2_1b_ct2", "do_serverless", "indictrans2", "vak_translate", "tiny_aya_ollama", "online_ai"]
+        priority = [
+            "indictrans2_1b_ct2",
+            "indictrans2_1b",
+            "sarvam_translate",
+            "do_serverless",
+            "indictrans2",
+            "vak_translate",
+            "tiny_aya_ollama",
+            "online_ai",
+        ]
     else:
         # CPU-only VPS: prioritize zero-RAM DO Serverless (if Admin configured) or low-RAM INT8 / 200M IndicTrans2
         if book["is_long_book"] or book["domain"] in ("literary_book", "legal_statute"):
