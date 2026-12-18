@@ -416,13 +416,51 @@ def run_literary_copy_editor_pass(
         if should_polish:
             polish_jobs.append((i, orig, trans, draft_tails[i]))
 
-    def _polish_one_page(job_item: Tuple[int, str, str, str]) -> Tuple[int, Optional[str], bool]:
-        idx_j, _orig_j, trans_j, prev_tail_j = job_item
+    def _split_into_polish_chunks(page_text: str, max_chunk_chars: int = 600) -> Tuple[List[str], str]:
+        clean_pt = (page_text or "").strip()
+        if not clean_pt:
+            return [], "\n\n"
+        if len(clean_pt) <= max_chunk_chars:
+            return [clean_pt], "\n\n"
+        for sep_pat, join_sep in ((r"\n\s*\n", "\n\n"), (r"\n", "\n"), (r"(?<=[।॥.!?])\s+", " ")):
+            parts = [p.strip() for p in re.split(sep_pat, clean_pt) if p.strip()]
+            if len(parts) > 1:
+                chunks: List[str] = []
+                cur = ""
+                for pr in parts:
+                    if not cur:
+                        cur = pr
+                    elif len(cur) + len(join_sep) + len(pr) <= max_chunk_chars:
+                        cur = f"{cur}{join_sep}{pr}"
+                    else:
+                        chunks.append(cur)
+                        cur = pr
+                if cur:
+                    chunks.append(cur)
+                if len(chunks) > 1:
+                    return chunks, join_sep
+        return [clean_pt], "\n\n"
+
+    # Fan out multi-paragraph/long pages into uniform <=600-char chunks so no single 1600-token
+    # page stalls 1 Ollama slot for 35s while the other 15 parallel slots sit idle.
+    chunk_tasks: List[Tuple[int, int, str, str]] = []
+    page_raw_chunks: Dict[int, Tuple[List[str], str]] = {}
+    for i, _orig_i, trans_i, page_prev_tail in polish_jobs:
+        p_chunks, p_sep = _split_into_polish_chunks(trans_i, max_chunk_chars=600)
+        if not p_chunks:
+            continue
+        page_raw_chunks[i] = (p_chunks, p_sep)
+        for c_idx, c_txt in enumerate(p_chunks):
+            c_prev = page_prev_tail if c_idx == 0 else _tail_context(p_chunks[c_idx - 1])
+            chunk_tasks.append((i, c_idx, c_txt, c_prev))
+
+    def _polish_one_chunk(task_item: Tuple[int, int, str, str]) -> Tuple[int, int, Optional[str]]:
+        p_idx, c_idx, chunk_txt, prev_tail_c = task_item
         user_prompt = (
-            f"<previous_page_ending>\n{prev_tail_j}\n</previous_page_ending>\n\n"
-            f"<page_to_polish>\n{trans_j}\n</page_to_polish>"
-            if prev_tail_j
-            else trans_j
+            f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>\n\n"
+            f"<page_to_polish>\n{chunk_txt}\n</page_to_polish>"
+            if prev_tail_c
+            else chunk_txt
         )
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
@@ -432,38 +470,74 @@ def run_literary_copy_editor_pass(
             transport_fn=transport_fn,
         )
         if not cand:
-            return idx_j, None, False
+            return p_idx, c_idx, None
         cleaned_cand = re.sub(
             r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand
         )
         cleaned_cand = re.sub(r"</?page_to_polish>", "", cleaned_cand).strip()
-        safety = EnhanceSafetyChecker.check_safety(
-            source_text=trans_j,
-            current_text=trans_j,
+        if not cleaned_cand:
+            return p_idx, c_idx, None
+        c_safety = EnhanceSafetyChecker.check_safety(
+            source_text=chunk_txt,
+            current_text=chunk_txt,
             enhanced_text=cleaned_cand,
             target_lang=target_lang,
         )
-        num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
-        if safety.get("is_valid") and not num_corrupted and cleaned_cand:
-            return idx_j, cleaned_cand, False
-        return idx_j, None, True
+        c_num_bad = any("Number mismatch" in f for f in c_safety.get("flags", []))
+        if c_safety.get("is_valid") and not c_num_bad:
+            return p_idx, c_idx, cleaned_cand
+        return p_idx, c_idx, "__SAFETY_REJECTED__"
 
     polish_results: Dict[int, Tuple[Optional[str], bool]] = {}
-    if polish_jobs:
-        # Longest-Page-First (LPT) scheduling across OLLAMA_NUM_PARALLEL=8 slots eliminates tail stragglers
-        # while `polish_results[j_i]` preserves 100% deterministic original page order `0 .. N-1`.
-        scheduled_jobs = sorted(polish_jobs, key=lambda jb: -len(jb[2]))
-        workers = min(len(scheduled_jobs), resolve_ollama_parallel_workers(max_workers))
+    if chunk_tasks:
+        # Longest-Chunk-First (LPT) scheduling across OLLAMA_NUM_PARALLEL slots eliminates tail stragglers
+        # while `(p_idx, c_idx)` keys reassemble every page and paragraph in 100% original order.
+        scheduled_chunks = sorted(chunk_tasks, key=lambda tk: -len(tk[2]))
+        workers = min(len(scheduled_chunks), resolve_ollama_parallel_workers(max_workers))
+        chunk_outcomes: Dict[Tuple[int, int], Optional[str]] = {}
         if workers <= 1:
-            for jb in scheduled_jobs:
-                j_i, acc_txt, rej = _polish_one_page(jb)
-                polish_results[j_i] = (acc_txt, rej)
+            for tk in scheduled_chunks:
+                pi, ci, c_out = _polish_one_chunk(tk)
+                chunk_outcomes[(pi, ci)] = c_out
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-polish") as pool:
-                futs = [pool.submit(contextvars.copy_context().run, _polish_one_page, jb) for jb in scheduled_jobs]
+                futs = [pool.submit(contextvars.copy_context().run, _polish_one_chunk, tk) for tk in scheduled_chunks]
                 for fut in futs:
-                    j_i, acc_txt, rej = fut.result()
-                    polish_results[j_i] = (acc_txt, rej)
+                    pi, ci, c_out = fut.result()
+                    chunk_outcomes[(pi, ci)] = c_out
+
+        for i, _orig_i, trans_i, _ in polish_jobs:
+            raw_cs, join_sep = page_raw_chunks.get(i) or ([], "\n\n")
+            if not raw_cs:
+                continue
+            rebuilt_cs: List[str] = []
+            any_polished_c = False
+            any_rejected_c = False
+            for c_idx, orig_c in enumerate(raw_cs):
+                out_c = chunk_outcomes.get((i, c_idx))
+                if out_c == "__SAFETY_REJECTED__":
+                    any_rejected_c = True
+                    rebuilt_cs.append(orig_c)
+                elif out_c:
+                    any_polished_c = True
+                    rebuilt_cs.append(out_c)
+                else:
+                    rebuilt_cs.append(orig_c)
+            if not any_polished_c:
+                polish_results[i] = (None, any_rejected_c)
+                continue
+            merged_cand = join_sep.join(rebuilt_cs).strip()
+            safety = EnhanceSafetyChecker.check_safety(
+                source_text=trans_i,
+                current_text=trans_i,
+                enhanced_text=merged_cand,
+                target_lang=target_lang,
+            )
+            num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
+            if safety.get("is_valid") and not num_corrupted and merged_cand:
+                polish_results[i] = (merged_cand, False)
+            else:
+                polish_results[i] = (None, True)
 
     out_pages: List[Dict[str, Any]] = []
     polished_count = 0
