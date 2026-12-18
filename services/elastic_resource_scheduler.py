@@ -125,6 +125,18 @@ def probe_live_infra_metrics() -> Dict[str, Any]:
     else:
         headroom = "tight"
 
+    cuda_available = False
+    gpu_rec_bs = 0
+    try:
+        from services.hardware_accelerator import detect_hardware_profile
+        _hp = detect_hardware_profile()
+        if _hp.get("device") == "cuda" and _hp.get("cuda_available"):
+            cuda_available = True
+            gpu_rec_bs = int(_hp.get("recommended_batch_size") or 64)
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("services.elastic_resource_scheduler", "probe_gpu_profile", _sup_exc, severity="debug")
+
     return {
         "cpu_cores": cpu_cores,
         "cpu_usage_pct": cpu_usage_pct,
@@ -135,6 +147,8 @@ def probe_live_infra_metrics() -> Dict[str, Any]:
         "swap_total_gb": swap_total_gb,
         "swap_used_gb": swap_used_gb,
         "headroom_status": headroom,
+        "cuda_available": cuda_available,
+        "recommended_gpu_batch_size": gpu_rec_bs,
     }
 
 
@@ -214,6 +228,9 @@ def compute_elastic_allocation(
         torch_threads = max(1, cores - 1) if cores >= 3 else 1
         batch_size = 2 if avail_ram < 4.0 else 4
         parallel_workers = max(1, min(4, cores))
+
+    if bool(m.get("cuda_available")):
+        batch_size = max(batch_size, int(m.get("recommended_gpu_batch_size") or 64))
 
     return {
         "mode": mode,

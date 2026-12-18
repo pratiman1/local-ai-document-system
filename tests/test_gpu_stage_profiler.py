@@ -229,3 +229,113 @@ def test_run_benchmark_end_to_end_with_verified_auth_context(tmp_path: Path, mon
     }
 
 
+def test_phase2_multipage_window_batching_reduces_calls_and_matches_output(tmp_path: Path, monkeypatch):
+    from services.auth_db import AuthDatabase
+    from translation.base_translator import TranslationOutput, Translator
+    from translation.translation_pipeline import resolve_pipeline_batch_size, run_translation_job
+
+    class _RecordingTranslator(Translator):
+        def __init__(self, bs: int) -> None:
+            self._batch_size = bs
+            self.batch_call_sizes = []
+
+        def get_name(self) -> str:
+            return "rec_stub"
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_pair_supported(self, source: str, target: str) -> bool:
+            return True
+
+        def supported_pairs(self):
+            return [("eng", "hin")]
+
+        def get_installation_instructions(self, pair=None) -> str:
+            return ""
+
+        def translate(self, text: str, source: str, target: str, **kwargs) -> TranslationOutput:
+            import re as _re
+            placeholders = " ".join(_re.findall(r"⟦#\d+#⟧|__TERM_\d+__", text or ""))
+            return TranslationOutput(
+                translated_text=f"कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग सारांश {placeholders}".strip() + "।",
+                source_language=source,
+                target_language=target,
+            )
+
+        def translate_batch(self, texts, source: str, target: str, **kwargs):
+            self.batch_call_sizes.append(len(texts))
+            return [self.translate(t, source, target) for t in texts]
+
+    def _make_pages():
+        return [
+            {
+                "page_number": p,
+                "text": f"Section {p}. Chromosomes carry DNA across cells. Page {p} summary.",
+                "units": [
+                    {
+                        "unit_id": f"p{p}_u0",
+                        "block_type": "heading",
+                        "english_text": f"Section {p} Overview",
+                        "is_translatable": True,
+                    },
+                    {
+                        "unit_id": f"p{p}_u1",
+                        "block_type": "paragraph",
+                        "english_text": f"Chromosomes carry DNA across dividing cells in experiment {p}.",
+                        "is_translatable": True,
+                    },
+                ],
+            }
+            for p in range(1, 13)
+        ]
+
+    adb = AuthDatabase(tmp_path / "auth_p2.db")
+    u = adb.register_user(
+        username="p2_u",
+        email="p2@example.com",
+        password="StrongPass123!Aa",
+        full_name="Phase2 User",
+    )
+    ctx_a = adb.mint_verified_context_for_session(adb.create_session(u)).with_job("job_p2_old")
+    ctx_b = adb.mint_verified_context_for_session(adb.create_session(u)).with_job("job_p2_new")
+
+    # 1. Old serial 1-page / batch_size=4 baseline
+    monkeypatch.setenv("LOCALAI_INDICTRANS_BATCH_SIZE", "4")
+    monkeypatch.setenv("LOCALAI_TRANSLATION_PAGE_WINDOW", "1")
+    tr_old = _RecordingTranslator(bs=4)
+    res_old = run_translation_job(
+        _make_pages(),
+        "eng",
+        "hin",
+        translator=tr_old,
+        resume_from_recovery=False,
+        tenant_context=ctx_a,
+        storage_manager=StorageManager(base_dir=tmp_path / "st_old"),
+    )
+
+    # 2. Phase 2 20-page window + batch_size=64
+    monkeypatch.setenv("LOCALAI_INDICTRANS_BATCH_SIZE", "64")
+    monkeypatch.setenv("LOCALAI_TRANSLATION_PAGE_WINDOW", "20")
+    tr_new = _RecordingTranslator(bs=64)
+    assert resolve_pipeline_batch_size(tr_new) == 64
+    res_new = run_translation_job(
+        _make_pages(),
+        "eng",
+        "hin",
+        translator=tr_new,
+        resume_from_recovery=False,
+        tenant_context=ctx_b,
+        storage_manager=StorageManager(base_dir=tmp_path / "st_new"),
+    )
+
+    # 12 pages * 2 units -> ONE single window GPU batch call (with masked "Section N" dedup!) instead of 12+ calls!
+    assert len(tr_old.batch_call_sizes) >= 12
+    assert len(tr_new.batch_call_sizes) == 1
+    assert tr_new.batch_call_sizes[0] >= 12
+    assert [p["translated_text"] for p in res_new["translated_pages"]] == [
+        p["translated_text"] for p in res_old["translated_pages"]
+    ]
+
+
+

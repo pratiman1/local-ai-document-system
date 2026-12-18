@@ -14,6 +14,7 @@ Coordinates:
 
 import gc
 import json
+import os
 import re
 import time
 import threading
@@ -127,6 +128,175 @@ def chunk_text(text: str, max_chunk_chars: int = TRANSLATION_CHUNK_SIZE) -> List
     return chunks if chunks else [text]
 
 
+_SCHOLARLY_CITE_UNIT_RE = re.compile(
+    r"^\s*(\d{1,4})\.\s*(Ibid\.?|Op\.?\s*cit\.?|Loc\.?\s*cit\.?)(.*)$",
+    re.IGNORECASE,
+)
+
+
+def resolve_pipeline_batch_size(translator: Optional[Any] = None) -> int:
+    """
+    Resolves optimal neural translation batch size from hardware profile & environment
+    (CUDA GPU: 64-128 sentences per call; CPU: 4 sentences per call).
+    """
+    env_raw = os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE")
+    if env_raw:
+        try:
+            return max(1, min(128, int(env_raw)))
+        except ValueError:
+            pass
+    tr_bs = getattr(translator, "_batch_size", None) if translator is not None else None
+    if isinstance(tr_bs, int) and tr_bs >= 16:
+        return min(128, tr_bs)
+    try:
+        from services.hardware_accelerator import detect_hardware_profile
+        hp = detect_hardware_profile()
+        if hp.get("device") == "cuda":
+            return max(16, min(128, int(hp.get("recommended_batch_size") or 64)))
+        return max(1, min(8, int(hp.get("recommended_batch_size") or 4)))
+    except Exception:
+        return 4
+
+
+def _build_unit_glossary_sorted_terms(
+    gm: GlossaryManager,
+    norm_src: str,
+    norm_tgt: str,
+    profile: str,
+    is_hindi_target: bool,
+) -> Tuple[Dict[str, str], List[str]]:
+    glossary = dict(gm.get_glossary(norm_src, norm_tgt, domain_profile=profile))
+    if is_hindi_target and profile == HOSPITALITY_DOMAIN_PROFILE:
+        acronym_map = {
+            "PMS": "PMS (प्रॉपर्टी मैनेजमेंट सिस्टम)",
+            "POS": "POS (प्वाइंट ऑफ सेल)",
+            "GDS": "GDS (ग्लोबल डिस्ट्रीब्यूशन सिस्टम)",
+            "CRS": "CRS (सेंट्रल रिजर्वेशन सिस्टम)",
+            "OTA": "OTA (ऑनलाइन ट्रैवल एजेंट)",
+            "FIT": "FIT (फ्री इंडिपेंडेंट ट्रैवलर)",
+            "EDP": "EDP",
+            "CIP": "CIP",
+            "VIP": "VIP",
+        }
+        for acr, rep in acronym_map.items():
+            if acr not in glossary:
+                glossary[acr] = rep
+    sorted_terms = sorted([k for k in glossary.keys() if k.strip()], key=lambda k: len(k), reverse=True)
+    return glossary, sorted_terms
+
+
+def _mask_terms_with_sorted_glossary(
+    text: str,
+    glossary: Dict[str, str],
+    sorted_terms: List[str],
+) -> Tuple[str, Dict[int, Tuple[str, str]]]:
+    t_map: Dict[int, Tuple[str, str]] = {}
+    counter = 0
+    masked = text
+    for term in sorted_terms:
+        if not term.strip():
+            continue
+        pattern = rf"\b{re.escape(term)}\b"
+        if re.search(pattern, masked, re.IGNORECASE):
+            matches = list(re.finditer(pattern, masked, re.IGNORECASE))
+            for m in reversed(matches):
+                orig_matched = m.group(0)
+                tag = f"__TERM_{counter}__"
+                start, end = m.span()
+                masked = masked[:start] + tag + masked[end:]
+                t_map[counter] = (orig_matched, glossary[term])
+                counter += 1
+    return masked, t_map
+
+
+def _is_unit_translatable(u: Dict[str, Any]) -> bool:
+    is_trans = u.get("is_translatable", True)
+    txt = str(u.get("english_text", "") or "").strip()
+    u_type = u.get("block_type")
+    is_textual_header = (
+        u_type == "header"
+        and bool(re.search(r"[A-Za-z]{3,}", txt))
+        and not bool(re.fullmatch(r"[\sIVXLCDMivxlcdm0-9\-–—.]+", txt))
+    )
+    if (
+        (not is_trans and not is_textual_header)
+        or not txt
+        or u_type in ("page_number", "footer")
+        or (u_type == "header" and not is_textual_header)
+    ):
+        return False
+    return True
+
+
+def prebatch_window_units(
+    window_pages: List[Dict[str, Any]],
+    *,
+    translator: Translator,
+    glossary_manager: GlossaryManager,
+    source_lang: str,
+    target_lang: str,
+    domain_profile: str,
+    batch_size: Optional[int] = None,
+) -> Dict[str, str]:
+    """
+    Phase 2 Book-Level Multi-Page Window Batcher:
+    Collects all translatable units across a window of pages (e.g. 20 pages), masks
+    tokens/terms identically to `translate_units_batch`, deduplicates & length-sorts
+    by subword token count, and executes 64-128 sentence GPU batches in 1-3 calls
+    instead of 50+ tiny per-page calls. Returns `masked_text -> raw_translated_text`.
+    """
+    if not window_pages or not hasattr(translator, "translate_batch"):
+        return {}
+    norm_src = normalize_language_code(source_lang) or "eng"
+    norm_tgt = normalize_language_code(target_lang) or "hin"
+    profile = normalize_domain_profile(domain_profile, default=DEFAULT_DOMAIN_PROFILE)
+    is_hindi_target = (norm_tgt == "hin")
+    eff_bs = max(1, int(batch_size if batch_size is not None else resolve_pipeline_batch_size(translator)))
+
+    from translation.fast_batch_scheduler import estimate_subword_tokens
+    from translation.token_masker import (
+        detach_fused_footnote_refs,
+        mask_non_translatable_tokens,
+        repair_glued_joins,
+    )
+
+    glossary, sorted_terms = _build_unit_glossary_sorted_terms(
+        glossary_manager, norm_src, norm_tgt, profile, is_hindi_target
+    )
+    unique_masked: List[str] = []
+    seen_masked: set = set()
+    for pg in window_pages:
+        p_units = pg.get("units") or []
+        for u in p_units:
+            if not _is_unit_translatable(u):
+                continue
+            src_txt = str(u.get("english_text") or "")
+            if _SCHOLARLY_CITE_UNIT_RE.match(src_txt):
+                continue
+            detached_src = repair_glued_joins(detach_fused_footnote_refs(src_txt))
+            nt_masked, _ = mask_non_translatable_tokens(detached_src)
+            m_txt, _ = _mask_terms_with_sorted_glossary(nt_masked, glossary, sorted_terms)
+            if m_txt not in seen_masked:
+                seen_masked.add(m_txt)
+                unique_masked.append(m_txt)
+
+    if not unique_masked:
+        return {}
+
+    unique_masked.sort(key=estimate_subword_tokens)
+    out_cache: Dict[str, str] = {}
+    from services.gpu_stage_profiler import record_profiler_counter
+
+    for i in range(0, len(unique_masked), eff_bs):
+        chunk = unique_masked[i : i + eff_bs]
+        record_profiler_counter("stage2_primary_gpu_calls", 1)
+        record_profiler_counter("stage2_primary_units", len(chunk))
+        outs = translator.translate_batch(chunk, source=norm_src, target=norm_tgt, max_length=512)
+        for m_in, o_val in zip(chunk, outs):
+            out_cache[m_in] = str(getattr(o_val, "translated_text", o_val) or "")
+    return out_cache
+
+
 def translate_units_batch(
     units: List[Dict[str, Any]],
     page_number: int,
@@ -136,8 +306,9 @@ def translate_units_batch(
     post_editor: Optional[Any] = None,
     source_lang: str = "eng",
     target_lang: str = "hin",
-    batch_size: int = 4,
+    batch_size: Optional[int] = None,
     domain_profile: str = DEFAULT_DOMAIN_PROFILE,
+    masked_translation_cache: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Translates a page's clean TranslationUnits with strict language gating and
@@ -157,6 +328,9 @@ def translate_units_batch(
     is_hindi_target = (norm_tgt == "hin")
     is_english_target = (norm_tgt == "eng")
 
+    if batch_size is None:
+        batch_size = resolve_pipeline_batch_size(translator)
+
     gm = glossary_manager or GlossaryManager(domain_profile=profile)
     cm = consistency_memory or ConsistencyMemory(
         glossary_manager=gm,
@@ -164,45 +338,12 @@ def translate_units_batch(
         target_lang=norm_tgt,
         domain_profile=profile,
     )
-    glossary = dict(gm.get_glossary(norm_src, norm_tgt, domain_profile=profile))
-
-    # Hospitality acronyms are opt-in ONLY for Hindi hospitality profile
-    if is_hindi_target and profile == HOSPITALITY_DOMAIN_PROFILE:
-        acronym_map = {
-            "PMS": "PMS (प्रॉपर्टी मैनेजमेंट सिस्टम)",
-            "POS": "POS (प्वाइंट ऑफ सेल)",
-            "GDS": "GDS (ग्लोबल डिस्ट्रीब्यूशन सिस्टम)",
-            "CRS": "CRS (सेंट्रल रिजर्वेशन सिस्टम)",
-            "OTA": "OTA (ऑनलाइन ट्रैवल एजेंट)",
-            "FIT": "FIT (फ्री इंडिपेंडेंट ट्रैवलर)",
-            "EDP": "EDP",
-            "CIP": "CIP",
-            "VIP": "VIP",
-        }
-        for acr, rep in acronym_map.items():
-            if acr not in glossary:
-                glossary[acr] = rep
-
-    sorted_terms = sorted([k for k in glossary.keys() if k.strip()], key=lambda k: len(k), reverse=True)
+    glossary, sorted_terms = _build_unit_glossary_sorted_terms(
+        gm, norm_src, norm_tgt, profile, is_hindi_target
+    )
 
     def mask_terms_for_unit(text: str) -> Tuple[str, Dict[int, Tuple[str, str]]]:
-        t_map: Dict[int, Tuple[str, str]] = {}
-        counter = 0
-        masked = text
-        for term in sorted_terms:
-            if not term.strip():
-                continue
-            pattern = rf"\b{re.escape(term)}\b"
-            if re.search(pattern, masked, re.IGNORECASE):
-                matches = list(re.finditer(pattern, masked, re.IGNORECASE))
-                for m in reversed(matches):
-                    orig_matched = m.group(0)
-                    tag = f"__TERM_{counter}__"
-                    start, end = m.span()
-                    masked = masked[:start] + tag + masked[end:]
-                    t_map[counter] = (orig_matched, glossary[term])
-                    counter += 1
-        return masked, t_map
+        return _mask_terms_with_sorted_glossary(text, glossary, sorted_terms)
 
     term_restore_pat = re.compile(
         r"(?:_\s*){1,2}TERM\s*_\s*(\d+)(?:\s*_){1,2}|__\s*TERM\s*_\s*(\d+)\s*__|\[\s*TERM\s*_\s*(\d+)\s*\]|__TERM_(\d+)__|\[\s*T\s*(\d+)\s*\]"
@@ -332,13 +473,19 @@ def translate_units_batch(
             maps_batch.append(t_map)
             nt_maps_batch.append(nt_map)
 
-        # 2. Batch translate (skipping deterministic scholarly citations)
+        # 2. Batch translate (reusing multi-page window cache hits first; skipping scholarly citations)
         non_cite_indices = [s_i for s_i in range(len(slice_units)) if s_i not in cite_overrides]
         raw_translations = [""] * len(slice_units)
         for s_i, c_txt in cite_overrides.items():
             raw_translations[s_i] = c_txt
-        if non_cite_indices:
-            sub_masked = [masked_batch[s_i] for s_i in non_cite_indices]
+        uncached_indices: List[int] = []
+        for s_i in non_cite_indices:
+            if masked_translation_cache is not None and masked_batch[s_i] in masked_translation_cache:
+                raw_translations[s_i] = masked_translation_cache[masked_batch[s_i]]
+            else:
+                uncached_indices.append(s_i)
+        if uncached_indices:
+            sub_masked = [masked_batch[s_i] for s_i in uncached_indices]
             try:
                 from services.gpu_stage_profiler import record_profiler_counter
                 record_profiler_counter("stage2_primary_gpu_calls", 1)
@@ -351,8 +498,11 @@ def translate_units_batch(
                         translator.translate(m_txt, norm_src, norm_tgt).translated_text
                         for m_txt in sub_masked
                     ]
-                for idx_pos, s_i in enumerate(non_cite_indices):
-                    raw_translations[s_i] = sub_raw[idx_pos] if idx_pos < len(sub_raw) else ""
+                for idx_pos, s_i in enumerate(uncached_indices):
+                    tr_s = sub_raw[idx_pos] if idx_pos < len(sub_raw) else ""
+                    raw_translations[s_i] = tr_s
+                    if masked_translation_cache is not None:
+                        masked_translation_cache[masked_batch[s_i]] = tr_s
             except (TenantIsolationError, TranslationJobError):
                 raise
             except Exception as e:
@@ -563,6 +713,7 @@ def translate_page(
     post_editor: Optional[Any] = None,
     blocks: Optional[List[Any]] = None,
     domain_profile: str = DEFAULT_DOMAIN_PROFILE,
+    masked_translation_cache: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Translates a single page's text with Unicode Indic pre-processing, line/word healing,
@@ -728,8 +879,9 @@ def translate_page(
             post_editor=post_editor if is_hindi_target else None,
             source_lang=norm_src,
             target_lang=norm_tgt,
-            batch_size=4,
+            batch_size=resolve_pipeline_batch_size(translator),
             domain_profile=profile,
+            masked_translation_cache=masked_translation_cache,
         )
         page_parts = []
         translated_blocks = []
@@ -1716,11 +1868,83 @@ def run_translation_job(
 
         from services.pipeline_controller import JobCancelledByUser, active_cancel_check_scope
 
+        eff_pipeline_bs = resolve_pipeline_batch_size(primary_translator)
+        try:
+            window_pages_cap = max(1, int(os.environ.get("LOCALAI_TRANSLATION_PAGE_WINDOW", "20")))
+        except ValueError:
+            window_pages_cap = 20
+
+        # Pre-attach `units` (or synthesized OCR paragraph units on scanned/cover PDF pages)
+        # so multi-page windows can pool & length-sort all units across `window_pages_cap` pages!
+        for idx_prep, pg_prep in enumerate(pages):
+            p_num_prep = pg_prep.get("page_number", pg_prep.get("page_num", idx_prep + 1))
+            if p_num_prep in recovered_by_page:
+                continue
+            if units_data and str(p_num_prep) in units_data.get("pages", {}) and units_data["pages"][str(p_num_prep)]:
+                pg_prep["units"] = units_data["pages"][str(p_num_prep)]
+            elif not pg_prep.get("units") and not pg_prep.get("blocks"):
+                if blocks_map and p_num_prep in blocks_map and blocks_map[p_num_prep]:
+                    pg_prep["blocks"] = blocks_map[p_num_prep]
+                elif units_data is not None and str(pg_prep.get("text") or "").strip():
+                    _joined_ocr, _ = clean_and_join_lines(str(pg_prep.get("text") or ""))
+                    _ocr_paras = [pr.strip() for pr in (_joined_ocr or str(pg_prep.get("text") or "")).split("\n\n") if pr.strip()]
+                    if _ocr_paras:
+                        pg_prep["units"] = [
+                            {
+                                "unit_id": f"p{p_num_prep}_ocr_u{u_i}",
+                                "block_type": "paragraph",
+                                "english_text": pr_txt,
+                                "is_translatable": True,
+                            }
+                            for u_i, pr_txt in enumerate(_ocr_paras)
+                        ]
+
+        window_masked_cache: Dict[str, str] = {}
+        next_window_start = 0
+
         for idx, page in enumerate(pages):
             if pause_wait is not None and not pause_wait():
                 break
             if _is_cancelled():
                 break
+
+            # Pre-translate the next 20-page window in large length-sorted GPU batches (64-128 sentences/call)
+            if (
+                not effective_compare
+                and hasattr(primary_translator, "translate_batch")
+                and idx >= next_window_start
+            ):
+                win_slice = [
+                    pg_w
+                    for off_w, pg_w in enumerate(pages[idx : idx + window_pages_cap])
+                    if pg_w.get("page_number", pg_w.get("page_num", idx + off_w + 1)) not in recovered_by_page
+                    and pg_w.get("units")
+                ]
+                next_window_start = idx + window_pages_cap
+                if len(win_slice) >= 1 and eff_pipeline_bs >= 8:
+                    try:
+                        with active_cancel_check_scope(_is_cancelled):
+                            window_masked_cache = prebatch_window_units(
+                                win_slice,
+                                translator=primary_translator,
+                                glossary_manager=gm,
+                                source_lang=norm_source,
+                                target_lang=norm_target,
+                                domain_profile=norm_profile,
+                                batch_size=eff_pipeline_bs,
+                            )
+                    except JobCancelledByUser:
+                        break
+                    except (TenantIsolationError, TranslationJobError):
+                        _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                        raise
+                    except TranslationError as te_win:
+                        _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                        raise TranslationJobError(
+                            f"Window batch translation error around page {idx + 1} ({norm_source} -> {norm_target}, "
+                            f"engine={primary_translator.get_name()}): {te_win}",
+                            "Verify model weights are installed or switch to another ready translation model.",
+                        ) from te_win
 
             p_num = page.get("page_number", page.get("page_num", idx + 1))
             if p_num in seen_page_nums:
@@ -1731,9 +1955,9 @@ def run_translation_job(
                 trans_p = recovered_by_page[p_num]
                 resumed_count += 1
             else:
-                if units_data and str(p_num) in units_data.get("pages", {}):
+                if units_data and str(p_num) in units_data.get("pages", {}) and units_data["pages"][str(p_num)]:
                     page["units"] = units_data["pages"][str(p_num)]
-                elif not page.get("blocks") and blocks_map and p_num in blocks_map:
+                elif not page.get("units") and not page.get("blocks") and blocks_map and p_num in blocks_map:
                     page["blocks"] = blocks_map[p_num]
 
                 try:
@@ -1750,6 +1974,7 @@ def run_translation_job(
                             consistency_memory=cm,
                             post_editor=active_post_editor,
                             domain_profile=norm_profile,
+                            masked_translation_cache=window_masked_cache if window_masked_cache else None,
                         )
                     if _is_cancelled():
                         # Zero-write-after-stop guarantee: discard in-flight page if Stop fired mid-page

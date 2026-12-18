@@ -363,11 +363,22 @@ def _translate_unique_texts(
             logger.warning("Could not evict poisoned TM keys: %s", _evict_exc)
 
     if batch_size is None:
-        try:
-            env_bs = int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "4"))
-            batch_size = max(1, min(64, env_bs))
-        except ValueError:
-            batch_size = 4
+        env_raw = os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE")
+        if env_raw:
+            try:
+                batch_size = max(1, min(128, int(env_raw)))
+            except ValueError:
+                batch_size = 4
+        else:
+            try:
+                from services.hardware_accelerator import detect_hardware_profile
+                _hp = detect_hardware_profile()
+                if _hp.get("device") == "cuda":
+                    batch_size = max(16, min(128, int(_hp.get("recommended_batch_size") or 64)))
+                else:
+                    batch_size = max(1, min(8, int(_hp.get("recommended_batch_size") or 4)))
+            except Exception:
+                batch_size = 4
 
     newly_translated_pairs: List[Tuple[str, str]] = []
     step = max(1, int(batch_size))
@@ -382,6 +393,18 @@ def _translate_unique_texts(
         except Exception as _sup_exc:
             from services.runtime_incident_store import record_runtime_incident as _rec_inc
             _rec_inc("exporters.universal_exact_exporter", "line_380", _sup_exc, severity="debug")
+
+    from translation.token_masker import (
+        build_lowercase_word_stoplist,
+        detect_placeholder_corruption,
+        find_unprotected_latin_words,
+        mask_non_translatable_tokens,
+        repair_glued_joins,
+        unmask_non_translatable_tokens,
+        verify_mask_survival,
+    )
+    _lc_book_words = build_lowercase_word_stoplist(" ".join(str(x or "") for x in texts)) if total_unique > 0 else set()
+    _is_hi_batch = (target_lang or "").strip().lower() in ("hin", "hi")
 
     for i in range(0, total_unique, step):
         if callable(cancel_check) and cancel_check():
@@ -398,17 +421,6 @@ def _translate_unique_texts(
                     _rec_inc("exporters.universal_exact_exporter", "line_393", _sup_exc, severity="debug")
             break
         chunk = unique_to_translate[i : i + step]
-        from translation.token_masker import (
-            build_lowercase_word_stoplist,
-            detect_placeholder_corruption,
-            find_unprotected_latin_words,
-            mask_non_translatable_tokens,
-            repair_glued_joins,
-            unmask_non_translatable_tokens,
-            verify_mask_survival,
-        )
-        _lc_book_words = build_lowercase_word_stoplist(" ".join(str(x or "") for x in texts))
-        _is_hi_batch = (target_lang or "").strip().lower() in ("hin", "hi")
         # De-overloading: mask ONLY non-translatable acronyms/labels/formulas/percentages (1-3 per
         # sentence); expand "appr." -> "approximately" before NMT so "(appr. 100 times)" never
         # splits mid-parenthesis and drops "(".

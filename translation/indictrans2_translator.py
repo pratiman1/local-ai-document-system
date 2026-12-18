@@ -118,7 +118,7 @@ class IndicTrans2Translator(Translator):
         except ValueError:
             self._num_beams = 2
         try:
-            self._batch_size: int = max(1, min(64, int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "2"))))
+            self._batch_size: int = max(1, min(128, int(os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE", "2"))))
         except ValueError:
             self._batch_size = 2
 
@@ -132,11 +132,17 @@ class IndicTrans2Translator(Translator):
                 _rec_inc("translation.indictrans2_translator", "line_129", _sup_exc, severity="debug")
 
     def configure_decoding(self, *, num_beams: Optional[int] = None, batch_size: Optional[int] = None) -> None:
-        """Configures beam width and micro-batch size dynamically (e.g. from UI Speed Mode)."""
+        """Configures beam width and micro-batch size dynamically (8 cap on CPU, 128 on CUDA GPU)."""
         if num_beams is not None:
             self._num_beams = max(1, min(5, int(num_beams)))
         if batch_size is not None:
-            self._batch_size = max(1, min(8, int(batch_size)))
+            is_cuda = (
+                getattr(self, "_device", None) == "cuda"
+                or os.environ.get("LOCALAI_DEVICE", "").strip().lower() == "cuda"
+                or bool(_TORCH_AVAILABLE and torch is not None and hasattr(torch, "cuda") and torch.cuda.is_available())
+            )
+            max_cap = 128 if is_cuda else 8
+            self._batch_size = max(1, min(max_cap, int(batch_size)))
 
     def get_name(self) -> str:
         return "IndicTrans2 (AI4Bharat Offline Engine)"
@@ -917,18 +923,22 @@ class IndicTrans2Translator(Translator):
         else:
             work_texts = list(texts)
 
-        results: List[TranslationOutput] = []
         batch_size = max(1, int(getattr(self, "_batch_size", 2)))
         num_beams = max(1, int(getattr(self, "_num_beams", 2)))
+        # Sort work_texts ascending by character length before slicing into batches so beam-search
+        # padding & max-decoding steps match tight length buckets; restore exact index order afterward.
+        order_indices = sorted(range(len(work_texts)), key=lambda idx: (len((work_texts[idx] or "").strip()), idx))
+        sorted_work_texts = [work_texts[idx] for idx in order_indices]
+        sorted_results: List[TranslationOutput] = []
         try:
-            for i in range(0, len(work_texts), batch_size):
-                slice_texts = work_texts[i : i + batch_size]
+            for i in range(0, len(sorted_work_texts), batch_size):
+                slice_texts = sorted_work_texts[i : i + batch_size]
                 non_empty_indices = [idx for idx, txt in enumerate(slice_texts) if txt and txt.strip()]
                 clean_slice = [slice_texts[idx] for idx in non_empty_indices]
 
                 if not clean_slice:
                     for _ in slice_texts:
-                        results.append(TranslationOutput("", source_language=source, target_language=target))
+                        sorted_results.append(TranslationOutput("", source_language=source, target_language=target))
                     continue
 
                 # Phase 23: Mid-token cooperative cancellation via transformers.StoppingCriteria (<200ms abort)
@@ -952,7 +962,7 @@ class IndicTrans2Translator(Translator):
                     trans_iter = iter(translated_slice)
                     for idx, orig_t in enumerate(slice_texts):
                         if idx in non_empty_indices:
-                            results.append(
+                            sorted_results.append(
                                 TranslationOutput(
                                     translated_text=next(trans_iter),
                                     source_language=source,
@@ -962,7 +972,7 @@ class IndicTrans2Translator(Translator):
                                 )
                             )
                         else:
-                            results.append(TranslationOutput("", source_language=source, target_language=target))
+                            sorted_results.append(TranslationOutput("", source_language=source, target_language=target))
                     continue
 
                 batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
@@ -1019,7 +1029,7 @@ class IndicTrans2Translator(Translator):
                     if idx in non_empty_indices:
                         t_res = translated_slice[out_idx]
                         out_idx += 1
-                        results.append(TranslationOutput(
+                        sorted_results.append(TranslationOutput(
                             translated_text=t_res,
                             source_language=source,
                             target_language=target,
@@ -1027,11 +1037,15 @@ class IndicTrans2Translator(Translator):
                             notice=f"Translated via IndicTrans2 ({direction}).",
                         ))
                     else:
-                        results.append(TranslationOutput(
+                        sorted_results.append(TranslationOutput(
                             translated_text="",
                             source_language=source,
                             target_language=target,
                         ))
+
+            results: List[TranslationOutput] = [None] * len(work_texts)  # type: ignore[list-item]
+            for sorted_pos, orig_work_idx in enumerate(order_indices):
+                results[orig_work_idx] = sorted_results[sorted_pos]
             if needs_split:
                 merged_results: List[TranslationOutput] = []
                 for start_idx, end_idx in item_spans:

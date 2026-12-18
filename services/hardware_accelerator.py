@@ -142,7 +142,7 @@ def detect_hardware_profile(
         vram = float(hw["vram_total_gb"] or 0.0)
         dtype_name = "bfloat16" if hw["bf16_supported"] else "float16"
         if vram >= 20.0:
-            batch_size, num_beams = 32, 4
+            batch_size, num_beams = 64, 4
         elif vram >= 10.0:
             batch_size, num_beams = 16, 4
         elif vram >= 6.0:
