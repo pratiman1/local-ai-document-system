@@ -135,6 +135,12 @@ def apply_pre_editor_hindi_rules(
 
     res = re.sub(r"(?:[\u0900-\u097F]{1,4}।\s*){2,}(?:[\u0900-\u097F]{1,4}[।.]?)?", _repair_generic_acronym_danda, res)
 
+    # Fix 4: Repair "1 प्रतिशत" -> "1%" whenever the English source wrote a literal percentage (e.g. "1%", "70-95%")
+    if "%" in src:
+        for _pm in re.finditer(r"(\d+(?:[.,\-–]\d+)*)\s*%", src):
+            _num_part = _pm.group(1)
+            res = re.sub(rf"(?<!\d){re.escape(_num_part)}\s*प्रतिशत\b", f"{_num_part}%", res)
+
     # 0a2. Fix glued sentence joins ("clay.These" -> "clay. These", "है।यह" -> "है। यह")
     # without breaking URLs, emails, decimals (0.68), or abbreviations (e.g., i.e., E. coli).
     res = re.sub(r"([\u0900-\u097F]{2,})([।!?])([\u0900-\u097FA-Za-z])", r"\1\2 \3", res)

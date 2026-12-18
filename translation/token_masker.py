@@ -96,6 +96,11 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("CITATION", re.compile(r"\([A-Z][A-Za-z\-]+(?:\s+et\s+al\.)?,?\s+\d{4}[a-z]?\)|\[\d+(?:\s*[,–\-]\s*\d+)*\]")),
     ("EQUATION", re.compile(r"\b[A-Za-z]\s*=\s*[A-Za-z0-9\^/*+\-()]+(?:\s*[+\-/*^]\s*[A-Za-z0-9\^()]+)*")),
     ("GOV_ID", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
+    # Fix 4: Percentages & percentage ranges BEFORE generic numbers so "1%", "70-95%", "0.5%" survive verbatim
+    (
+        "PERCENT_RANGE",
+        re.compile(r"(?<![A-Za-z0-9_#])\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?\s*%(?![A-Za-z0-9_#])"),
+    ),
     # Numbers with ranges, decimals, percentages, and scientific units (70-95%, 0.68, 100 times, 50 mM, 37°C)
     (
         "NUMBER",
