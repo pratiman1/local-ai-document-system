@@ -1004,13 +1004,17 @@ class IndicTrans2Translator(Translator):
                         from services.runtime_incident_store import record_runtime_incident as _rec_inc
                         _rec_inc("translation.indictrans2_translator", "line_975", _sup_exc, severity="debug")
 
+                in_ids = inputs.get("input_ids")
+                in_seq_len = int(in_ids.shape[1]) if (in_ids is not None and hasattr(in_ids, "shape") and len(in_ids.shape) >= 2) else max_length
+                slice_max_len = min(max_length, max(64, int(in_seq_len * 2.4) + 24))
+
                 with torch.inference_mode():
                     outputs = self._model.generate(
                         **inputs,
                         use_cache=True,
                         do_sample=False,
                         min_length=0,
-                        max_length=max_length,
+                        max_length=slice_max_len,
                         num_beams=num_beams,
                         num_return_sequences=1,
                         **gen_kwargs,

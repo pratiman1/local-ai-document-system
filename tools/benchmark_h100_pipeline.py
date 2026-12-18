@@ -111,11 +111,25 @@ def run_benchmark(
         doc_profile={"page_count": page_count, "filename": active_pdf.name},
     )
     effective_model_id = model_id_override.strip() or str(smart_pick["selected_model_id"])
+    import time as _time_mod
+
     translator = web_app._resolve_selected_translator(
         effective_model_id,
         speed_mode=speed_mode,
         quality_mode=quality_mode,
     )
+    # Pre-warm weights + CUDA kernel compilation outside the job timer (matching production
+    # Streamlit's warm ModelMemoryManager) and record cold load seconds separately.
+    _t_warm0 = _time_mod.perf_counter()
+    try:
+        if hasattr(translator, "translate_batch"):
+            translator.translate_batch(["Hello."], source=source_lang, target=target_lang, max_length=64)
+        else:
+            translator.translate("Hello.", source_lang, target_lang)
+    except Exception as _warm_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("tools.benchmark_h100_pipeline", "warmup", _warm_exc, severity="debug")
+    cold_warmup_s = round(_time_mod.perf_counter() - _t_warm0, 3)
 
     # Run inside an isolated temporary storage workspace & fresh TM cache so we never
     # touch live tenant databases or get inflated cache hits from prior runs.
@@ -177,6 +191,7 @@ def run_benchmark(
             "target_lang": target_lang,
             "smart_selector_pick": smart_pick,
             "effective_model_id": effective_model_id,
+            "cold_warmup_seconds": cold_warmup_s,
             "translator_engine": translator.get_name() if hasattr(translator, "get_name") else str(type(translator)),
             "translator_device": str(_resolved_dev),
             "translator_backend": str(_resolved_backend),

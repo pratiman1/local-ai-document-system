@@ -338,4 +338,56 @@ def test_phase2_multipage_window_batching_reduces_calls_and_matches_output(tmp_p
     ]
 
 
+def test_exact_exporter_text_by_page_never_overwrites_last_translated_region():
+    import pymupdf
+
+    from exporters.universal_exact_exporter import export_exact_pdf_copy
+
+    doc = pymupdf.open()
+    pg = doc.new_page(width=595, height=842)
+    pg.insert_textbox(pymupdf.Rect(50, 50, 500, 120), "Chapter 4. Recombinant DNA Technology")
+    pg.insert_textbox(pymupdf.Rect(50, 700, 500, 760), "Index 271")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    # Pass a multi-paragraph `translated_pages` (`len(paras) > len(regs)`) alongside live `translate_texts_fn`:
+    # previously `region_map[last_id]` was overwritten with all trailing `paras`, duplicating DNA!
+    res = export_exact_pdf_copy(
+        pdf_bytes,
+        translate_texts_fn=lambda batch: [
+            "अध्याय 4. पुनः संयोजक DNA प्रौद्योगिकी" if "DNA" in t else "सूचकांक 271"
+            for t in batch
+        ],
+        translated_pages=[
+            {
+                "page_number": 1,
+                "translated_text": "पैरा 1 DNA\n\nपैरा 2 DNA\n\nपैरा 3 अतिरिक्त DNA\n\nपैरा 4 सूचकांक 271",
+            }
+        ],
+        source_lang="eng",
+        target_lang="hin",
+        translate_images=False,
+    )
+    with pymupdf.open(stream=res["bytes"], filetype="pdf") as out_doc:
+        txt = out_doc[0].get_text("text")
+    assert txt.count("DNA") == 1
+    assert "पैरा 3 अतिरिक्त" not in txt
+
+
+def test_hindi_rules_repairs_1b_halant_and_base_analogue_spellings():
+    from translation.hindi_rules import apply_pre_editor_hindi_rules
+
+    src = "Analogs such as 3-MI, 6-MI, 6-MAP, pyrrolo-dC bind tRNA and mRNA."
+    hi_in = "जैसे 3-MI, 6-एम, 6. एम। ए। पि., पायरोलो-dC टी। आर्। एन। ए। और एम। आर्। एन। ए। से जुड़ते हैं।"
+    repaired = apply_pre_editor_hindi_rules(src, hi_in, 40, target_lang="hin", domain_profile="general")
+    assert "6-MI" in repaired
+    assert "6-MAP" in repaired
+    assert "pyrrolo-dC" in repaired
+    assert "tRNA" in repaired
+    assert "mRNA" in repaired
+    assert "पायरोलो" not in repaired
+    assert "आर्।" not in repaired
+
+
+
 

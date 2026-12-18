@@ -858,14 +858,18 @@ def export_exact_pdf_copy(
                 region_map[rid] = tr_joined
 
     # Fallback mapping from pre-translated page text for any region not yet translated
-    # (either no live translator callback was supplied, or Step B hit its time budget)
+    # (either no live translator callback was supplied, or Step B hit its time budget).
+    # CRITICAL: NEVER overwrite regions already translated into `region_map`!
     if text_by_page:
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
-            page_txt = text_by_page.get(p_num, "")
             if not regs:
                 continue
+            missing_rids = {str(r["region_id"]) for r in regs if str(r["region_id"]) not in region_map}
+            if not missing_rids:
+                continue
+            page_txt = text_by_page.get(p_num, "")
             if len(regs) == 1:
                 rid = str(regs[0]["region_id"])
                 region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
@@ -886,14 +890,14 @@ def export_exact_pdf_copy(
                         ]
                 for r_idx, reg in enumerate(regs):
                     rid = str(reg["region_id"])
-                    if rid in region_map:
+                    if rid not in missing_rids:
                         continue
                     if r_idx < len(paras):
                         region_map[rid] = paras[r_idx]
                     else:
                         region_map[rid] = ""
-                if len(paras) > len(regs):
-                    last_id = str(regs[-1]["region_id"])
+                last_id = str(regs[-1]["region_id"])
+                if len(paras) > len(regs) and last_id in missing_rids:
                     region_map[last_id] = "\n".join(paras[len(regs) - 1 :])
 
     if callable(progress_cb):
