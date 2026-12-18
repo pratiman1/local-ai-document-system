@@ -399,11 +399,13 @@ def _translate_unique_texts(
             break
         chunk = unique_to_translate[i : i + step]
         from translation.token_masker import (
+            find_unprotected_latin_words,
             mask_non_translatable_tokens,
+            repair_glued_joins,
             unmask_non_translatable_tokens,
             verify_mask_survival,
         )
-        masked_pairs = [mask_non_translatable_tokens(item[1]) for item in chunk]
+        masked_pairs = [mask_non_translatable_tokens(repair_glued_joins(item[1])) for item in chunk]
         src_batch = [mp[0] for mp in masked_pairs]
         out_batch = translate_texts_fn(src_batch)
         if len(out_batch) != len(src_batch):
@@ -458,6 +460,22 @@ def _translate_unique_texts(
 
             cleaned = check_and_fix_language_grammar(restored, target_lang=target_lang)["corrected_text"]
             final_tr = _apply_target_domain_rules(_src_norm, cleaned or restored, target_lang, domain)
+            # Step 3: Leftover-English second pass on Hindi paragraphs — translate any remaining
+            # unprotected English words (e.g. "organism", "protein", "solution") in-place.
+            if _is_hi_tgt and final_tr:
+                _leftovers = list(dict.fromkeys(find_unprotected_latin_words(final_tr)))
+                if _leftovers:
+                    try:
+                        _l_outs = translate_texts_fn(_leftovers)
+                        if len(_l_outs) == len(_leftovers):
+                            for _ew, _hw in zip(_leftovers, _l_outs):
+                                _hw_c = str(_hw or "").strip()
+                                if _hw_c and _hw_c.lower() != _ew.lower() and re.search(r"[\u0900-\u097F]", _hw_c):
+                                    final_tr = re.sub(r"\b" + re.escape(_ew) + r"\b", _hw_c, final_tr)
+                    except Exception as _le_exc:
+                        from services.runtime_incident_store import record_runtime_incident
+                        record_runtime_incident("exporters.universal_exact_exporter", "leftover_english_pass", _le_exc, severity="debug")
+                final_tr = repair_glued_joins(final_tr)
             newly_translated_pairs.append((tk, final_tr))
             for orig_idx in key_to_indices[tk]:
                 results[orig_idx] = final_tr

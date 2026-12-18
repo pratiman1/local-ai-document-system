@@ -165,6 +165,57 @@ _SPACED_SCHEME_RE = re.compile(r"\b(https?)\s*:\s*/\s*/\s*", re.IGNORECASE)
 _SPACED_WWW_RE = re.compile(r"\bwww\s*\.\s*([A-Za-z0-9\-]+(?:\s*\.\s*[A-Za-z0-9\-]+)+(?:\s*/\s*[^\s,;\"'\)\]]*)?)", re.IGNORECASE)
 
 
+def repair_glued_joins(text: str) -> str:
+    """
+    Inserts a missing space after sentence-ending punctuation glued directly to the next word
+    (e.g. `clay.These` -> `clay. These`, `water.However` -> `water. However`, `है।यह` -> `है। यह`)
+    while preserving URLs, emails, decimals (`0.68`), and abbreviations (`e.g.`, `i.e.`, `E. coli`).
+    """
+    if not text:
+        return ""
+    out = str(text)
+    out = re.sub(r"([\u0900-\u097F]{2,})([।!?])([\u0900-\u097FA-Za-z])", r"\1\2 \3", out)
+    out = re.sub(
+        r"(?<![/@\w.])([A-Za-z]{3,})([.!?])([A-Z][a-z]{2,})(?!\.(?:com|org|net|edu|gov|in|uk)\b)",
+        r"\1\2 \3",
+        out,
+    )
+    return out
+
+
+_PROTECTED_LATIN_ALLOW_WORDS = frozenset({
+    "fig", "figs", "table", "eq", "ref", "vol", "no", "pp", "et", "al", "etc", "vs", "ca",
+    "coli", "cerevisiae", "melanogaster", "elegans", "thaliana", "musculus", "sapiens",
+    "subtilis", "pneumoniae", "aureus", "typhimurium", "pombe", "escherichia", "saccharomyces",
+    "drosophila", "caenorhabditis", "arabidopsis", "bacillus", "streptococcus", "salmonella",
+    "tris", "page", "times", "mol", "mmol", "kda", "da", "bp", "kb", "mb", "gb", "nt",
+})
+
+
+def find_unprotected_latin_words(text: str) -> List[str]:
+    """
+    Scans a translated Hindi paragraph and returns all leftover English/Latin words
+    that are NOT in the protected scientific/technical terms list.
+    """
+    if not text:
+        return []
+    # Mask all protected scientific terms, URLs, emails, acronyms, formulas, binomials, citations
+    masked, _ = mask_non_translatable_tokens(text)
+    # Remove placeholder tags so digits/brackets aren't scanned
+    stripped = re.sub(r"⟦#\d{3}#⟧|⟦T\d{3}⟧", " ", masked)
+    hits: List[str] = []
+    for m in re.finditer(r"\b[A-Za-z][A-Za-z'\-]{1,}\b", stripped):
+        w = m.group(0)
+        wl = w.lower().strip("'-")
+        if len(wl) <= 1 or wl in _PROTECTED_LATIN_ALLOW_WORDS:
+            continue
+        # Allow Roman numerals (I-XII)
+        if re.match(r"^[IVXLCDM]{1,6}$", w):
+            continue
+        hits.append(w)
+    return hits
+
+
 def detach_fused_footnote_refs(text: str) -> str:
     """
     Detaches PDF superscript footnote numbers fused to English words

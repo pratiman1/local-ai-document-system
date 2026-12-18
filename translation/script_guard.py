@@ -162,9 +162,16 @@ def verify_target_script(
             "reason": f"Output is empty; expected {script_name} ({tgt_code}) translation.",
         }
 
+    # Strip protected scientific terms, acronyms (DNA, mRNA, ATP, NaOH, 2-AP, E. coli),
+    # URLs, emails, and citations before counting Latin vs. target-script letters so
+    # scientific Hindi sentences pass purity checks while real untranslated English is blocked.
+    from translation.token_masker import mask_non_translatable_tokens
+    masked_out, _ = mask_non_translatable_tokens(out_text)
+    eval_text = re.sub(r"⟦#\d{3}#⟧|⟦T\d{3}⟧", " ", masked_out)
+
     total_letters = 0
     target_letters = 0
-    for ch in out_text:
+    for ch in eval_text:
         cp = ord(ch)
         if cp in _EXCLUDED_PUNCT_CPS:
             continue

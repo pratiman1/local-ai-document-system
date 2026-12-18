@@ -324,7 +324,8 @@ def translate_units_batch(
                 maps_batch.append({})
                 nt_maps_batch.append({})
                 continue
-            detached_src = detach_fused_footnote_refs(u["english_text"])
+            from translation.token_masker import repair_glued_joins
+            detached_src = repair_glued_joins(detach_fused_footnote_refs(u["english_text"]))
             nt_masked, nt_map = mask_non_translatable_tokens(detached_src)
             m_txt, t_map = mask_terms_for_unit(nt_masked)
             masked_batch.append(m_txt)
