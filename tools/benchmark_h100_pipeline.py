@@ -76,8 +76,8 @@ def run_benchmark(
     from services.smart_model_selector import select_optimal_model_for_book_and_infra
     from services.storage_manager import StorageManager
     from services.tenant_context import TenantJobContext
-    from services.translation_memory_cache import TranslationMemoryCache
     from services.translation_models import list_available_translation_models
+    from translation.batch_optimizer import TranslationMemoryCache
 
     if not pdf_path.is_file():
         raise FileNotFoundError(f"Input PDF not found: {pdf_path}")
