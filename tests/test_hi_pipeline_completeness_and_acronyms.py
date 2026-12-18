@@ -212,3 +212,81 @@ def test_hi_quality_audit_pdf_end_to_end(tmp_path: Path):
     assert rep["summary"]["total_leftover_latin"] == 0
     assert rep["summary"]["total_acronym_dandas"] == 0
     assert rep["summary"]["pages_missing_digits"] == []
+
+
+def test_fix1_general_acronyms_sequences_and_negative_cases():
+    src = (
+        "Introduction: The study compares GM, FRET, XNA, SECIS, TAL, GC, AU, "
+        "ATCGA, AUCAGC, tCO, tC, 2-AP, dC, and pyrrolo-dC in cells. However, results vary."
+    )
+    masked, tmap = mask_non_translatable_tokens(src)
+    for tok in ("GM", "FRET", "XNA", "SECIS", "TAL", "GC", "AU", "ATCGA", "AUCAGC", "tCO", "tC", "2-AP", "dC", "pyrrolo-dC"):
+        assert tok in tmap.values(), f"Expected {tok!r} to be masked"
+    # Negative assertions: normal capitalized English prose & Hindi words must NOT be masked
+    for normal in ("Introduction", "The", "However"):
+        assert normal not in tmap.values() and normal in masked
+    hi_masked, hi_map = mask_non_translatable_tokens("यह सामान्य हिन्दी वाक्य है।")
+    assert hi_map == {} and "हिन्दी" in hi_masked
+    # Generic inner-danda safety net
+    repaired = apply_pre_editor_hindi_rules(
+        src,
+        "एफ। आर। ई। टी।, जी। एम।, ए। टी। सी। जी। ए। और टी। ए। एल। का उपयोग।",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "FRET" in repaired and "GM" in repaired and "ATCGA" in repaired and "TAL" in repaired
+
+
+def test_fix2_intrablock_bullet_newline_joined():
+    doc = pymupdf.open()
+    pg = doc.new_page(width=595, height=842)
+    pg.insert_htmlbox(
+        pymupdf.Rect(40, 80, 520, 220),
+        "<div>•<br/>Thiol reactive: thiol containing nucleotides react with fluorophores.</div>",
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+    routed = HybridPageRouter().route_pdf(pdf_bytes)
+    joined_all = "\n".join(r["text"] for r in routed["pages"][0]["text_regions"])
+    assert "•\n" not in joined_all
+    assert "• Thiol" in joined_all or "Thiol" in joined_all
+
+
+def test_fix3_fix4_and_extras_1_2_3():
+    from tools.hi_quality_audit import audit_page_texts, is_protected_latin_token
+    from translation.token_masker import apply_scientific_glossary_placeholders
+
+    # Fix 3: hyphenated protected terms
+    assert is_protected_latin_token("RNA-") is True
+    assert is_protected_latin_token("RNA-निर्भर") is True
+    assert is_protected_latin_token("organism") is False
+
+    # Fix 4: 1% and 70-95% survival + "1 प्रतिशत" -> "1%"
+    m_pct, pct_map = mask_non_translatable_tokens("About 1% of genes and 70-95% water are affected.")
+    assert "1%" in pct_map.values() and "70-95%" in pct_map.values()
+    assert "1%" in apply_pre_editor_hindi_rules("About 1% of genes.", "लगभग 1 प्रतिशत जीन।", target_lang="hin", domain_profile="general")
+
+    # Extra 1: senescence & quiescence placeholder lock (first-use gloss + single subsequent form)
+    seen = set()
+    m1, g1 = apply_scientific_glossary_placeholders("Senescence and quiescence differ. Senescence is permanent; quiescence is reversible.", seen_terms=seen)
+    r1 = unmask_non_translatable_tokens(m1, g1)
+    assert "सेनेसेंस (जीर्णता)" in r1 and "क्वाइएसेंस (निष्क्रियता)" in r1
+    assert r1.count("सेनेसेंस") == 2 and r1.count("क्वाइएसेंस") == 2
+
+    # Extra 2 & Extra 3: glued Latin<->Devanagari + Devanagari acronyms -> Latin
+    cleaned = apply_pre_editor_hindi_rules(
+        "DNA damage and mtDNA and ATP in signaling.Unregulated",
+        "DNAनुकसान और एमटीडीएनए तथा डीएनए और एटीपी signaling.Unregulated विश्लेषण32",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "DNA नुकसान" in cleaned
+    assert "mtDNA" in cleaned and "ATP" in cleaned
+    assert "डीएनए" not in cleaned and "एटीपी" not in cleaned and "एमटीडीएनए" not in cleaned
+    assert "signaling. Unregulated" in cleaned
+    assert "विश्लेषण 32" in cleaned
+
+    rep = audit_page_texts("In E. coli, DNA and ATP with 1% and senescence.", "E. coli में DNA और ATP 1% तथा सेनेसेंस के साथ हैं।", 201)
+    assert rep["dev_acronym_count"] == 0
+    assert rep["glued_latin_dev_count"] == 0
+    assert rep["all_digits_preserved"] is True

@@ -133,7 +133,7 @@ def apply_pre_editor_hindi_rules(
             return "".join(_DEV_LETTER_TO_LATIN[t] for t in toks)
         return m.group(0)
 
-    res = re.sub(r"(?:[\u0900-\u097F]{1,4}।\s*){2,}(?:[\u0900-\u097F]{1,4}[।.]?)?", _repair_generic_acronym_danda, res)
+    res = re.sub(r"(?:[\u0900-\u097F]{1,4}।\s*){2,}", _repair_generic_acronym_danda, res)
 
     # Fix 4: Repair "1 प्रतिशत" -> "1%" whenever the English source wrote a literal percentage (e.g. "1%", "70-95%")
     if "%" in src:
