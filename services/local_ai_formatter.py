@@ -344,7 +344,7 @@ def _call_local_chat_completion_with_reason(
     (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
     """
     _core_body = (user_prompt or "").split("<page_to_polish>")[-1]
-    max_tok_cap = min(1200, max(192, int(len(_core_body) * 0.85) + 96))
+    max_tok_cap = min(2048, max(320, int(len(_core_body) * 1.35) + 128))
     payload = {
         "model": model_name,
         "temperature": 0.1,
