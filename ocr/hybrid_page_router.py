@@ -307,10 +307,13 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             paragraphs = []
         region_text = block_text
         if paragraphs:
+            for _p in paragraphs:
+                _p["text"] = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", str(_p.get("text") or ""))
             region_text = "\n".join(p["text"] for p in paragraphs).strip() or block_text
             just_cnt = sum(1 for p in paragraphs if p["alignment"] == "justify")
             if just_cnt and just_cnt >= max(1, len([p for p in paragraphs if p["line_count"] >= 2])) * 0.6:
                 align = "justify"
+        region_text = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", region_text)
 
         text_regions.append({
             "region_id": f"p{page_number}_t{b_idx}",

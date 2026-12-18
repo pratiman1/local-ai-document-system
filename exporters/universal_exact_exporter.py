@@ -726,7 +726,8 @@ def export_exact_pdf_copy(
                 if reg.get("synthetic_scanned_fallback"):
                     region_map[rid] = str(reg.get("text", ""))
                     continue
-                paras = [p for p in str(reg.get("text", "")).split("\n")]
+                raw_reg_txt = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", str(reg.get("text", "")))
+                paras = [p for p in raw_reg_txt.split("\n")]
                 slots: List[int] = []
                 for ptxt in paras:
                     slots.append(len(unit_texts))
@@ -757,7 +758,11 @@ def export_exact_pdf_copy(
             )
             for rid, slots in region_unit_slots.items():
                 orig_joined = "\n".join(unit_texts[i].strip() for i in slots if unit_texts[i].strip())
-                tr_joined = "\n".join(translated_units[i].strip() for i in slots if translated_units[i].strip())
+                tr_joined = re.sub(
+                    r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*",
+                    r"\1\2 ",
+                    "\n".join(translated_units[i].strip() for i in slots if translated_units[i].strip()),
+                )
                 # If deadline expired before this region was translated (returned raw source verbatim)
                 # and we have pre-translated page text, defer to the text_by_page fallback below!
                 if (

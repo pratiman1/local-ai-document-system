@@ -575,7 +575,8 @@ def _layout_text_at_font_size(
     if line_h <= 0.0:
         return False, []
 
-    paragraphs = [p.strip() for p in (text or "").splitlines() if p.strip()]
+    clean_in = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", text or "")
+    paragraphs = [p.strip() for p in clean_in.splitlines() if p.strip()]
     if not paragraphs:
         return True, []
 
@@ -1066,7 +1067,8 @@ def _render_region_as_html_paragraphs(
     """
     if not hasattr(page, "insert_htmlbox"):
         return False
-    paras = [p.strip() for p in (translated_text or "").splitlines() if p.strip()]
+    clean_in = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", translated_text or "")
+    paras = [p.strip() for p in clean_in.splitlines() if p.strip()]
     if not paras:
         return True
     rtl = is_rtl_language(target_lang)
