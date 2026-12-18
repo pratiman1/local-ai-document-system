@@ -1,10 +1,11 @@
 # KLINGUA AI — Persistent Project Knowledge Graph & Architectural Memory
 
-> **Last Updated:** 2026-12-13  
+> **Last Updated:** 2026-12-18  
 > **Brand:** KLINGUA AI (`Local_AI_Document_System`)  
 > **Branch / Remote:** `pdf-export-fix_2` → `https://github.com/pratiman1/local-ai-document-system.git`  
-> **Latest Synced Commit:** `b28e232`  
-> **Production Server:** `root@Booker` (`168.144.24.182`) · Path `/root/local-ai-document-system` · Service `systemctl restart localai-streamlit` · UI `http://168.144.24.182:8501`
+> **Latest Synced Commit:** `592d1ab`  
+> **Production GPU Droplet (Active):** `root@snapshots-gpu-h100x1-80gb-nyc2` (`162.243.68.117`, DO `nyc2`) · **1× NVIDIA H100 80 GB HBM3 VRAM · 20 vCPU · 240 GB RAM · 720 GB NVMe Boot + 5 TB NVMe Scratch** (`CUDA 13.0`, `PyTorch 2.15.0+cu132`) · Path `/root/local-ai-document-system` · Service `scripts/localai-streamlit-gpu.service` → `systemctl restart localai-streamlit` · UI `http://162.243.68.117:8501`  
+> **Previous CPU VPS (Retired):** `root@Booker` (`168.144.24.182`)
 
 ---
 
@@ -13,7 +14,7 @@
 1. **Core Mission:** Offline-first + DigitalOcean AI–accelerated, multi-tenant, multilingual document/book translation, human-grade editorial polishing, and legal practice platform (**NyayaFlow AI**) preserving 100% layout, pictures, tables, banners, and formulas across 22 Indian languages + English + Urdu/Arabic.
 2. **Desktop App Preservation:** **NEVER** modify `main.py` or `ui/*`. Keep `web_app.py`, `services/`, `exporters/`, `ocr/`, `translation/`, `extractors/`, and `nyayaflow/` **100% free** of `PySide6` and `ui/` imports (enforced by AST headless guard tests).
 3. **Zero Extra VPS Dependencies:** Only stdlib + `pymupdf` (`fitz`), `streamlit`, `PIL`, `requests`, `urllib3` are guaranteed in `./venv`. Do **NOT** require `cryptography`, `boto3`, `python-docx`, `openpyxl`, `ebooklib`, `FAISS`, `Chroma`, or `sentence-transformers`.
-4. **CPU-Only VPS Limits (`168.144.24.182`):** `LOCALAI_MAX_CONCURRENT_JOBS=1`, `OMP_NUM_THREADS=1`, `LOCALAI_TORCH_THREADS=1`, `LOCALAI_INDICTRANS_NUM_BEAMS=1`, `LOCALAI_INDICTRANS_BATCH_SIZE=1`, `LOCALAI_LOCAL_LLM_TIMEOUT=60`.
+4. **H100 80GB GPU Droplet Config (`162.243.68.117` — 1× H100 80 GB VRAM, 20 vCPU, 240 GB RAM, 720 GB NVMe Boot + 5 TB NVMe Scratch — `scripts/localai-streamlit-gpu.service`):** `LOCALAI_DEVICE=cuda`, `LOCALAI_MAX_CONCURRENT_JOBS=3`, `LOCALAI_INDICTRANS_BATCH_SIZE=32`, `LOCALAI_INDICTRANS_NUM_BEAMS=4`, `LOCALAI_ELASTIC_ENABLED=true`, `LOCALAI_LOCAL_LLM_TIMEOUT=120`, `TOKENIZERS_PARALLELISM=false`. *(CPU-only VPS fallback remains in `scripts/localai-streamlit.service` with `LOCALAI_MAX_CONCURRENT_JOBS=1`.)*
 5. **Security & Isolation:**
    - Loopback-only SSRF guards (`127.0.0.1`, `localhost`, `::1`) for Ollama & IndicTrans2 bridge.
    - Strict tenant isolation via `TenantJobContext`, `tenant_job_scope`, `StorageManager.verify_path_ownership`, `resolve_within`.
@@ -144,7 +145,7 @@ cd /Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System
   tests/test_production_hardening_audit.py
 ```
 
-### Production Server Deploy (`root@Booker` — `168.144.24.182`)
+### Production GPU Droplet Deploy (`root@162.243.68.117` — NVIDIA H100 80GB HBM3)
 ```bash
-cd /root/local-ai-document-system && git pull origin pdf-export-fix_2 && systemctl restart localai-streamlit && systemctl is-active localai-streamlit
+cd /root/local-ai-document-system && git pull origin pdf-export-fix_2 && cp /root/local-ai-document-system/scripts/localai-streamlit-gpu.service /etc/systemd/system/localai-streamlit.service && systemctl daemon-reload && systemctl restart localai-streamlit && systemctl is-active localai-streamlit
 ```
