@@ -181,7 +181,9 @@ div.transparency-card {{
                 manifest_items.append(
                     f'<item id="font_{f_idx}" href="fonts/{_clean_xml_text(fpath.name)}" media-type="{mtype}"/>'
                 )
-            except OSError:
+            except OSError as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.epub3_exporter", "line_184", _sup_exc, severity="debug")
                 continue
 
         # 4. Chapter XHTML files in strict chapter & segment order

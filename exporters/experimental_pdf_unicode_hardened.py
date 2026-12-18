@@ -991,8 +991,9 @@ def export_hardened_multipage_overlay(
             except Exception:
                 try:
                     writer.close()
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.experimental_pdf_unicode_hardened", "line_994", _sup_exc, severity="debug")
                 raise
             render_sec = time.perf_counter() - t_render_0
 
@@ -1049,8 +1050,9 @@ def export_hardened_multipage_overlay(
         if src_doc is not None:
             try:
                 src_doc.close()
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.experimental_pdf_unicode_hardened", "line_1052", _sup_exc, severity="debug")
         if tmp_out.exists():
             tmp_out.unlink()
         raise

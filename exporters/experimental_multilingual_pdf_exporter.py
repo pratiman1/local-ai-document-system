@@ -272,8 +272,9 @@ class ExperimentalMultilingualPDFExporter:
                 for r in page.get_image_rects(xref):
                     if not r.is_empty and r.width > 1.0 and r.height > 1.0:
                         rects.append(pymupdf.Rect(r))
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.experimental_multilingual_pdf_exporter", "line_275", _sup_exc, severity="debug")
         return rects
 
     def export_document(
@@ -559,8 +560,9 @@ class ExperimentalMultilingualPDFExporter:
                 except Exception:
                     try:
                         writer.close()
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("exporters.experimental_multilingual_pdf_exporter", "line_562", _sup_exc, severity="debug")
                     raise
 
                 # =============================================================
@@ -622,8 +624,9 @@ class ExperimentalMultilingualPDFExporter:
             if src_doc is not None:
                 try:
                     src_doc.close()
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.experimental_multilingual_pdf_exporter", "line_625", _sup_exc, severity="debug")
             if tmp_out.exists():
                 tmp_out.unlink()
             raise

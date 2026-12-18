@@ -257,8 +257,9 @@ class PDFReconstructor:
                     with open(c, "r", encoding="utf-8") as f:
                         self.block_checkpoint_data = json.load(f)
                     break
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.pdf_reconstructor", "line_260", _sup_exc, severity="debug")
 
     def _is_toc_page(
         self,
@@ -319,8 +320,9 @@ class PDFReconstructor:
             if os.path.isabs(self.font_path) and os.path.exists(self.font_path):
                 page.insert_font(fontname=self.font_name, fontfile=self.font_path)
                 is_custom_body_font = True
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.pdf_reconstructor", "line_322", _sup_exc, severity="debug")
 
         body_font_to_use = self.font_name if is_custom_body_font else "helv"
         bold_font_to_use = body_font_to_use
@@ -944,8 +946,9 @@ class PDFReconstructor:
             try:
                 rects = page.get_image_rects(xref)
                 image_rects.extend(rects)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.pdf_reconstructor", "line_947", _sup_exc, severity="debug")
 
         # Transparent redaction for all text blocks (preserving background, photos & graphics)
         for b in raw_blocks:
@@ -958,8 +961,9 @@ class PDFReconstructor:
             if os.path.isabs(self.font_path) and os.path.exists(self.font_path):
                 page.insert_font(fontname=self.font_name, fontfile=self.font_path)
                 is_custom_body_font = True
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.pdf_reconstructor", "line_961", _sup_exc, severity="debug")
 
         body_font_to_use = self.font_name if is_custom_body_font else "helv"
         bold_font_to_use = body_font_to_use
@@ -1088,8 +1092,9 @@ class PDFReconstructor:
         if is_custom_body_font:
             try:
                 trial_page.insert_font(fontname=self.font_name, fontfile=self.font_path)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.pdf_reconstructor", "line_1091", _sup_exc, severity="debug")
 
 
         for test_size in candidate_sizes:
@@ -1118,8 +1123,9 @@ class PDFReconstructor:
             try:
                 from translation.quality_checker import log_human_review_flag
                 log_human_review_flag(page_number, "Font Shrink Warning (< 8pt)", warn_msg)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.pdf_reconstructor", "line_1121", _sup_exc, severity="debug")
 
         return {
             "page_number": page_number,
@@ -1270,8 +1276,9 @@ class PDFReconstructor:
         if is_custom_body_font:
             try:
                 trial_page.insert_font(fontname=self.font_name, fontfile=self.font_path)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.pdf_reconstructor", "line_1273", _sup_exc, severity="debug")
 
         # 4. Map translated text into blocks
         # Check if pre-translated block data was provided or cached in checkpoint
@@ -1618,8 +1625,9 @@ class PDFReconstructor:
                     try:
                         from translation.quality_checker import log_human_review_flag
                         log_human_review_flag(page_number, "Font Shrink Warning (< 8pt)", shrink_warn)
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("exporters.pdf_reconstructor", "line_1621", _sup_exc, severity="debug")
 
                 # Insert exactly once onto the actual page
                 page.insert_textbox(

@@ -205,8 +205,9 @@ def export_precision_layout_pdf(
                 start_res = starter()
                 if start_res.get("running"):
                     ext["bridge_healthy"] = True
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.layout_pdf_engine", "line_208", _sup_exc, severity="debug")
 
         if chosen_ext and chosen_bin and ext["bridge_healthy"]:
             runner = subprocess_runner or subprocess.run

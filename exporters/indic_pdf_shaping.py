@@ -494,8 +494,9 @@ def render_shaped_document(
         except Exception:
             try:
                 writer.close()
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.indic_pdf_shaping", "line_497", _sup_exc, severity="debug")
             if tmp_path.exists():
                 tmp_path.unlink()
             raise

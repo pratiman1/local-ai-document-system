@@ -179,7 +179,9 @@ def _parse_tesseract_tsv(
                     "line_num": int(parts[col["line_num"]]) if "line_num" in col else 0,
                 }
             )
-        except (ValueError, IndexError):
+        except (ValueError, IndexError) as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.image_text_translator", "line_182", _sup_exc, severity="debug")
             continue
     return words
 
@@ -285,8 +287,9 @@ def extract_diagram_word_boxes(
                         continue
                     if not any(_overlaps(bw, wa) for wa in words):
                         words.append(bw)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
+        except (OSError, subprocess.SubprocessError, ValueError) as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.image_text_translator", "line_288", _sup_exc, severity="debug")
 
         return words
 
@@ -648,8 +651,9 @@ def erase_text_region_adaptive(
         inpainted = cv2.inpaint(crop, mask, 3, cv2.INPAINT_TELEA)
         pil_rgb.paste(Image.fromarray(inpainted[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0]), (x0, y0))
         return bg_rgb, "cv2_telea"
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.image_text_translator", "line_651", _sup_exc, severity="debug")
 
     # Zero-dependency NumPy bilinear boundary interpolation fallback (smoothly preserves gradients!)
     bh, bw = y1 - y0, x1 - x0
@@ -944,8 +948,9 @@ def translate_image_bytes(
                 markup = f"<div{dir_attr} style='text-align:center;'>{escaped}</div>"
                 try:
                     page.insert_htmlbox(fallback_rect, markup, css=css, archive=archive)
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.image_text_translator", "line_947", _sup_exc, severity="debug")
             translated_count += 1
 
         pix = page.get_pixmap(dpi=72, alpha=False)

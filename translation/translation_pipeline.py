@@ -340,7 +340,7 @@ def translate_units_batch(
             sub_masked = [masked_batch[s_i] for s_i in non_cite_indices]
             try:
                 if hasattr(translator, "translate_batch"):
-                    batch_outputs = translator.translate_batch(sub_masked, source=norm_src, target=norm_tgt, max_length=256)
+                    batch_outputs = translator.translate_batch(sub_masked, source=norm_src, target=norm_tgt, max_length=512)
                     sub_raw = [out.translated_text for out in batch_outputs]
                 else:
                     sub_raw = [
@@ -382,8 +382,15 @@ def translate_units_batch(
                     )
                 except TenantIsolationError:
                     raise
-                except Exception:
-                    pass
+                except Exception as _ph_retry_exc:
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident(
+                        "translation.translation_pipeline",
+                        "placeholder_retry",
+                        _ph_retry_exc,
+                        context=f"page={page_number}",
+                        severity="warning",
+                    )
 
             # 4. Language-gated deterministic rules & consistency memory
             # Phase 16: Never apply Hindi danda/post-processing rules to untranslated text
@@ -416,35 +423,66 @@ def translate_units_batch(
             if nt_map:
                 for _nt_orig in nt_map.values():
                     _check_t = _check_t.replace(_nt_orig, " ")
+            _en_src_clean = (u["english_text"] or "").strip()
+            _en_wc = len(re.findall(r"[A-Za-z0-9]+", _en_src_clean))
+            _hi_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", (restored_t or "").strip()))
             is_empty = not restored_t.strip()
-            is_too_short = (len(restored_t.strip()) < len(u["english_text"].strip()) * 0.3) if len(u["english_text"].strip()) > 15 else False
+            has_trunc_ellipsis = bool(
+                re.search(r"(?:\.\.\.|…)\s*$", (restored_t or "").strip())
+                and not re.search(r"(?:\.\.\.|…)\s*$", _en_src_clean)
+            )
+            is_too_short = (
+                (_hi_wc < int(_en_wc * 0.60))
+                if (_en_wc >= 8 and is_hindi_target)
+                else ((len(restored_t.strip()) < len(_en_src_clean) * 0.3) if len(_en_src_clean) > 15 else False)
+            )
             is_mostly_latin = _is_wrong_latin_output(_check_t)
             fluency_chk = score_translation_fluency(u["english_text"], _check_t, norm_src, norm_tgt)
             fluency_retry = bool(fluency_chk.get("needs_retry"))
+            completeness_failed = is_empty or is_too_short or has_trunc_ellipsis
 
-            if is_empty or is_too_short or is_mostly_latin or fluency_retry:
+            if completeness_failed or is_mostly_latin or fluency_retry:
                 log_human_review_flag(
                     page_number,
                     f"Unit Quality Flag ({u.get('unit_id')} empty={is_empty}, short={is_too_short}, "
-                    f"latin={is_mostly_latin}, fluency={fluency_chk.get('score')})",
+                    f"ellipsis={has_trunc_ellipsis}, latin={is_mostly_latin}, fluency={fluency_chk.get('score')})",
                     f"{u['english_text'][:80]} -> {restored_t[:80]}"
                 )
-                # Retry once with max_length=512 and deeper beam search (num_beams=4) when supported
+                # Retry once: split into individual sentences when completeness/truncation failed,
+                # preserving protected tokens/acronyms on every sentence.
                 prev_beams = getattr(translator, "_num_beams", None)
                 bumped_beams = False
                 try:
                     if hasattr(translator, "configure_decoding") and isinstance(prev_beams, int) and prev_beams < 4:
                         translator.configure_decoding(num_beams=4)
                         bumped_beams = True
+                    from translation.indictrans2_translator import IndicTrans2Translator
+                    retry_sents = (
+                        IndicTrans2Translator.split_long_paragraph_at_sentences(_en_src_clean, max_chars=240)
+                        if completeness_failed
+                        else [_en_src_clean]
+                    )
+                    sent_masked_pairs = [mask_non_translatable_tokens(detach_fused_footnote_refs(s)) for s in retry_sents]
+                    sent_inputs = [p[0] for p in sent_masked_pairs]
                     if hasattr(translator, "translate_batch"):
-                        single_retry = translator.translate_batch([u["english_text"]], source=norm_src, target=norm_tgt, max_length=512)
-                        retry_text = single_retry[0].translated_text if single_retry else ""
+                        single_retry = translator.translate_batch(sent_inputs, source=norm_src, target=norm_tgt, max_length=512)
+                        sent_outs = [o.translated_text for o in single_retry]
                     else:
-                        retry_text = translator.translate(u["english_text"], source=norm_src, target=norm_tgt).translated_text
-                    if retry_text and retry_text.strip():
+                        sent_outs = [
+                            translator.translate(si, source=norm_src, target=norm_tgt).translated_text
+                            for si in sent_inputs
+                        ]
+                    restored_parts = [
+                        repair_spaced_urls(unmask_non_translatable_tokens(so, mp[1]))
+                        for so, mp in zip(sent_outs, sent_masked_pairs)
+                        if (so or "").strip()
+                    ]
+                    retry_text = " ".join(restored_parts).strip()
+                    if retry_text:
                         cand_fluency = score_translation_fluency(u["english_text"], retry_text, norm_src, norm_tgt)
-                        # Accept retry if original was empty/bad or retry improved fluency score
-                        if is_empty or is_too_short or is_mostly_latin or cand_fluency["score"] >= fluency_chk["score"]:
+                        cand_hi_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", retry_text))
+                        # Accept retry if original failed completeness/script or retry improved word count/fluency
+                        if completeness_failed or is_mostly_latin or cand_hi_wc > _hi_wc or cand_fluency["score"] >= fluency_chk["score"]:
                             restored_t = retry_text
                             fluency_chk = cand_fluency
                             if is_hindi_target and verify_target_script(u["english_text"], restored_t, norm_src, norm_tgt)["ok"]:
@@ -460,14 +498,37 @@ def translate_units_batch(
                                 restored_t = postprocess_english_translation(restored_t, return_records=False)
                 except TenantIsolationError:
                     raise
-                except Exception:
-                    pass
+                except Exception as _retry_exc:
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident(
+                        "translation.translation_pipeline",
+                        "completeness_retry",
+                        _retry_exc,
+                        context=f"page={page_number}",
+                        severity="warning",
+                    )
                 finally:
-                    if bumped_beams and prev_beams is not None:
-                        try:
-                            translator.configure_decoding(num_beams=prev_beams)
-                        except Exception:
-                            pass
+                    if bumped_beams and hasattr(translator, "configure_decoding") and prev_beams is not None:
+                        translator.configure_decoding(num_beams=prev_beams)
+
+                # Hard post-retry completeness check: flag unit for red triage card if STILL incomplete!
+                _post_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", (restored_t or "").strip()))
+                _still_ellipsis = bool(
+                    re.search(r"(?:\.\.\.|…)\s*$", (restored_t or "").strip())
+                    and not re.search(r"(?:\.\.\.|…)\s*$", _en_src_clean)
+                )
+                if (
+                    not (restored_t or "").strip()
+                    or _still_ellipsis
+                    or (_en_wc >= 8 and is_hindi_target and _post_wc < int(_en_wc * 0.60))
+                ):
+                    u["needs_human_review"] = True
+                    u["completeness_failed"] = True
+                    log_human_review_flag(
+                        page_number,
+                        f"COMPLETENESS_GATE_FAILED ({u.get('unit_id')}: {_post_wc}/{_en_wc} words, ellipsis={_still_ellipsis})",
+                        f"{_en_src_clean[:100]} -> {(restored_t or '')[:100]}",
+                    )
 
             u["fluency_score"] = int(fluency_chk.get("score", 100))
             u["fluency_issues"] = list(fluency_chk.get("issues", []))
@@ -1199,8 +1260,9 @@ def remove_translation_recovery(recovery_path: Path):
     try:
         if recovery_path.is_file():
             recovery_path.unlink()
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("translation.translation_pipeline", "line_1263", _sup_exc, severity="debug")
 
 
 def run_translation_pipeline_sync(

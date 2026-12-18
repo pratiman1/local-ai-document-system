@@ -62,8 +62,9 @@ try:
     _TORCH_AVAILABLE = True
     try:
         torch.set_num_threads(4)
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("translation.indictrans2_translator", "line_65", _sup_exc, severity="debug")
 except ImportError:
     torch = None
 
@@ -126,8 +127,9 @@ class IndicTrans2Translator(Translator):
             try:
                 max_threads = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "2")))
                 torch.set_num_threads(max_threads)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("translation.indictrans2_translator", "line_129", _sup_exc, severity="debug")
 
     def configure_decoding(self, *, num_beams: Optional[int] = None, batch_size: Optional[int] = None) -> None:
         """Configures beam width and micro-batch size dynamically (e.g. from UI Speed Mode)."""
@@ -387,8 +389,9 @@ class IndicTrans2Translator(Translator):
             try:
                 t_threads = max(1, int(os.environ.get("LOCALAI_TORCH_THREADS", "4")))
                 torch.set_num_threads(t_threads)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("translation.indictrans2_translator", "line_390", _sup_exc, severity="debug")
 
         # Load IndicProcessor
         from IndicTransToolkit.processor import IndicProcessor
@@ -680,7 +683,7 @@ class IndicTrans2Translator(Translator):
                     return_tensors="pt",
                     padding=True,
                     truncation=True,
-                    max_length=256,
+                    max_length=512,
                 )
                 try:
                     _model_dev = next(self._model.parameters()).device
@@ -692,7 +695,7 @@ class IndicTrans2Translator(Translator):
                     "use_cache": True,
                     "do_sample": False,
                     "min_length": 0,
-                    "max_length": 256,
+                    "max_length": 512,
                     "num_beams": num_beams,
                     "num_return_sequences": 1,
                 }
@@ -705,8 +708,9 @@ class IndicTrans2Translator(Translator):
                                 return bool(cancel_fn())
 
                         gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_SingleCancelStop()])
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("translation.indictrans2_translator", "line_708", _sup_exc, severity="debug")
 
                 # Generate with deterministic low-RAM decoding + mid-token cancellation
                 with torch.inference_mode():
@@ -745,7 +749,7 @@ class IndicTrans2Translator(Translator):
         tgt_flores: str,
         *,
         num_beams: int = 4,
-        max_length: int = 256,
+        max_length: int = 512,
     ) -> List[str]:
         """Runs fast INT8/FP16 CTranslate2 beam search on a micro-batch slice."""
         batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
@@ -787,12 +791,62 @@ class IndicTrans2Translator(Translator):
                 decoded.append(" ".join(hyp_tokens).replace("▁", " ").strip())
         return list(self._ip.postprocess_batch(decoded, lang=tgt_flores))
 
+    @staticmethod
+    def split_long_paragraph_at_sentences(text: str, max_chars: int = 380) -> List[str]:
+        """
+        Splits an overlong paragraph cleanly at sentence boundaries so IndicTrans2 never
+        hits `max_length` truncation mid-sentence. Never splits inside abbreviations
+        (e.g. `Fig.`, `Dr.`, `E. coli`, `et al.`, `e.g.`, `i.e.`) or decimals.
+        """
+        clean = (text or "").strip()
+        if not clean or len(clean) <= max_chars:
+            return [clean] if clean else []
+        # Split on sentence-ending punctuation followed by whitespace + uppercase/Devanagari/digit/quote
+        raw_sents = re.split(
+            r"(?<!\bFig)(?<!\bEq)(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bProf)(?<!\bRef)(?<!\bVol)(?<!\bNo)(?<!\bpp)(?<!\bal)(?<!\betc)(?<!\bvs)(?<!\be\.g)(?<!\bi\.e)(?<!\b[A-Z])(?<=[.!?।॥])\s+(?=[A-Z\u0900-\u097F\"'“‘(\[\d])",
+            clean,
+        )
+        chunks: List[str] = []
+        cur = ""
+        for sent in raw_sents:
+            s = sent.strip()
+            if not s:
+                continue
+            if not cur:
+                cur = s
+            elif len(cur) + 1 + len(s) <= max_chars:
+                cur = f"{cur} {s}"
+            else:
+                chunks.append(cur)
+                cur = s
+        if cur:
+            chunks.append(cur)
+        # If a single sentence itself still exceeds max_chars, split cleanly at clause punctuation (, ; :)
+        final_chunks: List[str] = []
+        for ch in chunks:
+            if len(ch) <= max_chars:
+                final_chunks.append(ch)
+                continue
+            parts = re.split(r"(?<=[,;:])\s+", ch)
+            sub = ""
+            for pt in parts:
+                if not sub:
+                    sub = pt
+                elif len(sub) + 1 + len(pt) <= max_chars:
+                    sub = f"{sub} {pt}"
+                else:
+                    final_chunks.append(sub)
+                    sub = pt
+            if sub:
+                final_chunks.append(sub)
+        return final_chunks or [clean]
+
     def translate_batch(
         self,
         texts: List[str],
         source: str,
         target: str,
-        max_length: int = 256,
+        max_length: int = 512,
     ) -> List[TranslationOutput]:
         """
         Translates a batch of texts directly in slices of 4-8 items on CPU.
@@ -825,12 +879,36 @@ class IndicTrans2Translator(Translator):
         tgt_flores = app_code_to_indictrans(tgt)
         self._load_model_for_direction(direction)
 
+        # Sentence-safe pre-split for overlong paragraphs (> 380 chars) so IndicTrans2 NEVER
+        # silently truncates mid-sentence at max_length. Preserves exact 1:1 output order.
+        orig_len = len(texts)
+        needs_split = any(len((t or "").strip()) > 380 for t in texts)
+        item_spans: List[Tuple[int, int]] = []
+        work_texts: List[str]
+        if needs_split:
+            work_texts = []
+            for t in texts:
+                s = (t or "").strip()
+                if not s:
+                    item_spans.append((len(work_texts), len(work_texts)))
+                elif len(s) > 380:
+                    parts = self.split_long_paragraph_at_sentences(s, max_chars=380)
+                    start_idx = len(work_texts)
+                    work_texts.extend(parts)
+                    item_spans.append((start_idx, len(work_texts)))
+                else:
+                    start_idx = len(work_texts)
+                    work_texts.append(s)
+                    item_spans.append((start_idx, start_idx + 1))
+        else:
+            work_texts = list(texts)
+
         results: List[TranslationOutput] = []
         batch_size = max(1, int(getattr(self, "_batch_size", 2)))
         num_beams = max(1, int(getattr(self, "_num_beams", 2)))
         try:
-            for i in range(0, len(texts), batch_size):
-                slice_texts = texts[i : i + batch_size]
+            for i in range(0, len(work_texts), batch_size):
+                slice_texts = work_texts[i : i + batch_size]
                 non_empty_indices = [idx for idx, txt in enumerate(slice_texts) if txt and txt.strip()]
                 clean_slice = [slice_texts[idx] for idx in non_empty_indices]
 
@@ -898,8 +976,9 @@ class IndicTrans2Translator(Translator):
                                 return bool(cancel_fn())
 
                         gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_CancelStop()])
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("translation.indictrans2_translator", "line_975", _sup_exc, severity="debug")
 
                 with torch.inference_mode():
                     outputs = self._model.generate(
@@ -939,6 +1018,31 @@ class IndicTrans2Translator(Translator):
                             source_language=source,
                             target_language=target,
                         ))
+            if needs_split:
+                merged_results: List[TranslationOutput] = []
+                for start_idx, end_idx in item_spans:
+                    if start_idx >= end_idx:
+                        merged_results.append(
+                            TranslationOutput("", source_language=source, target_language=target)
+                        )
+                    else:
+                        joined_txt = " ".join(
+                            r.translated_text.strip()
+                            for r in results[start_idx:end_idx]
+                            if (r.translated_text or "").strip()
+                        )
+                        first = results[start_idx]
+                        merged_results.append(
+                            TranslationOutput(
+                                translated_text=joined_txt,
+                                source_language=first.source_language,
+                                target_language=first.target_language,
+                                was_pivoted=first.was_pivoted,
+                                notice=first.notice,
+                            )
+                        )
+                assert len(merged_results) == orig_len
+                return merged_results
             return results
         except Exception as e:
             raise TranslationError(f"IndicTrans2 batch translation failed: {str(e)}")

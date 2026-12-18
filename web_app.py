@@ -2555,7 +2555,7 @@ def run_multilang_processing_stages(
                             def _batch_cb_exact(texts_in: List[str], _tr=active_tr_obj, _src=source_lang, _tgt=tgt_lang) -> List[str]:
                                 _check_ctrl()
                                 if hasattr(_tr, "translate_batch"):
-                                    outs = _tr.translate_batch(texts_in, source=_src, target=_tgt, max_length=256)
+                                    outs = _tr.translate_batch(texts_in, source=_src, target=_tgt, max_length=512)
                                     return [str(getattr(o, "translated_text", o)) for o in outs]
                                 return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
 

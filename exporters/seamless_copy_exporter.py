@@ -61,8 +61,9 @@ def align_pages_to_source_geometry(
             routed = router.route_pdf(str(source_pdf_path))
             for pl in routed.get("pages", []):
                 routed_by_page[int(pl["page_number"])] = pl
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.seamless_copy_exporter", "line_64", _sup_exc, severity="debug")
 
     aligned_pages: List[Dict[str, Any]] = []
     total_obstacles = 0

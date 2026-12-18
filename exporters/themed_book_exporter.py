@@ -134,8 +134,9 @@ def extract_book_theme(
                             _h, s, v = colorsys.rgb_to_hsv(*rgb)
                             if s >= 0.22 and 0.12 <= v <= 0.92:
                                 accent_candidates.append((round(rgb[0], 4), round(rgb[1], 4), round(rgb[2], 4)))
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.themed_book_exporter", "line_137", _sup_exc, severity="debug")
 
             # Inspect text spans for typography & colored headings
             try:
@@ -165,8 +166,9 @@ def extract_book_theme(
                             _h, s, v = colorsys.rgb_to_hsv(*rgb)
                             if s >= 0.25 and 0.12 <= v <= 0.88:
                                 accent_candidates.append(rgb)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.themed_book_exporter", "line_168", _sup_exc, severity="debug")
     finally:
         doc.close()
 
@@ -321,8 +323,9 @@ def _apply_theme_polish_and_transitions(
             try:
                 trans_dict = f"<</Type /Trans /S /{trans_style} /D {trans_dur:.2f}>>"
                 doc.xref_set_key(page.xref, "Trans", trans_dict)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.themed_book_exporter", "line_324", _sup_exc, severity="debug")
 
             # 2. Top 2.5pt theme accent rule (strictly in top margin y=14pt)
             if w > 80 and h > 80:
@@ -353,8 +356,9 @@ def _apply_theme_polish_and_transitions(
                             fontname="helv",
                             color=accent,
                         )
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("exporters.themed_book_exporter", "line_356", _sup_exc, severity="debug")
 
                 # Bottom subtle rule + page folio (strictly inside bottom margin)
                 page.draw_line(
@@ -373,8 +377,9 @@ def _apply_theme_polish_and_transitions(
                         fontname="helv",
                         color=ink,
                     )
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.themed_book_exporter", "line_376", _sup_exc, severity="debug")
 
         out_bytes = doc.tobytes(garbage=3, deflate=True, clean=True)
         out_count = len(doc)

@@ -189,7 +189,9 @@ def _translate_embedded_pdf_images_detailed(
                                 translated_labels += int(vres.get("translated_count") or 0)
                                 translated_pages.add(p_idx)
                                 any_modified = True
-                        except Exception:
+                        except Exception as _sup_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("exporters.universal_exact_exporter", "line_192", _sup_exc, severity="debug")
                             continue
 
         if not any_modified:
@@ -337,7 +339,11 @@ def _translate_unique_texts(
             text=norm,
         )
         if tm_cache is not None:
-            cached = tm_cache.get(t_key)
+            cached = (
+                tm_cache.get_validated(t_key, norm)
+                if hasattr(tm_cache, "get_validated")
+                else tm_cache.get(t_key)
+            )
             if cached is not None:
                 if is_target_script_clean(cached, target_lang):
                     results[idx] = _apply_target_domain_rules(norm, cached, target_lang, domain)
@@ -373,8 +379,9 @@ def _translate_unique_texts(
     if callable(progress_cb):
         try:
             progress_cb(0, max(1, total_unique), f"TM cache hits: {tm_hits} · Remaining regions: {total_unique}")
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.universal_exact_exporter", "line_380", _sup_exc, severity="debug")
 
     for i in range(0, total_unique, step):
         if callable(cancel_check) and cancel_check():
@@ -386,8 +393,9 @@ def _translate_unique_texts(
             if callable(progress_cb):
                 try:
                     progress_cb(i, max(1, total_unique), "Finalization time budget reached — completing with saved pages")
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.universal_exact_exporter", "line_393", _sup_exc, severity="debug")
             break
         chunk = unique_to_translate[i : i + step]
         from translation.token_masker import (
@@ -411,8 +419,43 @@ def _translate_unique_texts(
                     retry_out = translate_texts_fn([_src_norm])
                     if retry_out and str(retry_out[0] or "").strip():
                         restored = str(retry_out[0])
-                except Exception:
-                    pass
+                except Exception as _ph_exc:
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident("exporters.universal_exact_exporter", "placeholder_retry", _ph_exc, severity="warning")
+
+            # Hard Completeness Gate (Step 1): if Hindi output is < 60% of English words,
+            # empty, or ends with a synthetic truncation ellipsis, retry once sentence-by-sentence!
+            _src_wc = len(re.findall(r"[A-Za-z0-9]+", _src_norm))
+            _out_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", (restored or "").strip()))
+            _trunc_ellip = bool(
+                re.search(r"(?:\.\.\.|…)\s*$", (restored or "").strip())
+                and not re.search(r"(?:\.\.\.|…)\s*$", _src_norm)
+            )
+            _is_hi_tgt = (target_lang or "").strip().lower() in ("hin", "hi")
+            if (
+                not (restored or "").strip()
+                or _trunc_ellip
+                or (_is_hi_tgt and _src_wc >= 8 and _out_wc < int(_src_wc * 0.60))
+            ):
+                try:
+                    from translation.indictrans2_translator import IndicTrans2Translator
+                    _sents = IndicTrans2Translator.split_long_paragraph_at_sentences(_src_norm, max_chars=240)
+                    if len(_sents) > 1 or not (restored or "").strip() or _trunc_ellip:
+                        _s_masked = [mask_non_translatable_tokens(s) for s in _sents]
+                        _s_outs = translate_texts_fn([p[0] for p in _s_masked])
+                        _s_restored = [
+                            unmask_non_translatable_tokens(str(o or ""), p[1])
+                            for o, p in zip(_s_outs, _s_masked)
+                            if str(o or "").strip()
+                        ]
+                        _cand = " ".join(_s_restored).strip()
+                        _cand_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", _cand))
+                        if _cand and (_cand_wc > _out_wc or _trunc_ellip or not (restored or "").strip()):
+                            restored = _cand
+                except Exception as _comp_exc:
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident("exporters.universal_exact_exporter", "completeness_retry", _comp_exc, severity="warning")
+
             cleaned = check_and_fix_language_grammar(restored, target_lang=target_lang)["corrected_text"]
             final_tr = _apply_target_domain_rules(_src_norm, cleaned or restored, target_lang, domain)
             newly_translated_pairs.append((tk, final_tr))
@@ -422,8 +465,9 @@ def _translate_unique_texts(
             try:
                 done_now = min(total_unique, i + len(chunk))
                 progress_cb(done_now, max(1, total_unique), f"Region {done_now}/{total_unique} · TM hits: {tm_hits}")
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.universal_exact_exporter", "line_464", _sup_exc, severity="debug")
 
     if tm_cache is not None and newly_translated_pairs:
         clean_tm_pairs = [
@@ -676,8 +720,9 @@ def export_exact_pdf_copy(
                 if callable(progress_cb):
                     try:
                         progress_cb(0.20 + 0.55 * (done_u / max(1, tot_u)), f"Finalizing layout regions ({det})")
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("exporters.universal_exact_exporter", "line_718", _sup_exc, severity="debug")
 
             translated_units = _translate_unique_texts(
                 unit_texts,
@@ -750,8 +795,9 @@ def export_exact_pdf_copy(
     if callable(progress_cb):
         try:
             progress_cb(0.80, "Reconstructing layout-identical PDF pages...")
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.universal_exact_exporter", "line_792", _sup_exc, severity="debug")
     rec = reconstruct_pdf_deterministic(
         working_pdf_bytes,
         page_layouts,
@@ -773,8 +819,9 @@ def export_exact_pdf_copy(
             if callable(progress_cb):
                 try:
                     progress_cb(0.90, f"Translating embedded diagrams across {len(remaining_pages)} page(s)...")
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.universal_exact_exporter", "line_815", _sup_exc, severity="debug")
             final_pdf_bytes, img_cnt_dig, lbl_cnt_dig, _ = _translate_embedded_pdf_images_detailed(
                 final_pdf_bytes,
                 translate_texts_fn=translate_texts_fn,
@@ -795,8 +842,9 @@ def export_exact_pdf_copy(
         with pymupdf.open(stream=final_pdf_bytes, filetype="pdf") as out_chk_doc:
             real_img_cnt = sum(len(pg.get_images(full=True)) for pg in out_chk_doc)
             actual_preserved_images = max(actual_preserved_images, int(real_img_cnt))
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.universal_exact_exporter", "line_837", _sup_exc, severity="debug")
 
     from translation.script_guard import audit_pdf_target_script
 

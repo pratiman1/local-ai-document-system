@@ -117,6 +117,32 @@ class TranslationMemoryCache:
                     return row[0]
         return None
 
+    def get_validated(self, key: str, source_text: str) -> Optional[str]:
+        """
+        Retrieves a cached translation ONLY if it is non-empty, not severely truncated
+        (< 30% of source length for multi-word sources >= 15 chars), and does not end
+        with a synthetic truncation ellipsis absent from the source. Otherwise evicts
+        the poisoned key from memory & SQLite WAL and returns None.
+        """
+        val = self.get(key)
+        if val is None:
+            return None
+        clean_src = normalize_segment_text(source_text)
+        clean_val = normalize_segment_text(val)
+        is_poisoned = False
+        if not clean_val:
+            is_poisoned = True
+        elif len(clean_src) >= 15 and len(clean_val) < max(4, int(len(clean_src) * 0.30)):
+            is_poisoned = True
+        elif (clean_val.endswith("...") or clean_val.endswith("…")) and not (
+            clean_src.endswith("...") or clean_src.endswith("…")
+        ):
+            is_poisoned = True
+        if is_poisoned:
+            self.delete_keys([key])
+            return None
+        return val
+
     def put_many(self, tenant_id: str, items: Sequence[Tuple[str, str]]) -> None:
         if not items:
             return

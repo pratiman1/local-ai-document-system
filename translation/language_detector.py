@@ -296,14 +296,16 @@ def detect_script_from_scanned_page(image: Image.Image, tesseract_cmd: Optional[
                     for known_script in SCRIPT_RANGES:
                         if known_script.lower() in script_val.lower():
                             return known_script
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("translation.language_detector", "line_299", _sup_exc, severity="debug")
     finally:
         if tmp_path and os.path.isfile(tmp_path):
             try:
                 os.remove(tmp_path)
-            except OSError:
-                pass
+            except OSError as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("translation.language_detector", "line_305", _sup_exc, severity="debug")
 
     return "Latin"
 

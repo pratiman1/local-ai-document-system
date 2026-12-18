@@ -49,8 +49,9 @@ def compute_default_max_batch_tokens(*, is_gpu_or_cloud: bool = False) -> int:
     if env_val:
         try:
             return max(64, int(env_val))
-        except ValueError:
-            pass
+        except ValueError as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("translation.fast_batch_scheduler", "line_52", _sup_exc, severity="debug")
     return 4096 if is_gpu_or_cloud else 512
 
 
@@ -256,8 +257,9 @@ def schedule_and_translate_units(
     if tm_cache is not None and tm_write_pairs:
         try:
             tm_cache.put_many(tenant_id, tm_write_pairs)
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("translation.fast_batch_scheduler", "line_259", _sup_exc, severity="debug")
 
     bucketed_pad_tokens = _compute_padding_tokens(bucketed_length_batches)
     if naive_pad_tokens > 0:

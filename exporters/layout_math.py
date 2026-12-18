@@ -82,7 +82,9 @@ def resolve_script_font_path(target_lang: str) -> Optional[str]:
                     if kw in p.name.lower().replace("-", "").replace("_", "").replace(" ", ""):
                         found_path = str(p)
                         break
-            except OSError:
+            except OSError as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.layout_math", "line_85", _sup_exc, severity="debug")
                 continue
             if found_path:
                 break
@@ -171,7 +173,9 @@ def _stamp_htmlbox_with_exact_unicode(
                     raw_x,
                 )
                 doc.update_stream(xid, silenced)
-        except Exception:
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.layout_math", "line_174", _sup_exc, severity="debug")
             continue
 
     # Emit exact searchable NFC Unicode layer via PDF /ActualText (render_mode=3 = invisible)
@@ -923,8 +927,9 @@ def _draw_line_safe(
                 color=color,
             )
             return
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "line_926", _sup_exc, severity="debug")
 
     # Primary path for Indic / Arabic / Urdu / Unicode: HarfBuzz-shaped insert_htmlbox
     if hasattr(page, "insert_htmlbox"):
@@ -980,8 +985,9 @@ def _draw_line_safe(
                 # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
                 if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
                     return
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.layout_math", "line_983", _sup_exc, severity="debug")
 
     # Secondary fallback: Embed matched script TTF/OTF font if installed on system/repo
     font_path = resolve_script_font_path(target_lang)
@@ -997,8 +1003,9 @@ def _draw_line_safe(
                 color=color,
             )
             return
-        except Exception:
-            pass
+        except Exception as _sup_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.layout_math", "line_1000", _sup_exc, severity="debug")
 
     # Last-resort fallback when no external TTF is installed
     try:
@@ -1010,8 +1017,9 @@ def _draw_line_safe(
             fontname="helv",
             color=color,
         )
-    except Exception:
-        pass
+    except Exception as _sup_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "line_1013", _sup_exc, severity="debug")
 
 
 def map_source_indents_em(
@@ -1360,8 +1368,9 @@ def reconstruct_pdf_deterministic(
                     img_none = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
                     gfx_none = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
                     page.apply_redactions(images=img_none, graphics=gfx_none)
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("exporters.layout_math", "line_1363", _sup_exc, severity="debug")
 
             # Pass 2: Deterministic obstacle-aware fitting & rendering
             _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
@@ -1449,20 +1458,40 @@ def reconstruct_pdf_deterministic(
                 color_rgb = reg.get("color_rgb", [0.0, 0.0, 0.0])
                 bold = bool(reg.get("bold", False))
                 placed_lines = list(fit.get("placed_lines") or [])
-                if not placed_lines and str(t_text or "").strip():
-                    # Hard anti-blank guard: if obstacle solver returned 0 lines for non-empty
-                    # translated text, render directly into reg["bbox"] via HarfBuzz HTML box!
+                if (not placed_lines or not fit.get("fits_strictly", True)) and str(t_text or "").strip():
+                    # Hard anti-truncation & anti-blank guard: NEVER drop overflowing lines!
+                    # Expand downward into any clear vertical space before the next obstacle/region
+                    # and let HarfBuzz `insert_htmlbox` step the font size down smoothly so 100% of
+                    # the paragraph renders without losing a single word.
+                    exp_y1 = float(rb[3])
+                    page_bottom_lim = float(page.rect.y1) - 20.0
+                    # Find nearest blocking obstacle or subsequent text region below rb[3] in same horizontal column
+                    next_floor = page_bottom_lim
+                    for obs in reg_obstacles:
+                        ob = obs.get("bbox")
+                        if ob and len(ob) >= 4:
+                            if float(ob[2]) > float(rb[0]) + 4.0 and float(ob[0]) < float(rb[2]) - 4.0 and float(ob[1]) >= float(rb[3]) - 2.0:
+                                next_floor = min(next_floor, float(ob[1]) - 3.0)
+                    for other_reg in ordered_regions:
+                        if str(other_reg.get("region_id", "")) == rid:
+                            continue
+                        ob = other_reg.get("bbox")
+                        if ob and len(ob) >= 4:
+                            if float(ob[2]) > float(rb[0]) + 4.0 and float(ob[0]) < float(rb[2]) - 4.0 and float(ob[1]) >= float(rb[3]) - 1.0:
+                                next_floor = min(next_floor, float(ob[1]) - 2.0)
+                    exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
+                    expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
                     if _render_region_as_html_paragraphs(
                         page,
-                        reg["bbox"],
+                        expanded_bbox,
                         t_text,
-                        source_paragraphs=None,
+                        source_paragraphs=src_paras,
                         font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
                         bold=bold,
                         color_rgb=color_rgb,
                         target_lang=target_lang,
                         alignment=str(reg.get("alignment", "left")),
-                        s_min=s_min,
+                        s_min=min(float(s_min), 5.5),
                     ):
                         paragraph_mode_regions += 1
                         continue

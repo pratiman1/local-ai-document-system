@@ -65,8 +65,9 @@ class ConsistencyMemory:
                     target_val = val.get("hindi") if isinstance(val, dict) else str(val)
                     if target_val:
                         self.register_term(term, target_val, page_number=1)
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("translation.consistency_memory", "line_68", _sup_exc, severity="debug")
 
     def register_term(self, src_term: str, tgt_term: str, page_number: int = 1):
         """Registers a canonical source -> target term mapping within bounded memory."""

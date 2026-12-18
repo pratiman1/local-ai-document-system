@@ -570,8 +570,9 @@ def write_structured_pdf(
                                 + b"\nEMC\n"
                             )
                             doc.update_stream(last_xref, wrapped)
-                    except Exception:
-                        pass
+                    except Exception as _sup_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("exporters.format_writers", "line_573", _sup_exc, severity="debug")
 
             if pg.get("show_footer") or pg.get("show_page_numbers", True):
                 ftr_bits = []

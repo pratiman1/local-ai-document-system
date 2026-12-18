@@ -104,7 +104,7 @@ class Translator(ABC):
         texts: List[str],
         source: str,
         target: str,
-        max_length: int = 256,
+        max_length: int = 512,
     ) -> List[TranslationOutput]:
         """Translates a batch of texts. Default implementation invokes translate() in a loop."""
         return [self.translate(t, source=source, target=target) for t in texts]

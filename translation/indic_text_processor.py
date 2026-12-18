@@ -573,8 +573,9 @@ class GlossaryManager:
                                         oblique_dict[plural_s.capitalize()] = hi_oblique
                                         oblique_dict[plural_s + "'s"] = hi_oblique
                                         oblique_dict[plural_s + "’s"] = hi_oblique
-                except Exception:
-                    pass
+                except Exception as _sup_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("translation.indic_text_processor", "line_576", _sup_exc, severity="debug")
 
         # 2. Check standard source_lang.json (e.g. mal.json, eng.json, hin.json)
         # Strictly load ONLY entries explicitly keyed for target language `tgt`.
@@ -596,8 +597,9 @@ class GlossaryManager:
                         for k, v in data.items():
                             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
                                 glossary_dict[k.strip()] = v.strip()
-            except Exception:
-                pass
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("translation.indic_text_processor", "line_599", _sup_exc, severity="debug")
 
         self._oblique_cache[cache_key] = oblique_dict
         self._cache[cache_key] = glossary_dict
