@@ -1039,29 +1039,30 @@ def download_model_to_disk(
             else:
                 try:
                     import ctranslate2
+                    from services.hardware_accelerator import detect_hardware_profile
+                    from tools.convert_indictrans2_ct2 import (
+                        copy_tokenizer_and_config_assets,
+                        register_indictrans_ct2_loader,
+                    )
+
+                    register_indictrans_ct2_loader()
+                    _is_cuda_dl = detect_hardware_profile().get("device") == "cuda"
+                    _ct2_quant = "float16" if _is_cuda_dl else "int8"
                     converter = ctranslate2.converters.TransformersConverter(
                         str(download_dir),
-                        load_as_float16=False,
+                        load_as_float16=_is_cuda_dl,
+                        low_cpu_mem_usage=True,
+                        trust_remote_code=True,
                     )
                     converter.convert(
                         output_dir=str(target_dir),
-                        quantization="int8",
+                        quantization=_ct2_quant,
                         force=True,
                     )
-                    # Copy tokenizer/config files alongside model.bin for IndicTransTokenizer
-                    for f in download_dir.iterdir():
-                        if f.is_file() and (
-                            "tokenizer" in f.name.lower()
-                            or "spm" in f.name.lower()
-                            or "vocab" in f.name.lower()
-                            or f.name.lower().endswith((".json", ".model", ".py"))
-                        ):
-                            dst = target_dir / f.name
-                            if not dst.exists():
-                                shutil.copy2(f, dst)
+                    copy_tokenizer_and_config_assets(download_dir, target_dir)
                 except Exception as exc:
                     raise RuntimeError(
-                        f"CTranslate2 INT8 conversion failed for `{repo_id}` -> `{target_dir}`: {exc}"
+                        f"CTranslate2 {_ct2_quant if '_ct2_quant' in locals() else 'INT8/FP16'} conversion failed for `{repo_id}` -> `{target_dir}`: {exc}"
                     ) from exc
                 finally:
                     shutil.rmtree(download_dir, ignore_errors=True)

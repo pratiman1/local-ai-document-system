@@ -2565,6 +2565,14 @@ def run_multilang_processing_stages(
                                     return [str(getattr(o, "translated_text", o)) for o in outs]
                                 return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
 
+                            setattr(
+                                _batch_cb_exact,
+                                "_is_ct2_cuda",
+                                bool(
+                                    getattr(active_tr_obj, "_ct2_translator", None) is not None
+                                    and getattr(active_tr_obj, "_device", None) == "cuda"
+                                ),
+                            )
                             batch_cb_exact = _batch_cb_exact
 
                         # Scale the exact-copy time budget with book size (180 s + 4 s/page) so long books

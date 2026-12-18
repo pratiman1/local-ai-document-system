@@ -437,6 +437,70 @@ def test_phase3_batched_retries_consolidate_to_one_call_per_category():
     assert all("Therefore" not in r and "solution" not in r for r in out)
 
 
+def test_phase4_ct2_cuda_token_batching_and_single_translate_path(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from translation.indictrans2_translator import IndicTrans2Translator
+
+    en_dir = tmp_path / "en-indic"
+    en_dir.mkdir(parents=True)
+    (en_dir / "model.bin").write_bytes(b"fake_ct2_fp16")
+    (en_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    tr = IndicTrans2Translator(models_root=tmp_path)
+    captured = []
+
+    class _FakeCT2Cuda:
+        def translate_batch(self, source_tokens, **kwargs):
+            captured.append((source_tokens, dict(kwargs)))
+            return [SimpleNamespace(hypotheses=[["<s>", "▁कोशिका", "▁विश्लेषण", "।", "</s>"]]) for _ in source_tokens]
+
+    class _FakeIndicTok:
+        unk_token = "<unk>"
+        src_decoder = {0: "<s>", 1: "<pad>", 2: "</s>", 10: "eng_Latn", 11: "hin_Deva", 12: "▁Cell"}
+        switched_input = 0
+
+        def _switch_to_input_mode(self):
+            self.switched_input += 1
+
+        def __call__(self, text, src_lang="", truncation=True, max_length=512):
+            return {"input_ids": [10, 11, 12, 2]}
+
+        def convert_tokens_to_string(self, toks):
+            return "".join(toks).replace("▁", " ").strip()
+
+    class _FakeIP:
+        def preprocess_batch(self, texts, src_lang, tgt_lang):
+            return list(texts)
+
+        def postprocess_batch(self, texts, lang):
+            return list(texts)
+
+    tr._current_direction = "en-indic"
+    tr._device = "cuda"
+    tr._ct2_translator = _FakeCT2Cuda()
+    tr._tokenizer = _FakeIndicTok()
+    tr._ip = _FakeIP()
+    tr._model = None  # Pure CT2 directory has no PyTorch _model loaded!
+    tr.configure_decoding(num_beams=4, batch_size=64)
+
+    # 1. Batch of 120 sentences on CUDA CT2 runs in ONE 8192-token C++ batch call (not split at 64!)
+    outs = tr.translate_batch(["Cell study."] * 120, source="eng", target="hin")
+    assert len(outs) == 120
+    assert len(captured) == 1
+    toks_in, kw = captured[0]
+    assert toks_in[0] == ["eng_Latn", "hin_Deva", "▁Cell", "</s>"]
+    assert kw["batch_type"] == "tokens"
+    assert kw["max_batch_size"] == 8192
+    assert "callback" not in kw
+    assert outs[0].translated_text == "कोशिका विश्लेषण।"
+
+    # 2. Single-sentence `translate()` ALSO routes through CT2 cleanly when `self._model is None`
+    single_out = tr.translate("Cell study.", source="eng", target="hin")
+    assert single_out.translated_text == "कोशिका विश्लेषण।"
+
+
+
 
 
 

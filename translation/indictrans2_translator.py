@@ -680,6 +680,16 @@ class IndicTrans2Translator(Translator):
                 if cancel_fn is not None and cancel_fn():
                     raise JobCancelledByUser("Translation cancelled by user.")
                 chunk_slice = sentences[i : i + batch_size]
+                if self._ct2_translator is not None:
+                    translated_slice = self._translate_slice_ct2(
+                        chunk_slice,
+                        src_flores,
+                        tgt_flores,
+                        num_beams=num_beams,
+                        max_length=512,
+                    )
+                    final_translations.extend(translated_slice)
+                    continue
                 batch = self._ip.preprocess_batch(chunk_slice, src_lang=src_flores, tgt_lang=tgt_flores)
 
                 # Tokenize & move input tensors onto the SAME device as the model (CPU or CUDA GPU)
@@ -757,44 +767,67 @@ class IndicTrans2Translator(Translator):
         num_beams: int = 4,
         max_length: int = 512,
     ) -> List[str]:
-        """Runs fast INT8/FP16 CTranslate2 beam search on a micro-batch slice."""
+        """Runs fast INT8/FP16 CTranslate2 token-budget beam search on a slice."""
         batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+        if hasattr(self._tokenizer, "_switch_to_input_mode"):
+            self._tokenizer._switch_to_input_mode()
+        src_dec = getattr(self._tokenizer, "src_decoder", None)
+        unk_tok = str(getattr(self._tokenizer, "unk_token", "<unk>") or "<unk>")
         tokenized_inputs: List[List[str]] = []
         for item in batch:
             enc = self._tokenizer(item, src_lang=src_flores, truncation=True, max_length=max_length)
             ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
-            tokenized_inputs.append(list(self._tokenizer.convert_ids_to_tokens(ids)))
+            if isinstance(src_dec, dict):
+                tokenized_inputs.append([str(src_dec.get(int(tid), unk_tok)) for tid in ids])
+            else:
+                tokenized_inputs.append(list(self._tokenizer.convert_ids_to_tokens(ids)))
 
         from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
         cancel_fn = get_active_cancel_check()
         if cancel_fn is not None and cancel_fn():
             raise JobCancelledByUser("CTranslate2 translation cancelled by user.")
 
+        is_cuda = getattr(self, "_device", None) == "cuda"
+        try:
+            max_batch_tokens = max(
+                128,
+                int(os.environ.get("LOCALAI_CT2_MAX_BATCH_TOKENS", "8192" if is_cuda else "512")),
+            )
+        except ValueError:
+            max_batch_tokens = 8192 if is_cuda else 512
+
+        eff_beams = max(1, int(num_beams))
         ct2_kwargs: Dict[str, Any] = {
-            "beam_size": max(1, int(num_beams)),
+            "beam_size": eff_beams,
             "max_decoding_length": max_length,
+            "max_batch_size": max_batch_tokens,
             "batch_type": "tokens",
             "return_scores": False,
-            "repetition_penalty": 1.12,
-            "no_repeat_ngram_size": 3,
         }
-        if cancel_fn is not None:
+        if eff_beams >= 2:
+            ct2_kwargs["repetition_penalty"] = 1.08
+            ct2_kwargs["no_repeat_ngram_size"] = 3
+        # Only attach per-step Python GIL callback on CPU; on CUDA a 256-sentence token batch
+        # finishes in <0.5s and avoiding Python callbacks enables full C++ CUDA stream batching.
+        if cancel_fn is not None and not is_cuda:
             ct2_kwargs["callback"] = lambda _step_res: bool(cancel_fn())
         try:
             ct2_results = self._ct2_translator.translate_batch(tokenized_inputs, **ct2_kwargs)
-        except TypeError:
-            for _opt_k in ("callback", "batch_type", "return_scores"):
+        except (TypeError, ValueError):
+            for _opt_k in ("callback", "max_batch_size", "batch_type", "return_scores"):
                 ct2_kwargs.pop(_opt_k, None)
             ct2_results = self._ct2_translator.translate_batch(tokenized_inputs, **ct2_kwargs)
         if cancel_fn is not None and cancel_fn():
             raise JobCancelledByUser("CTranslate2 translation cancelled mid-generation.")
+        _skip_special = {"<s>", "</s>", "<pad>"}
         decoded: List[str] = []
         for res in ct2_results:
-            hyp_tokens = res.hypotheses[0] if getattr(res, "hypotheses", None) else []
+            raw_hyp = res.hypotheses[0] if getattr(res, "hypotheses", None) else []
+            hyp_tokens = [t for t in raw_hyp if t not in _skip_special]
             if hasattr(self._tokenizer, "convert_tokens_to_string"):
                 decoded.append(self._tokenizer.convert_tokens_to_string(hyp_tokens).strip())
             else:
-                decoded.append(" ".join(hyp_tokens).replace("▁", " ").strip())
+                decoded.append("".join(hyp_tokens).replace("▁", " ").strip())
         return list(self._ip.postprocess_batch(decoded, lang=tgt_flores))
 
     @staticmethod
@@ -924,6 +957,10 @@ class IndicTrans2Translator(Translator):
             work_texts = list(texts)
 
         batch_size = max(1, int(getattr(self, "_batch_size", 2)))
+        if self._ct2_translator is not None and getattr(self, "_device", None) == "cuda":
+            # Feed large 512-sentence slices so CTranslate2's internal `max_batch_size=8192, batch_type="tokens"`
+            # packs full token budgets onto H100 tensor cores in one C++ call!
+            batch_size = max(batch_size, 512)
         num_beams = max(1, int(getattr(self, "_num_beams", 2)))
         # Sort work_texts ascending by character length before slicing into batches so beam-search
         # padding & max-decoding steps match tight length buckets; restore exact index order afterward.

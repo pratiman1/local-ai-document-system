@@ -137,12 +137,18 @@ _SCHOLARLY_CITE_UNIT_RE = re.compile(
 def resolve_pipeline_batch_size(translator: Optional[Any] = None) -> int:
     """
     Resolves optimal neural translation batch size from hardware profile & environment
-    (CUDA GPU: 64-128 sentences per call; CPU: 4 sentences per call).
+    (CTranslate2 CUDA: 256 sentences / 8192 tokens; HF CUDA: 64-128; CPU: 4).
     """
+    if (
+        translator is not None
+        and getattr(translator, "_ct2_translator", None) is not None
+        and getattr(translator, "_device", None) == "cuda"
+    ):
+        return 256
     env_raw = os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE")
     if env_raw:
         try:
-            return max(1, min(128, int(env_raw)))
+            return max(1, min(256, int(env_raw)))
         except ValueError:
             pass
     tr_bs = getattr(translator, "_batch_size", None) if translator is not None else None

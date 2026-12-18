@@ -363,22 +363,25 @@ def _translate_unique_texts(
             logger.warning("Could not evict poisoned TM keys: %s", _evict_exc)
 
     if batch_size is None:
-        env_raw = os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE")
-        if env_raw:
-            try:
-                batch_size = max(1, min(128, int(env_raw)))
-            except ValueError:
-                batch_size = 4
+        if bool(getattr(translate_texts_fn, "_is_ct2_cuda", False)):
+            batch_size = 256
         else:
-            try:
-                from services.hardware_accelerator import detect_hardware_profile
-                _hp = detect_hardware_profile()
-                if _hp.get("device") == "cuda":
-                    batch_size = max(16, min(128, int(_hp.get("recommended_batch_size") or 64)))
-                else:
-                    batch_size = max(1, min(8, int(_hp.get("recommended_batch_size") or 4)))
-            except Exception:
-                batch_size = 4
+            env_raw = os.environ.get("LOCALAI_INDICTRANS_BATCH_SIZE")
+            if env_raw:
+                try:
+                    batch_size = max(1, min(256, int(env_raw)))
+                except ValueError:
+                    batch_size = 4
+            else:
+                try:
+                    from services.hardware_accelerator import detect_hardware_profile
+                    _hp = detect_hardware_profile()
+                    if _hp.get("device") == "cuda":
+                        batch_size = max(16, min(128, int(_hp.get("recommended_batch_size") or 64)))
+                    else:
+                        batch_size = max(1, min(8, int(_hp.get("recommended_batch_size") or 4)))
+                except Exception:
+                    batch_size = 4
 
     newly_translated_pairs: List[Tuple[str, str]] = []
     step = max(1, int(batch_size))
