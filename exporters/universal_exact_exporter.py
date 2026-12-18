@@ -478,8 +478,14 @@ def _translate_unique_texts(
                         ]
                         _cand = " ".join(_s_restored).strip()
                         _cand_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", _cand))
-                        if _cand and (_cand_wc > _out_wc or _trunc_ellip or not (restored or "").strip()):
+                        if _cand and not detect_placeholder_corruption(_cand) and (_cand_wc > _out_wc or _trunc_ellip or not (restored or "").strip()):
                             restored = _cand
+                        elif _cand and detect_placeholder_corruption(_cand):
+                            # Unmasked fallback for completeness retry too so IT2./ID1> never reaches PDF
+                            _u2_outs = translate_texts_fn(_sents)
+                            _u2_cand = " ".join(str(o or "").strip() for o in _u2_outs if str(o or "").strip()).strip()
+                            if _u2_cand and not detect_placeholder_corruption(_u2_cand):
+                                restored = _u2_cand
                 except Exception as _comp_exc:
                     from services.runtime_incident_store import record_runtime_incident
                     record_runtime_incident("exporters.universal_exact_exporter", "completeness_retry", _comp_exc, severity="warning")

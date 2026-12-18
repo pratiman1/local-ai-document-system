@@ -48,11 +48,11 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"|(?:Escherichia|Saccharomyces|Drosophila|Caenorhabditis|Arabidopsis|Mus|Homo|Bacillus|Streptococcus|Salmonella)\s+[a-z]{3,})\b"
         ),
     ),
-    # Chemical / fluorescent base analogue labels (2-AP, 3-MI, 6-MI, 6-MAP, pyrrolo-dC, tCO, tC, dC, 5-BrdU)
+    # Chemical / fluorescent base analogue labels (2-AP, 3-MI, 6-MI, 6-MAP, pyrrolo-dC, tCnitro, tCO, tC, dC, 5-BrdU)
     (
         "CHEM_LABEL",
         re.compile(
-            r"(?<![A-Za-z0-9_#])(?:\d+-(?:AP|MI|MAP|BrdU|mC|hmC|oxoG|fC|caC)|pyrrolo-dC|tCO|tC|d[ACGTU]MP|d[ACGTU]TP|dNTPs?|d[ACGTU])(?![A-Za-z0-9_#])"
+            r"(?<![A-Za-z0-9_#])(?:\d+-(?:AP|MI|MAP|BrdU|mC|hmC|oxoG|fC|caC)|pyrrolo-dC|tCnitro|tC-nitro|tCO|tC|d[ACGTU]MP|d[ACGTU]TP|dNTPs?|d[ACGTU])(?![A-Za-z0-9_#])"
         ),
     ),
     # Nucleotide / sequence runs >= 4 chars made strictly of A, C, G, T, U, N (e.g. ATCGA, AUCAGC)
@@ -433,17 +433,20 @@ def repair_spaced_urls(text: str) -> str:
 def verify_mask_survival(restored_text: str, token_map: Dict[str, str]) -> Dict[str, Any]:
     """
     Verifies that 100% of masked non-translatable tokens survived NMT/LLM processing
-    and were restored verbatim in `restored_text`.
+    with AT LEAST the same occurrence count as in `token_map` (catching partial drops
+    like DNA 13 -> 7) and zero leftover placeholder artifacts.
     """
     if not token_map:
         return {"all_survived": True, "missing_tokens": [], "total_masked": 0}
     txt = str(restored_text or "")
-    missing: List[str] = []
+    expected_counts: Dict[str, int] = {}
     for _key, orig in token_map.items():
-        if orig not in txt:
-            missing.append(orig)
+        if orig:
+            expected_counts[orig] = expected_counts.get(orig, 0) + 1
+    missing: List[str] = [orig for orig, exp_c in expected_counts.items() if txt.count(orig) < exp_c]
+    leftover = re.findall(r"⟦(?:#\d{3}#|[A-Z]{2}\d{3})⟧", txt)
     return {
-        "all_survived": len(missing) == 0,
+        "all_survived": (len(missing) == 0 and len(leftover) == 0),
         "missing_tokens": missing,
         "total_masked": len(token_map),
     }

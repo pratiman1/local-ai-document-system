@@ -51,7 +51,7 @@ PROTECTED_EXACT_TERMS: Set[str] = {
     "coli", "cerevisiae", "melanogaster", "elegans", "thaliana", "musculus", "sapiens",
     "subtilis", "pneumoniae", "aureus", "typhimurium", "pombe", "Escherichia", "Saccharomyces",
     "Drosophila", "Caenorhabditis", "Arabidopsis", "Bacillus", "Streptococcus", "Salmonella",
-    "dC", "tC", "tCO", "Affymetrix",
+    "dC", "tC", "tCO", "tCnitro", "Affymetrix",
 }
 
 _PROTECTED_UPPER: Set[str] = {t.upper() for t in PROTECTED_EXACT_TERMS}
@@ -90,12 +90,12 @@ _DEV_ACRONYM_RE = re.compile(
     r"(?<![\u0900-\u097F])(?:एमटीडीएनए|एमआरएनए|टीआरएनए|आरआरएनए|सीडीएनए|डीएनए|आरएनए|एटीपी|एडीपी|जीटीपी|पीसीआर"
     r"|3-एम[।.]?\s*आई|6-मी|6-एमएपी|पायर?रोलो-?(?:डीसी|dC)|एफिमेट्रिक्स)(?![\u0900-\u097F])"
 )
-# Extra 1 + Item 6: Glossary consistency checks (source English term -> candidate Hindi renderings)
+# Extra 1 + Item 6: Glossary consistency checks (source English term -> ALL candidate Hindi spelling variants)
 _GLOSSARY_CONSISTENCY_GROUPS: Dict[str, Tuple[str, ...]] = {
-    "senescence": ("सेनेसेंस", "सेनेसेन्स", "संवेदना", "संवेदन", "वृद्धावस्था"),
-    "quiescence": ("क्वाइएसेंस", "शांति", "शांतता"),
+    "senescence": ("सेनेसेंस", "सेनसेन्स", "सेनेसेन्स", "संवेदना", "संवेदन", "वृद्धावस्था"),
+    "quiescence": ("क्वाइएसेंस", "क्वाइसेंस", "शांति", "शांतता"),
     "damage": ("क्षति", "नुकसान", "हानि"),
-    "mutation": ("उत्परिवर्तन", "परिवर्तन"),
+    "mutation": ("उत्परिवर्तन",),
     "induction": ("प्रेरण", "शामिल करना"),
 }
 # Placeholder-corruption detector: catches leaked/mangled placeholder fragments (ID1>, IT1., IG4., ⟦, ⟧, stray #)
@@ -191,13 +191,21 @@ def audit_page_texts(en_text: str, hi_text: str, page_number: int) -> Dict[str, 
     # Exact per-page protected term count parity (EN vs HI)
     term_count_mismatches: List[Dict[str, Any]] = []
     for _cterm in _COUNT_CHECKED_TERMS:
-        _cpat = re.compile(rf"(?<![A-Za-z0-9\-]){re.escape(_cterm)}(?![A-Za-z0-9\-])")
-        # Treat DNAchips in EN as DNA for count parity
+        # Allow hyphens next to FRET (e.g. FRET-donor / FRET-acceptor) in both EN and HI
+        if _cterm == "FRET":
+            _cpat = re.compile(r"(?<![A-Za-z0-9])FRET(?![A-Za-z0-9])")
+        else:
+            _cpat = re.compile(rf"(?<![A-Za-z0-9\-]){re.escape(_cterm)}(?![A-Za-z0-9\-])")
         _en_for_c = re.sub(r"\bDNAchips\b", "DNA chips", en_clean) if _cterm == "DNA" else en_clean
         _en_c = len(_cpat.findall(_en_for_c))
         _hi_c = len(_cpat.findall(hi_clean))
         if _en_c != _hi_c:
             term_count_mismatches.append({"term": _cterm, "en": _en_c, "hi": _hi_c})
+
+    # Parenthesis balance check: count "(" and ")" in EN and HI per page
+    en_open_p, en_close_p = en_clean.count("("), en_clean.count(")")
+    hi_open_p, hi_close_p = hi_clean.count("("), hi_clean.count(")")
+    parens_balanced = (hi_open_p == hi_close_p) and (en_open_p != en_close_p or hi_open_p == en_open_p)
 
     # Detached bullets
     detached_bullets = sum(1 for ln in hi_lines if _DETACHED_BULLET_RE.match(ln))
@@ -225,6 +233,9 @@ def audit_page_texts(en_text: str, hi_text: str, page_number: int) -> Dict[str, 
         "placeholder_corrupt_count": len(placeholder_corrupt),
         "placeholder_corrupt_sample": placeholder_corrupt[:6],
         "term_count_mismatches": term_count_mismatches,
+        "en_parens": [en_open_p, en_close_p],
+        "hi_parens": [hi_open_p, hi_close_p],
+        "parens_balanced": parens_balanced,
         "glossary_variants": glossary_variants,
         "detached_bullets": detached_bullets,
         "en_digit_count": len(en_digits),
@@ -273,6 +284,11 @@ def audit_pdfs(
         for r in rows
         if r["term_count_mismatches"]
     ]
+    pages_paren_mismatch = [
+        {"page": r["page"], "en": r["en_parens"], "hi": r["hi_parens"]}
+        for r in rows
+        if not r["parens_balanced"]
+    ]
     total_detached_bullets = sum(r["detached_bullets"] for r in rows)
     pages_missing_digits = [r["page"] for r in rows if not r["all_digits_preserved"]]
 
@@ -295,6 +311,7 @@ def audit_pdfs(
         "zero_dev_acronyms": total_dev_acronyms == 0,
         "zero_placeholder_corruption": total_placeholder_corrupt == 0,
         "protected_term_counts_match": len(pages_term_mismatches) == 0,
+        "parens_balanced": len(pages_paren_mismatch) == 0,
         "glossary_consistent": len(inconsistent_glossary) == 0,
     }
     return {
@@ -313,6 +330,7 @@ def audit_pdfs(
             "total_dev_acronyms": total_dev_acronyms,
             "total_placeholder_corrupt": total_placeholder_corrupt,
             "pages_term_mismatches": pages_term_mismatches,
+            "pages_paren_mismatch": pages_paren_mismatch,
             "inconsistent_glossary": inconsistent_glossary,
             "total_detached_bullets": total_detached_bullets,
             "pages_missing_digits": pages_missing_digits,
@@ -348,6 +366,7 @@ def _print_table(report: Dict[str, Any]) -> None:
     print(f"Devanagari acronyms    : {s['total_dev_acronyms']}  (target == 0)")
     print(f"Placeholder corruption : {s['total_placeholder_corrupt']}  (target == 0)")
     print(f"Term count mismatches  : {len(s['pages_term_mismatches'])}  {s['pages_term_mismatches'][:5]}")
+    print(f"Paren balance mismatch : {len(s['pages_paren_mismatch'])}  {s['pages_paren_mismatch'][:5]}")
     print(f"Glossary drift terms   : {len(s['inconsistent_glossary'])}  {s['inconsistent_glossary']}")
     print(f"Detached bullets       : {s['total_detached_bullets']}  (target == 0)")
     print(f"Pages missing digits   : {len(s['pages_missing_digits'])}  {s['pages_missing_digits'][:15]}")

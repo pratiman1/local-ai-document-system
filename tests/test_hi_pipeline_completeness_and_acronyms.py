@@ -347,3 +347,55 @@ def test_placeholder_corruption_detector_and_term_count_parity():
     assert bad["placeholder_corrupt_count"] >= 2
     bad_terms = {m["term"] for m in bad["term_count_mismatches"]}
     assert {"mtDNA", "3-MI", "6-MI", "6-MAP", "ATP", "tC", "tCO", "FRET"} <= bad_terms
+
+
+def test_v5_occurrence_survival_glossary_grammar_scope_tcnitro_and_parens():
+    from tools.hi_quality_audit import audit_page_texts
+
+    # 1. verify_mask_survival must catch partial drops (DNA 3 -> 2)
+    tmap = {"⟦#000#⟧": "DNA", "⟦#001#⟧": "DNA", "⟦#002#⟧": "DNA"}
+    assert verify_mask_survival("DNA और DNA दो बार।", tmap)["all_survived"] is False
+    assert verify_mask_survival("DNA, DNA और DNA तीन बार।", tmap)["all_survived"] is True
+
+    # 2. Glossary grammar: "induction of senescence and apoptosis" -> "के प्रेरण को" (never "को प्रेरण")
+    g_out = apply_pre_editor_hindi_rules(
+        "Therefore, the induction of senescence and apoptosis is considered part of a strategy.",
+        "इसलिए सेनेसेंस और एपोप्टोसिस को प्रेरण कैंसर से सुरक्षा की रणनीति का हिस्सा माना जाता है।",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "के प्रेरण को" in g_out and "को प्रेरण" not in g_out
+
+    # 3. Glossary scope: "a mutation is a change in the base sequence" keeps परिवर्तन for "change"!
+    m_out = apply_pre_editor_hindi_rules(
+        "In contrast to DNA damage, a mutation is a change in the base sequence of the DNA.",
+        "DNA क्षति के विपरीत, एक उत्परिवर्तन DNA के आधार अनुक्रम में एक परिवर्तन है।",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "एक उत्परिवर्तन DNA के आधार अनुक्रम में एक परिवर्तन है" in m_out
+
+    # 4. Spelling variants normalized ("सेनसेन्स" -> "सेनेसेंस", "क्वाइसेंस" -> "क्वाइएसेंस")
+    sp_out = apply_pre_editor_hindi_rules(
+        "Senescence and quiescence differ.",
+        "सेनसेन्स और क्वाइसेंस भिन्न हैं।",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "सेनेसेंस" in sp_out and "सेनसेन्स" not in sp_out
+    assert "क्वाइएसेंस" in sp_out and "क्वाइसेंस" not in sp_out
+
+    # 5. Page 40: "6-MI आइ.,6-MAP", "TC निट्रो" -> "tCnitro", "tC ओ।" -> "tCO", "वी. आई." -> "VI", "आर. बी. एस." -> "RBS"
+    p40_out = apply_pre_editor_hindi_rules(
+        "3-MI, 6-MI, 6-MAP, tCnitro, tCO, VI, RBS",
+        "3-MI, 6-MI आइ.,6-MAP, TC निट्रो, tC ओ।, वी. आई., आर. बी. एस.",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "6-MI आइ." not in p40_out and "tCnitro" in p40_out and "tCO" in p40_out and "VI" in p40_out and "RBS" in p40_out
+
+    # 6. Audit parenthesis balance check
+    unbal = audit_page_texts("Yield (0.68) reduced (appr. 100 times).", "उपज (0.68) कम 100 गुना)।", 40)
+    assert unbal["parens_balanced"] is False
+    bal = audit_page_texts("Yield (0.68) reduced (appr. 100 times).", "उपज (0.68) कम (लगभग 100 गुना)।", 40)
+    assert bal["parens_balanced"] is True

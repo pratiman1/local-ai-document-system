@@ -91,12 +91,15 @@ def apply_pre_editor_hindi_rules(
         (r'एम[।.]\s*आर\s*["\']?NE', "mRNA"),
         (r"3-एम[।.]\s*आई[।.]?", "3-MI"),
         (r"6-एम[।.]\s*आई[।.]?", "6-MI"),
+        (r"6-MI\s*आइ[।.]?,?", "6-MI,"),
         (r"6-मी[।.]", "6-MI"),
         (r"6-एमएपी", "6-MAP"),
         (r"पायर?रोलो-(?:डीसी|dC)", "pyrrolo-dC"),
         (r"एफिमेट्रिक्स", "Affymetrix"),
         (r"वी[।.]\s*आई[।.]?", "VI"),
-        (r"TC\s*निट्रो", "tC-nitro"),
+        (r"tC\s*ओ[।.]?", "tCO"),
+        (r"TC\s*निट्रो", "tCnitro"),
+        (r"FRET\s*-\s*", "FRET-"),
         (r"डी[।.]\s*एन[।.]\s*ए[।.]?", "DNA"),
         (r"टी[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "tRNA"),
         (r"आर[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "rRNA"),
@@ -133,7 +136,7 @@ def apply_pre_editor_hindi_rules(
     # (e.g. "ए। टी। सी। जी। ए।" -> "ATCGA", "आर। ऐन।" -> "RN") mapped back to Latin letters
     _DEV_LETTER_TO_LATIN = {
         "ए": "A", "बी": "B", "सी": "C", "सि": "C", "डी": "D", "ई": "E", "एफ": "F",
-        "जी": "G", "एच": "H", "आई": "I", "जे": "J", "के": "K", "एल": "L", "एम": "M",
+        "जी": "G", "जि": "G", "एच": "H", "आई": "I", "जे": "J", "के": "K", "एल": "L", "एम": "M",
         "एन": "N", "ऐन": "N", "ओ": "O", "पी": "P", "क्यू": "Q", "आर": "R", "एस": "S",
         "टी": "T", "यू": "U", "वी": "V", "डब्ल्यू": "W", "एक्स": "X", "क्स": "X", "वाई": "Y", "जेड": "Z",
     }
@@ -144,7 +147,7 @@ def apply_pre_editor_hindi_rules(
             return "".join(_DEV_LETTER_TO_LATIN[t] for t in toks)
         return m.group(0)
 
-    res = re.sub(r"(?:[\u0900-\u097F]{1,4}।\s*){2,}", _repair_generic_acronym_danda, res)
+    res = re.sub(r"(?:[\u0900-\u097F]{1,4}[।.]\s*){2,}", _repair_generic_acronym_danda, res)
 
     # Fix 4: Repair "1 प्रतिशत" -> "1%" whenever the English source wrote a literal percentage (e.g. "1%", "70-95%")
     if "%" in src:
@@ -172,16 +175,20 @@ def apply_pre_editor_hindi_rules(
     for _dpat, _drep in _DEV_ACRONYM_TO_LATIN:
         res = re.sub(_dpat, _drep, res)
 
-    # Extra 1 / Item 6: Canonical glossary safety net for senescence, quiescence, damage, mutation, induction
+    # Extra 1 / Item 6: Canonical glossary safety net with proper Hindi grammar & scope
     if re.search(r"\bsenescence\b", src, re.IGNORECASE):
-        res = re.sub(rf"{DEV_LB}(?:सेनेसेन्स|संवेदना|संवेदन|वृद्धावस्था){DEV_RB}", "सेनेसेंस", res)
+        res = re.sub(rf"{DEV_LB}(?:सेनसेन्स|सेनेसेन्स|संवेदना|संवेदन|वृद्धावस्था){DEV_RB}", "सेनेसेंस", res)
     if re.search(r"\bquiescence\b", src, re.IGNORECASE):
-        res = re.sub(rf"{DEV_LB}(?:शांति|शांतता){DEV_RB}", "क्वाइएसेंस", res)
+        res = re.sub(rf"{DEV_LB}(?:क्वाइसेंस|शांति|शांतता){DEV_RB}", "क्वाइएसेंस", res)
     if re.search(r"\bdamage\b", src, re.IGNORECASE):
         res = re.sub(rf"{DEV_LB}(?:नुकसान|हानि){DEV_RB}", "क्षति", res)
-    if re.search(r"\bmutations?\b", src, re.IGNORECASE):
+    # Scope guard: NEVER replace "परिवर्तन" (change) with "उत्परिवर्तन" when English also says "change"!
+    if re.search(r"\bmutations?\b", src, re.IGNORECASE) and not re.search(r"\bchanges?\b", src, re.IGNORECASE):
         res = re.sub(rf"{DEV_LB}परिवर्तन{DEV_RB}", "उत्परिवर्तन", res)
+    # Grammar guard: "induction of X" -> "X के प्रेरण को" (never bare "को प्रेरण")
     if re.search(r"\binduction\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}को\s+शामिल\s+करना{DEV_RB}", "के प्रेरण को", res)
+        res = re.sub(rf"{DEV_LB}को\s+प्रेरण{DEV_RB}", "के प्रेरण को", res)
         res = re.sub(rf"{DEV_LB}शामिल\s+करना{DEV_RB}", "प्रेरण", res)
 
     # 0a2 / Extra 2: Fix glued sentence joins & Latin<->Devanagari joins ("DNAनुकसान", "विश्लेषण32", "clay.These", "है।यह")
