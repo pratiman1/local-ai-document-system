@@ -31,12 +31,14 @@ DIRECTIONS: Tuple[str, ...] = ("en-indic", "indic-en", "indic-indic")
 
 def register_indictrans_ct2_loader() -> None:
     """
-    Idempotently registers `IndicTransConfig` with `ctranslate2.converters.transformers`
-    so `TransformersConverter(..., trust_remote_code=True)` converts AI4Bharat IndicTrans2
-    encoder-decoder checkpoints cleanly with separate SRC and TGT vocabularies.
+    Idempotently applies Transformers 5.x runtime shims and registers `IndicTransConfig`
+    with `ctranslate2.converters.transformers` so `TransformersConverter(..., trust_remote_code=True)`
+    converts AI4Bharat IndicTrans2 encoder-decoder checkpoints cleanly with separate SRC and TGT vocabularies.
     """
     from ctranslate2.converters import transformers as ct2_tf
+    from translation.indictrans2_translator import IndicTrans2Translator
 
+    IndicTrans2Translator._apply_runtime_shims()
     if "IndicTransConfig" in ct2_tf._MODEL_LOADERS:
         return
 
