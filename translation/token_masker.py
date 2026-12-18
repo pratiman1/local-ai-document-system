@@ -96,17 +96,18 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("CITATION", re.compile(r"\([A-Z][A-Za-z\-]+(?:\s+et\s+al\.)?,?\s+\d{4}[a-z]?\)|\[\d+(?:\s*[,–\-]\s*\d+)*\]")),
     ("EQUATION", re.compile(r"\b[A-Za-z]\s*=\s*[A-Za-z0-9\^/*+\-()]+(?:\s*[+\-/*^]\s*[A-Za-z0-9\^()]+)*")),
     ("GOV_ID", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
-    # Fix 4: Percentages & percentage ranges BEFORE generic numbers so "1%", "70-95%", "0.5%" survive verbatim
+    # Fix 4: Percentages & percentage ranges (1%, 70-95%, 0.5%) — plain standalone digits like 0.68, 8, 100
+    # are NOT masked because IndicTrans2 preserves plain numbers natively without placeholder overload!
     (
         "PERCENT_RANGE",
         re.compile(r"(?<![A-Za-z0-9_#])\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?\s*%(?![A-Za-z0-9_#])"),
     ),
-    # Numbers with ranges, decimals, percentages, and scientific units (70-95%, 0.68, 100 times, 50 mM, 37°C)
+    # Scientific units attached to numbers (e.g. 0.68 mM, 50 kDa, 37°C) — never masks "times" so "100 times" -> "100 गुना"
     (
-        "NUMBER",
+        "SCI_UNIT",
         re.compile(
-            r"(?<![A-Za-z0-9_#])[₹$€£]?\d+(?:[.,:/\-–]\d+)*(?:%|°C|°F"
-            r"|\s*(?:kDa|Da|bp|kb|Mb|Gb|nt|mM|uM|μM|nM|pM|mg|ug|μg|ng|pg|mL|uL|μL|mol|mmol|nm|μm|mm|cm|times))?(?![A-Za-z0-9_#])"
+            r"(?<![A-Za-z0-9_#])\d+(?:[.,:/\-–]\d+)*(?:°C|°F"
+            r"|\s+(?:kDa|Da|bp|kb|Mb|Gb|nt|mM|uM|μM|nM|pM|mg|ug|μg|ng|pg|mL|uL|μL|mol|mmol|nm|μm|mm|cm))(?![A-Za-z0-9_#])"
         ),
     ),
 )
@@ -252,6 +253,18 @@ def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
 _FUSED_FOOTNOTE_RE = re.compile(r"\b([A-Za-z]{3,})([.,;:])(\d{1,3})\b")
 _SPACED_SCHEME_RE = re.compile(r"\b(https?)\s*:\s*/\s*/\s*", re.IGNORECASE)
 _SPACED_WWW_RE = re.compile(r"\bwww\s*\.\s*([A-Za-z0-9\-]+(?:\s*\.\s*[A-Za-z0-9\-]+)+(?:\s*/\s*[^\s,;\"'\)\]]*)?)", re.IGNORECASE)
+
+
+_PLACEHOLDER_CORRUPTION_RE = re.compile(
+    r"[⟦⟧]|(?:\b(?:ID|IT|IG)\d+[>.]?)|(?:#[0-9]{2,}#?)|(?:[>\u0900-\u097FA-Za-z]#|#[\u0900-\u097FA-Za-z])"
+)
+
+
+def detect_placeholder_corruption(text: str) -> List[str]:
+    """Returns any corrupted/leaked placeholder fragments (ID1>, IT1., IG4., ⟦, ⟧, stray #)."""
+    if not text:
+        return []
+    return _PLACEHOLDER_CORRUPTION_RE.findall(str(text))
 
 
 def repair_glued_joins(text: str) -> str:

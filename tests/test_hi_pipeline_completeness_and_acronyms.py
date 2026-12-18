@@ -65,9 +65,11 @@ def test_protected_terms_and_acronyms_roundtrip():
     masked, tmap = mask_non_translatable_tokens(src)
     assert len(tmap) >= 15
     # None of the protected terms should be exposed as raw Latin letters to NMT
-    for tok in ("DNA", "mRNA", "ATP", "NaOH", "2-AP", "3-MI", "6-MI", "6-MAP", "pyrrolo-dC", "E. coli", "70-95%", "0.68 mM", "100 times"):
+    for tok in ("DNA", "mRNA", "ATP", "NaOH", "2-AP", "3-MI", "6-MI", "6-MAP", "pyrrolo-dC", "E. coli", "70-95%", "0.68 mM"):
         assert tok in tmap.values(), f"Expected {tok!r} to be protected"
         assert tok not in masked
+    # "100 times" must NOT be masked so IndicTrans2 translates it to "100 गुना" (no leftover Latin "times")
+    assert "100 times" not in tmap.values()
     restored = unmask_non_translatable_tokens(masked, tmap)
     assert restored == src
     assert verify_mask_survival(restored, tmap)["all_survived"] is True
@@ -328,3 +330,20 @@ def test_items_1_to_7_heading_spaces_mrna_bullets_glossary_and_affymetrix():
     bad_p40 = audit_page_texts("3-MI, 6-MI, 6-MAP, pyrrolo-dC", "3-एम। आई., 6-मी., 6-एमएपी, पायररोलो-डीसी", 40)
     assert bad_p40["acronym_danda_count"] >= 1
     assert bad_p40["dev_acronym_count"] >= 3
+
+
+def test_placeholder_corruption_detector_and_term_count_parity():
+    from tools.hi_quality_audit import audit_page_texts
+    from translation.token_masker import detect_placeholder_corruption
+
+    assert detect_placeholder_corruption("DNA ID1> #और उत्परिवर्तन, जैसे IT1., IG4.") != []
+    assert detect_placeholder_corruption("E. coli में DNA और ATP 70-95% जल के साथ कार्य करते हैं।") == []
+
+    bad = audit_page_texts(
+        "DNA and mtDNA with 3-MI, 6-MI, 6-MAP, 2-AP, ATP, tC, tCO, FRET.",
+        "DNA ID1> #और 2-AP के साथ IT1. कार्य।",
+        40,
+    )
+    assert bad["placeholder_corrupt_count"] >= 2
+    bad_terms = {m["term"] for m in bad["term_count_mismatches"]}
+    assert {"mtDNA", "3-MI", "6-MI", "6-MAP", "ATP", "tC", "tCO", "FRET"} <= bad_terms

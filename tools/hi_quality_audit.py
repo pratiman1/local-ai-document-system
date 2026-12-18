@@ -98,6 +98,14 @@ _GLOSSARY_CONSISTENCY_GROUPS: Dict[str, Tuple[str, ...]] = {
     "mutation": ("उत्परिवर्तन", "परिवर्तन"),
     "induction": ("प्रेरण", "शामिल करना"),
 }
+# Placeholder-corruption detector: catches leaked/mangled placeholder fragments (ID1>, IT1., IG4., ⟦, ⟧, stray #)
+_PLACEHOLDER_CORRUPT_RE = re.compile(
+    r"[⟦⟧]|(?:\b(?:ID|IT|IG)\d+[>.]?)|(?:#[0-9]{2,}#?)|(?:[>\u0900-\u097FA-Za-z]#|#[\u0900-\u097FA-Za-z])"
+)
+# Protected terms whose exact per-page occurrence counts in EN must match HI
+_COUNT_CHECKED_TERMS: Tuple[str, ...] = (
+    "DNA", "mtDNA", "3-MI", "6-MI", "6-MAP", "2-AP", "ATP", "tC", "tCO", "FRET",
+)
 # Detached bullet alone on a line
 _DETACHED_BULLET_RE = re.compile(r"^\s*[•●▪◦■◆–—\-]\s*$")
 
@@ -177,6 +185,20 @@ def audit_page_texts(en_text: str, hi_text: str, page_number: int) -> Dict[str, 
             if found_v:
                 glossary_variants[g_en] = found_v
 
+    # Placeholder corruption fragments (ID1>, IT1., IG4., ⟦, ⟧, stray #)
+    placeholder_corrupt = _PLACEHOLDER_CORRUPT_RE.findall(hi_clean)
+
+    # Exact per-page protected term count parity (EN vs HI)
+    term_count_mismatches: List[Dict[str, Any]] = []
+    for _cterm in _COUNT_CHECKED_TERMS:
+        _cpat = re.compile(rf"(?<![A-Za-z0-9\-]){re.escape(_cterm)}(?![A-Za-z0-9\-])")
+        # Treat DNAchips in EN as DNA for count parity
+        _en_for_c = re.sub(r"\bDNAchips\b", "DNA chips", en_clean) if _cterm == "DNA" else en_clean
+        _en_c = len(_cpat.findall(_en_for_c))
+        _hi_c = len(_cpat.findall(hi_clean))
+        if _en_c != _hi_c:
+            term_count_mismatches.append({"term": _cterm, "en": _en_c, "hi": _hi_c})
+
     # Detached bullets
     detached_bullets = sum(1 for ln in hi_lines if _DETACHED_BULLET_RE.match(ln))
 
@@ -200,6 +222,9 @@ def audit_page_texts(en_text: str, hi_text: str, page_number: int) -> Dict[str, 
         "glued_latin_dev_count": len(glued_latin_dev),
         "dev_acronym_count": len(dev_acronyms),
         "dev_acronym_sample": dev_acronyms[:6],
+        "placeholder_corrupt_count": len(placeholder_corrupt),
+        "placeholder_corrupt_sample": placeholder_corrupt[:6],
+        "term_count_mismatches": term_count_mismatches,
         "glossary_variants": glossary_variants,
         "detached_bullets": detached_bullets,
         "en_digit_count": len(en_digits),
@@ -242,6 +267,12 @@ def audit_pdfs(
     total_glued = sum(r["glued_joins_count"] for r in rows)
     total_glued_latin_dev = sum(r["glued_latin_dev_count"] for r in rows)
     total_dev_acronyms = sum(r["dev_acronym_count"] for r in rows)
+    total_placeholder_corrupt = sum(r["placeholder_corrupt_count"] for r in rows)
+    pages_term_mismatches = [
+        {"page": r["page"], "mismatches": r["term_count_mismatches"]}
+        for r in rows
+        if r["term_count_mismatches"]
+    ]
     total_detached_bullets = sum(r["detached_bullets"] for r in rows)
     pages_missing_digits = [r["page"] for r in rows if not r["all_digits_preserved"]]
 
@@ -262,6 +293,8 @@ def audit_pdfs(
         "zero_detached_bullets": total_detached_bullets == 0,
         "zero_glued_joins": (total_glued + total_glued_latin_dev) == 0,
         "zero_dev_acronyms": total_dev_acronyms == 0,
+        "zero_placeholder_corruption": total_placeholder_corrupt == 0,
+        "protected_term_counts_match": len(pages_term_mismatches) == 0,
         "glossary_consistent": len(inconsistent_glossary) == 0,
     }
     return {
@@ -278,6 +311,8 @@ def audit_pdfs(
             "total_glued_joins": total_glued,
             "total_glued_latin_dev": total_glued_latin_dev,
             "total_dev_acronyms": total_dev_acronyms,
+            "total_placeholder_corrupt": total_placeholder_corrupt,
+            "pages_term_mismatches": pages_term_mismatches,
             "inconsistent_glossary": inconsistent_glossary,
             "total_detached_bullets": total_detached_bullets,
             "pages_missing_digits": pages_missing_digits,
@@ -289,7 +324,7 @@ def audit_pdfs(
 
 
 def _print_table(report: Dict[str, Any]) -> None:
-    hdr = f"{'Page':>4} | {'EN_W':>5} | {'HI_W':>5} | {'Ratio':>5} | {'Ellip':>5} | {'Latin':>5} | {'Acr।':>4} | {'Glued':>5} | {'GLatD':>5} | {'DevAc':>5} | {'Bull':>4} | {'DigitsOK':>8}"
+    hdr = f"{'Page':>4} | {'EN_W':>5} | {'HI_W':>5} | {'Ratio':>5} | {'Ellip':>5} | {'Latin':>5} | {'Acr।':>4} | {'Glued':>5} | {'GLatD':>5} | {'DevAc':>5} | {'PhErr':>5} | {'TrmMis':>6} | {'Bull':>4} | {'DigitsOK':>8}"
     print(hdr)
     print("-" * len(hdr))
     for r in report["pages"]:
@@ -297,6 +332,7 @@ def _print_table(report: Dict[str, Any]) -> None:
             f"{r['page']:>4} | {r['en_words']:>5} | {r['hi_words']:>5} | {r['ratio']:>5.2f} | "
             f"{r['trailing_ellipses']:>5} | {r['leftover_latin_count']:>5} | {r['acronym_danda_count']:>4} | "
             f"{r['glued_joins_count']:>5} | {r['glued_latin_dev_count']:>5} | {r['dev_acronym_count']:>5} | "
+            f"{r['placeholder_corrupt_count']:>5} | {len(r['term_count_mismatches']):>6} | "
             f"{r['detached_bullets']:>4} | {'YES' if r['all_digits_preserved'] else 'NO':>8}"
         )
     s = report["summary"]
@@ -310,6 +346,8 @@ def _print_table(report: Dict[str, Any]) -> None:
     print(f"Glued joins (punct)    : {s['total_glued_joins']}  (target == 0)")
     print(f"Glued joins (Lat<->Dev): {s['total_glued_latin_dev']}  (target == 0)")
     print(f"Devanagari acronyms    : {s['total_dev_acronyms']}  (target == 0)")
+    print(f"Placeholder corruption : {s['total_placeholder_corrupt']}  (target == 0)")
+    print(f"Term count mismatches  : {len(s['pages_term_mismatches'])}  {s['pages_term_mismatches'][:5]}")
     print(f"Glossary drift terms   : {len(s['inconsistent_glossary'])}  {s['inconsistent_glossary']}")
     print(f"Detached bullets       : {s['total_detached_bullets']}  (target == 0)")
     print(f"Pages missing digits   : {len(s['pages_missing_digits'])}  {s['pages_missing_digits'][:15]}")

@@ -399,8 +399,8 @@ def _translate_unique_texts(
             break
         chunk = unique_to_translate[i : i + step]
         from translation.token_masker import (
-            apply_scientific_glossary_placeholders,
             build_lowercase_word_stoplist,
+            detect_placeholder_corruption,
             find_unprotected_latin_words,
             mask_non_translatable_tokens,
             repair_glued_joins,
@@ -409,16 +409,13 @@ def _translate_unique_texts(
         )
         _lc_book_words = build_lowercase_word_stoplist(" ".join(str(x or "") for x in texts))
         _is_hi_batch = (target_lang or "").strip().lower() in ("hin", "hi")
-        if "_seen_gloss_terms" not in locals():
-            _seen_gloss_terms: set = set()
-        masked_pairs = []
-        for item in chunk:
-            _repaired_in = repair_glued_joins(item[1])
-            _m_txt, _t_map = mask_non_translatable_tokens(_repaired_in, lowercase_book_words=_lc_book_words)
-            if _is_hi_batch:
-                _m_txt, _g_map = apply_scientific_glossary_placeholders(_m_txt, seen_terms=_seen_gloss_terms)
-                _t_map.update(_g_map)
-            masked_pairs.append((_m_txt, _t_map))
+        # De-overloading: mask ONLY non-translatable acronyms/labels/formulas/percentages (1-3 per
+        # sentence); Hindi glossary words (senescence, quiescence, damage, mutation, induction) are
+        # enforced deterministically post-translation so IndicTrans2 never hits placeholder overload!
+        masked_pairs = [
+            mask_non_translatable_tokens(repair_glued_joins(item[1]), lowercase_book_words=_lc_book_words)
+            for item in chunk
+        ]
         src_batch = [mp[0] for mp in masked_pairs]
         out_batch = translate_texts_fn(src_batch)
         if len(out_batch) != len(src_batch):
@@ -428,33 +425,31 @@ def _translate_unique_texts(
         for (tk, _src_norm), (_m_src, t_map), raw_tr in zip(chunk, masked_pairs, out_batch):
             restored = unmask_non_translatable_tokens(str(raw_tr or ""), t_map)
             surv = verify_mask_survival(restored, t_map)
-            if not surv["all_survived"] and t_map:
-                # Items 2 & 4: NEVER retry completely unmasked (which exposes 3-MI, 6-MI, 6-MAP,
-                # pyrrolo-dC, mRNA to raw NMT transliteration!). Instead split into individual
-                # sentences (1-3 placeholders each) and retry MASKED so every placeholder survives.
+            corrupted_hits = detect_placeholder_corruption(restored)
+            if (not surv["all_survived"] and t_map) or corrupted_hits:
+                # Safety net: if a sentence/paragraph came back with a broken or missing placeholder
+                # (e.g. ID1>, IT1., IG4., stray #), retranslate ONCE with NO masking at all, then
+                # deterministically restore all protected terms & acronyms via hindi_rules!
                 try:
                     from translation.indictrans2_translator import IndicTrans2Translator
-                    _p_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(repair_glued_joins(_src_norm), max_chars=220)
-                    _p_masked = []
-                    for _ps in _p_sents:
-                        _pm, _ptm = mask_non_translatable_tokens(_ps, lowercase_book_words=_lc_book_words)
-                        if _is_hi_batch:
-                            _pm, _pgm = apply_scientific_glossary_placeholders(_pm, seen_terms=_seen_gloss_terms)
-                            _ptm.update(_pgm)
-                        _p_masked.append((_pm, _ptm))
-                    _p_outs = translate_texts_fn([p[0] for p in _p_masked])
-                    if len(_p_outs) == len(_p_masked):
-                        _p_rest = [
-                            unmask_non_translatable_tokens(str(o or ""), p[1])
-                            for o, p in zip(_p_outs, _p_masked)
-                            if str(o or "").strip()
-                        ]
-                        _cand_r = " ".join(_p_rest).strip()
-                        if _cand_r:
-                            restored = _cand_r
+                    _u_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(repair_glued_joins(_src_norm), max_chars=260)
+                    _u_outs = translate_texts_fn(_u_sents)
+                    if len(_u_outs) == len(_u_sents):
+                        _cand_u = " ".join(str(o or "").strip() for o in _u_outs if str(o or "").strip()).strip()
+                        if _cand_u and not detect_placeholder_corruption(_cand_u):
+                            restored = _cand_u
                 except Exception as _ph_exc:
                     from services.runtime_incident_store import record_runtime_incident
-                    record_runtime_incident("exporters.universal_exact_exporter", "placeholder_retry", _ph_exc, severity="warning")
+                    record_runtime_incident("exporters.universal_exact_exporter", "placeholder_unmasked_safety_retry", _ph_exc, severity="warning")
+                # If corruption STILL persists, log an explicit error incident so page is flagged
+                if detect_placeholder_corruption(restored):
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident(
+                        "exporters.universal_exact_exporter",
+                        "placeholder_corruption_unresolved",
+                        RuntimeError(f"Unresolved placeholder corruption: {detect_placeholder_corruption(restored)[:4]}"),
+                        severity="error",
+                    )
 
             # Hard Completeness Gate (Step 1): if Hindi output is < 60% of English words,
             # empty, or ends with a synthetic truncation ellipsis, retry once sentence-by-sentence!
