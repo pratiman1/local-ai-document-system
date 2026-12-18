@@ -16,7 +16,7 @@ Klingua AI Certification Hardening (Requirement A):
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Ordered longest/most-specific first so compound tokens are never partially split.
 # EMAIL MUST precede URL so `info@domain.com` is masked as ONE indivisible span
@@ -48,12 +48,17 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"|(?:Escherichia|Saccharomyces|Drosophila|Caenorhabditis|Arabidopsis|Mus|Homo|Bacillus|Streptococcus|Salmonella)\s+[a-z]{3,})\b"
         ),
     ),
-    # Chemical / fluorescent base analogue labels (2-AP, 3-MI, 6-MI, 6-MAP, pyrrolo-dC, 5-BrdU, 5-mC, 8-oxoG)
+    # Chemical / fluorescent base analogue labels (2-AP, 3-MI, 6-MI, 6-MAP, pyrrolo-dC, tCO, tC, dC, 5-BrdU)
     (
         "CHEM_LABEL",
         re.compile(
-            r"(?<![A-Za-z0-9_#])(?:\d+-(?:AP|MI|MAP|BrdU|mC|hmC|oxoG|fC|caC)|pyrrolo-dC|d[ACGTU]MP|d[ACGTU]TP|dNTPs?)(?![A-Za-z0-9_#])"
+            r"(?<![A-Za-z0-9_#])(?:\d+-(?:AP|MI|MAP|BrdU|mC|hmC|oxoG|fC|caC)|pyrrolo-dC|tCO|tC|d[ACGTU]MP|d[ACGTU]TP|dNTPs?|d[ACGTU])(?![A-Za-z0-9_#])"
         ),
+    ),
+    # Nucleotide / sequence runs >= 4 chars made strictly of A, C, G, T, U, N (e.g. ATCGA, AUCAGC)
+    (
+        "NUCLEOTIDE_RUN",
+        re.compile(r"(?<![A-Za-z0-9_#])[ACGTUN]{4,}(?![A-Za-z0-9_#])"),
     ),
     # Core genetics/biochemistry acronyms, nucleic acids, cofactors, and lab abbreviations
     (
@@ -65,9 +70,15 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"PCR|UTR|ORF|SNP|STR|RFLP|AFLP|CRISPR|Cas9|HGNC|NCBI|BLAST|OMIM|KEGG|PDB|EMBL|ENCODE|"
             r"ELISA|FACS|ChIP|RNAi|FISH|CGH|GWAS|QTL|LOD|HWE|EDTA|HEPES|PBS|DMSO|BSA|DTT|IPTG|"
             r"EGFP|GFP|YFP|CFP|RFP|DAPI|FITC|Cy3|Cy5|MHC|HLA|IgG|IgM|IgA|IgE|NMR|UV|pKa|pH|"
+            r"FRET|XNA|SECIS|TAL|GM|GC|AU|NE|"
             r"NaOH|HCl|NaCl|KCl|MgCl2|CaCl2|H2O|CO2|O2|N2|NH3|H2SO4|CH4|C6H12O6"
             r")(?![A-Za-z0-9_#])"
         ),
+    ),
+    # General 2-8 char ALL-CAPS scientific acronyms (optionally with digits/hyphen), filtered by stop-list in masker
+    (
+        "GENERAL_ACRONYM",
+        re.compile(r"(?<![A-Za-z0-9_#])[A-Z][A-Z0-9\-]{1,7}(?![A-Za-z0-9_#])"),
     ),
     # Gene / protein / restriction enzyme codes (e.g. p53, BRCA1, HoxA1, RecA, LacZ, EcoRI, HindIII, TP53)
     (
@@ -97,8 +108,41 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 
 _TERMINAL_PUNCT = frozenset(".!?।॥۔:;")
 
+# Common English words that may appear in ALL CAPS in headings/banners and must NEVER be masked as acronyms
+_COMMON_ALLCAPS_STOPWORDS = frozenset({
+    "THE", "AND", "FOR", "ARE", "BUT", "NOT", "YOU", "ALL", "CAN", "HER", "WAS", "ONE", "OUR", "OUT",
+    "DAY", "GET", "HAS", "HIM", "HIS", "HOW", "MAN", "NEW", "NOW", "OLD", "SEE", "TWO", "WAY", "WHO",
+    "ITS", "MAY", "USE", "ANY", "BIG", "END", "FAR", "FEW", "LOW", "OWN", "SET", "TOP", "TRY", "WHY",
+    "WITH", "FROM", "THAT", "THIS", "HAVE", "BEEN", "WERE", "WILL", "INTO", "OVER", "SUCH", "THAN",
+    "THEM", "THEN", "THEY", "WHEN", "WHAT", "YOUR", "ALSO", "BACK", "BOTH", "EACH", "EVEN", "FIND",
+    "FOUR", "FIVE", "GIVE", "GOOD", "HIGH", "JUST", "KEEP", "KNOW", "LAST", "LEFT", "LIFE", "LINE",
+    "LONG", "LOOK", "MADE", "MAKE", "MANY", "MORE", "MOST", "MUCH", "MUST", "NAME", "NEAR", "NEED",
+    "NEXT", "NOTE", "ONLY", "OPEN", "PART", "SAME", "SHOW", "SIDE", "SOME", "TAKE", "TELL", "TIME",
+    "TURN", "UPON", "USED", "VERY", "WELL", "WORK", "YEAR", "CELL", "GENE", "BASE", "ACID", "DATA",
+    "POST", "ASIA", "INDIA", "BOOK", "UNIT", "TEXT", "PAGE", "LIST", "FORM", "TYPE", "ROLE", "STEP",
+    "ABOUT", "ABOVE", "AFTER", "AGAIN", "BEING", "BELOW", "COULD", "EVERY", "FIRST", "FOUND", "GREAT",
+    "GROUP", "HOUSE", "LARGE", "LATER", "LIGHT", "MIGHT", "NEVER", "ORDER", "OTHER", "PLACE", "PLANT",
+    "POINT", "RIGHT", "SHALL", "SHORT", "SHOWN", "SINCE", "SMALL", "SOUND", "STILL", "STUDY", "THEIR",
+    "THERE", "THESE", "THING", "THINK", "THOSE", "THREE", "UNDER", "USING", "WATER", "WHERE", "WHICH",
+    "WHILE", "WORLD", "WOULD", "WRITE", "YEARS", "YOUNG", "TABLE", "INDEX", "NOTES", "FRONT", "STAFF",
+    "CHAPTER", "SECTION", "SUMMARY", "METHODS", "RESULTS", "PREFACE", "CONTENT", "CONTENTS", "FIGURES",
+    "GENETIC", "GENETICS", "ANALYSIS", "ADVANCED", "BIOLOGY", "SCIENCE", "CENTRAL", "SOVIET", "STRATEGIC",
+    "INTERESTS", "APPENDIX", "GLOSSARY", "OVERVIEW", "ABSTRACT", "KEY", "IN", "OF", "TO", "AT", "BY",
+    "ON", "OR", "AS", "IS", "IT", "NO", "SO", "UP", "IF", "AN", "BE", "DO", "GO", "HE", "ME", "MY", "WE",
+    "US", "AM", "OK",
+})
 
-def mask_non_translatable_tokens(text: str) -> Tuple[str, Dict[str, str]]:
+
+def build_lowercase_word_stoplist(source_text: str) -> set:
+    """Builds a set of uppercase forms of all normal lowercase words appearing in the book."""
+    return {w.upper() for w in re.findall(r"\b[a-z]{2,}\b", source_text or "")}
+
+
+def mask_non_translatable_tokens(
+    text: str,
+    *,
+    lowercase_book_words: Optional[set] = None,
+) -> Tuple[str, Dict[str, str]]:
     """
     Replaces non-translatable tokens in `text` with transliteration-proof numeric
     placeholders `⟦#000#⟧` (no Latin letters like `NT` that NMT could transliterate
@@ -109,13 +153,32 @@ def mask_non_translatable_tokens(text: str) -> Tuple[str, Dict[str, str]]:
     token_map: Dict[str, str] = {}
     masked = str(text)
     counter = 0
+    # Detect ALL-CAPS prose heading lines (>= 3 common uppercase English words) so we never mask headings!
+    _raw_words = re.findall(r"\b[A-Za-z]{2,}\b", masked)
+    _is_allcaps_heading = (
+        len(_raw_words) >= 3
+        and sum(1 for w in _raw_words if w.isupper()) >= len(_raw_words) * 0.85
+    )
 
     for _kind, pattern in _NON_TRANSLATABLE_PATTERNS:
-        def _repl(match: re.Match[str]) -> str:
+        if _kind == "GENERAL_ACRONYM" and _is_allcaps_heading:
+            continue
+
+        def _repl(match: re.Match[str], kind: str = _kind) -> str:
             nonlocal counter
             raw_tok = match.group(0)
             if "⟦#" in raw_tok or "⟦NT" in raw_tok:
                 return raw_tok
+            if kind == "GENERAL_ACRONYM":
+                # Require at least 2 uppercase letters and reject pure Roman numerals or stop-words
+                if sum(1 for ch in raw_tok if "A" <= ch <= "Z") < 2:
+                    return raw_tok
+                if re.match(r"^[IVXLCDM]{2,6}$", raw_tok):
+                    return raw_tok
+                if raw_tok in _COMMON_ALLCAPS_STOPWORDS:
+                    return raw_tok
+                if lowercase_book_words and raw_tok in lowercase_book_words:
+                    return raw_tok
             key = f"⟦#{counter:03d}#⟧"
             counter += 1
             token_map[key] = raw_tok

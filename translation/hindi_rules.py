@@ -99,11 +99,41 @@ def apply_pre_editor_hindi_rules(
         (r"एच[।.]\s*जी[।.]\s*एन[।.]\s*सी[।.]?", "HGNC"),
         (r"एन[।.]\s*ए[।.]\s*डी[।.]\s*एच[।.]?", "NADH"),
         (r"एन[।.]\s*ए[।.]\s*डी[।.]?", "NAD"),
+        (r"एफ[।.]\s*आर[।.]\s*ई[।.]\s*टी[।.]?", "FRET"),
+        (r"एस[।.]\s*ई[।.]\s*सी[।.]\s*आई[।.]\s*एस[।.]?", "SECIS"),
+        (r"क्स[।.]\s*एन[।.]\s*ए[।.]?", "XNA"),
+        (r"टी[।.]\s*ए[।.]\s*एल[।.]?", "TAL"),
+        (r"टी[।.]\s*सी[।.]\s*ओ[।.]?", "tCO"),
+        (r"टी[।.]\s*सि[।.]?", "tC"),
+        (r"जी[।.]\s*एम[।.]?", "GM"),
+        (r"जी[।.]\s*सी[।.]?", "GC"),
+        (r"ए[।.]\s*यू[।.]?", "AU"),
+        (r"एन[।.]\s*ई[।.]?", "NE"),
+        (r"2-?ए[।.]\s*पी[।.]?", "2-AP"),
+        (r"ए[।.]\s*पी[।.]?", "AP"),
+        (r"डी[।.]\s*सी[।.]?", "dC"),
         # Also fix 2-AP -> 2AP corruption when source had 2-AP
         (r"\b2AP\b", "2-AP"),
     )
     for _apat, _arep in _ACRONYM_DANDA_REPAIRS:
         res = re.sub(_apat, _arep, res)
+
+    # Generic second safety net: any remaining letter-by-letter Devanagari acronym with inner dandas
+    # (e.g. "ए। टी। सी। जी। ए।" -> "ATCGA", "आर। ऐन।" -> "RN") mapped back to Latin letters
+    _DEV_LETTER_TO_LATIN = {
+        "ए": "A", "बी": "B", "सी": "C", "सि": "C", "डी": "D", "ई": "E", "एफ": "F",
+        "जी": "G", "एच": "H", "आई": "I", "जे": "J", "के": "K", "एल": "L", "एम": "M",
+        "एन": "N", "ऐन": "N", "ओ": "O", "पी": "P", "क्यू": "Q", "आर": "R", "एस": "S",
+        "टी": "T", "यू": "U", "वी": "V", "डब्ल्यू": "W", "एक्स": "X", "क्स": "X", "वाई": "Y", "जेड": "Z",
+    }
+
+    def _repair_generic_acronym_danda(m: re.Match) -> str:
+        toks = [t.strip() for t in re.split(r"[।.]\s*", m.group(0)) if t.strip()]
+        if len(toks) >= 2 and all(t in _DEV_LETTER_TO_LATIN for t in toks):
+            return "".join(_DEV_LETTER_TO_LATIN[t] for t in toks)
+        return m.group(0)
+
+    res = re.sub(r"(?:[\u0900-\u097F]{1,4}।\s*){2,}(?:[\u0900-\u097F]{1,4}[।.]?)?", _repair_generic_acronym_danda, res)
 
     # 0a2. Fix glued sentence joins ("clay.These" -> "clay. These", "है।यह" -> "है। यह")
     # without breaking URLs, emails, decimals (0.68), or abbreviations (e.g., i.e., E. coli).
