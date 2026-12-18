@@ -318,6 +318,15 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         if re.match(r"^\s*[•●▪◦■◆–—\-]\s+", region_text):
             region_text = re.sub(r"\n(?![•●▪◦■◆–—\-]\s)", " ", region_text)
             region_text = re.sub(r"[ \t]{2,}", " ", region_text)
+        # Join wrapped lines with unclosed parentheses ("(cure and\ntherapy)") before translation
+        if "\n" in region_text and "(" in region_text:
+            _joined_lns: List[str] = []
+            for _ln in region_text.split("\n"):
+                if _joined_lns and _joined_lns[-1].count("(") > _joined_lns[-1].count(")"):
+                    _joined_lns[-1] = f"{_joined_lns[-1].rstrip()} {_ln.lstrip()}".strip()
+                else:
+                    _joined_lns.append(_ln)
+            region_text = "\n".join(_joined_lns)
 
         text_regions.append({
             "region_id": f"p{page_number}_t{b_idx}",

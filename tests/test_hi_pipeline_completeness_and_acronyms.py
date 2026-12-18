@@ -413,3 +413,25 @@ def test_v6_6mi_fragment_comma_space_doubled_phrase_and_paren_balance():
     assert "tC" in out and "टी. सी." not in out
     assert "आसपास के आसपास के" not in out
     assert out.count("(") == out.count(")")
+
+
+def test_v7_chemical_commas_not_split_and_wrapped_parens_joined():
+    # 1. Chemical names & decimals with commas between digits must NEVER be split
+    chem_src = "1,3-diaza, 2,4-D, 1,3-butadiene, 1,2,3-triol, and 1,5 mg"
+    chem_hi = "1,3-डायज़ा, 2,4-D, 1,3-ब्यूटाडाइन, 1,2,3-ट्रायोल, और 1,5 mg"
+    out = apply_pre_editor_hindi_rules(chem_src, chem_hi, target_lang="hin", domain_profile="general")
+    for intact in ("1,3-डायज़ा", "2,4-D", "1,3-ब्यूटाडाइन", "1,2,3-ट्रायोल", "1,5 mg"):
+        assert intact in out, f"Split chemical comma in {out!r}"
+
+    # 2. Wrapped parenthesis across two lines joined BEFORE translation in HybridPageRouter
+    doc = pymupdf.open()
+    pg = doc.new_page(width=595, height=842)
+    pg.insert_htmlbox(
+        pymupdf.Rect(40, 80, 520, 200),
+        "<div>Negative Genetic Engineering (Cure and<br/>Therapy); GM food controversy</div>",
+    )
+    pdf_bytes = doc.tobytes()
+    doc.close()
+    routed = HybridPageRouter().route_pdf(pdf_bytes)
+    joined = "\n".join(r["text"] for r in routed["pages"][0]["text_regions"])
+    assert "(Cure and Therapy)" in joined, repr(joined)

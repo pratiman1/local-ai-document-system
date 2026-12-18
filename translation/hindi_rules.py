@@ -91,10 +91,10 @@ def apply_pre_editor_hindi_rules(
         (r'एम[।.]\s*आर\s*["\']?NE', "mRNA"),
         (r"3-एम[।.]\s*आई[।.]?", "3-MI"),
         (r"6-एम[।.]\s*आई[।.]?", "6-MI"),
-        (r"6-MI\s*(?:आइ|आई)[।.]?,?", "6-MI,"),
+        (r"6-MI\s*आ[इई][।.]?,?", "6-MI,"),
         (r"6-मी[।.]", "6-MI"),
         (r"6-एमएपी", "6-MAP"),
-        (r"पायर?रोलो-(?:डीसी|dC)", "pyrrolo-dC"),
+        (r"पायर?रोलो[\-\u2010-\u2015\s]*(?:डीसी|dC)", "pyrrolo-dC"),
         (r"एफिमेट्रिक्स", "Affymetrix"),
         (r"वी[।.]\s*आई[।.]?", "VI"),
         (r"tC\s*ओ[।.]?", "tCO"),
@@ -154,8 +154,11 @@ def apply_pre_editor_hindi_rules(
 
     # Remove accidental doubled 2-word Hindi phrases ("आसपास के आसपास के" -> "आसपास के")
     res = re.sub(r"([\u0900-\u097F]{2,}\s+[\u0900-\u097F]{1,6})\s+\1(?=\s|$|[।,.])", r"\1", res)
-    # Ensure a space after comma before a letter or hyphenated label (",tCnitro", ",6-MAP") without breaking "1,3-डायज़ा"
-    res = re.sub(r",([A-Za-z\u0900-\u097F]|\d+-)", r", \1", res)
+    # Ensure a space after comma ONLY when NOT preceded by a digit (NEVER splits 1,3-diaza, 2,4-D, 1,2,3-triol, 1,5 mg!)
+    res = re.sub(r"(?<!\d),([A-Za-z\u0900-\u097F]|\d+-)", r", \1", res)
+    # Restore dropped "(" before "100 गुना" when source had "(appr. 100" / "(approximately 100"
+    if re.search(r"\((?:appr\.|approximately)\s*100", src, re.IGNORECASE) and res.count(")") > res.count("("):
+        res = re.sub(r"[।.]?\s+(?=(?:लगभग\s+)?100\s+गुना)", " (", res, count=1)
     # Balance unmatched single closing parenthesis when source had balanced parens
     if src.count("(") == src.count(")") and res.count(")") > res.count("("):
         # Remove stray extra ")" that has no matching "("

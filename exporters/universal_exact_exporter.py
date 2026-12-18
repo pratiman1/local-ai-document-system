@@ -772,7 +772,15 @@ def export_exact_pdf_copy(
                 if re.match(r"^\s*[•●▪◦■◆–—\-]\s+", raw_reg_txt):
                     raw_reg_txt = re.sub(r"\n(?![•●▪◦■◆–—\-]\s)", " ", raw_reg_txt)
                     raw_reg_txt = re.sub(r"[ \t]{2,}", " ", raw_reg_txt)
-                paras = [p for p in raw_reg_txt.split("\n")]
+                # Join wrapped lines where a parenthesis opened on line i and closed on line i+1
+                # (e.g. TOC heading "(cure and\ntherapy)" -> "(cure and therapy)") BEFORE translation!
+                _raw_lines = raw_reg_txt.split("\n")
+                paras = []
+                for _ln in _raw_lines:
+                    if paras and paras[-1].count("(") > paras[-1].count(")"):
+                        paras[-1] = f"{paras[-1].rstrip()} {_ln.lstrip()}".strip()
+                    else:
+                        paras.append(_ln)
                 slots: List[int] = []
                 for ptxt in paras:
                     slots.append(len(unit_texts))
