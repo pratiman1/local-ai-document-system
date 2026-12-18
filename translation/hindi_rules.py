@@ -91,7 +91,7 @@ def apply_pre_editor_hindi_rules(
         (r'एम[।.]\s*आर\s*["\']?NE', "mRNA"),
         (r"3-एम[।.]\s*आई[।.]?", "3-MI"),
         (r"6-एम[।.]\s*आई[।.]?", "6-MI"),
-        (r"6-MI\s*आइ[।.]?,?", "6-MI,"),
+        (r"6-MI\s*(?:आइ|आई)[।.]?,?", "6-MI,"),
         (r"6-मी[।.]", "6-MI"),
         (r"6-एमएपी", "6-MAP"),
         (r"पायर?रोलो-(?:डीसी|dC)", "pyrrolo-dC"),
@@ -148,6 +148,30 @@ def apply_pre_editor_hindi_rules(
         return m.group(0)
 
     res = re.sub(r"(?:[\u0900-\u097F]{1,4}[।.]\s*){2,}", _repair_generic_acronym_danda, res)
+
+    if re.search(r"\btC\b", src):
+        res = re.sub(r"\bTC\b", "tC", res)
+
+    # Remove accidental doubled 2-word Hindi phrases ("आसपास के आसपास के" -> "आसपास के")
+    res = re.sub(r"([\u0900-\u097F]{2,}\s+[\u0900-\u097F]{1,6})\s+\1(?=\s|$|[।,.])", r"\1", res)
+    # Ensure a space after comma before a letter or hyphenated label (",tCnitro", ",6-MAP") without breaking "1,3-डायज़ा"
+    res = re.sub(r",([A-Za-z\u0900-\u097F]|\d+-)", r", \1", res)
+    # Balance unmatched single closing parenthesis when source had balanced parens
+    if src.count("(") == src.count(")") and res.count(")") > res.count("("):
+        # Remove stray extra ")" that has no matching "("
+        _bal = 0
+        _chars = []
+        for _ch in res:
+            if _ch == "(":
+                _bal += 1
+                _chars.append(_ch)
+            elif _ch == ")":
+                if _bal > 0:
+                    _bal -= 1
+                    _chars.append(_ch)
+            else:
+                _chars.append(_ch)
+        res = "".join(_chars)
 
     # Fix 4: Repair "1 प्रतिशत" -> "1%" whenever the English source wrote a literal percentage (e.g. "1%", "70-95%")
     if "%" in src:

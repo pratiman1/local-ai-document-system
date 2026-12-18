@@ -399,3 +399,17 @@ def test_v5_occurrence_survival_glossary_grammar_scope_tcnitro_and_parens():
     assert unbal["parens_balanced"] is False
     bal = audit_page_texts("Yield (0.68) reduced (appr. 100 times).", "उपज (0.68) कम (लगभग 100 गुना)।", 40)
     assert bal["parens_balanced"] is True
+
+
+def test_v6_6mi_fragment_comma_space_doubled_phrase_and_paren_balance():
+    out = apply_pre_editor_hindi_rules(
+        "Yield (0.68) reduced (appr. 100 times) for 3-MI, 6-MI, 6-MAP, tC, tCnitro.",
+        "उपज (0.68) कम 100 गुना) जैसे 3-MI, 6-MI आइ.,6-MAP, टी. सी.,tCnitro आसपास के आसपास के लिए।",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "6-MI आइ." not in out and "6-MI, 6-MAP" in out
+    assert ", tCnitro" in out
+    assert "tC" in out and "टी. सी." not in out
+    assert "आसपास के आसपास के" not in out
+    assert out.count("(") == out.count(")")

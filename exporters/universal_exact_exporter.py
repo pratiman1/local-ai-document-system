@@ -410,10 +410,13 @@ def _translate_unique_texts(
         _lc_book_words = build_lowercase_word_stoplist(" ".join(str(x or "") for x in texts))
         _is_hi_batch = (target_lang or "").strip().lower() in ("hin", "hi")
         # De-overloading: mask ONLY non-translatable acronyms/labels/formulas/percentages (1-3 per
-        # sentence); Hindi glossary words (senescence, quiescence, damage, mutation, induction) are
-        # enforced deterministically post-translation so IndicTrans2 never hits placeholder overload!
+        # sentence); expand "appr." -> "approximately" before NMT so "(appr. 100 times)" never
+        # splits mid-parenthesis and drops "(".
         masked_pairs = [
-            mask_non_translatable_tokens(repair_glued_joins(item[1]), lowercase_book_words=_lc_book_words)
+            mask_non_translatable_tokens(
+                re.sub(r"\bappr\.\s*", "approximately ", repair_glued_joins(item[1]), flags=re.IGNORECASE),
+                lowercase_book_words=_lc_book_words,
+            )
             for item in chunk
         ]
         src_batch = [mp[0] for mp in masked_pairs]
@@ -491,11 +494,15 @@ def _translate_unique_texts(
                     record_runtime_incident("exporters.universal_exact_exporter", "completeness_retry", _comp_exc, severity="warning")
 
             cleaned = check_and_fix_language_grammar(restored, target_lang=target_lang)["corrected_text"]
-            final_tr = _apply_target_domain_rules(_src_norm, cleaned or restored, target_lang, domain)
-            # Step 3: Leftover-English second pass on Hindi paragraphs — translate any remaining
-            # unprotected English words (e.g. "organism", "protein", "solution") in-place.
+            final_tr = cleaned or restored
+            # Step 3: Leftover-English second pass on Hindi paragraphs — run BEFORE domain rules so
+            # domain-restored Latin acronyms (VI, RBS, AGA, tC, pyrrolo-dC) are NEVER re-translated
+            # back into dotted Devanagari!
             if _is_hi_tgt and final_tr:
-                _leftovers = list(dict.fromkeys(find_unprotected_latin_words(final_tr)))
+                _leftovers = [
+                    w for w in dict.fromkeys(find_unprotected_latin_words(final_tr))
+                    if not (w.isupper() and 2 <= len(w) <= 8) and w.lower() not in ("pyrrolo", "dc", "tc", "tco", "tcnitro")
+                ]
                 if _leftovers:
                     try:
                         _l_outs = translate_texts_fn(_leftovers)
@@ -507,6 +514,8 @@ def _translate_unique_texts(
                     except Exception as _le_exc:
                         from services.runtime_incident_store import record_runtime_incident
                         record_runtime_incident("exporters.universal_exact_exporter", "leftover_english_pass", _le_exc, severity="debug")
+            final_tr = _apply_target_domain_rules(_src_norm, final_tr, target_lang, domain)
+            if _is_hi_tgt and final_tr:
                 final_tr = repair_glued_joins(final_tr)
             newly_translated_pairs.append((tk, final_tr))
             for orig_idx in key_to_indices[tk]:
