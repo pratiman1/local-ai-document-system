@@ -147,6 +147,11 @@ class IndicTrans2Translator(Translator):
             self._batch_size = max(1, min(max_cap, int(batch_size)))
 
     def get_name(self) -> str:
+        root_name = getattr(self, "models_root", Path("indictrans2")).name.lower()
+        if "ct2" in root_name:
+            return "IndicTrans2 1B-CT2 (AI4Bharat Offline Engine)"
+        if "1b" in root_name:
+            return "IndicTrans2 1B (AI4Bharat Offline Engine)"
         return "IndicTrans2 (AI4Bharat Offline Engine)"
 
     def is_available(self) -> bool:

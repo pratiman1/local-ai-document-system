@@ -82,7 +82,9 @@ def write_structured_docx(
 ) -> bytes:
     """Writes a valid `.docx` OOXML archive honoring indents, spacing, alignment, RTL & images."""
     rtl = is_rtl(target_lang)
-    font_name = _DOCX_FONT_BY_LANG.get((target_lang or "").strip().lower(), "Noto Sans")
+    norm_tgt = (target_lang or "").strip().lower()
+    cs_font = _DOCX_FONT_BY_LANG.get(norm_tgt, "Noto Sans")
+    latin_font = cs_font if norm_tgt in ("eng", "en") else "Calibri"
 
     media_files: List[Tuple[str, str, bytes]] = []  # (rId, filename, bytes)
     img_exts_used: set[str] = set()
@@ -161,39 +163,49 @@ def write_structured_docx(
             after_tw = _pt_to_twips(float(blk.get("space_after_pt", 6.0)))
             first_ind_tw = _pt_to_twips(float(blk.get("first_line_indent_pt", 0.0)))
             left_ind_tw = _pt_to_twips(18.0) if btype == "list_item" else 0
+            hanging_ind_tw = _pt_to_twips(9.0) if btype == "list_item" else 0
 
             ppr_parts = [f'<w:jc w:val="{jc_val}"/>']
             if rtl:
                 ppr_parts.append("<w:bidi/>")
             ppr_parts.append(f'<w:spacing w:after="{after_tw}" w:line="{line_240}" w:lineRule="auto"/>')
-            if first_ind_tw > 0 or left_ind_tw > 0:
+            if first_ind_tw > 0 or left_ind_tw > 0 or hanging_ind_tw > 0:
                 ind_attrs = []
                 if left_ind_tw > 0:
                     ind_attrs.append(f'w:left="{left_ind_tw}"')
-                if first_ind_tw > 0:
+                if hanging_ind_tw > 0:
+                    ind_attrs.append(f'w:hanging="{hanging_ind_tw}"')
+                elif first_ind_tw > 0:
                     ind_attrs.append(f'w:firstLine="{first_ind_tw}"')
                 ppr_parts.append(f"<w:ind {' '.join(ind_attrs)}/>")
 
-            rpr_parts = [
-                f'<w:rFonts w:ascii="{xml_escape(font_name)}" w:hAnsi="{xml_escape(font_name)}" w:cs="{xml_escape(font_name)}"/>',
-                f'<w:sz w:val="{sz_half_pt}"/><w:szCs w:val="{sz_half_pt}"/>',
-            ]
-            if btype == "heading":
-                rpr_parts.append("<w:b/><w:bCs/>")
-            if rtl:
-                rpr_parts.append("<w:rtl/>")
+            def _build_run_xml(seg_text: str, *, prepend_br: bool = False) -> str:
+                is_ascii_seg = bool(seg_text) and all(ord(ch) < 128 for ch in seg_text)
+                run_cs_font = latin_font if is_ascii_seg else cs_font
+                seg_rpr = [
+                    f'<w:rFonts w:ascii="{xml_escape(latin_font)}" '
+                    f'w:hAnsi="{xml_escape(latin_font)}" '
+                    f'w:cs="{xml_escape(run_cs_font)}"/>',
+                    f'<w:sz w:val="{sz_half_pt}"/><w:szCs w:val="{sz_half_pt}"/>',
+                ]
+                if btype == "heading":
+                    seg_rpr.append("<w:b/><w:bCs/>")
+                if rtl and not is_ascii_seg:
+                    seg_rpr.append("<w:rtl/>")
+                br_xml = "<w:br/>" if prepend_br else ""
+                t_xml = f'<w:t xml:space="preserve">{_xml_clean(seg_text)}</w:t>' if seg_text else ""
+                return f"<w:r><w:rPr>{''.join(seg_rpr)}</w:rPr>{br_xml}{t_xml}</w:r>"
 
-            # Support soft inner line breaks via <w:br/>
+            # Support soft inner line breaks via <w:br/> and script-split Latin vs Indic/RTL runs
             lines = txt.split("\n")
-            runs_xml: List[str] = []
+            para_runs_xml: List[str] = []
             for l_idx, ln_txt in enumerate(lines):
-                if l_idx > 0:
-                    runs_xml.append("<w:br/>")
-                runs_xml.append(f'<w:t xml:space="preserve">{_xml_clean(ln_txt)}</w:t>')
+                segs = re.findall(r"[\x20-\x7E]+|[^\x20-\x7E]+", ln_txt) if ln_txt else [""]
+                for s_idx, seg in enumerate(segs):
+                    para_runs_xml.append(_build_run_xml(seg, prepend_br=(l_idx > 0 and s_idx == 0)))
 
             body_xml_parts.append(
-                f"<w:p><w:pPr>{''.join(ppr_parts)}</w:pPr>"
-                f"<w:r><w:rPr>{''.join(rpr_parts)}</w:rPr>{''.join(runs_xml)}</w:r></w:p>"
+                f"<w:p><w:pPr>{''.join(ppr_parts)}</w:pPr>{''.join(para_runs_xml)}</w:p>"
             )
 
     # Section properties (page size, margins, optional header/footer references)

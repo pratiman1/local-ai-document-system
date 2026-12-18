@@ -339,7 +339,8 @@ def save_editor_bundle_to_book_folder(
 
     with tenant_job_scope(ctx):
         tenant_root = storage_manager.get_tenant_root(ctx)
-        book_dir = resolve_within(tenant_root, "books", clean_book_ctx)
+        book_root_dir = resolve_within(tenant_root, "books", clean_book_ctx)
+        book_dir = resolve_within(book_root_dir, target_lang) if target_lang in SUPPORTED_LANGUAGES else book_root_dir
         book_dir.mkdir(parents=True, exist_ok=True)
 
         if norm_fmt in ("docx", "xlsx", "html"):
@@ -447,15 +448,25 @@ def save_editor_bundle_to_book_folder(
         if replace_latest and out_path.is_file():
             target_norm = _normalize_logical_book_stem(out_path.stem)
             target_ext = out_path.suffix.lower()
-            for cand in list(book_dir.iterdir()):
-                if not cand.is_file() or cand.resolve() == out_path.resolve():
+            scan_dirs = [book_dir] if book_dir == book_root_dir else [book_dir, book_root_dir]
+            for s_dir in scan_dirs:
+                if not s_dir.is_dir():
                     continue
-                if cand.suffix.lower() == target_ext and _normalize_logical_book_stem(cand.stem) == target_norm:
-                    try:
-                        cand.unlink()
-                        replaced_duplicates.append(cand.name)
-                    except OSError:
-                        pass
+                for cand in list(s_dir.iterdir()):
+                    if not cand.is_file() or cand.resolve() == out_path.resolve():
+                        continue
+                    if cand.suffix.lower() == target_ext and _normalize_logical_book_stem(cand.stem) == target_norm:
+                        try:
+                            cand.unlink()
+                            replaced_duplicates.append(cand.name)
+                        except OSError as _dup_exc:
+                            from services.runtime_incident_store import record_runtime_incident
+                            record_runtime_incident(
+                                "services.local_document_loader",
+                                "save_editor_bundle_unlink_dup",
+                                _dup_exc,
+                                severity="debug",
+                            )
 
         spaces_synced = False
         spaces_key = ""

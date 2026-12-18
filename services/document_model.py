@@ -30,7 +30,9 @@ RTL_LANGS = frozenset({"urd", "ara", "pus", "snd", "kas"})
 
 _LIST_MARKER_RE = re.compile(r"^\s*((?:[•●▪◦‣·]|[-–*])|(?:\d{1,3}[.)])|(?:[A-Za-z][.)]))\s+")
 _SENTENCE_END_RE = re.compile(r"[.!?।॥۔؟:,;”\"')]\s*$")
-_BLANK_LINE_SPLIT_RE = re.compile(r"\n\s*\n")
+_BLANK_OR_LIST_SPLIT_RE = re.compile(
+    r"\n\s*\n|\n(?=\s*(?:(?:[•●▪◦‣·]|[-–*])|(?:\d{1,3}[.)])|(?:[A-Za-z][.)]))\s+)"
+)
 _ALLOWED_IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "bmp"}
 
 
@@ -39,23 +41,28 @@ def is_rtl(target_lang: str) -> bool:
 
 
 def split_paragraph_texts(text: str) -> List[str]:
-    """Splits page text into paragraphs on blank lines; inner single newlines are kept (line breaks)."""
+    """Splits page text into paragraphs on blank lines and before list items; inner single newlines are kept."""
     raw = (text or "").replace("\r\n", "\n").strip()
     if not raw:
         return []
-    parts = [p.strip("\n") for p in _BLANK_LINE_SPLIT_RE.split(raw)]
+    parts = [p.strip("\n") for p in _BLANK_OR_LIST_SPLIT_RE.split(raw)]
     return [p for p in parts if p.strip()]
 
 
-def _looks_like_heading(text: str, next_text: Optional[str]) -> bool:
+def _looks_like_heading(text: str, next_text: Optional[str], *, is_first: bool = False) -> bool:
     t = text.strip()
     if "\n" in t or len(t) > 90 or _LIST_MARKER_RE.match(t) or _SENTENCE_END_RE.search(t):
         return False
-    if len(t.split()) > 8:
+    if len(t.split()) > 10:
         return False
     if next_text is None:
-        return False
-    return len(next_text.strip()) >= 2 * max(len(t), 10)
+        return bool(is_first and len(t) >= 3)
+    nxt = next_text.strip()
+    if len(nxt) >= 2 * max(len(t), 10):
+        return True
+    if is_first and (_LIST_MARKER_RE.match(nxt) or nxt.endswith(":")):
+        return True
+    return False
 
 
 def summarize_layout_typography(layout: Dict[str, Any]) -> Tuple[float, bool]:
@@ -241,7 +248,7 @@ def build_structured_pages(
                         "font_size": font_size,
                         "line_spacing": line_spacing,
                     })
-                elif _looks_like_heading(ptxt, nxt):
+                elif _looks_like_heading(ptxt, nxt, is_first=(i == 0)):
                     blocks.append({
                         "type": "heading",
                         "text": ptxt,

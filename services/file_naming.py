@@ -104,10 +104,21 @@ def to_iso_lang_tag(lang_code: str, default: str = "EN") -> str:
     return default
 
 
+_EXISTING_STD_TAIL_RE = re.compile(
+    r"(?:[-_]+[A-Za-z]{2,3}-to-[A-Za-z]{2,3}[-_]+[A-Za-z0-9-]+[-_]+\d{8}(?:[-_]+v\d*)?)+$",
+    re.IGNORECASE,
+)
+_EXISTING_LEGACY_TAIL_RE = re.compile(
+    r"(?:_(?:hin|tel|tam|ben|mar|guj|kan|mal|pan|ori|asm|urd|san|nep|eng)_(?:seamless|editable|precision_layout|themed))+$",
+    re.IGNORECASE,
+)
+
+
 def sanitize_title_slug(title_or_stem: str, *, max_len: int = 42) -> str:
     """
     Converts any book title or filename stem into a clean, readable Title-Case hyphenated
     ASCII slug (`My-Book-Title`) safe across Windows, macOS, Linux, S3, and court portals.
+    Strips any already-appended KLINGUA export suffix so re-saving never compounds tails.
     """
     raw = str(title_or_stem or "").strip()
     # Strip trailing extension if someone passed a full filename
@@ -115,6 +126,8 @@ def sanitize_title_slug(title_or_stem: str, *, max_len: int = 42) -> str:
         ".pdf", ".docx", ".pptx", ".xlsx", ".epub", ".html", ".htm", ".txt", ".md", ".png", ".jpg", ".jpeg", ".json"
     }:
         raw = Path(raw).stem
+    raw = _EXISTING_STD_TAIL_RE.sub("", raw).strip("._- ")
+    raw = _EXISTING_LEGACY_TAIL_RE.sub("", raw).strip("._- ")
 
     # Normalize Unicode to ASCII where possible
     norm = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")

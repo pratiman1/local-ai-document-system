@@ -230,6 +230,25 @@ def diagnose_job_failure_and_remediation(
     }
 
 
+def _strip_lang_suffix(job_id: str) -> str:
+    from config.languages import SUPPORTED_LANGUAGES
+
+    raw = str(job_id or "").strip()
+    if "_" in raw:
+        base, tail = raw.rsplit("_", 1)
+        if base and tail.lower() in SUPPORTED_LANGUAGES:
+            return base
+    return raw
+
+
+def _is_superseded_durable_row(dur: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(dur, dict):
+        return False
+    st = str(dur.get("status") or "").strip().upper()
+    lbl = str(dur.get("current_stage_label") or dur.get("error_details") or "").strip().lower()
+    return st == "STOPPED" and lbl.startswith("re-launched as live job")
+
+
 def enrich_history_jobs(
     jobs: Sequence[Dict[str, Any]],
     *,
@@ -258,49 +277,80 @@ def enrich_history_jobs(
     dur_by_id = {str(d.get("id") or ""): d for d in (durable_jobs or []) if d.get("id")}
     bg_by_id = {str(b.get("job_id") or ""): b for b in (bg_jobs or []) if b.get("job_id")}
 
-    # Merge any durable_jobs AND bg_jobs that are not yet present in auth_db jobs
-    # so active, stopped, closed, or recent 5-step runs NEVER vanish from My History.
+    # Track parent IDs already represented by per-language child rows (`job_<id>_hin`, `job_<id>_tel`)
+    # so the parent `DurableJobStore` / `BackgroundJobRunner` entry is linked to its children rather
+    # than appended as an extra duplicate card.
     merged_raw: List[Dict[str, Any]] = [dict(j) for j in (jobs or [])]
     seen_ids = {str(j.get("id") or "") for j in merged_raw}
+    child_parent_ids = {
+        _strip_lang_suffix(jid)
+        for jid in seen_ids
+        if jid and _strip_lang_suffix(jid) != jid
+    }
     for dj in (durable_jobs or []):
         djid = str(dj.get("id") or "")
-        if djid and djid not in seen_ids:
-            seen_ids.add(djid)
-            merged_raw.append({
-                "id": djid,
-                "original_filename": dj.get("original_filename") or "document.pdf",
-                "status": str(dj.get("status") or "queued").lower(),
-                "source_lang": dj.get("source_lang") or "eng",
-                "target_lang": dj.get("target_lang") or "hin",
-                "page_count": int(dj.get("total_units") or 0),
-                "mode": dj.get("job_type") or "offline",
-                "error_message": dj.get("error_details") or "",
-                "created_at": dj.get("updated_at") or dj.get("created_at") or "",
-            })
+        if not djid or djid in seen_ids or djid in child_parent_ids:
+            continue
+        if _is_superseded_durable_row(dj):
+            continue
+        seen_ids.add(djid)
+        ckpt_d = dj.get("checkpoint_data") if isinstance(dj.get("checkpoint_data"), dict) else {}
+        d_langs = ckpt_d.get("target_langs") if isinstance(ckpt_d.get("target_langs"), list) else []
+        d_tgt = str(dj.get("target_lang") or (d_langs[0] if d_langs else "hin") or "hin")
+        merged_raw.append({
+            "id": djid,
+            "original_filename": dj.get("original_filename") or "document.pdf",
+            "status": str(dj.get("status") or "queued").lower(),
+            "source_lang": dj.get("source_lang") or "eng",
+            "target_lang": d_tgt,
+            "page_count": int(dj.get("total_units") or 0),
+            "mode": dj.get("job_type") or "offline",
+            "error_message": dj.get("error_details") or "",
+            "created_at": dj.get("updated_at") or dj.get("created_at") or "",
+        })
     for bj in (bg_jobs or []):
         bjid = str(bj.get("job_id") or "")
-        if bjid and bjid not in seen_ids:
-            seen_ids.add(bjid)
-            t_langs = bj.get("target_langs") or ["hin"]
-            merged_raw.append({
-                "id": bjid,
-                "original_filename": bj.get("original_filename") or "document.pdf",
-                "status": str(bj.get("status") or "running").lower(),
-                "source_lang": bj.get("source_lang") or "eng",
-                "target_lang": str(t_langs[0]) if isinstance(t_langs, (list, tuple)) and t_langs else "hin",
-                "page_count": int(bj.get("total_pages") or bj.get("completed_pages_count") or 0),
-                "mode": "background",
-                "error_message": bj.get("error") or "",
-                "created_at": bj.get("updated_at") or bj.get("started_at") or "",
-            })
+        if not bjid or bjid in seen_ids or bjid in child_parent_ids:
+            continue
+        if _is_superseded_durable_row(dur_by_id.get(bjid)):
+            continue
+        seen_ids.add(bjid)
+        t_langs = bj.get("target_langs") or ["hin"]
+        merged_raw.append({
+            "id": bjid,
+            "original_filename": bj.get("original_filename") or "document.pdf",
+            "status": str(bj.get("status") or "running").lower(),
+            "source_lang": bj.get("source_lang") or "eng",
+            "target_lang": str(t_langs[0]) if isinstance(t_langs, (list, tuple)) and t_langs else "hin",
+            "page_count": int(bj.get("total_pages") or bj.get("completed_pages_count") or 0),
+            "mode": "background",
+            "error_message": bj.get("error") or "",
+            "created_at": bj.get("updated_at") or bj.get("started_at") or "",
+        })
     merged_raw.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
 
     enriched: List[Dict[str, Any]] = []
     for raw_job in merged_raw:
         jid = str(raw_job.get("id") or "")
+        parent_jid = _strip_lang_suffix(jid)
         orig_fn = str(raw_job.get("original_filename") or "document.pdf")
-        dur = dur_by_id.get(jid)
-        bg = bg_by_id.get(jid)
+        dur_exact = dur_by_id.get(jid)
+        dur_parent = dur_exact if dur_exact is not None else dur_by_id.get(parent_jid)
+        if _is_superseded_durable_row(dur_parent):
+            continue
+        raw_st_low = str(raw_job.get("status") or "").strip().lower()
+        raw_lbl_low = str(raw_job.get("current_stage_label") or raw_job.get("error_message") or "").strip().lower()
+        if raw_st_low == "stopped" and raw_lbl_low.startswith("re-launched as live job"):
+            continue
+
+        dur = dur_parent
+        if dur is not None and dur_exact is None and raw_st_low == "completed":
+            # Child language edition already finished while sibling language in parent durable job is still running
+            p_st = str(dur.get("status") or "").strip().upper()
+            if p_st not in ("OUTCOME_READY", "CLOSED"):
+                dur = {**dur, "status": "COMPLETED"}
+
+        bg = bg_by_id.get(jid) or bg_by_id.get(parent_jid)
         sb = src_by_name.get(orig_fn.strip().lower()) or src_by_name.get(Path(orig_fn).stem.strip().lower())
 
         preserved_cnt = max(

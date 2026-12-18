@@ -283,6 +283,59 @@ class DurableJobStore:
 
             jid = str(job_id or f"bg_{uuid.uuid4().hex[:12]}").strip()
             now = _iso_now()
+            existing_by_id = conn.execute(
+                "SELECT * FROM background_jobs WHERE id = ?",
+                (jid,),
+            ).fetchone()
+            if existing_by_id is not None:
+                ex_status = str(existing_by_id["status"] or "").upper()
+                if ex_status in ("RUNNING", "QUEUED", "RESUMING"):
+                    return self._row_to_dict(existing_by_id), False
+                try:
+                    prev_ckpt = json.loads(existing_by_id["checkpoint_json"] or "{}")
+                except Exception:
+                    prev_ckpt = {}
+                merged_ckpt = {**prev_ckpt, **(checkpoint_data or {})}
+                input_path_str = str(existing_by_id["input_payload_path"] or "")
+                if input_bytes and (not input_path_str or not Path(input_path_str).is_file()):
+                    ext = Path(original_filename or "input.bin").suffix.lower() or ".bin"
+                    jdir = self._job_artifact_dir(clean_tid, clean_uid, jid)
+                    in_p = jdir / f"input_payload{ext}"
+                    _atomic_write_bytes(in_p, input_bytes)
+                    input_path_str = str(in_p)
+                eff_tot = max(int(existing_by_id["total_units"] or 0), max(0, int(total_units)))
+                conn.execute(
+                    """
+                    UPDATE background_jobs
+                       SET status = 'QUEUED',
+                           total_units = ?,
+                           current_stage_label = 'Resuming from checkpoint...',
+                           input_payload_path = ?,
+                           checkpoint_json = ?,
+                           error_details = '',
+                           completed_at = '',
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        eff_tot,
+                        input_path_str,
+                        json.dumps(merged_ckpt, ensure_ascii=False, default=str),
+                        now,
+                        jid,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO background_job_events (job_id, user_id, event_type, message, payload_json, created_at)
+                    VALUES (?, ?, 'status', 'Job resumed in-place from checkpoint', '{"status":"QUEUED","resumed_in_place":true}', ?)
+                    """,
+                    (jid, clean_uid, now),
+                )
+                resumed_row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (jid,)).fetchone()
+                assert resumed_row is not None
+                return self._row_to_dict(resumed_row), True
+
             input_path_str = ""
             if input_bytes:
                 ext = Path(original_filename or "input.bin").suffix.lower() or ".bin"

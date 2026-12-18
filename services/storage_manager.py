@@ -332,7 +332,7 @@ def sanitize_stem(name: str, default: str = "document") -> str:
     ):
         raise PathTraversalError(f"Path traversal or directory separator rejected in document name: '{name}'.")
 
-    stem = _SAFE_STEM_CHAR_RE.sub("_", raw).strip("._-")
+    stem = re.sub(r"_+", "_", _SAFE_STEM_CHAR_RE.sub("_", raw)).strip("._-")
     if not stem:
         return default
     return stem[:_MAX_STEM_LEN]

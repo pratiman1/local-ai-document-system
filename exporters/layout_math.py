@@ -122,6 +122,33 @@ def check_indic_shaping_readiness() -> Dict[str, Any]:
     }
 
 
+_PYMUPDF_FONT_OBJ_CACHE: Dict[str, Any] = {}
+
+
+def _get_cached_pymupdf_fonts(target_lang: str) -> Tuple[Any, Optional[Any]]:
+    """Returns cached `(ascii_helv_font, indic_script_font)` for fast `TextWriter` `/ToUnicode` emission."""
+    ascii_f = _PYMUPDF_FONT_OBJ_CACHE.get("__helv__")
+    if ascii_f is None:
+        ascii_f = pymupdf.Font("helv")
+        _PYMUPDF_FONT_OBJ_CACHE["__helv__"] = ascii_f
+
+    key = (target_lang or "hin").strip().lower().split("_")[0].split("-")[0]
+    if key in _PYMUPDF_FONT_OBJ_CACHE:
+        return ascii_f, _PYMUPDF_FONT_OBJ_CACHE[key]
+
+    script_f = None
+    fp = resolve_script_font_path(key)
+    if fp:
+        try:
+            script_f = pymupdf.Font(fontfile=fp)
+        except Exception as _f_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.layout_math", "load_pymupdf_script_font", _f_exc, severity="debug")
+            script_f = None
+    _PYMUPDF_FONT_OBJ_CACHE[key] = script_f
+    return ascii_f, script_f
+
+
 def _pdf_utf16be_hex(text: str) -> str:
     """Encodes NFC-normalized Unicode text as PDF UTF-16BE hex string with BOM."""
     nfc = unicodedata.normalize("NFC", text or "")
@@ -138,71 +165,146 @@ def _stamp_htmlbox_with_exact_unicode(
     scale_low: float = 0.72,
     dpi: int = 220,
     first_line_indent_pt: float = 0.0,
+    target_lang: str = "hin",
 ) -> bool:
     """
-    Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL text directly onto `page` via
-    `insert_htmlbox` (zero extra raster images, infinitely sharp at any zoom), silences
-    PyMuPDF's corrupted ligature CIDs inside the new Form XObject with `/Span <</ActualText <> >> BDC`,
-    and attaches an ISO 32000-1 `/Span <</ActualText <FEFF...>>> BDC ... EMC` invisible searchable
-    Unicode layer so `pymupdf.get_text()` and `pdftotext` achieve 100% exact NFC round-trip parity.
+    Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL typography via MuPDF `insert_htmlbox`
+    converted to pure vector Bézier outlines (`get_svg_image(text_as_path=True)` -> zero broken
+    `Identity-H` GSUB CIDs anywhere in the PDF, infinitely sharp at any zoom), and overlays a
+    script-split (`helv` ASCII + embedded Indic TTF) `render_mode=3` logical-order `/ToUnicode`
+    text layer so BOTH `pymupdf.get_text()` AND external PDF-to-Word converters (MS Word, Adobe,
+    LibreOffice) extract 100% pure Unicode with zero `ýǰజz` mojibake.
     """
     if rect.width < 2.0 or rect.height < 2.0:
         return False
-    prev_xobjs = {int(x[0]) for x in page.get_xobjects()}
+
+    scratch_doc = pymupdf.open()
+    visual_line_boxes: List[Tuple[float, float, float, float, float]] = []
     try:
-        rc = page.insert_htmlbox(
-            rect,
+        sp = scratch_doc.new_page(width=max(4.0, rect.width), height=max(4.0, rect.height))
+        local_rect = pymupdf.Rect(0.0, 0.0, sp.rect.width, sp.rect.height)
+        rc = sp.insert_htmlbox(
+            local_rect,
             html_body,
             css=css,
             scale_low=scale_low,
         )
+        if not (isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0):
+            return False
+
+        # Capture laid-out visual line coordinates & effective scaled font size before path conversion
+        try:
+            tdict = sp.get_text("dict")
+            for blk in tdict.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                for ln in blk.get("lines", []):
+                    lb = ln.get("bbox")
+                    spans = ln.get("spans") or []
+                    if lb and len(lb) >= 4:
+                        lfs = max((float(s.get("size") or 9.0) for s in spans), default=9.0)
+                        visual_line_boxes.append(
+                            (float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3]), lfs)
+                        )
+        except Exception as _ld_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.layout_math", "scratch_line_boxes", _ld_exc, severity="debug")
+
+        svg_str = sp.get_svg_image(text_as_path=True)
     except Exception:
         return False
-    if not (isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0):
+    finally:
+        scratch_doc.close()
+
+    try:
+        with pymupdf.open("svg", svg_str.encode("utf-8")) as svg_doc:
+            vec_pdf_bytes = svg_doc.convert_to_pdf()
+        with pymupdf.open("pdf", vec_pdf_bytes) as vec_doc:
+            page.show_pdf_page(rect, vec_doc, 0)
+    except Exception as _vec_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "svg_vector_stamp", _vec_exc, severity="warning")
         return False
 
-    doc = page.parent
-    new_xobjs = [int(x[0]) for x in page.get_xobjects() if int(x[0]) not in prev_xobjs]
-    for xid in new_xobjs:
-        try:
-            raw_x = doc.xref_stream(xid)
-            if raw_x:
-                silenced = re.sub(
-                    rb"BT\b([\s\S]*?)ET\b",
-                    rb"/Span <</ActualText <> >> BDC BT\1ET EMC",
-                    raw_x,
-                )
-                doc.update_stream(xid, silenced)
-        except Exception as _sup_exc:
-            from services.runtime_incident_store import record_runtime_incident as _rec_inc
-            _rec_inc("exporters.layout_math", "line_174", _sup_exc, severity="debug")
-            continue
-
-    # Emit exact searchable NFC Unicode layer via PDF /ActualText (render_mode=3 = invisible)
-    # When `first_line_indent_pt > 0`, anchor the first chunk at `rect.x0 + first_line_indent_pt`
-    # and continuation text at `rect.x0 + 0.5` on the next baseline so text-geometry & indent
-    # extractors (`get_text("words")`) match the visual paragraph indentation.
+    # Emit exact logical-order NFC Unicode layer via real `/ToUnicode`-mapped fonts (render_mode=3)
     clean_text = unicodedata.normalize("NFC", (plain_text or "").strip())
     if clean_text:
-        fs_inv = 4.0
-        y_first = min(rect.y1 - 2.0, rect.y0 + 6.0)
-        indent_x = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt or 0.0)))
-        words_list = clean_text.split()
-        if first_line_indent_pt >= 6.0 and len(words_list) >= 4 and (rect.y1 - y_first) >= 8.0:
-            split_idx = max(2, len(words_list) // 3)
-            line_chunks = [
-                (indent_x, y_first, " ".join(words_list[:split_idx])),
-                (rect.x0 + 0.5, min(rect.y1 - 1.0, y_first + 10.0), " ".join(words_list[split_idx:])),
-            ]
+        ascii_font, script_font = _get_cached_pymupdf_fonts(target_lang)
+        # Group lines cleanly to match visual baselines & preserve first-line indentation geometry
+        raw_paras = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
+        flat_words = " ".join(raw_paras).split()
+        n_vis = len(visual_line_boxes)
+
+        line_specs: List[Tuple[float, float, float, str]] = []
+        if n_vis >= 2 and len(flat_words) >= n_vis:
+            total_w_chars = max(1, sum(len(w) for w in flat_words))
+            total_box_w = max(1.0, sum(max(8.0, b[2] - b[0]) for b in visual_line_boxes))
+            w_cursor = 0
+            for idx_b, (lx0, ly0, lx1, ly1, lfs) in enumerate(visual_line_boxes):
+                if idx_b == n_vis - 1:
+                    chunk_words = flat_words[w_cursor:]
+                else:
+                    share = max(8.0, lx1 - lx0) / total_box_w
+                    target_chars = max(1, int(round(total_w_chars * share)))
+                    acc = 0
+                    end_w = w_cursor
+                    while end_w < len(flat_words) - (n_vis - 1 - idx_b):
+                        acc += len(flat_words[end_w])
+                        end_w += 1
+                        if acc >= target_chars:
+                            break
+                    chunk_words = flat_words[w_cursor:end_w]
+                    w_cursor = end_w
+                if not chunk_words:
+                    continue
+                ax = rect.x0 + max(0.5, lx0)
+                if idx_b == 0 and first_line_indent_pt >= 6.0:
+                    ax = min(rect.x1 - 4.0, max(ax, rect.x0 + float(first_line_indent_pt)))
+                ay = min(rect.y1 - 1.0, rect.y0 + ly1 - max(1.0, lfs * 0.18))
+                line_specs.append((ax, ay, max(4.5, min(14.0, lfs * 0.85)), " ".join(chunk_words)))
         else:
-            line_chunks = [(indent_x if first_line_indent_pt >= 6.0 else (rect.x0 + 0.5), y_first, clean_text)]
-        for ax, ay, chunk_txt in line_chunks:
+            indent_x = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt or 0.0)))
+            y_first = min(rect.y1 - 2.0, rect.y0 + 9.0)
+            if first_line_indent_pt >= 6.0 and len(flat_words) >= 4 and (rect.y1 - y_first) >= 10.0:
+                split_idx = max(2, len(flat_words) // 3)
+                line_specs = [
+                    (indent_x, y_first, 8.0, " ".join(flat_words[:split_idx])),
+                    (rect.x0 + 0.5, min(rect.y1 - 1.0, y_first + 10.0), 8.0, " ".join(flat_words[split_idx:])),
+                ]
+            else:
+                ax0 = indent_x if first_line_indent_pt >= 6.0 else (rect.x0 + 0.5)
+                line_specs = [(ax0, y_first, 8.0, " ".join(flat_words))]
+
+        if script_font is not None and not is_rtl_language(target_lang):
+            tw = pymupdf.TextWriter(page.rect)
+            wrote_any = False
+            for ax, ay, eff_fs, ltxt in line_specs:
+                if not ltxt:
+                    continue
+                cur_x = ax
+                for seg in re.findall(r"[\x20-\x7E]+|[^\x20-\x7E]+", ltxt):
+                    is_asc = all(ord(c) < 128 for c in seg)
+                    use_f = ascii_font if is_asc else script_font
+                    try:
+                        tw.append(pymupdf.Point(cur_x, ay), seg, font=use_f, fontsize=eff_fs)
+                        wrote_any = True
+                        adv = float(use_f.text_length(seg, fontsize=eff_fs))
+                        cur_x = min(rect.x1 - 2.0, cur_x + max(0.5, adv))
+                    except Exception:
+                        continue
+            if wrote_any:
+                tw.write_text(page, render_mode=3)
+                return True
+
+        # Fallback if host has zero Indic TTF installed: emit /ActualText UTF-16BE invisible layer
+        doc = page.parent
+        for ax, ay, _eff_fs, chunk_txt in line_specs:
             if not chunk_txt:
                 continue
             page.insert_text(
                 pymupdf.Point(ax, ay),
                 " ",
-                fontsize=fs_inv,
+                fontsize=4.0,
                 fontname="helv",
                 render_mode=3,
             )
@@ -980,6 +1082,7 @@ def _draw_line_safe(
                     css,
                     text,
                     scale_low=0.35,
+                    target_lang=target_lang,
                 ):
                     return
                 rc = page.insert_htmlbox(rect, safe_html, css=css)
@@ -1121,6 +1224,7 @@ def _render_region_as_html_paragraphs(
             plain_joined,
             scale_low=min_scale,
             first_line_indent_pt=first_ind_pt,
+            target_lang=target_lang,
         ):
             return True
     try:

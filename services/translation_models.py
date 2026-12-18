@@ -1549,7 +1549,8 @@ def build_translator_for_selection(
     base = Path(models_root) if models_root is not None else _DEFAULT_MODELS_ROOT
 
     if mid == "indictrans2" or mid.startswith("indictrans2:"):
-        return get_translator("indictrans2")
+        from translation.indictrans2_translator import IndicTrans2Translator
+        return IndicTrans2Translator(models_root=base / "indictrans2")
     if mid in ("indictrans2_1b", "indictrans2_1b_ct2"):
         from translation.indictrans2_translator import IndicTrans2Translator
         spec = MODEL_CATALOG[mid]

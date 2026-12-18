@@ -234,6 +234,7 @@ class BackgroundJobRunner:
         dominant_alignment: Optional[str] = None,
         enable_core_indic_refinement: bool = False,
         grammar_model_name: str = "qwen2.5:3b-instruct",
+        selected_model_id: str = "",
         model_mgr: Optional[Any] = None,
         queue_if_busy: bool = False,
     ) -> str:
@@ -274,6 +275,7 @@ class BackgroundJobRunner:
                     "source_lang": source_lang,
                     "target_langs": targets,
                     "book_context": book_context,
+                    **({"selected_model_id": str(selected_model_id).strip()} if str(selected_model_id or "").strip() else {}),
                 },
             )
             if not created:
@@ -499,17 +501,27 @@ class BackgroundJobRunner:
         }
 
         with self._lock:
+            prev_rec = self._jobs.get(key)
+            if isinstance(prev_rec, dict) and prev_rec.get("completed_pages"):
+                state["completed_pages"] = dict(prev_rec.get("completed_pages") or {})
+                state["completed_pages_by_lang"] = dict(prev_rec.get("completed_pages_by_lang") or {})
+                state["page_states"] = dict(prev_rec.get("page_states") or {})
+                state["fraction"] = float(prev_rec.get("fraction") or 0.0)
+                state["completed_count"] = int(prev_rec.get("completed_count") or 0)
+                state["total_count"] = int(prev_rec.get("total_count") or 0)
+                state["translated_pages_count"] = int(prev_rec.get("translated_pages_count") or 0)
             self._jobs[key] = state
             self._controllers[key] = controller
             if job_coordinator is not None:
                 self._coordinators[key] = job_coordinator
-            self._order.append(key)
+            if key not in self._order:
+                self._order.append(key)
             self._prune_if_needed()
             self._persist_manifest(state)
             self._mirror_durable_progress(
                 clean_job_id,
                 status="RUNNING",
-                progress_percent=0.0,
+                progress_percent=round(float(state.get("fraction") or 0.0) * 100.0, 2),
                 current_stage_label=state["message"],
                 event_type="status",
                 event_message=f"Started conversion for {', '.join(targets)}",

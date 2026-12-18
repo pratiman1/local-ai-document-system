@@ -11,14 +11,18 @@ originals and internal `.json` / `.prepared_exports` cache files.
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from services.file_naming import ISO_LANG_MAP, parse_standard_filename, sanitize_title_slug
 
 _DOWNLOADABLE_EXTS = frozenset({
     ".pdf", ".docx", ".pptx", ".xlsx", ".html", ".epub", ".jpg", ".jpeg", ".png", ".txt", ".md",
 })
+_PRIMARY_BOOK_EXTS = frozenset({".pdf", ".docx", ".epub", ".pptx", ".html"})
 
 _LANG_LABELS: Dict[str, str] = {
     "hin": "Hindi (HIN)",
@@ -34,7 +38,19 @@ _LANG_LABELS: Dict[str, str] = {
     "asm": "Assamese (ASM)",
     "urd": "Urdu (URD)",
     "san": "Sanskrit (SAN)",
+    "nep": "Nepali (NEP)",
     "eng": "English (ENG)",
+}
+
+_ISO_TO_LANG3: Dict[str, str] = {iso.lower(): code3 for code3, iso in ISO_LANG_MAP.items()}
+_STAGE_PRIORITY: Dict[str, int] = {
+    "HUMAN-CERTIFIED": 5,
+    "PROOFREAD": 4,
+    "EPUB3-FINAL": 4,
+    "TRUE-COPY": 4,
+    "EXACT-DRAFT": 3,
+    "THEMED-BOOK": 2,
+    "DRAFT": 1,
 }
 
 
@@ -67,11 +83,48 @@ def _infer_lang_code_from_path(fpath: Path) -> str:
     parent = fpath.parent.name.strip().lower()
     if parent in _LANG_LABELS:
         return parent
+    parsed = parse_standard_filename(fpath.name)
+    if parsed.get("is_standard"):
+        tgt_raw = str(parsed.get("target_code") or "").strip().lower()
+        if tgt_raw in _LANG_LABELS:
+            return tgt_raw
+        if tgt_raw in _ISO_TO_LANG3:
+            return _ISO_TO_LANG3[tgt_raw]
     low = fpath.name.lower()
+    m_to = re.search(r"_[a-z]{2,3}-to-([a-z]{2,3})_", low)
+    if m_to:
+        tok = m_to.group(1)
+        if tok in _LANG_LABELS:
+            return tok
+        if tok in _ISO_TO_LANG3:
+            return _ISO_TO_LANG3[tok]
     for code in _LANG_LABELS:
         if f"-to-{code}" in low or f"_{code}_" in low or low.endswith(f"_{code}{fpath.suffix.lower()}"):
             return code
     return ""
+
+
+def _canonical_book_key(book_ctx: str, filename: str) -> str:
+    slug_ctx = sanitize_title_slug(book_ctx, max_len=64).lower()
+    if slug_ctx and slug_ctx != "klingua-document":
+        return slug_ctx
+    return sanitize_title_slug(Path(filename).stem, max_len=64).lower()
+
+
+def _stage_rank_for_file(filename: str) -> int:
+    parsed = parse_standard_filename(filename)
+    if parsed.get("is_standard"):
+        return _STAGE_PRIORITY.get(str(parsed.get("stage") or "").upper(), 2)
+    low = filename.lower()
+    if "certified" in low:
+        return 5
+    if "proofread" in low or "edited" in low or "final" in low:
+        return 4
+    if "exact-draft" in low:
+        return 3
+    if "seamless" in low:
+        return 2
+    return 1
 
 
 def build_recent_converted_books_feed(
@@ -81,11 +134,13 @@ def build_recent_converted_books_feed(
     limit: int = 12,
 ) -> List[Dict[str, Any]]:
     """
-    Flattens `grouped_books` (from `list_saved_book_files`) into a clean, newest-first
-    list of converted/translated deliverables ready for immediate 1-click Preview & Download.
+    Flattens `grouped_books` (from `list_saved_book_files`) into a clean, deduplicated,
+    newest-first list of canonical converted deliverables (1 newest/highest-stage entry per
+    `(book, language, format)` and excluding auxiliary `_BILINGUAL-QA` sidecars when a
+    primary deliverable already exists for that book + language).
     """
-    items: List[Dict[str, Any]] = []
-    seen_paths: set = set()
+    raw_items: List[Dict[str, Any]] = []
+    seen_paths: set[str] = set()
 
     for book_ctx, files in (grouped_books or {}).items():
         ctx_clean = str(book_ctx or "my_book").strip()
@@ -113,11 +168,15 @@ def build_recent_converted_books_feed(
                 continue
             ts_info = format_human_timestamp(mtime, now_ts=now_ts)
             lang_code = _infer_lang_code_from_path(p)
-            items.append({
+            b_key = _canonical_book_key(ctx_clean, p.name)
+            raw_items.append({
                 "path": p,
                 "path_str": p_str,
                 "filename": p.name,
                 "book_context": ctx_clean,
+                "_book_key": b_key,
+                "_stage_rank": _stage_rank_for_file(p.name),
+                "_is_qa_sidecar": (ext == ".xlsx" and "bilingual-qa" in p.name.lower()),
                 "ext": ext,
                 "format_badge": ext.lstrip(".").upper(),
                 "lang_code": lang_code,
@@ -130,6 +189,34 @@ def build_recent_converted_books_feed(
                 "relative_age": ts_info["relative"],
                 "is_new": ts_info["is_new"],
             })
+
+    has_primary_for_edition = {
+        (it["_book_key"], it["lang_code"])
+        for it in raw_items
+        if it["ext"] in _PRIMARY_BOOK_EXTS and not it["_is_qa_sidecar"]
+    }
+
+    best_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for it in raw_items:
+        if it["_is_qa_sidecar"] and (it["_book_key"], it["lang_code"]) in has_primary_for_edition:
+            continue
+        dedup_key = (it["_book_key"], it["lang_code"] or it["filename"].lower(), it["ext"])
+        cur = best_by_key.get(dedup_key)
+        # Prefer higher certification stage first, then newest mtime; penalize double-suffixed drafts
+        is_double = it["filename"].lower().count("-to-") >= 2
+        cand_score = (0 if is_double else 1, int(it["_stage_rank"]), float(it["mtime"]))
+        if cur is None:
+            it["_score"] = cand_score
+            best_by_key[dedup_key] = it
+        else:
+            if cand_score > cur["_score"]:
+                it["_score"] = cand_score
+                best_by_key[dedup_key] = it
+
+    items: List[Dict[str, Any]] = []
+    for it in best_by_key.values():
+        clean_it = {k: v for k, v in it.items() if not k.startswith("_")}
+        items.append(clean_it)
 
     items.sort(key=lambda it: float(it["mtime"]), reverse=True)
     return items[: max(1, int(limit))]

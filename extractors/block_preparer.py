@@ -81,6 +81,56 @@ class PreparedBlock:
         return d
 
 
+def _join_line_spans(spans: List[Dict[str, Any]]) -> str:
+    """Joins spans within a single PDF line, inserting a space across horizontal gaps."""
+    if not spans:
+        return ""
+    parts: List[str] = []
+    prev_x1: Optional[float] = None
+    prev_txt = ""
+    for s in spans:
+        stxt = s.get("text", "")
+        if not stxt:
+            continue
+        sbbox = s.get("bbox")
+        if (
+            parts
+            and prev_txt
+            and not prev_txt[-1].isspace()
+            and not stxt[0].isspace()
+            and not prev_txt.endswith("-")
+            and sbbox
+            and len(sbbox) >= 4
+            and prev_x1 is not None
+            and (float(sbbox[0]) - prev_x1) > 1.5
+        ):
+            parts.append(" ")
+        parts.append(stxt)
+        prev_txt = stxt
+        if sbbox and len(sbbox) >= 4:
+            prev_x1 = float(sbbox[2])
+    return "".join(parts)
+
+
+_LIST_LINE_START_RE = re.compile(
+    r"^(?:([•●▪◦‣·*])(?:\s*(.*))?|([-–])(?:\s+(.*))?|(\d{1,2}[.)])(?:\s+(.*)|$))$"
+)
+
+
+def _match_list_line_start(line_text: str) -> Optional[Tuple[str, str]]:
+    """Returns `(marker, remainder_text)` if `line_text` starts a bullet or numbered list item."""
+    m = _LIST_LINE_START_RE.match((line_text or "").strip())
+    if not m:
+        return None
+    if m.group(1) is not None:
+        return m.group(1), (m.group(2) or "").strip()
+    if m.group(3) is not None:
+        return m.group(3), (m.group(4) or "").strip()
+    if m.group(5) is not None:
+        return m.group(5), (m.group(6) or "").strip()
+    return None
+
+
 def clean_block_text(text: str) -> str:
     """Cleans dot leaders, stray whitespace, soft hyphens, and spaces in section numbers."""
     if not text:
@@ -270,18 +320,24 @@ class BlockPreparer:
             )
             is_bold = (bold_chars / total_chars >= 0.50) if total_chars > 0 else False
 
-            raw_text = "".join(s.get("text", "") for l in lines for s in l.get("spans", [])).strip()
+            line_texts_raw = [_join_line_spans(l.get("spans", [])).strip() for l in lines]
+            raw_text = "\n".join(lt for lt in line_texts_raw if lt).strip()
             if not raw_text:
                 continue
 
             # -------------------------------------------------------------
             # RULE: Running Header and Page Number Identification
+            # (Keep prominent bold / >=11.5pt top-of-page chapter/preface titles translatable!)
             # -------------------------------------------------------------
-            if rect.y1 < 65.0:
+            is_top_prominent_title = (
+                (avg_fs >= 11.5 or is_bold)
+                and not re.match(r"^(?:\d+|[ivxlcdm]+)$", raw_text.strip(), re.IGNORECASE)
+            )
+            if rect.y1 < 65.0 and not is_top_prominent_title:
                 # Top header band
                 header_lines = []
                 for l in lines:
-                    line_txt = "".join(s.get("text", "") for s in l.get("spans", [])).strip()
+                    line_txt = _join_line_spans(l.get("spans", [])).strip()
                     if line_txt:
                         header_lines.append((line_txt, l.get("bbox", bbox)))
 
@@ -423,6 +479,40 @@ class BlockPreparer:
         # -------------------------------------------------------------
         body_blocks.sort(key=lambda b: (round(b["rect"].y0 / 15.0), b["rect"].x0))
 
+        # Merge standalone list-marker blocks (e.g. "1." in its own block) with adjacent same-row text block
+        merged_body_blocks: List[Dict[str, Any]] = []
+        b_idx = 0
+        while b_idx < len(body_blocks):
+            cur_b = body_blocks[b_idx]
+            cur_rt = cur_b["raw_text"].strip()
+            m_standalone = _match_list_line_start(cur_rt)
+            if (
+                m_standalone is not None
+                and m_standalone[1] == ""
+                and (b_idx + 1) < len(body_blocks)
+            ):
+                nxt_b = body_blocks[b_idx + 1]
+                if (
+                    abs(float(nxt_b["rect"].y0) - float(cur_b["rect"].y0)) <= 6.0
+                    and float(nxt_b["rect"].x0) > float(cur_b["rect"].x0)
+                ):
+                    u_rect = cur_b["rect"] | nxt_b["rect"]
+                    comb_lines = list(cur_b["lines"]) + list(nxt_b["lines"])
+                    merged_body_blocks.append({
+                        "raw_block": cur_b["raw_block"],
+                        "bbox": list(u_rect),
+                        "rect": u_rect,
+                        "lines": comb_lines,
+                        "avg_fs": nxt_b["avg_fs"],
+                        "is_bold": nxt_b["is_bold"],
+                        "raw_text": f"{cur_rt} {nxt_b['raw_text']}".strip(),
+                    })
+                    b_idx += 2
+                    continue
+            merged_body_blocks.append(cur_b)
+            b_idx += 1
+        body_blocks = merged_body_blocks
+
         for bb in body_blocks:
             raw_text = bb["raw_text"]
             lines = bb["lines"]
@@ -434,7 +524,7 @@ class BlockPreparer:
             if is_toc:
                 for l in lines:
                     line_spans = l.get("spans", [])
-                    line_txt = "".join(s.get("text", "") for s in line_spans).strip()
+                    line_txt = _join_line_spans(line_spans).strip()
                     if not line_txt:
                         continue
                     # Match right-aligned page number in TOC line
@@ -460,6 +550,62 @@ class BlockPreparer:
                     order += 1
                 continue
 
+            # A2. Mixed-block leading heading split (bold / larger heading line merged above body lines)
+            if not is_mcq_context and len(lines) >= 2:
+                l0_spans = lines[0].get("spans", [])
+                l0_txt = _join_line_spans(l0_spans).strip()
+                rest_spans = [s for l in lines[1:] for s in l.get("spans", [])]
+                if l0_txt and rest_spans:
+                    l0_sizes = [float(s.get("size", avg_fs)) for s in l0_spans]
+                    rest_sizes = [float(s.get("size", avg_fs)) for s in rest_spans]
+                    l0_fs = sum(l0_sizes) / len(l0_sizes) if l0_sizes else avg_fs
+                    rest_fs = sum(rest_sizes) / len(rest_sizes) if rest_sizes else avg_fs
+                    l0_chars = sum(len(s.get("text", "").strip()) for s in l0_spans) or 1
+                    l0_bchars = sum(
+                        len(s.get("text", "").strip())
+                        for s in l0_spans
+                        if ("bold" in s.get("font", "").lower() or (s.get("flags", 0) & 16 != 0))
+                    )
+                    rest_chars = sum(len(s.get("text", "").strip()) for s in rest_spans) or 1
+                    rest_bchars = sum(
+                        len(s.get("text", "").strip())
+                        for s in rest_spans
+                        if ("bold" in s.get("font", "").lower() or (s.get("flags", 0) & 16 != 0))
+                    )
+                    l0_bold = (l0_bchars / l0_chars) >= 0.50
+                    rest_bold = (rest_bchars / rest_chars) >= 0.50
+                    if (
+                        len(l0_txt.split()) <= 12
+                        and _match_list_line_start(l0_txt) is None
+                        and not re.search(r"[.,;]$", l0_txt)
+                        and ((l0_bold and not rest_bold) or (l0_fs >= rest_fs + 1.2))
+                    ):
+                        prepared_blocks.append(PreparedBlock(
+                            type="heading",
+                            text=clean_block_text(l0_txt),
+                            page=page_number,
+                            bbox=list(lines[0].get("bbox", bbox)),
+                            font_size=l0_fs,
+                            is_bold=l0_bold,
+                            order=order,
+                            is_translatable=True,
+                        ))
+                        order += 1
+                        lines = lines[1:]
+                        raw_text = "\n".join(
+                            lt for lt in (_join_line_spans(l.get("spans", [])).strip() for l in lines) if lt
+                        ).strip()
+                        if not raw_text:
+                            continue
+                        bbox = [
+                            min(l["bbox"][0] for l in lines),
+                            min(l["bbox"][1] for l in lines),
+                            max(l["bbox"][2] for l in lines),
+                            max(l["bbox"][3] for l in lines),
+                        ]
+                        avg_fs = rest_fs
+                        is_bold = rest_bold
+
             # B. Section Headings (including multi-line wrapped headings)
             # Checks for pattern '1.1 WHAT IS...', '1.2 ORGANIZATIONAL STRUCTURE OF FRONT\nOFFICE'
             sec_match = re.match(r"^(\d+\.\d+(?:\.\d+)*)\s*(.*)", raw_text, re.DOTALL)
@@ -483,7 +629,11 @@ class BlockPreparer:
                 order += 1
                 continue
 
-            if is_distinct_heading and not raw_text.startswith("•") and len(raw_text.split()) <= 12:
+            if (
+                is_distinct_heading
+                and _match_list_line_start(raw_text.splitlines()[0]) is None
+                and len(raw_text.split()) <= 12
+            ):
                 # Chapter / Section title without number
                 cleaned_h = clean_block_text(raw_text)
                 prepared_blocks.append(PreparedBlock(
@@ -539,29 +689,30 @@ class BlockPreparer:
                     order += 1
                     continue
 
-            # D. Bullet Items
-            # A block may contain intro text followed by bullets, or only bullets
+            # D. Bullet & Numbered List Items
+            # A block may contain intro text followed by bullets/numbered items, or only list items
             has_bullet_symbol = ("•" in raw_text) or any(
-                re.match(r"^[•\-–*]\s*", "".join(s.get("text", "") for s in l.get("spans", [])).strip())
+                _match_list_line_start(_join_line_spans(l.get("spans", [])).strip()) is not None
                 for l in lines
             )
             if has_bullet_symbol:
                 bullet_groups = []
                 cur_group = None
                 for l in lines:
-                    ltxt = "".join(s.get("text", "") for s in l.get("spans", [])).strip()
+                    ltxt = _join_line_spans(l.get("spans", [])).strip()
                     if not ltxt:
                         continue
-                    is_bullet_start = bool(
-                        re.match(r"^[•\-–*]\s*", ltxt)
-                        or (l.get("spans") and l["spans"][0].get("text", "").strip() in ("•", "-", "*", "–"))
-                    )
-                    if is_bullet_start:
+                    m_list = _match_list_line_start(ltxt)
+                    first_span_txt = l["spans"][0].get("text", "").strip() if l.get("spans") else ""
+                    if m_list is None and first_span_txt in ("•", "●", "▪", "-", "*", "–"):
+                        m_list = (first_span_txt, ltxt[len(first_span_txt):].strip())
+                    if m_list is not None:
                         if cur_group:
                             bullet_groups.append(cur_group)
-                        clean_line_txt = re.sub(r"^[•\-–*]\s*", "", ltxt)
+                        marker_char, clean_line_txt = m_list
                         cur_group = {
                             "type": "bullet_item",
+                            "bullet_char": marker_char or "•",
                             "lines": [l],
                             "texts": [clean_line_txt] if clean_line_txt else [],
                         }
@@ -572,6 +723,7 @@ class BlockPreparer:
                         else:
                             cur_group = {
                                 "type": "paragraph",
+                                "bullet_char": "",
                                 "lines": [l],
                                 "texts": [ltxt],
                             }
@@ -585,6 +737,7 @@ class BlockPreparer:
                     bg_x1 = max(l["bbox"][2] for l in bg_lines)
                     bg_y1 = max(l["bbox"][3] for l in bg_lines)
                     bg_text = clean_block_text(" ".join(bg["texts"]))
+                    bg_bchar = bg.get("bullet_char") or "•"
                     if not bg_text:
                         continue
 
@@ -602,7 +755,7 @@ class BlockPreparer:
                                 font_size=avg_fs,
                                 is_bold=False,
                                 order=order,
-                                bullet_char="•",
+                                bullet_char=bg_bchar,
                                 is_translatable=True,
                             ))
                             order += 1
@@ -628,7 +781,7 @@ class BlockPreparer:
                             font_size=avg_fs,
                             is_bold=False,
                             order=order,
-                            bullet_char="•",
+                            bullet_char=bg_bchar,
                             is_translatable=True,
                         ))
                         order += 1

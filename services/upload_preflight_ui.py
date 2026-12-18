@@ -307,11 +307,16 @@ def show_upload_preflight_dialog(
             if ready_models:
                 ready_ids = [m["model_id"] for m in ready_models]
                 id_to_lbl = {m["model_id"]: f"{m['label']}" for m in ready_models}
-                def_idx = ready_ids.index(prim_m["model_id"]) if (prim_m and prim_m["model_id"] in ready_ids) else 0
+                _plan_prim_id = prim_m["model_id"] if (prim_m and prim_m["model_id"] in ready_ids) else ready_ids[0]
+                if (
+                    st.session_state.get("_pf_last_synced_sidebar_mid") != _plan_prim_id
+                    or st.session_state.get("pf_dialog_primary_model") not in ready_ids
+                ):
+                    st.session_state["pf_dialog_primary_model"] = _plan_prim_id
+                    st.session_state["_pf_last_synced_sidebar_mid"] = _plan_prim_id
                 chosen_primary = st.selectbox(
                     "Primary Translation Model",
                     options=ready_ids,
-                    index=def_idx,
                     format_func=lambda mid: id_to_lbl.get(mid, mid),
                     key="pf_dialog_primary_model",
                 )
@@ -419,6 +424,10 @@ def show_upload_preflight_dialog(
             st.session_state["_preflight_approved_sig"] = upload_sig
             st.session_state["_preflight_target_langs"] = list(chosen_target_langs)
             st.session_state["_preflight_selected_primary_model"] = chosen_primary
+            if chosen_primary:
+                st.session_state["_pending_selected_translation_model_id"] = chosen_primary
+                if prim_m and chosen_primary != prim_m.get("model_id"):
+                    st.session_state["sidebar_auto_select_model"] = False
             st.session_state["_preflight_selected_fallback_model"] = chosen_fallback
             st.session_state["_preflight_quality_mode"] = chosen_quality
             st.session_state["_preflight_tone_profile"] = chosen_tone

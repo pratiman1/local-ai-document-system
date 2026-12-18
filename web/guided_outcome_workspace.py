@@ -737,6 +737,22 @@ def render_guided_outcome_workspace(
             signoff = job_record.get("review_signoff") or {}
             arts = job_record.get("outcome_artifacts") or {}
             stem = Path(fname).stem or "translated_document"
+            _ck_out = job_record.get("checkpoint_data") if isinstance(job_record.get("checkpoint_data"), dict) else {}
+            _out_langs = [str(x).strip().lower() for x in (_ck_out.get("target_langs") or []) if str(x).strip()]
+            for _rl_k in ((_ck_out.get("released_languages") or {}).keys() if isinstance(_ck_out.get("released_languages"), dict) else []):
+                _rl_s = str(_rl_k).strip().lower()
+                if _rl_s and _rl_s not in _out_langs:
+                    _out_langs.append(_rl_s)
+            _sel_out_lg = _out_langs[0] if _out_langs else ""
+            if len(_out_langs) > 1 and hasattr(st, "selectbox"):
+                from config.languages import SUPPORTED_LANGUAGES as _SUP_OUT_LGS
+                _sel_out_lg = st.selectbox(
+                    "🌐 Select Converted Language Edition to Preview & Download",
+                    options=_out_langs,
+                    format_func=lambda c: f"{_SUP_OUT_LGS[c].name} ({c.upper()})" if c in _SUP_OUT_LGS else c.upper(),
+                    key=f"{key_prefix}_outcome_lang_{jid}",
+                )
+            _lang_suf = f"_{_sel_out_lg.upper()}" if len(_out_langs) > 1 and _sel_out_lg else ""
             _is_photo_job = bool(
                 exact_bytes and str(exact_ext or "").lower() in (".jpg", ".jpeg", ".png")
             )
@@ -794,13 +810,13 @@ def render_guided_outcome_workspace(
                     )
                 elif pdf_bytes:
                     st.download_button(
-                        "⬇️ Download Final PDF",
+                        f"⬇️ Download Final PDF ({_sel_out_lg.upper()})" if _lang_suf else "⬇️ Download Final PDF",
                         data=pdf_bytes,
-                        file_name=f"{stem}_FINAL.pdf",
+                        file_name=exact_filename if (exact_ext == ".pdf" and exact_filename) else f"{stem}{_lang_suf}_FINAL.pdf",
                         mime="application/pdf",
                         type="primary",
                         width="stretch",
-                        key=f"{key_prefix}_dl_pdf_{jid}",
+                        key=f"{key_prefix}_dl_pdf_{jid}{_lang_suf}",
                     )
                 else:
                     st.caption("Final file will be ready once generated in Step 3.")
@@ -816,12 +832,12 @@ def render_guided_outcome_workspace(
                     )
                 elif docx_bytes:
                     st.download_button(
-                        "⬇️ Download Final DOCX",
+                        f"⬇️ Download Final DOCX ({_sel_out_lg.upper()})" if _lang_suf else "⬇️ Download Final DOCX",
                         data=docx_bytes,
-                        file_name=f"{stem}_FINAL.docx",
+                        file_name=f"{stem}{_lang_suf}_FINAL.docx",
                         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                         width="stretch",
-                        key=f"{key_prefix}_dl_docx_{jid}",
+                        key=f"{key_prefix}_dl_docx_{jid}{_lang_suf}",
                     )
                 else:
                     st.caption("DOCX available for Word / exact-copy exports.")

@@ -4857,6 +4857,9 @@ def _render_bg_tracker_body(
                         key=f"bg_cta_switch_retry_{latest['job_id']}",
                     ):
                         st.session_state["_pending_translation_model_id"] = _best_alt["model_id"]
+                        st.session_state["sidebar_auto_select_model"] = False
+                        st.session_state.pop("_preflight_selected_primary_model", None)
+                        st.session_state.pop("pf_dialog_primary_model", None)
                         st.session_state["dismissed_bg_err_id"] = latest["job_id"]
                         st.session_state["_preflight_modal_open"] = True
                         st.session_state["_preflight_dismissed_sig"] = ""
@@ -9359,6 +9362,9 @@ def _render_admin_governance_tab(
             if st.button("✅ Apply Selected Model", type="primary", width="stretch", key="gov_apply_model_btn"):
                 st.session_state["gov_applied_translation_model"] = _pick_apply
                 st.session_state["_pending_selected_translation_model_id"] = _pick_apply
+                st.session_state["sidebar_auto_select_model"] = False
+                st.session_state.pop("_preflight_selected_primary_model", None)
+                st.session_state.pop("pf_dialog_primary_model", None)
                 st.session_state["gov_model_action_notice"] = (
                     "success",
                     f"✅ Model `{_pick_apply}` applied as the active default translation model (synced to sidebar & Book Translation)!",
@@ -10448,15 +10454,26 @@ def _render_app_core(settings: WebServerSettings) -> None:
         code_to_label = {item["code"]: item["label"] for item in lang_items}
         lang_codes = list(code_to_label.keys())
 
-        detected_src = (st.session_state.get("doc_profile") or {}).get("detected_source_lang")
+        _doc_prof_cur = st.session_state.get("doc_profile") or {}
+        detected_src = _doc_prof_cur.get("detected_source_lang")
         default_src_code = detected_src if detected_src in lang_codes else settings.default_source_lang
-        src_idx = lang_codes.index(default_src_code) if default_src_code in lang_codes else 0
+        _src_sync_sig = f"{_doc_prof_cur.get('filename', '')}:{detected_src or ''}"
+        if (
+            detected_src in lang_codes
+            and st.session_state.get("_last_synced_doc_source_sig") != _src_sync_sig
+        ):
+            st.session_state["sidebar_source_lang"] = detected_src
+            st.session_state["_last_synced_doc_source_sig"] = _src_sync_sig
+        elif st.session_state.get("sidebar_source_lang") not in lang_codes:
+            st.session_state["sidebar_source_lang"] = (
+                default_src_code if default_src_code in lang_codes else lang_codes[0]
+            )
         default_tgt_list = [settings.default_target_lang] if settings.default_target_lang in lang_codes else [lang_codes[1]]
 
         source_lang = st.selectbox(
             "Source Language (Auto-Detected)",
             options=lang_codes,
-            index=src_idx,
+            key="sidebar_source_lang",
             format_func=lambda c: code_to_label[c],
         )
         target_langs = st.multiselect(
@@ -10476,14 +10493,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
             primary_tgt_preview,
             page_count=doc_page_hint,
             allow_online_ai=effective_allow_online_ai,
-            probe_ollama=False,
+            probe_ollama=True,
             api_key=st.session_state.get("online_api_key", ""),
         )
         model_catalog = list_available_translation_models(
             source_lang,
             primary_tgt_preview,
             allow_online_ai=effective_allow_online_ai,
-            probe_ollama=False,
+            probe_ollama=True,
             api_key=st.session_state.get("online_api_key", ""),
             models_root=PROJECT_ROOT / "models",
             active_model_id=model_mgr.active_model_id,
@@ -10498,16 +10515,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _pend_sel_mid = st.session_state.pop("_pending_selected_translation_model_id", None)
         if _pend_sel_mid in model_ids:
             st.session_state["selected_translation_model_id"] = _pend_sel_mid
+            st.session_state["sidebar_auto_select_model"] = False
+            st.session_state.pop("_preflight_selected_primary_model", None)
+            st.session_state.pop("pf_dialog_primary_model", None)
         _gov_def_mid = st.session_state.get("gov_applied_translation_model") or gov_settings.get("default_translation_model")
         if _gov_def_mid not in ready_model_ids:
             _gov_def_mid = None
         _eff_def_mid = _gov_def_mid if _gov_def_mid in model_ids else rec_mid
-        default_m_idx = model_ids.index(_eff_def_mid) if _eff_def_mid in model_ids else 0
 
         # Consume safe pending model switch queued by 1-click error CTA or Preflight Dialog
         _pend_mid = st.session_state.pop("_pending_translation_model_id", None)
         if _pend_mid and _pend_mid in model_ids:
             st.session_state["selected_translation_model_id"] = _pend_mid
+            st.session_state["sidebar_auto_select_model"] = False
+            st.session_state.pop("_preflight_selected_primary_model", None)
+            st.session_state.pop("pf_dialog_primary_model", None)
 
         from services.smart_model_selector import select_optimal_model_for_book_and_infra as _smart_sel_model
         _smart_pick = _smart_sel_model(
@@ -10534,11 +10556,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
             if st.session_state.get("_last_smart_model_sig") != _book_sig or st.session_state.get("selected_translation_model_id") != _smart_mid:
                 st.session_state["selected_translation_model_id"] = _smart_mid
                 st.session_state["_last_smart_model_sig"] = _book_sig
+        elif st.session_state.get("selected_translation_model_id") not in model_ids:
+            st.session_state["selected_translation_model_id"] = (
+                _eff_def_mid if _eff_def_mid in model_ids else model_ids[0]
+            )
 
         selected_translation_model_id = st.selectbox(
             "🤖 Translation Model",
             options=model_ids,
-            index=default_m_idx,
             key="selected_translation_model_id",
             disabled=_auto_sel_on,
             format_func=lambda mid: f"{catalog_by_id[mid]['label']} · {catalog_by_id[mid]['status_badge']}",
@@ -10574,6 +10599,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     key="sidebar_switch_ready_model_btn",
                 ):
                     st.session_state["_pending_selected_translation_model_id"] = _best_r_id
+                    st.session_state["sidebar_auto_select_model"] = False
+                    st.session_state.pop("_preflight_selected_primary_model", None)
+                    st.session_state.pop("pf_dialog_primary_model", None)
                     st.rerun()
             elif selected_model_meta.get("remediation"):
                 st.caption(f"Fix: {selected_model_meta['remediation']}")
@@ -11064,6 +11092,29 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         _lang_map[_ppn] = _ptx
                         except Exception:
                             pass
+                    if not _lang_map:
+                        # Also hydrate completed languages from saved `books/<bk_ctx>/<lg>/*_<lg>_editable.json`
+                        try:
+                            import json as _json_pre
+                            _ctx_pre = auth_db.mint_verified_context_for_session(session_token)
+                            _lg_dir_pre = resolve_within(
+                                storage_manager.get_tenant_root(_ctx_pre),
+                                "books",
+                                sanitize_stem(bk_ctx, default="my_book"),
+                                _lg_key,
+                            )
+                            if _lg_dir_pre.is_dir():
+                                for _ej_pre in sorted(_lg_dir_pre.glob("*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]:
+                                    _dj_pre = _json_pre.loads(_ej_pre.read_text(encoding="utf-8"))
+                                    for _pp in ((_dj_pre.get("pages") or []) if isinstance(_dj_pre, dict) else []):
+                                        _ppn = int(_pp.get("page_number") or 0)
+                                        _ptx = str(_pp.get("translated_text") or "").strip()
+                                        if _ppn > 0 and _ptx and _text_matches_target_script(_ptx, _lg_key):
+                                            _lang_map[_ppn] = _ptx
+                                    if _lang_map:
+                                        break
+                        except Exception:
+                            pass
                     if not _lang_map and _lg_key == str(tgt_ls[0]).strip().lower():
                         # Fallback: scan PageQueueStore spillover on disk for target_jid directly
                         try:
@@ -11078,6 +11129,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             pass
                     if _lang_map:
                         _precomp_by_lang[_lg_key] = _lang_map
+                # Resume in-place on the SAME `target_jid` when no live worker is attached,
+                # preserving `one-job-one-card` in My History and DurableJobStore!
+                _reuse_same_id = not bg_runner.has_live_worker(current_user.tenant_id, target_jid)
+                if _reuse_same_id:
+                    ctx_respawn = ctx_respawn.with_job(target_jid)
+                _resumed_mid = str(
+                    ckpt_r.get("selected_model_id")
+                    or st.session_state.get("selected_translation_model_id")
+                    or "indictrans2"
+                )
+                _warm_tr_respawn = _resolve_selected_translator(
+                    _resumed_mid,
+                    api_key=st.session_state.get("online_api_key", ""),
+                    custom_model_name=model_name,
+                    speed_mode=speed_mode,
+                )
                 new_id = bg_runner.start_job(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.user_id,
@@ -11103,6 +11170,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         "storage_manager": storage_manager,
                         "settings": settings,
                         "auth_db": auth_db,
+                        "translator": _warm_tr_respawn,
                         "speed_mode": speed_mode,
                         "max_workers": _safe_max_w,
                         "preferred_output_format": preferred_output_format,
@@ -11117,15 +11185,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     job_type=str(row.get("job_type") or "document_translation"),
                     input_bytes=resolved_input_bytes,
                     total_units=int(row.get("total_units") or 0),
+                    selected_model_id=_resumed_mid,
                     queue_if_busy=True,
                 )
                 if new_id:
-                    _durable_store.force_stop_job(
-                        target_jid,
-                        user_id=current_user.user_id,
-                        tenant_id=current_user.tenant_id,
-                        reason=f"Re-launched as live job {new_id[:12]}",
-                    )
+                    if new_id != target_jid:
+                        _durable_store.force_stop_job(
+                            target_jid,
+                            user_id=current_user.user_id,
+                            tenant_id=current_user.tenant_id,
+                            reason=f"Re-launched as live job {new_id[:12]}",
+                        )
                     st.session_state["active_journey_job_id"] = new_id
                     st.session_state["active_bg_job_id"] = new_id
                     st.session_state["pipeline_step"] = 2
@@ -11184,12 +11254,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
     if _durable_store is not None:
         try:
             _live_jids_now = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
-            _durable_store.reconcile_orphaned_active_jobs(
+            _reconciled_orphans = _durable_store.reconcile_orphaned_active_jobs(
                 live_job_ids=_live_jids_now,
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
                 min_stale_seconds=15.0,
             )
+            for _orph_jid in (_reconciled_orphans or [])[:1]:
+                _orph_row = _durable_store.get_job(
+                    job_id=_orph_jid,
+                    user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                )
+                _orph_ck = dict((_orph_row or {}).get("checkpoint_data") or {})
+                if int(_orph_ck.get("auto_boot_resumed_count") or 0) < 1:
+                    _durable_store.update_job_progress(
+                        _orph_jid,
+                        checkpoint_data={"auto_boot_resumed_count": 1},
+                        event_type="recovery",
+                        event_message="Auto-resuming interrupted job after server restart.",
+                    )
+                    _respawn_or_resume_job(_orph_jid)
             _rec_summary = _durable_store.get_recovery_and_ready_summary(
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
@@ -11281,24 +11366,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _sp_hub = _get_rts_hub().get_spaces_client()
         except Exception:
             _sp_hub = None
+        _sel_hub_lg = str(st.session_state.get(f"journey_outcome_lang_{_focus_job['id']}") or "")
         _fresh_hub = resolve_job_download_bytes(
             _focus_job,
             processed_bundle=_pb_cur if isinstance(_pb_cur, dict) else None,
             ctx=_ctx_hub,
             storage_manager=storage_manager,
             spaces_client=_sp_hub,
+            selected_lang=_sel_hub_lg,
         )
         _focus_worker_live = bool(
             bg_runner.has_live_worker(current_user.tenant_id, str(_focus_job.get("id") or ""))
         )
-        def _resolve_pages_for_job(jrec: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str, str, str]:
-            """Resolves saved translated pages for a job from memory, bg_runner, or disk `_editable.json`."""
+        def _resolve_pages_for_job(jrec: Dict[str, Any], preferred_lang: str = "") -> Tuple[List[Dict[str, Any]], str, str, str]:
+            """Resolves saved translated pages for a job (for a specific language) from memory, bg_runner, or disk `_editable.json`."""
             _rj_id = str(jrec.get("id") or "")
             _rj_fn = str(jrec.get("original_filename") or "document.pdf")
             _rj_stem = Path(_rj_fn).stem or "document"
             _rj_ckpt = dict(jrec.get("checkpoint_data") or {})
             _rj_lang = str(
-                jrec.get("target_lang")
+                preferred_lang
+                or jrec.get("target_lang")
                 or (_rj_ckpt.get("target_langs") or ["hin"])[0]
                 or "hin"
             ).strip().lower()
@@ -11314,23 +11402,34 @@ def _render_app_core(settings: WebServerSettings) -> None:
             except Exception:
                 pass
 
-            # 2. Current session processed_bundle if matching filename
+            # 2. Current session processed_bundle if matching filename AND language
             _pb_ss = st.session_state.get("processed_bundle")
             if isinstance(_pb_ss, dict) and _pb_ss.get("pages"):
-                if str(_pb_ss.get("original_filename") or "").strip().lower() == _rj_fn.strip().lower():
-                    return list(_pb_ss["pages"]), str(_pb_ss.get("target_lang") or _rj_lang), str(_pb_ss.get("book_context") or _rj_ctx), _rj_fn
+                if (
+                    str(_pb_ss.get("original_filename") or "").strip().lower() == _rj_fn.strip().lower()
+                    and str(_pb_ss.get("target_lang") or "").strip().lower() == _rj_lang
+                ):
+                    return list(_pb_ss["pages"]), _rj_lang, str(_pb_ss.get("book_context") or _rj_ctx), _rj_fn
 
-            # 3. Saved `*_editable.json` draft on disk inside tenant's books/ directory
+            # 3. Saved `*_editable.json` draft on disk inside tenant's books/ directory (prefer exact `<book_ctx>/<lang>/` first)
             if _ctx_hub is not None:
                 try:
                     import json as _json_re
                     _books_root = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books")
                     if _books_root.is_dir():
-                        _cands = sorted(
-                            _books_root.rglob(f"*{_rj_stem}*_editable.json"),
-                            key=lambda p: p.stat().st_mtime,
-                            reverse=True,
-                        )
+                        _clean_rj_ctx = sanitize_stem(_rj_ctx, default="my_book")
+                        _exact_lg_dir = resolve_within(_books_root, _clean_rj_ctx, _rj_lang)
+                        _cands: List[Path] = []
+                        if _exact_lg_dir.is_dir():
+                            _cands.extend(sorted(_exact_lg_dir.glob("*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True))
+                        if not _cands:
+                            _cands.extend(
+                                sorted(
+                                    (p for p in _books_root.rglob(f"*{sanitize_stem(_rj_stem)}*_{_rj_lang}_editable.json")),
+                                    key=lambda p: p.stat().st_mtime,
+                                    reverse=True,
+                                )
+                            )
                         for _cp in _cands[:3]:
                             _d = _json_re.loads(_cp.read_text(encoding="utf-8"))
                             if isinstance(_d, dict) and _d.get("pages"):
@@ -11344,28 +11443,54 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     pass
             return [], _rj_lang, _rj_ctx, _rj_fn
 
-        def _hydrate_job_into_studio(jrec: Dict[str, Any]) -> None:
-            _pgs, _lg, _bctx, _fn = _resolve_pages_for_job(jrec)
-            if not _pgs:
+        def _hydrate_job_into_studio(jrec: Dict[str, Any], focus_lang: str = "") -> None:
+            _rj_ckpt = dict(jrec.get("checkpoint_data") or {})
+            _cand_langs: List[str] = []
+            for _cl in list(_rj_ckpt.get("target_langs") or []):
+                _cs = str(_cl).strip().lower()
+                if _cs and _cs not in _cand_langs:
+                    _cand_langs.append(_cs)
+            for _rl in ((_rj_ckpt.get("released_languages") or {}).keys() if isinstance(_rj_ckpt.get("released_languages"), dict) else []):
+                _rs = str(_rl).strip().lower()
+                if _rs and _rs not in _cand_langs:
+                    _cand_langs.append(_rs)
+            _j_tgt = str(focus_lang or jrec.get("target_lang") or "").strip().lower()
+            if _j_tgt and _j_tgt not in _cand_langs:
+                _cand_langs.insert(0, _j_tgt)
+            if not _cand_langs:
+                _cand_langs = ["hin"]
+
+            _langs_map: Dict[str, Dict[str, Any]] = {}
+            _fn_common = str(jrec.get("original_filename") or "document.pdf")
+            for _lg_iter in _cand_langs:
+                _pgs_i, _lg_i, _bctx_i, _fn_i = _resolve_pages_for_job(jrec, preferred_lang=_lg_iter)
+                if _pgs_i:
+                    _fn_common = _fn_i
+                    _langs_map[_lg_i] = {
+                        "job_id": str(jrec.get("id") or ""),
+                        "original_filename": _fn_i,
+                        "doc_stem": Path(_fn_i).stem or "document",
+                        "book_context": _bctx_i,
+                        "source_lang": str(jrec.get("source_lang") or "eng"),
+                        "target_lang": _lg_i,
+                        "pages": _pgs_i,
+                        "input_pdf_path": str(jrec.get("input_payload_path") or ""),
+                        "origin_route": "Guided Outcome Journey / My History",
+                    }
+            if not _langs_map:
                 return
-            _b_obj = {
-                "job_id": str(jrec.get("id") or ""),
-                "original_filename": _fn,
-                "doc_stem": Path(_fn).stem or "document",
-                "book_context": _bctx,
-                "source_lang": str(jrec.get("source_lang") or "eng"),
-                "target_lang": _lg,
-                "pages": _pgs,
-                "input_pdf_path": str(jrec.get("input_payload_path") or ""),
-                "origin_route": "Guided Outcome Journey / My History",
-            }
-            st.session_state["processed_bundle"] = _b_obj
+            _avail_hydrated = list(_langs_map.keys())
+            _pick_lg = _j_tgt if _j_tgt in _langs_map else _avail_hydrated[0]
+            st.session_state["processed_bundle"] = _langs_map[_pick_lg]
             st.session_state["multi_bundle"] = {
-                "original_filename": _fn,
-                "source_lang": _b_obj["source_lang"],
-                "target_langs": [_lg],
-                "languages": {_lg: _b_obj},
+                "original_filename": _fn_common,
+                "source_lang": str(jrec.get("source_lang") or "eng"),
+                "target_langs": _avail_hydrated,
+                "languages": _langs_map,
             }
+            st.session_state["word_active_lang"] = _pick_lg
+            st.session_state.pop("studio_local_bundle", None)
+            st.session_state["_pending_studio_source_mode"] = "conversion"
             st.session_state.pop("word_active_page", None)
 
         def _generate_and_save_final_outcome(jrec: Dict[str, Any], _skip_polish: bool = True) -> Dict[str, Any]:
@@ -11378,7 +11503,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ).strip().lower()
             _rj_fn = str(jrec.get("original_filename") or "document.pdf")
             _rj_bctx = str(_rj_ckpt.get("book_context") or Path(_rj_fn).stem or "my_book").strip() or "my_book"
-            _clean_bctx = re.sub(r"[^A-Za-z0-9._-]+", "_", _rj_bctx).strip("._") or "my_book"
+            _clean_bctx = sanitize_stem(_rj_bctx, default="my_book")
             _existing_candidates: List[Path] = []
             _out_art_p = str(jrec.get("output_artifact_path") or "").strip()
             if _out_art_p:
@@ -12190,8 +12315,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
             _preflight_launch_now = bool(st.session_state.pop("_preflight_trigger_launch", False))
             if _preflight_launch_now:
-                if st.session_state.get("_preflight_selected_primary_model"):
-                    selected_translation_model_id = str(st.session_state["_preflight_selected_primary_model"])
+                _pf_popped_mid = str(st.session_state.pop("_preflight_selected_primary_model", "") or "").strip()
+                if _pf_popped_mid:
+                    selected_translation_model_id = _pf_popped_mid
                 if st.session_state.get("_preflight_target_langs"):
                     target_langs = list(st.session_state["_preflight_target_langs"])
                 if st.session_state.get("_preflight_max_workers"):
@@ -12426,6 +12552,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 or "qwen2.5:3b-instruct"
                             ),
                             model_mgr=model_mgr,
+                            selected_model_id=str(selected_translation_model_id or ""),
                             total_units=int(
                                 len(_split_meta_for_job["selected_pages"])
                                 if isinstance(_split_meta_for_job, dict) and _split_meta_for_job.get("selected_pages")
@@ -14285,6 +14412,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _hfb_low = _h_focus_book.lower()
             visible_jobs = []
             for j in enriched_jobs:
+                if _is_superseded_run(j):
+                    continue
                 cst = str(j.get("canonical_status") or "")
                 if _h_filter == "recovery" and cst != "ACTION_REQUIRED":
                     continue
@@ -14416,29 +14545,57 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     except Exception as _hr_exc:
                                         st.error(f"Could not open in Studio: {sanitize_error_message(_hr_exc)}")
                                 elif _durable_store is not None:
-                                    # Hydrate partial/saved pages directly into Page Editing Studio,
-                                    # or open Step 3 Review & Sign-Off — NEVER silently jump to Book Library!
+                                    # Hydrate ALL converted languages of this job into Page Editing Studio
+                                    # (selecting the clicked row's target_lang), or open Step 3 Review & Sign-Off!
                                     _rev_jid = str(caps.get("target_journey_job_id") or jid)
                                     _rev_lg = str(job.get("target_lang") or "hin").strip().lower()
-                                    _part_rev = bg_runner.get_partial_editor_bundle(
-                                        current_user.tenant_id,
-                                        _rev_jid,
-                                        target_lang=_rev_lg,
-                                        user_id=current_user.user_id,
-                                    )
-                                    if isinstance(_part_rev, dict) and _part_rev.get("pages"):
-                                        st.session_state["processed_bundle"] = _part_rev
+                                    _dur_rev = job.get("durable_row") if isinstance(job.get("durable_row"), dict) else {}
+                                    _ck_rev = _dur_rev.get("checkpoint_data") if isinstance(_dur_rev.get("checkpoint_data"), dict) else {}
+                                    _all_rev_lgs: List[str] = []
+                                    for _cl_r in list(_ck_rev.get("target_langs") or []) + [_rev_lg]:
+                                        _cs_r = str(_cl_r).strip().lower()
+                                        if _cs_r and _cs_r not in _all_rev_lgs:
+                                            _all_rev_lgs.append(_cs_r)
+                                    _rev_langs_map: Dict[str, Dict[str, Any]] = {}
+                                    for _lg_try in _all_rev_lgs:
+                                        _p_try = bg_runner.get_partial_editor_bundle(
+                                            current_user.tenant_id,
+                                            _rev_jid,
+                                            target_lang=_lg_try,
+                                            user_id=current_user.user_id,
+                                        )
+                                        if isinstance(_p_try, dict) and _p_try.get("pages"):
+                                            _rev_langs_map[_lg_try] = _p_try
+                                        else:
+                                            try:
+                                                import json as _json_hr
+                                                _ctx_hr2 = auth_db.mint_verified_context_for_session(session_token)
+                                                _bctx_hr = sanitize_stem(str(_ck_rev.get("book_context") or job.get("book_slug") or Path(str(job.get("original_filename") or "book")).stem))
+                                                _lg_dir_hr = resolve_within(storage_manager.get_tenant_root(_ctx_hr2), "books", _bctx_hr, _lg_try)
+                                                if _lg_dir_hr.is_dir():
+                                                    for _ej_hr in sorted(_lg_dir_hr.glob("*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]:
+                                                        _dj_hr = _json_hr.loads(_ej_hr.read_text(encoding="utf-8"))
+                                                        if isinstance(_dj_hr, dict) and _dj_hr.get("pages"):
+                                                            _rev_langs_map[_lg_try] = _dj_hr
+                                            except Exception:
+                                                pass
+                                    if _rev_langs_map:
+                                        _pick_rev_lg = _rev_lg if _rev_lg in _rev_langs_map else next(iter(_rev_langs_map.keys()))
+                                        st.session_state["processed_bundle"] = _rev_langs_map[_pick_rev_lg]
                                         st.session_state["multi_bundle"] = {
                                             "original_filename": job.get("original_filename", "document.pdf"),
                                             "source_lang": job.get("source_lang", "eng"),
-                                            "target_langs": [_rev_lg],
-                                            "languages": {_rev_lg: _part_rev},
+                                            "target_langs": list(_rev_langs_map.keys()),
+                                            "languages": _rev_langs_map,
                                         }
+                                        st.session_state["word_active_lang"] = _pick_rev_lg
+                                        st.session_state.pop("studio_local_bundle", None)
+                                        st.session_state["_pending_studio_source_mode"] = "conversion"
                                         st.session_state.pop("word_active_page", None)
                                         request_tab_navigation(
                                             st.session_state,
                                             "word",
-                                            notice=f"📝 Opened saved **{_rev_lg.upper()}** pages for `{job.get('original_filename')}` in **Page Editing Studio** for review & sign-off.",
+                                            notice=f"📝 Opened saved **{_pick_rev_lg.upper()}** ({len(_rev_langs_map)} language edition(s)) for `{job.get('original_filename')}` in **Page Editing Studio**.",
                                         )
                                         st.rerun()
                                     else:
@@ -14523,7 +14680,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         book_title=_stem_bl,
                                         translate_images=bool(st.session_state.get("translate_images", True)),
                                     )
-                                    _clean_bl = re.sub(r"[^A-Za-z0-9._-]+", "_", _stem_bl).strip("._") or "my_book"
+                                    _clean_bl = sanitize_stem(_stem_bl, default="my_book")
                                     _dir_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books", _clean_bl, _t_lg_bl)
                                     _dir_bl.mkdir(parents=True, exist_ok=True)
                                     _out_bl = resolve_within(_dir_bl, _rend_bl["filename"])
@@ -14583,10 +14740,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     width="stretch",
                                     key=f"hist_cta_retrieve_{jid}",
                                 ):
-                                    if caps.get("target_journey_job_id"):
-                                        st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
+                                    _resume_target_jid = str(caps.get("target_journey_job_id") or jid)
                                     if diag.get("recommended_model_id"):
                                         st.session_state["_pending_translation_model_id"] = diag["recommended_model_id"]
+                                        st.session_state["sidebar_auto_select_model"] = False
+                                    if _respawn_or_resume_job(_resume_target_jid):
+                                        request_tab_navigation(
+                                            st.session_state,
+                                            "translate",
+                                            notice=(
+                                                f"▶️ Resumed `{job['original_filename']}` in-place from **Page {_res_pg}** "
+                                                "(all completed pages & language editions preserved)."
+                                            ),
+                                            notice_level="success",
+                                        )
+                                        st.rerun()
+                                    if caps.get("target_journey_job_id"):
+                                        st.session_state["active_journey_job_id"] = caps["target_journey_job_id"]
                                     if isinstance(sb, dict) and sb.get("id"):
                                         st.session_state["_pending_step1_book_mode"] = "library"
                                         st.session_state["active_source_book_id"] = sb["id"]

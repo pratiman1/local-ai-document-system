@@ -599,6 +599,7 @@ def resolve_job_download_bytes(
     ctx: Optional[TenantJobContext] = None,
     storage_manager: Optional[StorageManager] = None,
     spaces_client: Any = None,
+    selected_lang: str = "",
 ) -> Dict[str, Any]:
     """
     Resolves fresh `exact_bytes` (preserving exact input format like `.jpg`, `.png`, `.pptx`,
@@ -628,20 +629,54 @@ def resolve_job_download_bytes(
     _oa_dict = job_record.get("outcome_artifacts") if isinstance(job_record.get("outcome_artifacts"), dict) else {}
     _ck_dict = job_record.get("checkpoint_data") if isinstance(job_record.get("checkpoint_data"), dict) else {}
     _rel_map = _ck_dict.get("released_languages") if isinstance(_ck_dict.get("released_languages"), dict) else {}
-    _rel_first_path = ""
-    if _rel_map:
-        _tgt_l = str(job_record.get("target_lang") or "").strip().lower()
-        _rel_item = _rel_map.get(_tgt_l) or next(iter(_rel_map.values()), None)
-        if isinstance(_rel_item, dict):
-            _rel_first_path = str(_rel_item.get("path") or "").strip()
+    _ck_langs = [str(x).strip().lower() for x in (_ck_dict.get("target_langs") or []) if str(x).strip()]
+    for _rk in _rel_map.keys():
+        _rk_s = str(_rk).strip().lower()
+        if _rk_s and _rk_s not in _ck_langs:
+            _ck_langs.append(_rk_s)
+    _req_lang = str(selected_lang or "").strip().lower()
+    _eff_lang = _req_lang or str(job_record.get("target_lang") or (_ck_langs[0] if _ck_langs else "")).strip().lower()
 
-    final_p_str = (
-        str(job_record.get("final_output_path") or "").strip()
-        or str(_oa_dict.get("final_output_path") or "").strip()
-        or str(job_record.get("output_artifact_path") or "").strip()
-        or str(_ck_dict.get("final_output_path") or "").strip()
-        or _rel_first_path
-    )
+    _rel_lang_path = ""
+    if _rel_map:
+        _rel_item = _rel_map.get(_eff_lang) if _eff_lang else None
+        if _rel_item is None and not _req_lang:
+            _rel_item = next(iter(_rel_map.values()), None)
+        if isinstance(_rel_item, dict):
+            _rel_lang_path = str(_rel_item.get("path") or "").strip()
+
+    # If a specific language was requested on a multi-language job, resolve from released_languages
+    # or `books/<book_context>/<selected_lang>/` first so Hindi final_output_path never masks Telugu!
+    _disk_lang_path = ""
+    if _eff_lang and ctx is not None and storage_manager is not None and not _rel_lang_path:
+        try:
+            from services.storage_manager import resolve_within, sanitize_stem
+            _bctx_raw = str(_ck_dict.get("book_context") or Path(str(job_record.get("original_filename") or "book")).stem)
+            _lg_dir = resolve_within(storage_manager.get_tenant_root(ctx), "books", sanitize_stem(_bctx_raw), _eff_lang)
+            if _lg_dir.is_dir():
+                _cands_lg = sorted(
+                    (
+                        p for p in _lg_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in (".pdf", ".docx", ".epub", ".pptx", ".html")
+                    ),
+                    key=lambda p: (0 if p.suffix.lower() == ".pdf" else 1, -p.stat().st_mtime),
+                )
+                if _cands_lg:
+                    _disk_lang_path = str(_cands_lg[0])
+        except Exception:
+            _disk_lang_path = ""
+
+    if _req_lang and (_rel_lang_path or _disk_lang_path):
+        final_p_str = _rel_lang_path or _disk_lang_path
+    else:
+        final_p_str = (
+            str(job_record.get("final_output_path") or "").strip()
+            or str(_oa_dict.get("final_output_path") or "").strip()
+            or str(job_record.get("output_artifact_path") or "").strip()
+            or str(_ck_dict.get("final_output_path") or "").strip()
+            or _rel_lang_path
+            or _disk_lang_path
+        )
     if final_p_str:
         fp = Path(final_p_str)
         ext = fp.suffix.lower()

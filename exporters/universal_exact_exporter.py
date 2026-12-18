@@ -1387,9 +1387,14 @@ def _translate_ooxml_paragraphs_in_xml(
                         r_fonts = r_pr.find(f"{{{w_ns}}}rFonts")
                         if r_fonts is None:
                             r_fonts = ET.SubElement(r_pr, f"{{{w_ns}}}rFonts")
+                        latin_slot_font = (
+                            target_font
+                            if (target_lang or "").strip().lower() in ("eng", "en")
+                            else "Calibri"
+                        )
                         r_fonts.set(f"{{{w_ns}}}cs", target_font)
-                        r_fonts.set(f"{{{w_ns}}}hAnsi", target_font)
-                        r_fonts.set(f"{{{w_ns}}}ascii", target_font)
+                        r_fonts.set(f"{{{w_ns}}}hAnsi", latin_slot_font)
+                        r_fonts.set(f"{{{w_ns}}}ascii", latin_slot_font)
                     if target_is_rtl and r_pr.find(f"{{{w_ns}}}rtl") is None:
                         ET.SubElement(r_pr, f"{{{w_ns}}}rtl")
             if target_is_rtl:

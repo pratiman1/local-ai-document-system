@@ -516,6 +516,20 @@ def translate_units_batch(
                 maps_batch.append({})
                 nt_maps_batch.append({})
                 continue
+            if norm_src in ("eng", "en") and norm_tgt not in ("eng", "en"):
+                _u_src = u["english_text"]
+                _all_alpha = sum(1 for ch in _u_src if ch.isalpha())
+                _lat_alpha = sum(1 for ch in _u_src if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+                if (
+                    _all_alpha > 0
+                    and (_lat_alpha / float(_all_alpha)) < 0.10
+                    and verify_target_script("source_check", _u_src, "eng", norm_tgt, min_ratio=0.70)["ok"]
+                ):
+                    cite_overrides[s_i] = _u_src
+                    masked_batch.append(_u_src)
+                    maps_batch.append({})
+                    nt_maps_batch.append({})
+                    continue
             from translation.token_masker import repair_glued_joins
             detached_src = repair_glued_joins(detach_fused_footnote_refs(u["english_text"]))
             nt_masked, nt_map = mask_non_translatable_tokens(detached_src)
@@ -673,7 +687,7 @@ def translate_units_batch(
             fluency_retry = bool(fluency_chk.get("needs_retry"))
             completeness_failed = is_empty or is_too_short or has_trunc_ellipsis
 
-            if completeness_failed or is_mostly_latin or fluency_retry:
+            if j not in cite_overrides and (completeness_failed or is_mostly_latin or fluency_retry):
                 log_human_review_flag(
                     page_number,
                     f"Unit Quality Flag ({u.get('unit_id')} empty={is_empty}, short={is_too_short}, "
