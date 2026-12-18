@@ -450,14 +450,17 @@ def run_literary_copy_editor_pass(
 
     polish_results: Dict[int, Tuple[Optional[str], bool]] = {}
     if polish_jobs:
-        workers = min(len(polish_jobs), resolve_ollama_parallel_workers(max_workers))
+        # Longest-Page-First (LPT) scheduling across OLLAMA_NUM_PARALLEL=8 slots eliminates tail stragglers
+        # while `polish_results[j_i]` preserves 100% deterministic original page order `0 .. N-1`.
+        scheduled_jobs = sorted(polish_jobs, key=lambda jb: -len(jb[2]))
+        workers = min(len(scheduled_jobs), resolve_ollama_parallel_workers(max_workers))
         if workers <= 1:
-            for jb in polish_jobs:
+            for jb in scheduled_jobs:
                 j_i, acc_txt, rej = _polish_one_page(jb)
                 polish_results[j_i] = (acc_txt, rej)
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-polish") as pool:
-                futs = [pool.submit(contextvars.copy_context().run, _polish_one_page, jb) for jb in polish_jobs]
+                futs = [pool.submit(contextvars.copy_context().run, _polish_one_page, jb) for jb in scheduled_jobs]
                 for fut in futs:
                     j_i, acc_txt, rej = fut.result()
                     polish_results[j_i] = (acc_txt, rej)

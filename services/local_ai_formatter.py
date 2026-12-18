@@ -341,9 +341,11 @@ def _call_local_chat_completion_with_reason(
     Calls the admin-configured loopback OpenAI-compatible `/chat/completions` endpoint
     (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
     """
+    max_tok_cap = min(1800, max(256, int(len(user_prompt or "") * 1.25)))
     payload = {
         "model": model_name,
         "temperature": 0.1,
+        "max_tokens": max_tok_cap,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
