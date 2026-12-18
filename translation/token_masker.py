@@ -40,10 +40,59 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"(?:\s+(?:CrPC|IPC|CPC|BNS|BNSS|BSA|IEA|Constitution))?\b"
         ),
     ),
+    # Latin binomials & model organism strain names (e.g. E. coli, S. cerevisiae, Drosophila melanogaster)
+    (
+        "LATIN_BINOMIAL",
+        re.compile(
+            r"\b(?:[A-Z]\.\s+(?:coli|cerevisiae|melanogaster|elegans|thaliana|musculus|sapiens|subtilis|pneumoniae|aureus|typhimurium|pombe)"
+            r"|(?:Escherichia|Saccharomyces|Drosophila|Caenorhabditis|Arabidopsis|Mus|Homo|Bacillus|Streptococcus|Salmonella)\s+[a-z]{3,})\b"
+        ),
+    ),
+    # Chemical / fluorescent base analogue labels (2-AP, 3-MI, 6-MI, 6-MAP, pyrrolo-dC, 5-BrdU, 5-mC, 8-oxoG)
+    (
+        "CHEM_LABEL",
+        re.compile(
+            r"(?<![A-Za-z0-9_#])(?:\d+-(?:AP|MI|MAP|BrdU|mC|hmC|oxoG|fC|caC)|pyrrolo-dC|d[ACGTU]MP|d[ACGTU]TP|dNTPs?)(?![A-Za-z0-9_#])"
+        ),
+    ),
+    # Core genetics/biochemistry acronyms, nucleic acids, cofactors, and lab abbreviations
+    (
+        "BIO_ACRONYM",
+        re.compile(
+            r"(?<![A-Za-z0-9_#])(?:"
+            r"RT-PCR|qPCR|SDS-PAGE|X-gal|X-ray|mtDNA|cDNA|gDNA|mRNA|miRNA|tRNA|rRNA|siRNA|snRNA|ncRNA|"
+            r"DNA|RNA|ATP|ADP|AMP|GTP|GDP|GMP|CTP|UTP|NADPH|NADP|NADH|NAD|FADH2|FAD|CoA|"
+            r"PCR|UTR|ORF|SNP|STR|RFLP|AFLP|CRISPR|Cas9|HGNC|NCBI|BLAST|OMIM|KEGG|PDB|EMBL|ENCODE|"
+            r"ELISA|FACS|ChIP|RNAi|FISH|CGH|GWAS|QTL|LOD|HWE|EDTA|HEPES|PBS|DMSO|BSA|DTT|IPTG|"
+            r"EGFP|GFP|YFP|CFP|RFP|DAPI|FITC|Cy3|Cy5|MHC|HLA|IgG|IgM|IgA|IgE|NMR|UV|pKa|pH|"
+            r"NaOH|HCl|NaCl|KCl|MgCl2|CaCl2|H2O|CO2|O2|N2|NH3|H2SO4|CH4|C6H12O6"
+            r")(?![A-Za-z0-9_#])"
+        ),
+    ),
+    # Gene / protein / restriction enzyme codes (e.g. p53, BRCA1, HoxA1, RecA, LacZ, EcoRI, HindIII, TP53)
+    (
+        "GENE_PROTEIN",
+        re.compile(
+            r"(?<![A-Za-z0-9_#])(?:"
+            r"(?:EcoRI|HindIII|BamHI|TaqI|NotI|XbaI|SalI|PstI|SmaI|KpnI|BglII|XhoI)|"
+            r"[A-Z]{2,5}\d+[A-Za-z0-9\-]*|"
+            r"p\d{2,3}|"
+            r"[A-Z][a-z]{1,4}[A-Z][A-Za-z0-9]*"
+            r")(?![A-Za-z0-9_#])"
+        ),
+    ),
+    # Scientific citations like (Smith et al., 2020) or [12, 14]
+    ("CITATION", re.compile(r"\([A-Z][A-Za-z\-]+(?:\s+et\s+al\.)?,?\s+\d{4}[a-z]?\)|\[\d+(?:\s*[,–\-]\s*\d+)*\]")),
     ("EQUATION", re.compile(r"\b[A-Za-z]\s*=\s*[A-Za-z0-9\^/*+\-()]+(?:\s*[+\-/*^]\s*[A-Za-z0-9\^()]+)*")),
-    ("CHEM", re.compile(r"\b(?:H2O|CO2|NaCl|H2SO4|O2|N2|CH4|NH3|C6H12O6)\b")),
     ("GOV_ID", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
-    ("NUMBER", re.compile(r"(?<![A-Za-z0-9_#])[₹$€£]?\d+(?:[.,:/\-]\d+)*%?(?![A-Za-z0-9_#])")),
+    # Numbers with ranges, decimals, percentages, and scientific units (70-95%, 0.68, 100 times, 50 mM, 37°C)
+    (
+        "NUMBER",
+        re.compile(
+            r"(?<![A-Za-z0-9_#])[₹$€£]?\d+(?:[.,:/\-–]\d+)*(?:%|°C|°F"
+            r"|\s*(?:kDa|Da|bp|kb|Mb|Gb|nt|mM|uM|μM|nM|pM|mg|ug|μg|ng|pg|mL|uL|μL|mol|mmol|nm|μm|mm|cm|times))?(?![A-Za-z0-9_#])"
+        ),
+    ),
 )
 
 _TERMINAL_PUNCT = frozenset(".!?।॥۔:;")

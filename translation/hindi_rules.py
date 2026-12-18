@@ -82,8 +82,40 @@ def apply_pre_editor_hindi_rules(
         )
         res = re.sub(r"\[\s*(?:नोट(?:\s*\(\s*Note\s*\))?|Note)\s*\]\s*:\s*", "", res, flags=re.IGNORECASE)
 
-    # 0a2. Repair residual Title-Case English leaks inside Hindi sentences (Page 6 defect)
-    # Only replaces known English prose/institutional words; preserves URLs, emails, ISBNs, LCC codes.
+    # 0a1. Repair letter-by-letter transliterated acronyms with inner dandas
+    # (e.g. "ए। टी। पी।" -> "ATP", "डी। एन। ए।" -> "DNA", "मैसेंजर आर। एन। ए।" -> "mRNA")
+    _ACRONYM_DANDA_REPAIRS = (
+        (r"मैसेंजर\s+आर[।.]\s*एन[।.]\s*ए[।.]?", "mRNA"),
+        (r"एम[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "mRNA"),
+        (r"टी[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "tRNA"),
+        (r"आर[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "rRNA"),
+        (r"डी[।.]\s*एन[।.]\s*ए[।.]?", "DNA"),
+        (r"आर[।.]\s*एन[।.]\s*ए[।.]?", "RNA"),
+        (r"ए[।.]\s*टी[।.]\s*पी[।.]?", "ATP"),
+        (r"ए[।.]\s*डी[।.]\s*पी[।.]?", "ADP"),
+        (r"जी[।.]\s*टी[।.]\s*पी[।.]?", "GTP"),
+        (r"पी[।.]\s*सी[।.]\s*आर[।.]?", "PCR"),
+        (r"यू[।.]\s*टी[।.]\s*आर[।.]?", "UTR"),
+        (r"एच[।.]\s*जी[।.]\s*एन[।.]\s*सी[।.]?", "HGNC"),
+        (r"एन[।.]\s*ए[।.]\s*डी[।.]\s*एच[।.]?", "NADH"),
+        (r"एन[।.]\s*ए[।.]\s*डी[।.]?", "NAD"),
+        # Also fix 2-AP -> 2AP corruption when source had 2-AP
+        (r"\b2AP\b", "2-AP"),
+    )
+    for _apat, _arep in _ACRONYM_DANDA_REPAIRS:
+        res = re.sub(_apat, _arep, res)
+
+    # 0a2. Fix glued sentence joins ("clay.These" -> "clay. These", "है।यह" -> "है। यह")
+    # without breaking URLs, emails, decimals (0.68), or abbreviations (e.g., i.e., E. coli).
+    res = re.sub(r"([\u0900-\u097F]{2,})([।!?])([\u0900-\u097FA-Za-z])", r"\1\2 \3", res)
+    res = re.sub(
+        r"(?<![/@\w.])([A-Za-z]{3,})\.([A-Z][a-z]{2,})(?!\.(?:com|org|net|edu|gov|in)\b)",
+        r"\1. \2",
+        res,
+    )
+
+    # 0a3. Repair residual Title-Case & scientific prose English leaks inside Hindi sentences
+    # Only replaces known English prose words adjacent to Devanagari; preserves protected acronyms/URLs/emails.
     _HI_LATIN_LEAK_MAP = (
         (r"\bRepublic\s+of\s+India\b", "भारत गणराज्य"),
         (r"\bCentral\s+Asian\b", "मध्य एशियाई"),
@@ -94,6 +126,11 @@ def apply_pre_editor_hindi_rules(
         (r"\bDr\.", "डॉ."),
         (r"\bBoth\s+(?=[\u0900-\u097F])", "दोनों "),
         (r"\bForeign\s+(?=[\u0900-\u097F])", "विदेशी "),
+        (r"\bHowever,?\s+(?=[\u0900-\u097F])", "हालाँकि, "),
+        (r"\bTherefore,?\s+(?=[\u0900-\u097F])", "इसलिए, "),
+        (r"\bMoreover,?\s+(?=[\u0900-\u097F])", "इसके अलावा, "),
+        (r"\bThese\s+(?=[\u0900-\u097F])", "ये "),
+        (r"\bThis\s+(?=[\u0900-\u097F])", "यह "),
         (r"\bLtd\.?\b", "लि."),
         (r"\bPvt\.?\b", "प्रा."),
     )
