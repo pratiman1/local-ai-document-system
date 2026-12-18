@@ -1952,41 +1952,45 @@ def run_translation_job(
                     active_post_editor = None
 
         # Wire block preparer and translation units if pdf_path is available
+        # Attribute PDF block/layout extraction to `ocr` (Parse/Layout stage) when profiler is active
+        from services.gpu_stage_profiler import active_profiler_stage
+
         units_data = None
         units_dirty = False
         if pdf_path and Path(pdf_path).is_file():
-            try:
-                import pymupdf as fitz
-                from extractors.block_preparer import (
-                    build_document_translation_units_from_path,
-                    prepare_document_blocks,
-                )
-                from services.cache_manager import load_document_units, save_document_units
-                units_data = load_document_units(
-                    pdf_path,
-                    target_lang=norm_target,
-                    context=ctx,
-                    storage_manager=storage_manager,
-                )
-                if not units_data:
-                    units_data = build_document_translation_units_from_path(str(pdf_path))
-                    save_document_units(
+            with active_profiler_stage("ocr"):
+                try:
+                    import pymupdf as fitz
+                    from extractors.block_preparer import (
+                        build_document_translation_units_from_path,
+                        prepare_document_blocks,
+                    )
+                    from services.cache_manager import load_document_units, save_document_units
+                    units_data = load_document_units(
                         pdf_path,
-                        units_data,
                         target_lang=norm_target,
                         context=ctx,
                         storage_manager=storage_manager,
                     )
-                # Avoid loading duplicate blocks_by_page into RAM when units_data already covers pages
-                if not blocks_map and not (units_data and units_data.get("pages")):
-                    doc = fitz.open(pdf_path)
-                    blocks_map = prepare_document_blocks(doc)
-                    doc.close()
-            except TenantIsolationError:
-                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                raise
-            except Exception:
-                blocks_map = {}
+                    if not units_data:
+                        units_data = build_document_translation_units_from_path(str(pdf_path))
+                        save_document_units(
+                            pdf_path,
+                            units_data,
+                            target_lang=norm_target,
+                            context=ctx,
+                            storage_manager=storage_manager,
+                        )
+                    # Avoid loading duplicate blocks_by_page into RAM when units_data already covers pages
+                    if not blocks_map and not (units_data and units_data.get("pages")):
+                        doc = fitz.open(pdf_path)
+                        blocks_map = prepare_document_blocks(doc)
+                        doc.close()
+                except TenantIsolationError:
+                    _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                    raise
+                except Exception:
+                    blocks_map = {}
 
         newly_translated_since_ckpt = 0
         resumed_count = 0
@@ -2192,12 +2196,16 @@ def run_translation_job(
             and len(pages) > window_pages_cap
         )
         if use_overlapped_windows:
+            import contextvars
+            from concurrent.futures import ThreadPoolExecutor
             from services.streaming_book_pipeline import run_overlapped_window_translation
 
             page_windows: List[List[Tuple[int, Dict[str, Any]]]] = [
                 [(st_w + off_w, pg_w) for off_w, pg_w in enumerate(pages[st_w : st_w + window_pages_cap])]
                 for st_w in range(0, len(pages), window_pages_cap)
             ]
+            _cpu_post_w = max(2, min(10, (os.cpu_count() or 4) // 2))
+            _ckpt_interval_ov = max(TRANSLATION_RECOVERY_INTERVAL, 50)
 
             def _prep_win(win_pairs: List[Tuple[int, Dict[str, Any]]]) -> List[str]:
                 active_pgs = [
@@ -2223,40 +2231,207 @@ def run_translation_job(
                     batch_size=eff_pipeline_bs,
                 )
 
-            def _consume_win(
-                _win_idx: int,
-                win_pairs: List[Tuple[int, Dict[str, Any]]],
+            def _post_page_worker(
+                idx_w: int,
+                pg_w: Dict[str, Any],
                 win_cache: Dict[str, str],
-            ) -> bool:
-                for idx_w, pg_w in win_pairs:
-                    if not _consume_single_page(idx_w, pg_w, win_cache):
-                        return False
-                return True
+            ) -> Tuple[int, int, Optional[Dict[str, Any]], bool]:
+                p_num_w = pg_w.get("page_number", pg_w.get("page_num", idx_w + 1))
+                if p_num_w in recovered_by_page:
+                    return idx_w, p_num_w, recovered_by_page[p_num_w], True
+                if units_data and str(p_num_w) in units_data.get("pages", {}) and units_data["pages"][str(p_num_w)]:
+                    pg_w["units"] = units_data["pages"][str(p_num_w)]
+                elif not pg_w.get("units") and not pg_w.get("blocks") and blocks_map and p_num_w in blocks_map:
+                    pg_w["blocks"] = blocks_map[p_num_w]
+                with active_cancel_check_scope(_is_cancelled):
+                    tp_w = translate_page(
+                        pg_w,
+                        norm_source,
+                        norm_target,
+                        primary_translator,
+                        secondary_translator=None,
+                        compare_mode=False,
+                        agreement_threshold=agreement_threshold,
+                        glossary_manager=gm,
+                        consistency_memory=cm,
+                        post_editor=active_post_editor,
+                        domain_profile=norm_profile,
+                        masked_translation_cache=win_cache if win_cache else None,
+                    )
+                if norm_source != norm_target and not tp_w.get("skipped"):
+                    sc_w = verify_target_script(
+                        tp_w.get("original_text", pg_w.get("text", "")),
+                        tp_w.get("translated_text", ""),
+                        norm_source,
+                        norm_target,
+                        min_ratio=0.05,
+                    )
+                    if not sc_w["ok"]:
+                        raise TranslationJobError(
+                            f"Translation script verification failed on page {p_num_w} "
+                            f"({norm_source} -> {norm_target}, engine={primary_translator.get_name()}): "
+                            f"{sc_w['reason']}",
+                            "Check that the selected translation model weights are installed or switch to a ready model in the sidebar and run 'Test Translation Model'.",
+                        )
+                return idx_w, p_num_w, tp_w, False
 
-            _cpu_prep_w = max(2, min(6, (os.cpu_count() or 4) // 3))
-            try:
-                run_overlapped_window_translation(
-                    page_windows,  # type: ignore[arg-type]
-                    prepare_window_fn=_prep_win,  # type: ignore[arg-type]
-                    gpu_translate_window_fn=_gpu_win,
-                    consume_window_fn=_consume_win,  # type: ignore[arg-type]
-                    cancel_check=_is_cancelled,
-                    pause_wait=pause_wait,
-                    queue_maxsize=2,
-                    prep_workers=_cpu_prep_w,
-                )
-            except JobCancelledByUser:
-                pass
-            except (TenantIsolationError, TranslationJobError):
-                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                raise
-            except TranslationError as te_ov:
-                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                raise TranslationJobError(
-                    f"Overlapped window translation error ({norm_source} -> {norm_target}, "
-                    f"engine={primary_translator.get_name()}): {te_ov}",
-                    "Verify model weights are installed or switch to another ready translation model.",
-                ) from te_ov
+            with ThreadPoolExecutor(max_workers=_cpu_post_w, thread_name_prefix="phase5-post") as _post_pool:
+
+                def _consume_win(
+                    _win_idx: int,
+                    win_pairs: List[Tuple[int, Dict[str, Any]]],
+                    win_cache: Dict[str, str],
+                ) -> bool:
+                    nonlocal any_pivoted, resumed_count, newly_translated_since_ckpt, units_dirty
+                    if pause_wait is not None and not pause_wait():
+                        return False
+                    if _is_cancelled():
+                        return False
+                    dedup_pairs: List[Tuple[int, Dict[str, Any]]] = []
+                    for idx_w, pg_w in win_pairs:
+                        pn_w = pg_w.get("page_number", pg_w.get("page_num", idx_w + 1))
+                        if pn_w in seen_page_nums:
+                            continue
+                        seen_page_nums.add(pn_w)
+                        dedup_pairs.append((idx_w, pg_w))
+                    if not dedup_pairs:
+                        return True
+                    futs = [
+                        _post_pool.submit(
+                            contextvars.copy_context().run,
+                            _post_page_worker,
+                            idx_w,
+                            pg_w,
+                            win_cache,
+                        )
+                        for idx_w, pg_w in dedup_pairs
+                    ]
+                    ordered_outcomes: List[Tuple[int, int, Dict[str, Any], bool]] = []
+                    for (idx_w, pg_w), fut in zip(dedup_pairs, futs):
+                        pn_w = pg_w.get("page_number", pg_w.get("page_num", idx_w + 1))
+                        try:
+                            _, _, tp_w, was_rec = fut.result()
+                            assert tp_w is not None
+                            ordered_outcomes.append((idx_w, pn_w, tp_w, was_rec))
+                        except JobCancelledByUser:
+                            return False
+                        except (TenantIsolationError, TranslationJobError):
+                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                            raise
+                        except TranslationError as te_w:
+                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                            raise TranslationJobError(
+                                f"Translation engine error on page {pn_w} ({norm_source} -> {norm_target}, "
+                                f"engine={primary_translator.get_name()}): {te_w}",
+                                "Verify model weights are installed or switch to another ready translation model.",
+                            ) from te_w
+                        except Exception as exc_w:
+                            from services.post_editor import _is_security_provider_error
+                            if is_server_mode() and _is_security_provider_error(exc_w):
+                                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                                raise TranslationJobError(str(exc_w), "") from exc_w
+                            log_human_review_flag(
+                                pn_w,
+                                f"Translation Worker Exception: {str(exc_w)}",
+                                f"Engine: {primary_translator.get_name()}",
+                            )
+                            ordered_outcomes.append((
+                                idx_w,
+                                pn_w,
+                                {
+                                    "page_number": pn_w,
+                                    "original_text": pg_w.get("text", ""),
+                                    "translated_text": f"[Translation error on page {pn_w}: {str(exc_w)}]",
+                                    "source_language": norm_source,
+                                    "target_language": norm_target,
+                                    "engine": primary_translator.get_name(),
+                                    "was_pivoted": False,
+                                    "pivot_notice": "",
+                                    "word_count": 0,
+                                    "char_count": 0,
+                                    "sanity_report": evaluate_translation_sanity("", "", norm_source, norm_target),
+                                    "quality_report": HindiQualityReport(
+                                        is_valid=False,
+                                        issues=[QualityIssue("worker_exception", str(exc_w), "", "error")],
+                                        page_number=pn_w,
+                                    ),
+                                    "comparison": None,
+                                    "error": str(exc_w),
+                                },
+                                False,
+                            ))
+
+                    if _is_cancelled():
+                        return False
+
+                    for _, pn_w, tp_w, was_rec in ordered_outcomes:
+                        if was_rec:
+                            resumed_count += 1
+                        else:
+                            if units_data and tp_w.get("units"):
+                                units_data["pages"][str(pn_w)] = tp_w["units"]
+                                units_dirty = True
+                            newly_translated_since_ckpt += 1
+                        translated_pages.append(tp_w)
+                        if tp_w.get("was_pivoted"):
+                            any_pivoted = True
+                            if tp_w.get("pivot_notice"):
+                                pivot_notes.add(tp_w.get("pivot_notice"))
+                        completed = len(translated_pages)
+                        elapsed = time.time() - start_time
+                        avg_per_p = elapsed / max(1, completed)
+                        eta_sec = max(0, total_pages - completed) * avg_per_p
+                        if progress_cb is not None:
+                            progress_cb(tp_w, completed, total_pages, eta_sec)
+
+                    if newly_translated_since_ckpt >= _ckpt_interval_ov:
+                        try:
+                            rec_payload_ov: Dict[str, Any] = {
+                                "doc_id": doc_id,
+                                "source_lang": norm_source,
+                                "target_lang": norm_target,
+                                "domain_profile": norm_profile,
+                                "total_pages": total_pages,
+                                "completed": len(translated_pages),
+                                "primary_engine": primary_translator.get_name(),
+                                "compare_mode": effective_compare,
+                                "pages": translated_pages,
+                            }
+                            if ctx is not None:
+                                rec_payload_ov["tenant_id"] = ctx.tenant_id
+                                if ctx.job_id:
+                                    rec_payload_ov["job_id"] = ctx.job_id
+                            save_translation_recovery(recovery_path, rec_payload_ov)
+                            newly_translated_since_ckpt = 0
+                        except Exception as ckpt_err_ov:
+                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                            raise TranslationJobError(str(ckpt_err_ov), "") from ckpt_err_ov
+                    return True
+
+                _cpu_prep_w = max(2, min(6, (os.cpu_count() or 4) // 3))
+                try:
+                    run_overlapped_window_translation(
+                        page_windows,  # type: ignore[arg-type]
+                        prepare_window_fn=_prep_win,  # type: ignore[arg-type]
+                        gpu_translate_window_fn=_gpu_win,
+                        consume_window_fn=_consume_win,  # type: ignore[arg-type]
+                        cancel_check=_is_cancelled,
+                        pause_wait=pause_wait,
+                        queue_maxsize=8,
+                        prep_workers=_cpu_prep_w,
+                    )
+                except JobCancelledByUser:
+                    pass
+                except (TenantIsolationError, TranslationJobError):
+                    _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                    raise
+                except TranslationError as te_ov:
+                    _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                    raise TranslationJobError(
+                        f"Overlapped window translation error ({norm_source} -> {norm_target}, "
+                        f"engine={primary_translator.get_name()}): {te_ov}",
+                        "Verify model weights are installed or switch to another ready translation model.",
+                    ) from te_ov
         else:
             window_masked_cache: Dict[str, str] = {}
             next_window_start = 0

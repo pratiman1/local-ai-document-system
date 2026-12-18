@@ -254,6 +254,8 @@ def compute_safe_worker_count(
         auto_default = max(1, min(cores, hard_cap))
     elif norm_stage == "online_ai":
         auto_default = max(1, min(6, hard_cap))
+    elif avail_mb is not None and avail_mb >= 32000.0 and cores >= 12:
+        auto_default = max(1, min(12, cores, hard_cap))
     else:
         auto_default = max(1, min(2, cores, hard_cap))
 
