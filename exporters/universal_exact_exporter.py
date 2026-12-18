@@ -406,6 +406,12 @@ def _translate_unique_texts(
     _lc_book_words = build_lowercase_word_stoplist(" ".join(str(x or "") for x in texts)) if total_unique > 0 else set()
     _is_hi_batch = (target_lang or "").strip().lower() in ("hin", "hi")
 
+    from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
+    from translation.indictrans2_translator import IndicTrans2Translator
+
+    _is_hi_tgt = (target_lang or "").strip().lower() in ("hin", "hi")
+    pending_items: List[Dict[str, Any]] = []
+
     for i in range(0, total_unique, step):
         if callable(cancel_check) and cancel_check():
             raise InterruptedError("Exact-copy finalization cancelled by user.")
@@ -432,7 +438,6 @@ def _translate_unique_texts(
             for item in chunk
         ]
         src_batch = [mp[0] for mp in masked_pairs]
-        from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
         record_profiler_counter("exact_copy_primary_gpu_calls", 1)
         record_profiler_counter("exact_copy_primary_regions", len(src_batch))
         _t_eb0 = time.perf_counter()
@@ -443,111 +448,12 @@ def _translate_unique_texts(
                 f"Batch translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
             )
         for (tk, _src_norm), (_m_src, t_map), raw_tr in zip(chunk, masked_pairs, out_batch):
-            restored = unmask_non_translatable_tokens(str(raw_tr or ""), t_map)
-            surv = verify_mask_survival(restored, t_map)
-            corrupted_hits = detect_placeholder_corruption(restored)
-            if (not surv["all_survived"] and t_map) or corrupted_hits:
-                # Safety net: if a sentence/paragraph came back with a broken or missing placeholder
-                # (e.g. ID1>, IT1., IG4., stray #), retranslate ONCE with NO masking at all, then
-                # deterministically restore all protected terms & acronyms via hindi_rules!
-                try:
-                    from translation.indictrans2_translator import IndicTrans2Translator
-                    _u_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(repair_glued_joins(_src_norm), max_chars=260)
-                    with active_profiler_stage("retries"):
-                        record_profiler_counter("retry_gpu_calls", 1)
-                        record_profiler_counter("exact_copy_placeholder_retries", 1)
-                        _u_outs = translate_texts_fn(_u_sents)
-                    if len(_u_outs) == len(_u_sents):
-                        _cand_u = " ".join(str(o or "").strip() for o in _u_outs if str(o or "").strip()).strip()
-                        if _cand_u and not detect_placeholder_corruption(_cand_u):
-                            restored = _cand_u
-                except Exception as _ph_exc:
-                    from services.runtime_incident_store import record_runtime_incident
-                    record_runtime_incident("exporters.universal_exact_exporter", "placeholder_unmasked_safety_retry", _ph_exc, severity="warning")
-                # If corruption STILL persists, log an explicit error incident so page is flagged
-                if detect_placeholder_corruption(restored):
-                    from services.runtime_incident_store import record_runtime_incident
-                    record_runtime_incident(
-                        "exporters.universal_exact_exporter",
-                        "placeholder_corruption_unresolved",
-                        RuntimeError(f"Unresolved placeholder corruption: {detect_placeholder_corruption(restored)[:4]}"),
-                        severity="error",
-                    )
-
-            # Hard Completeness Gate (Step 1): if Hindi output is < 60% of English words,
-            # empty, or ends with a synthetic truncation ellipsis, retry once sentence-by-sentence!
-            _src_wc = len(re.findall(r"[A-Za-z0-9]+", _src_norm))
-            _out_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", (restored or "").strip()))
-            _trunc_ellip = bool(
-                re.search(r"(?:\.\.\.|…)\s*$", (restored or "").strip())
-                and not re.search(r"(?:\.\.\.|…)\s*$", _src_norm)
-            )
-            _is_hi_tgt = (target_lang or "").strip().lower() in ("hin", "hi")
-            if (
-                not (restored or "").strip()
-                or _trunc_ellip
-                or (_is_hi_tgt and _src_wc >= 8 and _out_wc < int(_src_wc * 0.60))
-            ):
-                try:
-                    from translation.indictrans2_translator import IndicTrans2Translator
-                    _sents = IndicTrans2Translator.split_long_paragraph_at_sentences(_src_norm, max_chars=240)
-                    if len(_sents) > 1 or not (restored or "").strip() or _trunc_ellip:
-                        _s_masked = [mask_non_translatable_tokens(s) for s in _sents]
-                        with active_profiler_stage("retries"):
-                            record_profiler_counter("retry_gpu_calls", 1)
-                            record_profiler_counter("exact_copy_completeness_retries", 1)
-                            _s_outs = translate_texts_fn([p[0] for p in _s_masked])
-                        _s_restored = [
-                            unmask_non_translatable_tokens(str(o or ""), p[1])
-                            for o, p in zip(_s_outs, _s_masked)
-                            if str(o or "").strip()
-                        ]
-                        _cand = " ".join(_s_restored).strip()
-                        _cand_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", _cand))
-                        if _cand and not detect_placeholder_corruption(_cand) and (_cand_wc > _out_wc or _trunc_ellip or not (restored or "").strip()):
-                            restored = _cand
-                        elif _cand and detect_placeholder_corruption(_cand):
-                            # Unmasked fallback for completeness retry too so IT2./ID1> never reaches PDF
-                            with active_profiler_stage("retries"):
-                                record_profiler_counter("retry_gpu_calls", 1)
-                                _u2_outs = translate_texts_fn(_sents)
-                            _u2_cand = " ".join(str(o or "").strip() for o in _u2_outs if str(o or "").strip()).strip()
-                            if _u2_cand and not detect_placeholder_corruption(_u2_cand):
-                                restored = _u2_cand
-                except Exception as _comp_exc:
-                    from services.runtime_incident_store import record_runtime_incident
-                    record_runtime_incident("exporters.universal_exact_exporter", "completeness_retry", _comp_exc, severity="warning")
-
-            cleaned = check_and_fix_language_grammar(restored, target_lang=target_lang)["corrected_text"]
-            final_tr = cleaned or restored
-            # Step 3: Leftover-English second pass on Hindi paragraphs — run BEFORE domain rules so
-            # domain-restored Latin acronyms (VI, RBS, AGA, tC, pyrrolo-dC) are NEVER re-translated
-            # back into dotted Devanagari!
-            if _is_hi_tgt and final_tr:
-                _leftovers = [
-                    w for w in dict.fromkeys(find_unprotected_latin_words(final_tr))
-                    if not (w.isupper() and 2 <= len(w) <= 8) and w.lower() not in ("pyrrolo", "dc", "tc", "tco", "tcnitro")
-                ]
-                if _leftovers:
-                    try:
-                        with active_profiler_stage("retries"):
-                            record_profiler_counter("retry_gpu_calls", 1)
-                            record_profiler_counter("exact_copy_leftover_english_retries", 1)
-                            _l_outs = translate_texts_fn(_leftovers)
-                        if len(_l_outs) == len(_leftovers):
-                            for _ew, _hw in zip(_leftovers, _l_outs):
-                                _hw_c = str(_hw or "").strip()
-                                if _hw_c and _hw_c.lower() != _ew.lower() and re.search(r"[\u0900-\u097F]", _hw_c):
-                                    final_tr = re.sub(r"\b" + re.escape(_ew) + r"\b", _hw_c, final_tr)
-                    except Exception as _le_exc:
-                        from services.runtime_incident_store import record_runtime_incident
-                        record_runtime_incident("exporters.universal_exact_exporter", "leftover_english_pass", _le_exc, severity="debug")
-            final_tr = _apply_target_domain_rules(_src_norm, final_tr, target_lang, domain)
-            if _is_hi_tgt and final_tr:
-                final_tr = repair_glued_joins(final_tr)
-            newly_translated_pairs.append((tk, final_tr))
-            for orig_idx in key_to_indices[tk]:
-                results[orig_idx] = final_tr
+            pending_items.append({
+                "tk": tk,
+                "src_norm": _src_norm,
+                "t_map": t_map,
+                "restored": unmask_non_translatable_tokens(str(raw_tr or ""), t_map),
+            })
         if callable(progress_cb):
             try:
                 done_now = min(total_unique, i + len(chunk))
@@ -555,6 +461,171 @@ def _translate_unique_texts(
             except Exception as _sup_exc:
                 from services.runtime_incident_store import record_runtime_incident as _rec_inc
                 _rec_inc("exporters.universal_exact_exporter", "line_464", _sup_exc, severity="debug")
+
+    def _within_deadline() -> bool:
+        return deadline_monotonic is None or time.monotonic() < float(deadline_monotonic)
+
+    # Phase 3 Batched Retry 1: Placeholder-safety unmasked retry in ONE batched GPU call across all failed items
+    if pending_items and _within_deadline():
+        ph_all_sents: List[str] = []
+        ph_spans: List[Tuple[Dict[str, Any], int, int]] = []
+        for it in pending_items:
+            surv = verify_mask_survival(it["restored"], it["t_map"])
+            corrupted_hits = detect_placeholder_corruption(it["restored"])
+            if (not surv["all_survived"] and it["t_map"]) or corrupted_hits:
+                _u_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(
+                    repair_glued_joins(it["src_norm"]), max_chars=260
+                )
+                if _u_sents:
+                    st_i = len(ph_all_sents)
+                    ph_all_sents.extend(_u_sents)
+                    ph_spans.append((it, st_i, len(ph_all_sents)))
+        if ph_all_sents:
+            try:
+                with active_profiler_stage("retries"):
+                    record_profiler_counter("retry_gpu_calls", 1)
+                    record_profiler_counter("exact_copy_placeholder_retries", len(ph_spans))
+                    ph_outs = translate_texts_fn(ph_all_sents)
+                if len(ph_outs) == len(ph_all_sents):
+                    for it, st_i, en_i in ph_spans:
+                        _cand_u = " ".join(
+                            str(o or "").strip() for o in ph_outs[st_i:en_i] if str(o or "").strip()
+                        ).strip()
+                        if _cand_u and not detect_placeholder_corruption(_cand_u):
+                            it["restored"] = _cand_u
+            except Exception as _ph_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident(
+                    "exporters.universal_exact_exporter",
+                    "placeholder_unmasked_safety_retry",
+                    _ph_exc,
+                    severity="warning",
+                )
+            for it, _, _ in ph_spans:
+                if detect_placeholder_corruption(it["restored"]):
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident(
+                        "exporters.universal_exact_exporter",
+                        "placeholder_corruption_unresolved",
+                        RuntimeError(
+                            f"Unresolved placeholder corruption: {detect_placeholder_corruption(it['restored'])[:4]}"
+                        ),
+                        severity="error",
+                    )
+
+    # Phase 3 Batched Retry 2: Hard Completeness Gate in ONE batched GPU call across all short/truncated items
+    if pending_items and _within_deadline():
+        comp_all_inputs: List[str] = []
+        comp_records: List[Tuple[Dict[str, Any], int, int, List[str], List[Tuple[str, Dict[str, str]]], int, bool]] = []
+        for it in pending_items:
+            _src_norm = it["src_norm"]
+            _rest = (it["restored"] or "").strip()
+            _src_wc = len(re.findall(r"[A-Za-z0-9]+", _src_norm))
+            _out_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", _rest))
+            _trunc_ellip = bool(
+                re.search(r"(?:\.\.\.|…)\s*$", _rest)
+                and not re.search(r"(?:\.\.\.|…)\s*$", _src_norm)
+            )
+            if not _rest or _trunc_ellip or (_is_hi_tgt and _src_wc >= 8 and _out_wc < int(_src_wc * 0.60)):
+                _sents = IndicTrans2Translator.split_long_paragraph_at_sentences(_src_norm, max_chars=240)
+                if len(_sents) > 1 or not _rest or _trunc_ellip:
+                    _s_masked = [mask_non_translatable_tokens(s) for s in _sents]
+                    st_c = len(comp_all_inputs)
+                    comp_all_inputs.extend(p[0] for p in _s_masked)
+                    comp_records.append((it, st_c, len(comp_all_inputs), _sents, _s_masked, _out_wc, _trunc_ellip))
+        if comp_all_inputs:
+            try:
+                with active_profiler_stage("retries"):
+                    record_profiler_counter("retry_gpu_calls", 1)
+                    record_profiler_counter("exact_copy_completeness_retries", len(comp_records))
+                    comp_outs = translate_texts_fn(comp_all_inputs)
+                if len(comp_outs) == len(comp_all_inputs):
+                    unmasked_fb_inputs: List[str] = []
+                    unmasked_fb_spans: List[Tuple[Dict[str, Any], int, int]] = []
+                    for it, st_c, en_c, _sents, _s_masked, _out_wc, _trunc_ellip in comp_records:
+                        _s_outs = comp_outs[st_c:en_c]
+                        _s_restored = [
+                            unmask_non_translatable_tokens(str(o or ""), p[1])
+                            for o, p in zip(_s_outs, _s_masked)
+                            if str(o or "").strip()
+                        ]
+                        _cand = " ".join(_s_restored).strip()
+                        _cand_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", _cand))
+                        if _cand and not detect_placeholder_corruption(_cand) and (
+                            _cand_wc > _out_wc or _trunc_ellip or not (it["restored"] or "").strip()
+                        ):
+                            it["restored"] = _cand
+                        elif _cand and detect_placeholder_corruption(_cand):
+                            st_fb = len(unmasked_fb_inputs)
+                            unmasked_fb_inputs.extend(_sents)
+                            unmasked_fb_spans.append((it, st_fb, len(unmasked_fb_inputs)))
+                    if unmasked_fb_inputs and _within_deadline():
+                        with active_profiler_stage("retries"):
+                            record_profiler_counter("retry_gpu_calls", 1)
+                            fb_outs = translate_texts_fn(unmasked_fb_inputs)
+                        if len(fb_outs) == len(unmasked_fb_inputs):
+                            for it, st_fb, en_fb in unmasked_fb_spans:
+                                _u2_cand = " ".join(
+                                    str(o or "").strip() for o in fb_outs[st_fb:en_fb] if str(o or "").strip()
+                                ).strip()
+                                if _u2_cand and not detect_placeholder_corruption(_u2_cand):
+                                    it["restored"] = _u2_cand
+            except Exception as _comp_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident("exporters.universal_exact_exporter", "completeness_retry", _comp_exc, severity="warning")
+
+    # Phase 3 Batched Retry 3: Grammar hygiene + ONE deduplicated leftover-English GPU call across all Hindi items
+    unique_leftovers: List[str] = []
+    seen_leftovers: set = set()
+    for it in pending_items:
+        cleaned = check_and_fix_language_grammar(it["restored"], target_lang=target_lang)["corrected_text"]
+        final_tr = cleaned or it["restored"]
+        it["final_tr"] = final_tr
+        if _is_hi_tgt and final_tr:
+            _leftovers = [
+                w
+                for w in dict.fromkeys(find_unprotected_latin_words(final_tr))
+                if not (w.isupper() and 2 <= len(w) <= 8)
+                and w.lower() not in ("pyrrolo", "dc", "tc", "tco", "tcnitro")
+            ]
+            it["_leftovers"] = _leftovers
+            for w in _leftovers:
+                if w not in seen_leftovers:
+                    seen_leftovers.add(w)
+                    unique_leftovers.append(w)
+        else:
+            it["_leftovers"] = []
+
+    leftover_hi_map: Dict[str, str] = {}
+    if unique_leftovers and _within_deadline():
+        try:
+            with active_profiler_stage("retries"):
+                record_profiler_counter("retry_gpu_calls", 1)
+                record_profiler_counter("exact_copy_leftover_english_retries", len(unique_leftovers))
+                _l_outs = translate_texts_fn(unique_leftovers)
+            if len(_l_outs) == len(unique_leftovers):
+                for _ew, _hw in zip(unique_leftovers, _l_outs):
+                    _hw_c = str(_hw or "").strip()
+                    if _hw_c and _hw_c.lower() != _ew.lower() and re.search(r"[\u0900-\u097F]", _hw_c):
+                        leftover_hi_map[_ew] = _hw_c
+        except Exception as _le_exc:
+            from services.runtime_incident_store import record_runtime_incident
+            record_runtime_incident("exporters.universal_exact_exporter", "leftover_english_pass", _le_exc, severity="debug")
+
+    for it in pending_items:
+        final_tr = it["final_tr"]
+        if leftover_hi_map and it["_leftovers"]:
+            for _ew in it["_leftovers"]:
+                _hw_c = leftover_hi_map.get(_ew)
+                if _hw_c:
+                    final_tr = re.sub(r"\b" + re.escape(_ew) + r"\b", _hw_c, final_tr)
+        final_tr = _apply_target_domain_rules(it["src_norm"], final_tr, target_lang, domain)
+        if _is_hi_tgt and final_tr:
+            final_tr = repair_glued_joins(final_tr)
+        tk = it["tk"]
+        newly_translated_pairs.append((tk, final_tr))
+        for orig_idx in key_to_indices[tk]:
+            results[orig_idx] = final_tr
 
     if tm_cache is not None and newly_translated_pairs:
         clean_tm_pairs = [

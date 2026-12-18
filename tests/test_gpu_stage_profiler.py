@@ -389,5 +389,54 @@ def test_hindi_rules_repairs_1b_halant_and_base_analogue_spellings():
     assert "आर्।" not in repaired
 
 
+def test_phase3_batched_retries_consolidate_to_one_call_per_category():
+    from exporters.universal_exact_exporter import _translate_unique_texts
+
+    calls = []
+
+    def _fake_batch_fn(batch):
+        calls.append(list(batch))
+        call_no = len(calls)
+        outs = []
+        for s in batch:
+            if call_no == 1:
+                # Primary pass: trigger placeholder corruption on items with ⟦#, truncation on "Long study",
+                # and leftover English words ("Therefore", "solution") on "Normal item"
+                if "⟦#" in s:
+                    outs.append("कोशिका विश्लेषण ID1> # टूटा")
+                elif "Long study" in s:
+                    outs.append("छोटा...")
+                else:
+                    outs.append("Therefore यह कोशिका solution का विश्लेषण है।")
+            elif s in ("Therefore", "solution"):
+                outs.append("इसलिए" if s == "Therefore" else "विलयन")
+            else:
+                outs.append("यह कोशिका जीवविज्ञान में आनुवंशिक अनुक्रम और अणुओं का पूर्ण सटीक हिन्दी अनुवाद है।")
+        return outs
+
+    inputs = [
+        f"Experiment {i} measures 75% yield in ATP synthesis." for i in range(1, 5)
+    ] + [
+        f"Long study {i} examines chromosome dynamics across dividing eukaryotic tissues in detail." for i in range(1, 5)
+    ] + [
+        f"Normal item {i} describes cellular metabolism." for i in range(1, 5)
+    ]
+
+    out = _translate_unique_texts(
+        inputs,
+        _fake_batch_fn,
+        source_lang="eng",
+        target_lang="hin",
+        batch_size=64,
+    )
+    assert len(out) == 12
+    # 1 primary call + 1 batched placeholder retry + 1 batched completeness retry + 1 deduplicated leftover-English call = 4 calls (NOT 13!)
+    assert len(calls) == 4
+    assert all("ID1>" not in r for r in out)
+    assert all(not r.endswith("...") for r in out)
+    assert all("Therefore" not in r and "solution" not in r for r in out)
+
+
+
 
 

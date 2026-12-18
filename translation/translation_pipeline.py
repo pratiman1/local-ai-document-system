@@ -514,6 +514,9 @@ def translate_units_batch(
                 ) from e
 
         # 3. Restore and verify placeholders (domain terms + non-translatable tokens + URL repair)
+        from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
+        restored_list: List[str] = []
+        lost_ph_indices: List[int] = []
         for j, u in enumerate(slice_units):
             raw_t = raw_translations[j] if j < len(raw_translations) else ""
             t_map = maps_batch[j]
@@ -522,35 +525,57 @@ def translate_units_batch(
             if nt_map:
                 restored_t = unmask_non_translatable_tokens(restored_t, nt_map)
             restored_t = repair_spaced_urls(restored_t)
-
-            # Retry single unit if any placeholder was lost
+            restored_list.append(restored_t)
             if not all_found:
-                try:
-                    from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
-                    with active_profiler_stage("retries"):
-                        record_profiler_counter("retry_gpu_calls", 1)
-                        retry_out = translator.translate(u["english_text"], source=norm_src, target=norm_tgt)
-                    restored_t = gm.apply_fallback_replacement(
-                        retry_out.translated_text,
+                lost_ph_indices.append(j)
+
+        # Phase 3 Batched Placeholder Retry: translate all units that lost a domain-term placeholder in ONE batch call
+        if lost_ph_indices:
+            try:
+                ph_retry_inputs = [slice_units[j]["english_text"] for j in lost_ph_indices]
+                with active_profiler_stage("retries"):
+                    record_profiler_counter("retry_gpu_calls", 1)
+                    if hasattr(translator, "translate_batch"):
+                        ph_retry_outs = [
+                            o.translated_text
+                            for o in translator.translate_batch(
+                                ph_retry_inputs, source=norm_src, target=norm_tgt, max_length=512
+                            )
+                        ]
+                    else:
+                        ph_retry_outs = [
+                            translator.translate(txt_in, source=norm_src, target=norm_tgt).translated_text
+                            for txt_in in ph_retry_inputs
+                        ]
+                for j, r_txt in zip(lost_ph_indices, ph_retry_outs):
+                    t_map = maps_batch[j]
+                    restored_list[j] = gm.apply_fallback_replacement(
+                        r_txt,
                         norm_src,
                         norm_tgt,
                         [v[0] for v in t_map.values()],
                         domain_profile=profile,
                     )
-                except TenantIsolationError:
-                    raise
-                except Exception as _ph_retry_exc:
-                    from services.runtime_incident_store import record_runtime_incident
-                    record_runtime_incident(
-                        "translation.translation_pipeline",
-                        "placeholder_retry",
-                        _ph_retry_exc,
-                        context=f"page={page_number}",
-                        severity="warning",
-                    )
+            except TenantIsolationError:
+                raise
+            except Exception as _ph_retry_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident(
+                    "translation.translation_pipeline",
+                    "placeholder_retry",
+                    _ph_retry_exc,
+                    context=f"page={page_number}",
+                    severity="warning",
+                )
 
-            # 4. Language-gated deterministic rules & consistency memory
-            # Phase 16: Never apply Hindi danda/post-processing rules to untranslated text
+        # 4 & 5. Language-gated deterministic rules, consistency memory & post-editor in exact unit order
+        fluency_list: List[Dict[str, Any]] = []
+        comp_retry_flat_inputs: List[str] = []
+        comp_retry_meta: List[Tuple[int, int, int, List[Tuple[str, Dict[str, str]]], bool, bool, str, int, int]] = []
+
+        for j, u in enumerate(slice_units):
+            restored_t = restored_list[j]
+            nt_map = nt_maps_batch[j]
             if is_hindi_target and verify_target_script(u["english_text"], restored_t, norm_src, norm_tgt)["ok"]:
                 restored_t = apply_pre_editor_hindi_rules(
                     u["english_text"],
@@ -561,7 +586,6 @@ def translate_units_batch(
                 )
             restored_t = cm.enforce_consistency(u["english_text"], restored_t, page_number=page_number)
 
-            # 5. Post editor (Hindi target ONLY)
             if is_hindi_target and post_editor and getattr(post_editor, "enabled", False):
                 restored_t, was_ed, _ = post_editor.post_edit_block(
                     u["english_text"], restored_t, block_type=u.get("block_type", "paragraph"), page_number=page_number
@@ -572,10 +596,9 @@ def translate_units_batch(
                 restored_t = normalize_visarga_colon(u["english_text"], restored_t, target_lang=norm_tgt)
             elif is_english_target:
                 restored_t = postprocess_english_translation(restored_t, return_records=False)
+            restored_list[j] = restored_t
 
-            # 6. Language-aware quality & fluency validation (Phase 24: detects bleed-through & stutter loops)
-            # Strip masked non-translatable tokens (URLs/emails/ISBNs) before Latin-ratio check so
-            # short Hindi lines containing URLs never falsely trigger an unmasked retry!
+            # 6. Language-aware quality & fluency check — collect any retries into ONE batched GPU call
             _check_t = restored_t
             if nt_map:
                 for _nt_orig in nt_map.values():
@@ -595,6 +618,7 @@ def translate_units_batch(
             )
             is_mostly_latin = _is_wrong_latin_output(_check_t)
             fluency_chk = score_translation_fluency(u["english_text"], _check_t, norm_src, norm_tgt)
+            fluency_list.append(fluency_chk)
             fluency_retry = bool(fluency_chk.get("needs_retry"))
             completeness_failed = is_empty or is_too_short or has_trunc_ellipsis
 
@@ -603,36 +627,65 @@ def translate_units_batch(
                     page_number,
                     f"Unit Quality Flag ({u.get('unit_id')} empty={is_empty}, short={is_too_short}, "
                     f"ellipsis={has_trunc_ellipsis}, latin={is_mostly_latin}, fluency={fluency_chk.get('score')})",
-                    f"{u['english_text'][:80]} -> {restored_t[:80]}"
+                    f"{u['english_text'][:80]} -> {restored_t[:80]}",
                 )
-                # Retry once: split into individual sentences when completeness/truncation failed,
-                # preserving protected tokens/acronyms on every sentence.
-                prev_beams = getattr(translator, "_num_beams", None)
-                bumped_beams = False
-                try:
-                    if hasattr(translator, "configure_decoding") and isinstance(prev_beams, int) and prev_beams < 4:
-                        translator.configure_decoding(num_beams=4)
-                        bumped_beams = True
-                    from translation.indictrans2_translator import IndicTrans2Translator
-                    retry_sents = (
-                        IndicTrans2Translator.split_long_paragraph_at_sentences(_en_src_clean, max_chars=240)
-                        if completeness_failed
-                        else [_en_src_clean]
-                    )
-                    sent_masked_pairs = [mask_non_translatable_tokens(detach_fused_footnote_refs(s)) for s in retry_sents]
-                    sent_inputs = [p[0] for p in sent_masked_pairs]
-                    from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
-                    with active_profiler_stage("retries"):
-                        record_profiler_counter("retry_gpu_calls", 1)
-                        record_profiler_counter("stage2_completeness_retry_units", 1)
-                        if hasattr(translator, "translate_batch"):
-                            single_retry = translator.translate_batch(sent_inputs, source=norm_src, target=norm_tgt, max_length=512)
-                            sent_outs = [o.translated_text for o in single_retry]
-                        else:
-                            sent_outs = [
-                                translator.translate(si, source=norm_src, target=norm_tgt).translated_text
-                                for si in sent_inputs
-                            ]
+                from translation.indictrans2_translator import IndicTrans2Translator
+                retry_sents = (
+                    IndicTrans2Translator.split_long_paragraph_at_sentences(_en_src_clean, max_chars=240)
+                    if completeness_failed
+                    else [_en_src_clean]
+                )
+                sent_masked_pairs = [mask_non_translatable_tokens(detach_fused_footnote_refs(s)) for s in retry_sents]
+                st_k = len(comp_retry_flat_inputs)
+                comp_retry_flat_inputs.extend(p[0] for p in sent_masked_pairs)
+                comp_retry_meta.append((
+                    j,
+                    st_k,
+                    len(comp_retry_flat_inputs),
+                    sent_masked_pairs,
+                    completeness_failed,
+                    is_mostly_latin,
+                    _en_src_clean,
+                    _en_wc,
+                    _hi_wc,
+                ))
+
+        # Execute ALL completeness/Latin/fluency retries for this slice in ONE batched GPU call
+        if comp_retry_flat_inputs:
+            prev_beams = getattr(translator, "_num_beams", None)
+            bumped_beams = False
+            try:
+                if hasattr(translator, "configure_decoding") and isinstance(prev_beams, int) and prev_beams < 4:
+                    translator.configure_decoding(num_beams=4)
+                    bumped_beams = True
+                with active_profiler_stage("retries"):
+                    record_profiler_counter("retry_gpu_calls", 1)
+                    record_profiler_counter("stage2_completeness_retry_units", len(comp_retry_meta))
+                    if hasattr(translator, "translate_batch"):
+                        batched_retry_outs = [
+                            o.translated_text
+                            for o in translator.translate_batch(
+                                comp_retry_flat_inputs, source=norm_src, target=norm_tgt, max_length=512
+                            )
+                        ]
+                    else:
+                        batched_retry_outs = [
+                            translator.translate(si, source=norm_src, target=norm_tgt).translated_text
+                            for si in comp_retry_flat_inputs
+                        ]
+                for (
+                    j,
+                    st_k,
+                    en_k,
+                    sent_masked_pairs,
+                    completeness_failed,
+                    is_mostly_latin,
+                    _en_src_clean,
+                    _en_wc,
+                    _hi_wc,
+                ) in comp_retry_meta:
+                    u = slice_units[j]
+                    sent_outs = batched_retry_outs[st_k:en_k]
                     restored_parts = [
                         repair_spaced_urls(unmask_non_translatable_tokens(so, mp[1]))
                         for so, mp in zip(sent_outs, sent_masked_pairs)
@@ -642,10 +695,14 @@ def translate_units_batch(
                     if retry_text:
                         cand_fluency = score_translation_fluency(u["english_text"], retry_text, norm_src, norm_tgt)
                         cand_hi_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", retry_text))
-                        # Accept retry if original failed completeness/script or retry improved word count/fluency
-                        if completeness_failed or is_mostly_latin or cand_hi_wc > _hi_wc or cand_fluency["score"] >= fluency_chk["score"]:
+                        if (
+                            completeness_failed
+                            or is_mostly_latin
+                            or cand_hi_wc > _hi_wc
+                            or cand_fluency["score"] >= fluency_list[j]["score"]
+                        ):
                             restored_t = retry_text
-                            fluency_chk = cand_fluency
+                            fluency_list[j] = cand_fluency
                             if is_hindi_target and verify_target_script(u["english_text"], restored_t, norm_src, norm_tgt)["ok"]:
                                 restored_t = apply_pre_editor_hindi_rules(
                                     u["english_text"],
@@ -657,22 +714,35 @@ def translate_units_batch(
                             restored_t = cm.enforce_consistency(u["english_text"], restored_t, page_number=page_number)
                             if is_english_target:
                                 restored_t = postprocess_english_translation(restored_t, return_records=False)
-                except TenantIsolationError:
-                    raise
-                except Exception as _retry_exc:
-                    from services.runtime_incident_store import record_runtime_incident
-                    record_runtime_incident(
-                        "translation.translation_pipeline",
-                        "completeness_retry",
-                        _retry_exc,
-                        context=f"page={page_number}",
-                        severity="warning",
-                    )
-                finally:
-                    if bumped_beams and hasattr(translator, "configure_decoding") and prev_beams is not None:
-                        translator.configure_decoding(num_beams=prev_beams)
+                            restored_list[j] = restored_t
+            except TenantIsolationError:
+                raise
+            except Exception as _retry_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident(
+                    "translation.translation_pipeline",
+                    "completeness_retry",
+                    _retry_exc,
+                    context=f"page={page_number}",
+                    severity="warning",
+                )
+            finally:
+                if bumped_beams and hasattr(translator, "configure_decoding") and prev_beams is not None:
+                    translator.configure_decoding(num_beams=prev_beams)
 
-                # Hard post-retry completeness check: flag unit for red triage card if STILL incomplete!
+            for (
+                j,
+                _st_k,
+                _en_k,
+                _smp,
+                _cf,
+                _iml,
+                _en_src_clean,
+                _en_wc,
+                _hi_wc,
+            ) in comp_retry_meta:
+                u = slice_units[j]
+                restored_t = restored_list[j]
                 _post_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", (restored_t or "").strip()))
                 _still_ellipsis = bool(
                     re.search(r"(?:\.\.\.|…)\s*$", (restored_t or "").strip())
@@ -691,6 +761,9 @@ def translate_units_batch(
                         f"{_en_src_clean[:100]} -> {(restored_t or '')[:100]}",
                     )
 
+        for j, u in enumerate(slice_units):
+            fluency_chk = fluency_list[j]
+            restored_t = restored_list[j]
             u["fluency_score"] = int(fluency_chk.get("score", 100))
             u["fluency_issues"] = list(fluency_chk.get("issues", []))
             u["translated_text"] = restored_t
