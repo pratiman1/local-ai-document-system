@@ -535,6 +535,33 @@ def test_phase4_ct2_converter_preserves_ct2_config_and_skips_unpopulated_dirs(tm
     assert reps == []
 
 
+def test_phase4_ct2_unmasked_retry_parity_repairs():
+    from translation.hindi_rules import apply_pre_editor_hindi_rules
+    from translation.indictrans2_translator import IndicTrans2Translator
+
+    en_src = (
+        "Also the oxo-homologue of tC called tCO (both commercially available), "
+        "1,3-diaza-2-oxophenoxazine, has a quantum yield of 0.2 in double-stranded systems. "
+        "However, it is somewhat sensitive to surrounding bases in single-strands (quantum yields of 0.14–0.41)."
+    )
+    # 1. With pack_sentences=False, the two sentences stay whole and separate so (0.14-0.41) is never dropped
+    sents = IndicTrans2Translator.split_long_paragraph_at_sentences(
+        en_src, max_chars=360, pack_sentences=False
+    )
+    assert len(sents) == 2
+    assert "0.14–0.41" in sents[1]
+
+    # 2. Both short-i and long-ii Devanagari spellings of tC and tCO restore cleanly with spaces preserved
+    hi_raw = "इसके अलावा टी. सी. का ऑक्सो-होमोलॉग जिसे टी. सि. ओ. कहा जाता है, TC में उपयोगी है।"
+    hi_fixed = apply_pre_editor_hindi_rules(en_src, hi_raw, target_lang="hin", domain_profile="general")
+    assert "tC का" in hi_fixed
+    assert "tCO कहा" in hi_fixed
+    assert "tC में" in hi_fixed
+    assert apply_pre_editor_hindi_rules("vi", "vi", target_lang="hin", domain_profile="general") == "VI"
+    assert apply_pre_editor_hindi_rules("Contents vi", "सामग्री vi", target_lang="hin", domain_profile="general") == "सामग्री VI"
+
+
+
 
 
 

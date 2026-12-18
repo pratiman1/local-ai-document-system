@@ -119,8 +119,8 @@ def apply_pre_editor_hindi_rules(
         (r"एस[।.]\s*ई[।.]\s*सी[।.]\s*आई[।.]\s*एस[।.]?", "SECIS"),
         (r"क्स[।.]\s*एन[।.]\s*ए[।.]?", "XNA"),
         (r"टी[।.]\s*ए[।.]\s*एल[।.]?", "TAL"),
-        (r"टी[।.]\s*सी[।.]\s*ओ[।.]?", "tCO"),
-        (r"टी[।.]\s*सि[।.]?", "tC"),
+        (r"टी[।.]\s*स[ीि][।.]\s*ओ[।.]?", "tCO"),
+        (r"टी[।.]\s*स[ीि][।.]?(?!\s*ओ)", "tC"),
         (r"जी[।.]\s*एम[।.]?", "GM"),
         (r"जी[।.]\s*सी[।.]?", "GC"),
         (r"ए[।.]\s*यू[।.]?", "AU"),
@@ -149,15 +149,26 @@ def apply_pre_editor_hindi_rules(
     }
 
     def _repair_generic_acronym_danda(m: re.Match) -> str:
-        toks = [t.strip() for t in re.split(r"[।.]\s*", m.group(0)) if t.strip()]
+        raw_m = m.group(0)
+        trail = " " if raw_m and raw_m[-1].isspace() else ""
+        toks = [t.strip() for t in re.split(r"[।.]\s*", raw_m) if t.strip()]
         if len(toks) >= 2 and all(t in _DEV_LETTER_TO_LATIN for t in toks):
-            return "".join(_DEV_LETTER_TO_LATIN[t] for t in toks)
-        return m.group(0)
+            return "".join(_DEV_LETTER_TO_LATIN[t] for t in toks) + trail
+        return raw_m
 
     res = re.sub(r"(?:[\u0900-\u097F]{1,4}[।.]\s*){2,}", _repair_generic_acronym_danda, res)
 
     if re.search(r"\btC\b", src):
-        res = re.sub(r"\bTC\b", "tC", res)
+        res = re.sub(r"(?<![A-Za-z])TC(?![A-Za-z])", "tC", res)
+
+    # Normalize standalone or trailing lowercase Roman numeral TOC page markers ("vi" / "Contents vi" -> "VI" / "सामग्री VI")
+    if re.fullmatch(r"(?:i{1,3}|iv|vi{0,3}|ix|xi{0,3}|xiv|xv|xvi{0,3}|xix|xx)", src.strip()) and res.strip() == src.strip():
+        res = src.strip().upper()
+    else:
+        _ROMAN_LC_M = re.search(r"\b(i{1,3}|iv|vi{0,3}|ix|xi{0,3}|xiv|xv|xvi{0,3}|xix|xx)\s*$", src.strip())
+        if _ROMAN_LC_M:
+            _rom_lc = _ROMAN_LC_M.group(1)
+            res = re.sub(r"(?<=[\u0900-\u097F\s])\b" + re.escape(_rom_lc) + r"\b(?=\s*$)", _rom_lc.upper(), res)
 
     # Remove accidental doubled 2-word Hindi phrases ("आसपास के आसपास के" -> "आसपास के")
     res = re.sub(r"([\u0900-\u097F]{2,}\s+[\u0900-\u097F]{1,6})\s+\1(?=\s|$|[।,.])", r"\1", res)

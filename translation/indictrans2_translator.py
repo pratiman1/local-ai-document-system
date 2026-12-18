@@ -832,14 +832,19 @@ class IndicTrans2Translator(Translator):
         return list(self._ip.postprocess_batch(decoded, lang=tgt_flores))
 
     @staticmethod
-    def split_long_paragraph_at_sentences(text: str, max_chars: int = 380) -> List[str]:
+    def split_long_paragraph_at_sentences(
+        text: str,
+        max_chars: int = 380,
+        *,
+        pack_sentences: bool = True,
+    ) -> List[str]:
         """
         Splits an overlong paragraph cleanly at sentence boundaries so IndicTrans2 never
         hits `max_length` truncation mid-sentence. Never splits inside abbreviations
         (e.g. `Fig.`, `Dr.`, `E. coli`, `et al.`, `e.g.`, `i.e.`) or decimals.
         """
         clean = (text or "").strip()
-        if not clean or len(clean) <= max_chars:
+        if not clean or (pack_sentences and len(clean) <= max_chars):
             return [clean] if clean else []
         # Split on sentence-ending punctuation followed by whitespace, then merge back any
         # split that landed on a known abbreviation (Fig., Dr., E. coli, et al., e.g., i.e.).
@@ -860,21 +865,24 @@ class IndicTrans2Translator(Translator):
                     raw_sents[-1] = f"{raw_sents[-1]} {p_clean}"
                     continue
             raw_sents.append(p_clean)
-        chunks: List[str] = []
-        cur = ""
-        for sent in raw_sents:
-            s = sent.strip()
-            if not s:
-                continue
-            if not cur:
-                cur = s
-            elif len(cur) + 1 + len(s) <= max_chars:
-                cur = f"{cur} {s}"
-            else:
+        if not pack_sentences:
+            chunks = [s.strip() for s in raw_sents if s.strip()]
+        else:
+            chunks = []
+            cur = ""
+            for sent in raw_sents:
+                s = sent.strip()
+                if not s:
+                    continue
+                if not cur:
+                    cur = s
+                elif len(cur) + 1 + len(s) <= max_chars:
+                    cur = f"{cur} {s}"
+                else:
+                    chunks.append(cur)
+                    cur = s
+            if cur:
                 chunks.append(cur)
-                cur = s
-        if cur:
-            chunks.append(cur)
         # If a single sentence itself still exceeds max_chars, split cleanly at clause punctuation (, ; :)
         final_chunks: List[str] = []
         for ch in chunks:

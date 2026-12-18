@@ -477,7 +477,7 @@ def _translate_unique_texts(
             corrupted_hits = detect_placeholder_corruption(it["restored"])
             if (not surv["all_survived"] and it["t_map"]) or corrupted_hits:
                 _u_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(
-                    repair_glued_joins(it["src_norm"]), max_chars=260
+                    repair_glued_joins(it["src_norm"]), max_chars=360, pack_sentences=False
                 )
                 if _u_sents:
                     st_i = len(ph_all_sents)
