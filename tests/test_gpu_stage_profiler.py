@@ -699,6 +699,95 @@ def test_phase5_20vcpu_worker_scaling_and_multiprocess_unit_builder(tmp_path: Pa
     assert actual["pages"] == expected["pages"]
 
 
+def test_phase6_parallel_ollama_polish_8_workers_speedup_and_safety(monkeypatch):
+    import threading
+    import time as _time
+
+    from services.local_ai_formatter import humanize_literary_entire_book, resolve_ollama_parallel_workers
+    from services.publishing_pipeline import run_literary_copy_editor_pass
+
+    monkeypatch.setenv("LOCALAI_OLLAMA_PARALLEL", "8")
+    assert resolve_ollama_parallel_workers() == 8
+
+    active_now = 0
+    peak_concurrent = 0
+    lck = threading.Lock()
+
+    def _simulated_ollama_transport(payload):
+        nonlocal active_now, peak_concurrent
+        with lck:
+            active_now += 1
+            if active_now > peak_concurrent:
+                peak_concurrent = active_now
+        try:
+            _time.sleep(0.05)
+            usr = payload["messages"][-1]["content"]
+            target_body = usr.split("<page_to_polish>")[-1]
+            # Simulate number corruption on page 5 so safety guard rejection is verified under concurrency
+            if "प्रयोग 5 में" in target_body:
+                return "कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग 999 में सफल रहा।"
+            import re as _re
+            m = _re.search(r"प्रयोग (\d+) में", target_body)
+            n_str = m.group(1) if m else "1"
+            return f"कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग {n_str} में पूर्णतः सफल एवं प्रमाणित रहा।"
+        finally:
+            with lck:
+                active_now -= 1
+
+    def _make_pages():
+        pgs = []
+        for p in range(1, 17):
+            pgs.append({
+                "page_number": p,
+                "original_text": f"Chromosome genetic sequence analysis succeeded in experiment {p}.",
+                "translated_text": f"कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग {p} में सफल रहा।",
+                "is_human_locked": (p == 3),
+            })
+        return pgs
+
+    # 1. Serial 1-worker baseline
+    t0_s = _time.perf_counter()
+    res_serial = run_literary_copy_editor_pass(
+        _make_pages(),
+        target_lang="hin",
+        mode="all_pages",
+        transport_fn=_simulated_ollama_transport,
+        max_workers=1,
+    )
+    dt_serial = _time.perf_counter() - t0_s
+
+    # 2. Phase 6 8-worker concurrent execution
+    peak_concurrent = 0
+    t0_p = _time.perf_counter()
+    res_parallel = run_literary_copy_editor_pass(
+        _make_pages(),
+        target_lang="hin",
+        mode="all_pages",
+        transport_fn=_simulated_ollama_transport,
+        max_workers=8,
+    )
+    dt_parallel = _time.perf_counter() - t0_p
+
+    assert peak_concurrent >= 4
+    assert dt_serial >= dt_parallel * 3.2
+    # Page 3 (is_human_locked=True) MUST stay untouched; Page 5 (number 5 -> 999) MUST be safety-rejected
+    assert res_parallel["pages"][2]["translated_text"] == "कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग 3 में सफल रहा।"
+    assert not res_parallel["pages"][2].get("literary_polished")
+    assert res_parallel["pages"][4]["translated_text"] == "कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग 5 में सफल रहा।"
+    assert res_parallel["safety_rejected"] == 1
+    assert [p["translated_text"] for p in res_parallel["pages"]] == [
+        p["translated_text"] for p in res_serial["pages"]
+    ]
+
+    # 3. Also verify local_ai_formatter.humanize_literary_entire_book preserves order & human lock
+    bundle = {"target_lang": "hin", "pages": _make_pages()}
+    h_rep = humanize_literary_entire_book(bundle, transport_fn=_simulated_ollama_transport)
+    assert h_rep["total_pages"] == 16
+    assert bundle["pages"][2]["translated_text"] == "कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग 3 में सफल रहा।"
+    assert "पूर्णतः सफल" in bundle["pages"][0]["translated_text"]
+
+
+
 
 
 

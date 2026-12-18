@@ -2230,7 +2230,12 @@ def run_multilang_processing_stages(
                     # (DigitalOcean Serverless -> Local Ollama -> Human-Only, 6-8x faster than per-paragraph HTTP)
                     if quality_mode == "studio_human":
                         try:
+                            import contextvars as _cv_sh
+                            from concurrent.futures import ThreadPoolExecutor as _TPE_sh
+                            from services.local_ai_formatter import resolve_ollama_parallel_workers as _res_ol_w
+
                             enh_pages_map = enh_res.get("pages", {})
+                            _sh_jobs = []
                             for idx_h, p_h in enumerate(translated_pages, start=1):
                                 _check_ctrl()
                                 pn_h = int(p_h.get("page_number", idx_h))
@@ -2251,24 +2256,36 @@ def run_multilang_processing_stages(
                                         "block_type": "paragraph",
                                         "source_text": s_paras[bi] if bi < len(s_paras) else src_txt[:600],
                                         "raw_translated_text": dp,
-                                        "is_human_locked": False,
+                                        "is_human_locked": bool(p_h.get("is_human_locked", False)),
                                     }
                                     for bi, dp in enumerate(d_paras)
                                 ]
-                                b_res = polish_editorial_blocks_batch(
-                                    blk_in,
+                                _sh_jobs.append((p_h, e_pg, blk_in))
+
+                            def _run_sh_page(item_sh):
+                                _check_ctrl()
+                                _ph_i, _epg_i, _blk_i = item_sh
+                                return _ph_i, _epg_i, polish_editorial_blocks_batch(
+                                    _blk_i,
                                     source_lang=source_lang,
                                     target_lang=tgt_lang,
                                     tone_profile=tone_profile,
                                     batch_size=8,
                                 )
-                                if b_res.get("ai_polished_count", 0) > 0:
-                                    merged_txt = "\n\n".join(b["polished_text"] for b in b_res["blocks"])
-                                    p_h["translated_text"] = merged_txt
-                                    p_h["humanizer_polished"] = int(b_res.get("ai_polished_count", 0))
-                                    p_h["humanizer_reverted"] = int(b_res.get("reverted_count", 0))
-                                    if isinstance(e_pg, dict) and e_pg:
-                                        e_pg["enhanced_translation"] = merged_txt
+
+                            if _sh_jobs:
+                                _sh_w = min(len(_sh_jobs), _res_ol_w())
+                                with _TPE_sh(max_workers=max(1, _sh_w), thread_name_prefix="phase6-studio") as _sh_pool:
+                                    _sh_futs = [_sh_pool.submit(_cv_sh.copy_context().run, _run_sh_page, jb) for jb in _sh_jobs]
+                                    for _sf in _sh_futs:
+                                        p_h, e_pg, b_res = _sf.result()
+                                        if b_res.get("ai_polished_count", 0) > 0:
+                                            merged_txt = "\n\n".join(b["polished_text"] for b in b_res["blocks"])
+                                            p_h["translated_text"] = merged_txt
+                                            p_h["humanizer_polished"] = int(b_res.get("ai_polished_count", 0))
+                                            p_h["humanizer_reverted"] = int(b_res.get("reverted_count", 0))
+                                            if isinstance(e_pg, dict) and e_pg:
+                                                e_pg["enhanced_translation"] = merged_txt
                         except JobCancelledByUser:
                             raise
                         except Exception:

@@ -261,6 +261,73 @@ def get_local_llm_timeout() -> float:
         return 45.0
 
 
+_LLM_HEALTH_CACHE_LOCK = __import__("threading").Lock()
+_LLM_HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def resolve_ollama_parallel_workers(requested: Optional[int] = None) -> int:
+    """
+    Resolves concurrent Ollama / polish worker pool size matching `OLLAMA_NUM_PARALLEL`
+    (defaults to 8 on CUDA GPU servers like H100, 2 on CPU-only servers, clamped to 1..16).
+    """
+    if requested is not None:
+        try:
+            return max(1, min(16, int(requested)))
+        except (TypeError, ValueError):
+            pass
+    for env_k in ("LOCALAI_OLLAMA_PARALLEL", "OLLAMA_NUM_PARALLEL"):
+        raw = os.environ.get(env_k, "").strip()
+        if raw:
+            try:
+                return max(1, min(16, int(raw)))
+            except ValueError:
+                pass
+    try:
+        from services.hardware_accelerator import detect_hardware_profile
+        if detect_hardware_profile().get("device") == "cuda":
+            return 8
+    except Exception as _hw_exc:
+        from services.runtime_incident_store import record_runtime_incident
+        record_runtime_incident("services.local_ai_formatter", "resolve_ollama_parallel_workers", _hw_exc, severity="debug")
+    return 2
+
+
+def _get_cached_local_llm_health(timeout: float = 0.8) -> Dict[str, Any]:
+    """Thread-safe 15-second TTL cache for `/api/tags` so 8 concurrent workers don't spam health probes."""
+    import time as _t
+    now = _t.monotonic()
+    with _LLM_HEALTH_CACHE_LOCK:
+        cached = _LLM_HEALTH_CACHE.get("data")
+        if isinstance(cached, dict) and (now - float(_LLM_HEALTH_CACHE.get("ts") or 0.0)) < 15.0:
+            return cached
+    fresh = check_local_llm_health(timeout=timeout)
+    with _LLM_HEALTH_CACHE_LOCK:
+        _LLM_HEALTH_CACHE["ts"] = now
+        _LLM_HEALTH_CACHE["data"] = fresh
+    return fresh
+
+
+def _map_ordered_polish_pool(
+    items: Sequence[Any],
+    worker_fn: Callable[[Any], Any],
+    *,
+    max_workers: Optional[int] = None,
+) -> List[Any]:
+    """Executes `worker_fn` across `items` concurrently while returning results in exact input order."""
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    n = len(items)
+    if n == 0:
+        return []
+    workers = min(n, resolve_ollama_parallel_workers(max_workers))
+    if workers <= 1:
+        return [worker_fn(it) for it in items]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-ollama") as pool:
+        futs = [pool.submit(contextvars.copy_context().run, worker_fn, it) for it in items]
+        return [f.result() for f in futs]
+
+
 def _call_local_chat_completion_with_reason(
     *,
     system_prompt: str,
@@ -326,7 +393,7 @@ def _call_local_chat_completion_with_reason(
     if base_url is None:
         try:
             from services.ollama_manager import select_best_installed_ollama_model
-            hlth = check_local_llm_health(timeout=0.8)
+            hlth = _get_cached_local_llm_health(timeout=0.8)
             pulled = hlth.get("models") or []
             if hlth.get("available") and pulled and model_name not in pulled:
                 payload["model"] = select_best_installed_ollama_model(pulled, model_name)
@@ -578,33 +645,45 @@ def auto_format_and_align_entire_book(
     fallback_pages = 0
     engines_seen: List[str] = []
 
-    for idx, pg in enumerate(pages, start=1):
+    def _align_worker(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, Optional[str], bool, str]:
+        idx_a, pg_a = item
+        raw_txt = str(pg_a.get("translated_text") or "").strip()
+        if not raw_txt or pg_a.get("is_human_locked"):
+            return idx_a, None, False, ""
+        if use_llm:
+            res = local_ai_auto_format_page(
+                raw_txt,
+                target_lang=target_lang,
+                model_name=model_name,
+                transport_fn=transport_fn,
+            )
+            return idx_a, res["text"], bool(res.get("used_fallback")), str(res.get("engine") or "offline_rules")
+        return (
+            idx_a,
+            fix_indic_punctuation_and_spacing(join_broken_lines(raw_txt), target_lang=target_lang),
+            True,
+            "offline_rules",
+        )
+
+    align_outs = (
+        _map_ordered_polish_pool(list(enumerate(pages, start=1)), _align_worker)
+        if use_llm and len(pages) >= 2
+        else [_align_worker((i, p)) for i, p in enumerate(pages, start=1)]
+    )
+    for (idx, pg), (_, new_txt, used_fb, eng) in zip(enumerate(pages, start=1), align_outs):
         p_num = int(pg.get("page_number") or idx)
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Auto-aligning & formatting Page {p_num} of {total}...")
             except Exception:
                 pass
-        raw_txt = str(pg.get("translated_text") or "").strip()
-        if raw_txt:
-            if use_llm:
-                res = local_ai_auto_format_page(
-                    raw_txt,
-                    target_lang=target_lang,
-                    model_name=model_name,
-                    transport_fn=transport_fn,
-                )
-                pg["translated_text"] = res["text"]
-                if res.get("used_fallback"):
-                    fallback_pages += 1
-                else:
-                    llm_pages += 1
-                eng = str(res.get("engine") or "offline_rules")
-            else:
-                pg["translated_text"] = fix_indic_punctuation_and_spacing(join_broken_lines(raw_txt), target_lang=target_lang)
+        if new_txt is not None:
+            pg["translated_text"] = new_txt
+            if used_fb:
                 fallback_pages += 1
-                eng = "offline_rules"
-            if eng not in engines_seen:
+            else:
+                llm_pages += 1
+            if eng and eng not in engines_seen:
                 engines_seen.append(eng)
 
         # Apply uniform book-wide alignment & typography automatically
@@ -662,22 +741,33 @@ def fix_grammar_entire_book(
     fallback_pages = 0
     engines_seen: List[str] = []
 
-    for idx, pg in enumerate(pages, start=1):
+    def _gram_page_worker(pg_g: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+        raw_txt = str(pg_g.get("translated_text") or "").strip()
+        if not raw_txt or pg_g.get("is_human_locked"):
+            return None
+        res_g = local_ai_fix_grammar(
+            raw_txt,
+            target_lang=target_lang,
+            model_name=model_name,
+            transport_fn=transport_fn,
+        )
+        return raw_txt, res_g
+
+    gram_outs = (
+        _map_ordered_polish_pool(pages, _gram_page_worker)
+        if use_llm and len(pages) >= 2
+        else [_gram_page_worker(p) for p in pages]
+    )
+    for idx, (pg, g_out) in enumerate(zip(pages, gram_outs), start=1):
         p_num = int(pg.get("page_number") or idx)
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Fixing grammar on Page {p_num} of {total}...")
             except Exception:
                 pass
-        raw_txt = str(pg.get("translated_text") or "").strip()
-        if not raw_txt:
+        if g_out is None:
             continue
-        res = local_ai_fix_grammar(
-            raw_txt,
-            target_lang=target_lang,
-            model_name=model_name,
-            transport_fn=transport_fn,
-        )
+        raw_txt, res = g_out
         if res["text"].strip() != raw_txt:
             pg["translated_text"] = res["text"]
             changed_pages += 1
@@ -840,18 +930,12 @@ def correct_translation_entire_book(
         f"conveys the exact meaning of the original. Strictly preserve all numbers, dates, proper names, and headings.{bible_clause} "
         "Return ONLY the corrected target-language page text."
     )
-    for idx, pg in enumerate(pages, start=1):
-        p_num = int(pg.get("page_number") or idx)
-        if progress_cb is not None:
-            try:
-                progress_cb(idx, total, f"Step 1/4: Checking translation fidelity on Page {p_num}/{total}...")
-            except Exception:
-                pass
-        orig = str(pg.get("original_text") or "").strip()
-        trans = str(pg.get("translated_text") or "").strip()
-        if not trans:
-            continue
-        user_p = f"Source:\n{orig}\n\nCurrent {lang_name} Translation:\n{trans}" if orig else trans
+    def _corr_page_worker(pg_c: Dict[str, Any]) -> Optional[Tuple[str, Optional[str], bool]]:
+        orig_c = str(pg_c.get("original_text") or "").strip()
+        trans_c = str(pg_c.get("translated_text") or "").strip()
+        if not trans_c or pg_c.get("is_human_locked"):
+            return None
+        user_p = f"Source:\n{orig_c}\n\nCurrent {lang_name} Translation:\n{trans_c}" if orig_c else trans_c
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
             user_prompt=user_p,
@@ -860,16 +944,31 @@ def correct_translation_entire_book(
         )
         if cand:
             safety = EnhanceSafetyChecker.check_safety(
-                source_text=(orig or trans), current_text=trans, enhanced_text=cand, target_lang=target_lang
+                source_text=(orig_c or trans_c), current_text=trans_c, enhanced_text=cand, target_lang=target_lang
             )
             num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
             if safety.get("is_valid") and not num_bad:
-                if cand.strip() != trans:
-                    pg["translated_text"] = cand.strip()
-                    improved += 1
-                llm_pages += 1
-                continue
-        fallback_pages += 1
+                return trans_c, cand.strip(), True
+        return trans_c, None, False
+
+    corr_outs = _map_ordered_polish_pool(pages, _corr_page_worker)
+    for idx, (pg, c_out) in enumerate(zip(pages, corr_outs), start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Step 1/4: Checking translation fidelity on Page {p_num}/{total}...")
+            except Exception:
+                pass
+        if c_out is None:
+            continue
+        trans, cand_ok, was_llm = c_out
+        if was_llm and cand_ok is not None:
+            if cand_ok != trans:
+                pg["translated_text"] = cand_ok
+                improved += 1
+            llm_pages += 1
+        else:
+            fallback_pages += 1
 
     bundle["step_translation_checked"] = True
     return {
@@ -910,18 +1009,12 @@ def humanize_literary_entire_book(
         f"STRICTLY preserve all facts, numbers, dates, names, and paragraph structure from the source.{bible_clause} "
         "Do NOT add new facts or commentary. Return ONLY the polished page text."
     )
-    for idx, pg in enumerate(pages, start=1):
-        p_num = int(pg.get("page_number") or idx)
-        if progress_cb is not None:
-            try:
-                progress_cb(idx, total, f"Step 4/4: Human-grade literary polish on Page {p_num}/{total}...")
-            except Exception:
-                pass
-        orig = str(pg.get("original_text") or "").strip()
-        trans = str(pg.get("translated_text") or "").strip()
-        if not trans:
-            continue
-        user_p = f"Source:\n{orig}\n\nDraft {lang_name} Translation:\n{trans}" if orig else trans
+    def _hum_page_worker(pg_h: Dict[str, Any]) -> Optional[Tuple[str, str, bool]]:
+        orig_h = str(pg_h.get("original_text") or "").strip()
+        trans_h = str(pg_h.get("translated_text") or "").strip()
+        if not trans_h or pg_h.get("is_human_locked"):
+            return None
+        user_p = f"Source:\n{orig_h}\n\nDraft {lang_name} Translation:\n{trans_h}" if orig_h else trans_h
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
             user_prompt=user_p,
@@ -930,22 +1023,36 @@ def humanize_literary_entire_book(
         )
         if cand:
             safety = EnhanceSafetyChecker.check_safety(
-                source_text=(orig or trans), current_text=trans, enhanced_text=cand, target_lang=target_lang
+                source_text=(orig_h or trans_h), current_text=trans_h, enhanced_text=cand, target_lang=target_lang
             )
             num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
             if safety.get("is_valid") and not num_bad:
-                if cand.strip() != trans:
-                    pg["translated_text"] = cand.strip()
-                    pg["literary_polished"] = True
-                    polished += 1
-                llm_pages += 1
-                continue
-        # Clean deterministic fallback (punctuation + spacing)
-        cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans), target_lang=target_lang)
-        if cleaned != trans:
-            pg["translated_text"] = cleaned
-            polished += 1
-        fallback_pages += 1
+                return trans_h, cand.strip(), True
+        cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans_h), target_lang=target_lang)
+        return trans_h, cleaned, False
+
+    hum_outs = _map_ordered_polish_pool(pages, _hum_page_worker)
+    for idx, (pg, h_out) in enumerate(zip(pages, hum_outs), start=1):
+        p_num = int(pg.get("page_number") or idx)
+        if progress_cb is not None:
+            try:
+                progress_cb(idx, total, f"Step 4/4: Human-grade literary polish on Page {p_num}/{total}...")
+            except Exception:
+                pass
+        if h_out is None:
+            continue
+        trans, new_txt, was_llm = h_out
+        if was_llm:
+            if new_txt != trans:
+                pg["translated_text"] = new_txt
+                pg["literary_polished"] = True
+                polished += 1
+            llm_pages += 1
+        else:
+            if new_txt != trans:
+                pg["translated_text"] = new_txt
+                polished += 1
+            fallback_pages += 1
 
     bundle["step_human_polished"] = True
     return {
@@ -1066,7 +1173,31 @@ def run_complete_book_ai_pipeline(
         improved_n = 0
         llm_n = 0
         fallback_n = 0
-        for idx, pg in enumerate(pages, start=1):
+        def _unified_page_worker(pg_u: Dict[str, Any]) -> Optional[Tuple[str, str, bool]]:
+            orig_u = str(pg_u.get("original_text") or "").strip()
+            trans_u = str(pg_u.get("translated_text") or "").strip()
+            if not trans_u or pg_u.get("is_human_locked"):
+                return None
+            user_p = f"Source:\n{orig_u}\n\nDraft {lang_name} Translation:\n{trans_u}" if orig_u else trans_u
+            cand, _reason = _call_local_chat_completion_with_reason(
+                system_prompt=unified_sys,
+                user_prompt=user_p,
+                model_name=model_name,
+                transport_fn=transport_fn,
+            )
+            if cand:
+                safety = EnhanceSafetyChecker.check_safety(
+                    source_text=(orig_u or trans_u), current_text=trans_u, enhanced_text=cand, target_lang=target_lang
+                )
+                num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
+                if safety.get("is_valid") and not num_bad:
+                    cleaned_cand = fix_indic_punctuation_and_spacing(join_broken_lines(cand.strip()), target_lang=target_lang)
+                    return trans_u, cleaned_cand, True
+            cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans_u), target_lang=target_lang)
+            return trans_u, cleaned, False
+
+        uni_outs = _map_ordered_polish_pool(pages, _unified_page_worker)
+        for idx, (pg, u_out) in enumerate(zip(pages, uni_outs), start=1):
             p_num = int(pg.get("page_number") or idx)
             if progress_cb is not None:
                 try:
@@ -1076,35 +1207,18 @@ def run_complete_book_ai_pipeline(
                     )
                 except Exception:
                     pass
-            orig = str(pg.get("original_text") or "").strip()
-            trans = str(pg.get("translated_text") or "").strip()
-            if not trans:
+            if u_out is None:
                 continue
-            user_p = f"Source:\n{orig}\n\nDraft {lang_name} Translation:\n{trans}" if orig else trans
-            cand, _reason = _call_local_chat_completion_with_reason(
-                system_prompt=unified_sys,
-                user_prompt=user_p,
-                model_name=model_name,
-                transport_fn=transport_fn,
-            )
-            accepted = False
-            if cand:
-                safety = EnhanceSafetyChecker.check_safety(
-                    source_text=(orig or trans), current_text=trans, enhanced_text=cand, target_lang=target_lang
-                )
-                num_bad = any("Number mismatch" in f for f in safety.get("flags", []))
-                if safety.get("is_valid") and not num_bad:
-                    cleaned_cand = fix_indic_punctuation_and_spacing(join_broken_lines(cand.strip()), target_lang=target_lang)
-                    if cleaned_cand != trans:
-                        pg["translated_text"] = cleaned_cand
-                        pg["literary_polished"] = True
-                        improved_n += 1
-                    llm_n += 1
-                    accepted = True
-            if not accepted:
-                cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans), target_lang=target_lang)
-                if cleaned != trans:
-                    pg["translated_text"] = cleaned
+            trans, new_txt, accepted = u_out
+            if accepted:
+                if new_txt != trans:
+                    pg["translated_text"] = new_txt
+                    pg["literary_polished"] = True
+                    improved_n += 1
+                llm_n += 1
+            else:
+                if new_txt != trans:
+                    pg["translated_text"] = new_txt
                     improved_n += 1
                 fallback_n += 1
 

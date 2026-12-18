@@ -441,29 +441,44 @@ def humanize_translation_page(
     polished_count = 0
     reverted_count = 0
     revert_reasons: List[str] = []
-    prev_tail = ""
 
-    for idx, d_para in enumerate(draft_paras):
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    from services.local_ai_formatter import resolve_ollama_parallel_workers
+
+    draft_tails = [draft_paras[idx - 1][-240:] if idx > 0 else "" for idx in range(len(draft_paras))]
+    workers = min(len(draft_paras), resolve_ollama_parallel_workers())
+
+    def _para_worker(idx: int) -> Optional[Dict[str, Any]]:
         if cancel_check is not None and cancel_check():
-            out_paras.extend(draft_paras[idx:])
-            break
+            return None
         s_para = src_paras[idx] if idx < len(src_paras) else (source_text or "")[:800]
-        res = humanize_translation_paragraph(
+        return humanize_translation_paragraph(
             source_text=s_para,
-            draft_translation=d_para,
+            draft_translation=draft_paras[idx],
             source_lang=source_lang,
             target_lang=target_lang,
             tone_profile=tone_profile,
-            prev_context=prev_tail,
+            prev_context=draft_tails[idx],
             glossary=glossary,
             model_name=model_name,
             base_url=base_url,
             timeout=timeout,
             http_post_fn=http_post_fn,
         )
-        final_p = res["text"]
-        out_paras.append(final_p)
-        prev_tail = final_p[-240:]
+
+    if workers <= 1:
+        para_results = [_para_worker(idx) for idx in range(len(draft_paras))]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-hum-para") as pool:
+            futs = [pool.submit(contextvars.copy_context().run, _para_worker, idx) for idx in range(len(draft_paras))]
+            para_results = [f.result() for f in futs]
+
+    for idx, res in enumerate(para_results):
+        if res is None:
+            out_paras.append(draft_paras[idx])
+            continue
+        out_paras.append(res["text"])
         if res["reverted"]:
             reverted_count += 1
             if res.get("reason"):

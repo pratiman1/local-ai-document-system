@@ -342,14 +342,20 @@ def run_literary_copy_editor_pass(
     quality_threshold: int = 80,
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Scores every page for human readability and optionally runs the Pass 2 Literary Copy-Editor:
       - `mode="off"`           : Scores pages only (0 LLM calls, instant).
       - `mode="smart_flagged"` : Polishes ONLY pages scoring < `quality_threshold` (fast on CPU VPS).
-      - `mode="all_pages"`     : Polishes every page sequentially with 2-sentence sliding context.
+      - `mode="all_pages"`     : Polishes every page concurrently across `OLLAMA_NUM_PARALLEL` workers
+                                 using immutable Pass-1 2-sentence sliding context tails.
     Every LLM rewrite is verified via `EnhanceSafetyChecker` so numbers/dates are never corrupted.
     """
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    from services.local_ai_formatter import resolve_ollama_parallel_workers
+
     norm_mode = (mode or "off").strip().lower()
     if norm_mode not in ("off", "smart_flagged", "all_pages"):
         norm_mode = "off"
@@ -366,8 +372,9 @@ def run_literary_copy_editor_pass(
                 if ai_sum.get("active_provider") != "human_only":
                     llm_ready = True
                     active_provider = str(ai_sum["active_provider"])
-            except Exception:
-                pass
+            except Exception as _rts_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident("services.publishing_pipeline", "probe_runtime_secrets", _rts_exc, severity="debug")
         if not llm_ready:
             health = check_local_llm_health(base_url=base_url, timeout=1.0)
             llm_ready = bool(health.get("available"))
@@ -383,65 +390,103 @@ def run_literary_copy_editor_pass(
         book_bible_block=book_bible_block,
     )
 
+    page_copies: List[Dict[str, Any]] = [dict(pg) for pg in pages]
+    total_pgs = len(page_copies)
+    draft_tails: List[str] = [
+        _tail_context(str(page_copies[i - 1].get("translated_text") or "")) if i > 0 else ""
+        for i in range(total_pgs)
+    ]
+
+    polish_jobs: List[Tuple[int, str, str, str]] = []
+    pre_scores: List[Dict[str, Any]] = []
+    for i, p_copy in enumerate(page_copies):
+        orig = str(p_copy.get("original_text") or "")
+        trans = str(p_copy.get("translated_text") or "")
+        q_before = score_human_readability(orig, trans, target_lang=target_lang)
+        pre_scores.append(q_before)
+        should_polish = (
+            llm_ready
+            and not bool(p_copy.get("is_human_locked"))
+            and bool(trans.strip())
+            and (
+                norm_mode == "all_pages"
+                or (norm_mode == "smart_flagged" and q_before["score"] < int(quality_threshold))
+            )
+        )
+        if should_polish:
+            polish_jobs.append((i, orig, trans, draft_tails[i]))
+
+    def _polish_one_page(job_item: Tuple[int, str, str, str]) -> Tuple[int, Optional[str], bool]:
+        idx_j, _orig_j, trans_j, prev_tail_j = job_item
+        user_prompt = (
+            f"<previous_page_ending>\n{prev_tail_j}\n</previous_page_ending>\n\n"
+            f"<page_to_polish>\n{trans_j}\n</page_to_polish>"
+            if prev_tail_j
+            else trans_j
+        )
+        cand, _reason = _call_local_chat_completion_with_reason(
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            model_name=model_name,
+            base_url=base_url,
+            transport_fn=transport_fn,
+        )
+        if not cand:
+            return idx_j, None, False
+        cleaned_cand = re.sub(
+            r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand
+        )
+        cleaned_cand = re.sub(r"</?page_to_polish>", "", cleaned_cand).strip()
+        safety = EnhanceSafetyChecker.check_safety(
+            source_text=trans_j,
+            current_text=trans_j,
+            enhanced_text=cleaned_cand,
+            target_lang=target_lang,
+        )
+        num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
+        if safety.get("is_valid") and not num_corrupted and cleaned_cand:
+            return idx_j, cleaned_cand, False
+        return idx_j, None, True
+
+    polish_results: Dict[int, Tuple[Optional[str], bool]] = {}
+    if polish_jobs:
+        workers = min(len(polish_jobs), resolve_ollama_parallel_workers(max_workers))
+        if workers <= 1:
+            for jb in polish_jobs:
+                j_i, acc_txt, rej = _polish_one_page(jb)
+                polish_results[j_i] = (acc_txt, rej)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-polish") as pool:
+                futs = [pool.submit(contextvars.copy_context().run, _polish_one_page, jb) for jb in polish_jobs]
+                for fut in futs:
+                    j_i, acc_txt, rej = fut.result()
+                    polish_results[j_i] = (acc_txt, rej)
+
     out_pages: List[Dict[str, Any]] = []
     polished_count = 0
     flagged_count = 0
     safety_rejected_count = 0
-    prev_tail = ""
 
-    for pg in pages:
-        p_copy = dict(pg)
+    for i, p_copy in enumerate(page_copies):
         orig = str(p_copy.get("original_text") or "")
         trans = str(p_copy.get("translated_text") or "")
-        q_before = score_human_readability(orig, trans, target_lang=target_lang)
-
-        should_polish = (
-            llm_ready
-            and bool(trans.strip())
-            and (norm_mode == "all_pages" or (norm_mode == "smart_flagged" and q_before["score"] < int(quality_threshold)))
-        )
-
-        if should_polish:
-            user_prompt = (
-                f"<previous_page_ending>\n{prev_tail}\n</previous_page_ending>\n\n"
-                f"<page_to_polish>\n{trans}\n</page_to_polish>"
-                if prev_tail
-                else trans
-            )
-            cand, _reason = _call_local_chat_completion_with_reason(
-                system_prompt=sys_prompt,
-                user_prompt=user_prompt,
-                model_name=model_name,
-                base_url=base_url,
-                transport_fn=transport_fn,
-            )
-            if cand:
-                cleaned_cand = re.sub(
-                    r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand
-                )
-                cleaned_cand = re.sub(r"</?page_to_polish>", "", cleaned_cand).strip()
-                safety = EnhanceSafetyChecker.check_safety(
-                    source_text=trans,
-                    current_text=trans,
-                    enhanced_text=cleaned_cand,
-                    target_lang=target_lang,
-                )
-                num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
-                if safety.get("is_valid") and not num_corrupted and cleaned_cand:
-                    trans = cleaned_cand
-                    p_copy["translated_text"] = trans
-                    p_copy["literary_polished"] = True
-                    polished_count += 1
-                else:
-                    safety_rejected_count += 1
-
-        q_after = score_human_readability(orig, trans, target_lang=target_lang)
+        if i in polish_results:
+            acc_txt, was_rej = polish_results[i]
+            if acc_txt:
+                trans = acc_txt
+                p_copy["translated_text"] = trans
+                p_copy["literary_polished"] = True
+                polished_count += 1
+            elif was_rej:
+                safety_rejected_count += 1
+            q_after = score_human_readability(orig, trans, target_lang=target_lang)
+        else:
+            q_after = pre_scores[i]
         p_copy["readability_score"] = q_after["score"]
         p_copy["readability_grade"] = q_after["grade"]
         p_copy["readability_flags"] = q_after["flags"]
         if q_after["score"] < int(quality_threshold):
             flagged_count += 1
-        prev_tail = _tail_context(trans)
         out_pages.append(p_copy)
 
     avg_score = round(
