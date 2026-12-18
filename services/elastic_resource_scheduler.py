@@ -212,7 +212,10 @@ def compute_elastic_allocation(
             batch_size = 4
         else:
             batch_size = 2
-        parallel_workers = max(2, min(8, cores))
+        if avail_ram >= 32.0 and cores >= 12:
+            parallel_workers = max(2, min(16, cores - 2))
+        else:
+            parallel_workers = max(2, min(8, cores))
     elif can_admit_now or active_jobs_count > 1:
         # Multi-user Fair-Share Mode: evenly divide cores across active jobs
         mode = "multi_user_fair_share"

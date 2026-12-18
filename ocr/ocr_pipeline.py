@@ -152,23 +152,36 @@ def preprocess_image(image: Image.Image) -> Image.Image:
     return enhanced
 
 
-def get_optimal_worker_count(configured_max: int = OCR_MAX_WORKERS) -> int:
+def get_optimal_worker_count(configured_max: Optional[int] = None) -> int:
     """
     Dynamically sizes the parallel worker pool based on available system RAM
-    and CPU cores to prevent memory pressure on 8 GB RAM machines.
+    and CPU cores (up to 16 workers on >= 16 GB RAM multi-core servers like 20-vCPU H100,
+    while capping <= 8 GB RAM machines at 1..4 workers to prevent memory pressure).
     """
-    base_workers = max(1, min(configured_max, (os.cpu_count() or 2) - 1))
-
+    cores = max(1, int(os.cpu_count() or 2))
+    avail_gb: Optional[float] = None
     try:
         import psutil
         avail_gb = psutil.virtual_memory().available / (1024 ** 3)
+    except Exception:
+        avail_gb = None
+
+    if configured_max is None:
+        if avail_gb is not None and avail_gb >= 16.0 and cores >= 8:
+            cap = min(16, max(4, cores - 2))
+        elif avail_gb is not None and avail_gb >= 8.0 and cores >= 6:
+            cap = min(8, max(4, cores - 1))
+        else:
+            cap = OCR_MAX_WORKERS
+    else:
+        cap = max(1, int(configured_max))
+
+    base_workers = max(1, min(cap, max(1, cores - 1)))
+    if avail_gb is not None:
         if avail_gb < 1.5:
             return 1
-        elif avail_gb < 3.0:
+        if avail_gb < 3.0:
             return min(2, base_workers)
-    except Exception:
-        pass
-
     return base_workers
 
 

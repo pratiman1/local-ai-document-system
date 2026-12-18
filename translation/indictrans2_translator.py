@@ -20,6 +20,7 @@ import os
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 
 import sys
+import threading
 import types
 import gc
 import re
@@ -112,6 +113,7 @@ class IndicTrans2Translator(Translator):
         self._tokenizer = None
         self._ip = None  # IndicProcessor instance
         self._device = None
+        self._infer_lock = threading.RLock()
         # Low-RAM safe defaults (configurable via configure_decoding / env vars)
         try:
             self._num_beams: int = max(1, min(5, int(os.environ.get("LOCALAI_INDICTRANS_NUM_BEAMS", "2"))))
@@ -355,8 +357,19 @@ class IndicTrans2Translator(Translator):
             patched_get_class._indictrans_patched = True
             dmu.get_class_from_dynamic_module = patched_get_class
 
+    def _get_infer_lock(self) -> threading.RLock:
+        lck = getattr(self, "_infer_lock", None)
+        if lck is None:
+            lck = threading.RLock()
+            self._infer_lock = lck
+        return lck
+
     def _load_model_for_direction(self, direction: str):
         """Loads weights for the specified direction, unloading any previously active model."""
+        with self._get_infer_lock():
+            return self._load_model_for_direction_unlocked(direction)
+
+    def _load_model_for_direction_unlocked(self, direction: str):
         if self._current_direction == direction and (self._model is not None or self._ct2_translator is not None):
             return
 
@@ -691,59 +704,60 @@ class IndicTrans2Translator(Translator):
                     )
                     final_translations.extend(translated_slice)
                     continue
-                batch = self._ip.preprocess_batch(chunk_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+                with self._get_infer_lock():
+                    batch = self._ip.preprocess_batch(chunk_slice, src_lang=src_flores, tgt_lang=tgt_flores)
 
-                # Tokenize & move input tensors onto the SAME device as the model (CPU or CUDA GPU)
-                inputs = self._tokenizer(
-                    batch,
-                    src_lang=src_flores,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=512,
-                )
-                try:
-                    _model_dev = next(self._model.parameters()).device
-                except Exception:
-                    _model_dev = torch.device("cpu")
-                inputs = {k: v.to(device=_model_dev) for k, v in inputs.items()}
-
-                gen_kwargs: Dict[str, Any] = {
-                    "use_cache": True,
-                    "do_sample": False,
-                    "min_length": 0,
-                    "max_length": 512,
-                    "num_beams": num_beams,
-                    "num_return_sequences": 1,
-                }
-                if cancel_fn is not None:
+                    # Tokenize & move input tensors onto the SAME device as the model (CPU or CUDA GPU)
+                    inputs = self._tokenizer(
+                        batch,
+                        src_lang=src_flores,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
+                        max_length=512,
+                    )
                     try:
-                        from transformers import StoppingCriteria, StoppingCriteriaList
+                        _model_dev = next(self._model.parameters()).device
+                    except Exception:
+                        _model_dev = torch.device("cpu")
+                    inputs = {k: v.to(device=_model_dev) for k, v in inputs.items()}
 
-                        class _SingleCancelStop(StoppingCriteria):
-                            def __call__(self, input_ids, scores, **kwargs) -> bool:
-                                return bool(cancel_fn())
+                    gen_kwargs: Dict[str, Any] = {
+                        "use_cache": True,
+                        "do_sample": False,
+                        "min_length": 0,
+                        "max_length": 512,
+                        "num_beams": num_beams,
+                        "num_return_sequences": 1,
+                    }
+                    if cancel_fn is not None:
+                        try:
+                            from transformers import StoppingCriteria, StoppingCriteriaList
 
-                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_SingleCancelStop()])
-                    except Exception as _sup_exc:
-                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
-                        _rec_inc("translation.indictrans2_translator", "line_708", _sup_exc, severity="debug")
+                            class _SingleCancelStop(StoppingCriteria):
+                                def __call__(self, input_ids, scores, **kwargs) -> bool:
+                                    return bool(cancel_fn())
 
-                # Generate with deterministic low-RAM decoding + mid-token cancellation
-                with torch.inference_mode():
-                    outputs = self._model.generate(**inputs, **gen_kwargs)
+                            gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_SingleCancelStop()])
+                        except Exception as _sup_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("translation.indictrans2_translator", "line_708", _sup_exc, severity="debug")
 
-                if cancel_fn is not None and cancel_fn():
+                    # Generate with deterministic low-RAM decoding + mid-token cancellation
+                    with torch.inference_mode():
+                        outputs = self._model.generate(**inputs, **gen_kwargs)
+
+                    if cancel_fn is not None and cancel_fn():
+                        del inputs, outputs
+                        raise JobCancelledByUser("Translation cancelled mid-generation.")
+
+                    # Decode
+                    decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
+
+                    # Postprocess using IndicProcessor
+                    translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
+                    final_translations.extend(translated_slice)
                     del inputs, outputs
-                    raise JobCancelledByUser("Translation cancelled mid-generation.")
-
-                # Decode
-                decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
-
-                # Postprocess using IndicProcessor
-                translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
-                final_translations.extend(translated_slice)
-                del inputs, outputs
             gc.collect()
 
             translated_result = " ".join(final_translations)
@@ -760,6 +774,25 @@ class IndicTrans2Translator(Translator):
             raise TranslationError(f"IndicTrans2 translation failed: {str(e)}")
 
     def _translate_slice_ct2(
+        self,
+        clean_slice: List[str],
+        src_flores: str,
+        tgt_flores: str,
+        *,
+        num_beams: int = 4,
+        max_length: int = 512,
+    ) -> List[str]:
+        """Runs thread-safe INT8/FP16 CTranslate2 token-budget beam search on a slice."""
+        with self._get_infer_lock():
+            return self._translate_slice_ct2_unlocked(
+                clean_slice,
+                src_flores,
+                tgt_flores,
+                num_beams=num_beams,
+                max_length=max_length,
+            )
+
+    def _translate_slice_ct2_unlocked(
         self,
         clean_slice: List[str],
         src_flores: str,
@@ -1021,54 +1054,55 @@ class IndicTrans2Translator(Translator):
                             sorted_results.append(TranslationOutput("", source_language=source, target_language=target))
                     continue
 
-                batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
-                inputs = self._tokenizer(
-                    batch,
-                    src_lang=src_flores,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=max_length,
-                )
-                active_dev = torch.device(getattr(self, "_device", "cpu") or "cpu")
-                inputs = {k: v.to(device=active_dev) for k, v in inputs.items()}
-
-                gen_kwargs: Dict[str, Any] = {}
-                if num_beams >= 2:
-                    gen_kwargs["no_repeat_ngram_size"] = 3
-                    gen_kwargs["repetition_penalty"] = 1.08
-                if cancel_fn is not None:
-                    try:
-                        from transformers import StoppingCriteria, StoppingCriteriaList
-
-                        class _CancelStop(StoppingCriteria):
-                            def __call__(self, input_ids, scores, **kwargs) -> bool:
-                                return bool(cancel_fn())
-
-                        gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_CancelStop()])
-                    except Exception as _sup_exc:
-                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
-                        _rec_inc("translation.indictrans2_translator", "line_975", _sup_exc, severity="debug")
-
-                with torch.inference_mode():
-                    outputs = self._model.generate(
-                        **inputs,
-                        use_cache=True,
-                        do_sample=False,
-                        min_length=0,
+                with self._get_infer_lock():
+                    batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+                    inputs = self._tokenizer(
+                        batch,
+                        src_lang=src_flores,
+                        return_tensors="pt",
+                        padding=True,
+                        truncation=True,
                         max_length=max_length,
-                        num_beams=num_beams,
-                        num_return_sequences=1,
-                        **gen_kwargs,
                     )
-                if cancel_fn is not None and cancel_fn():
+                    active_dev = torch.device(getattr(self, "_device", "cpu") or "cpu")
+                    inputs = {k: v.to(device=active_dev) for k, v in inputs.items()}
+
+                    gen_kwargs: Dict[str, Any] = {}
+                    if num_beams >= 2:
+                        gen_kwargs["no_repeat_ngram_size"] = 3
+                        gen_kwargs["repetition_penalty"] = 1.08
+                    if cancel_fn is not None:
+                        try:
+                            from transformers import StoppingCriteria, StoppingCriteriaList
+
+                            class _CancelStop(StoppingCriteria):
+                                def __call__(self, input_ids, scores, **kwargs) -> bool:
+                                    return bool(cancel_fn())
+
+                            gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_CancelStop()])
+                        except Exception as _sup_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("translation.indictrans2_translator", "line_975", _sup_exc, severity="debug")
+
+                    with torch.inference_mode():
+                        outputs = self._model.generate(
+                            **inputs,
+                            use_cache=True,
+                            do_sample=False,
+                            min_length=0,
+                            max_length=max_length,
+                            num_beams=num_beams,
+                            num_return_sequences=1,
+                            **gen_kwargs,
+                        )
+                    if cancel_fn is not None and cancel_fn():
+                        del inputs, outputs
+                        from services.hardware_accelerator import safe_empty_device_cache
+                        safe_empty_device_cache()
+                        raise JobCancelledByUser("Translation aborted mid-generation by user.")
+                    decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
+                    translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
                     del inputs, outputs
-                    from services.hardware_accelerator import safe_empty_device_cache
-                    safe_empty_device_cache()
-                    raise JobCancelledByUser("Translation aborted mid-generation by user.")
-                decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
-                translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
-                del inputs, outputs
 
                 out_idx = 0
                 for idx in range(len(slice_texts)):

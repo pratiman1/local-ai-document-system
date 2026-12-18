@@ -400,3 +400,202 @@ class StreamingBookPipeline:
             "languages": ordered_langs,
             "error": str(errors[0]) if errors else "",
         }
+
+
+def run_overlapped_window_translation(
+    windows: Sequence[List[Dict[str, Any]]],
+    *,
+    prepare_window_fn: Callable[[List[Dict[str, Any]]], List[str]],
+    gpu_translate_window_fn: Callable[[List[str]], Dict[str, str]],
+    consume_window_fn: Callable[[int, List[Dict[str, Any]], Dict[str, str]], bool],
+    cancel_check: Optional[Callable[[], bool]] = None,
+    pause_wait: Optional[Callable[[], bool]] = None,
+    queue_maxsize: int = 2,
+    prep_workers: int = 4,
+    poll_interval: float = 0.02,
+) -> Dict[str, Any]:
+    """
+    Phase 5 Deadlock-Free Bounded-Queue CPU <-> GPU Window Overlap Pipeline:
+      - Stage 1 (CPU Prep Pool -> `prep_q`): prepares masked, deduplicated & length-sorted
+        inputs for Window `w+1` on CPU workers while the GPU is busy on Window `w`.
+      - Stage 2 (Dedicated GPU Worker -> `gpu_q`): runs `gpu_translate_window_fn` back-to-back
+        on the GPU with zero CPU post-processing gap between windows.
+      - Stage 3 (Main Thread Ordered Consumer): consumes `(win_idx, win_pages, window_cache)`
+        in strict ascending window order `0 .. W-1` so `ConsistencyMemory`, checkpoints, and
+        UI callbacks execute deterministically while Stage 2 translates the next window.
+    """
+    import contextvars
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    total_windows = len(windows)
+    if total_windows == 0:
+        return {"windows_completed": 0, "was_cancelled": False}
+
+    prep_cv = contextvars.copy_context()
+    gpu_cv = contextvars.copy_context()
+    q_cap = max(1, int(queue_maxsize))
+    poll_s = max(0.005, min(0.1, float(poll_interval)))
+    prep_q: "queue.Queue[Any]" = queue.Queue(maxsize=q_cap)
+    gpu_q: "queue.Queue[Any]" = queue.Queue(maxsize=q_cap)
+    abort_evt = threading.Event()
+    stage_errors: List[BaseException] = []
+    err_lock = threading.Lock()
+    _SENTINEL = object()
+
+    def _record_err(exc: BaseException) -> None:
+        with err_lock:
+            stage_errors.append(exc)
+        abort_evt.set()
+
+    def _should_stop() -> bool:
+        if abort_evt.is_set():
+            return True
+        if callable(cancel_check) and cancel_check():
+            return True
+        return False
+
+    def _put_bounded(q: "queue.Queue[Any]", item: Any) -> bool:
+        while True:
+            if _should_stop():
+                return False
+            if callable(pause_wait) and not pause_wait():
+                return False
+            try:
+                q.put(item, timeout=poll_s)
+                return True
+            except queue.Full:
+                continue
+
+    def _get_bounded(q: "queue.Queue[Any]") -> Tuple[bool, Any]:
+        while True:
+            if abort_evt.is_set() and q.empty():
+                return False, None
+            if callable(cancel_check) and cancel_check():
+                return False, None
+            if callable(pause_wait) and not pause_wait():
+                return False, None
+            try:
+                return True, q.get(timeout=poll_s)
+            except queue.Empty:
+                if abort_evt.is_set():
+                    return False, None
+                continue
+
+    def _put_sentinel(q: "queue.Queue[Any]") -> None:
+        while not abort_evt.is_set():
+            if callable(cancel_check) and cancel_check():
+                return
+            try:
+                q.put(_SENTINEL, timeout=poll_s)
+                return
+            except queue.Full:
+                continue
+
+    def _stage1_cpu_prep() -> None:
+        try:
+            eff_workers = max(1, min(int(prep_workers), total_windows))
+            with ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix="phase5-prep") as pool:
+                in_flight: Dict[int, Future] = {}
+                next_submit = 0
+                max_ahead = max(2, eff_workers)
+                for win_idx in range(total_windows):
+                    if _should_stop():
+                        break
+                    while next_submit < total_windows and len(in_flight) < max_ahead and not _should_stop():
+                        in_flight[next_submit] = pool.submit(
+                            contextvars.copy_context().run, prepare_window_fn, windows[next_submit]
+                        )
+                        next_submit += 1
+                    fut = in_flight.pop(win_idx, None)
+                    if fut is None:
+                        break
+                    unique_masked = fut.result()
+                    if not _put_bounded(prep_q, (win_idx, windows[win_idx], unique_masked)):
+                        break
+                for rem_f in in_flight.values():
+                    rem_f.cancel()
+        except BaseException as exc:
+            _record_err(exc)
+        finally:
+            _put_sentinel(prep_q)
+
+    def _stage2_gpu_worker() -> None:
+        try:
+            from services.pipeline_controller import active_cancel_check_scope
+
+            while not _should_stop():
+                ok, payload = _get_bounded(prep_q)
+                if not ok:
+                    break
+                if payload is _SENTINEL:
+                    break
+                win_idx, win_pages, unique_masked = payload
+                with active_cancel_check_scope(cancel_check):
+                    win_cache = gpu_translate_window_fn(unique_masked) if unique_masked else {}
+                if not _put_bounded(gpu_q, (win_idx, win_pages, win_cache)):
+                    break
+        except BaseException as exc:
+            _record_err(exc)
+        finally:
+            _put_sentinel(gpu_q)
+
+    def _stage1_cpu_prep_outer() -> None:
+        try:
+            prep_cv.run(_stage1_cpu_prep)
+        except BaseException as exc:
+            _record_err(exc)
+            _put_sentinel(prep_q)
+
+    def _stage2_gpu_worker_outer() -> None:
+        try:
+            gpu_cv.run(_stage2_gpu_worker)
+        except BaseException as exc:
+            _record_err(exc)
+            _put_sentinel(gpu_q)
+
+    t_prep = threading.Thread(
+        target=_stage1_cpu_prep_outer,
+        name="phase5-cpu-prep-driver",
+        daemon=True,
+    )
+    t_gpu = threading.Thread(
+        target=_stage2_gpu_worker_outer,
+        name="phase5-gpu-window-worker",
+        daemon=True,
+    )
+    t_prep.start()
+    t_gpu.start()
+
+    windows_done = 0
+    try:
+        while not _should_stop():
+            ok, item = _get_bounded(gpu_q)
+            if not ok or item is _SENTINEL:
+                break
+            win_idx, win_pages, win_cache = item
+            keep_going = consume_window_fn(win_idx, win_pages, win_cache)
+            windows_done += 1
+            if not keep_going:
+                abort_evt.set()
+                break
+    except BaseException:
+        abort_evt.set()
+        StreamingBookPipeline._drain_queue(prep_q)
+        StreamingBookPipeline._drain_queue(gpu_q)
+        t_prep.join(timeout=2.0)
+        t_gpu.join(timeout=2.0)
+        raise
+
+    abort_evt.set()
+    StreamingBookPipeline._drain_queue(prep_q)
+    StreamingBookPipeline._drain_queue(gpu_q)
+    t_prep.join(timeout=2.0)
+    t_gpu.join(timeout=2.0)
+
+    if stage_errors:
+        raise stage_errors[0]
+
+    return {
+        "windows_completed": windows_done,
+        "was_cancelled": bool(callable(cancel_check) and cancel_check()),
+    }

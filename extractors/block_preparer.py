@@ -898,3 +898,117 @@ def build_document_translation_units(doc: fitz.Document) -> Dict[str, Any]:
         "pages": pages_dict,
     }
 
+
+def _prepare_page_slice_worker(args: Tuple[str, int, int]) -> Tuple[Dict[int, List[PreparedBlock]], Dict[int, float]]:
+    """Top-level multiprocessing worker: prepares `PreparedBlock` objects for pages `[start_idx, end_idx)`."""
+    pdf_path, start_idx, end_idx = args
+    doc = fitz.open(pdf_path)
+    try:
+        preparer = BlockPreparer(doc)
+        out_blocks: Dict[int, List[PreparedBlock]] = {}
+        out_widths: Dict[int, float] = {}
+        for pno in range(start_idx, min(end_idx, len(doc))):
+            p_num = pno + 1
+            page = doc[pno]
+            out_blocks[p_num] = preparer.prepare_page(page, page_number=p_num)
+            out_widths[p_num] = float(page.rect.width)
+        return out_blocks, out_widths
+    finally:
+        doc.close()
+
+
+def build_document_translation_units_from_path(
+    pdf_path: str,
+    *,
+    max_workers: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Phase 5 Multi-Core Process-Pool Unit Builder:
+    Extracts `PreparedBlock` objects across multiple CPU processes when `total_pages >= 24`
+    (utilizing 20 vCPUs on GPU servers), then applies the exact same cross-page continuation
+    joining as `build_document_translation_units(doc)`. Falls back seamlessly to single-process.
+    """
+    import os as _os
+    from concurrent.futures import ProcessPoolExecutor
+
+    doc = fitz.open(pdf_path)
+    total_pages = len(doc)
+    if total_pages < 24:
+        try:
+            return build_document_translation_units(doc)
+        finally:
+            doc.close()
+    doc.close()
+
+    cores = max(1, int(_os.cpu_count() or 2))
+    workers = max_workers if max_workers is not None else min(12, max(1, cores - 2))
+    if workers <= 1:
+        doc = fitz.open(pdf_path)
+        try:
+            return build_document_translation_units(doc)
+        finally:
+            doc.close()
+
+    chunk_sz = max(10, (total_pages + workers - 1) // workers)
+    tasks = [(str(pdf_path), st, min(total_pages, st + chunk_sz)) for st in range(0, total_pages, chunk_sz)]
+    doc_blocks: Dict[int, List[PreparedBlock]] = {}
+    page_widths: Dict[int, float] = {}
+    try:
+        with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+            for part_blocks, part_widths in pool.map(_prepare_page_slice_worker, tasks):
+                doc_blocks.update(part_blocks)
+                page_widths.update(part_widths)
+    except Exception:
+        doc = fitz.open(pdf_path)
+        try:
+            return build_document_translation_units(doc)
+        finally:
+            doc.close()
+
+    # Exact cross-page continuation joining (100% identical to build_document_translation_units)
+    for p_num in range(1, total_pages):
+        curr_page_blocks = doc_blocks.get(p_num, [])
+        next_page_blocks = doc_blocks.get(p_num + 1, [])
+        if not curr_page_blocks or not next_page_blocks:
+            continue
+        last_body_blk = None
+        for b in reversed(curr_page_blocks):
+            if b.is_translatable and b.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
+                last_body_blk = b
+                break
+        if not last_body_blk:
+            continue
+        last_text = last_body_blk.text.strip()
+        ends_mid_sentence = bool(re.search(r"(?:[a-zA-Z0-9,\s\-]|and|or|of|the|to|in)$", last_text)) and not bool(
+            re.search(r"[.?!:;]$", last_text)
+        )
+        if ends_mid_sentence:
+            first_next_body_blk = None
+            for nb in next_page_blocks:
+                if nb.is_translatable and nb.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
+                    first_next_body_blk = nb
+                    break
+            if first_next_body_blk:
+                next_text = first_next_body_blk.text.strip()
+                if first_next_body_blk.type not in ("heading",) and (
+                    next_text and (next_text[0].islower() or not re.match(r"^\d+\.", next_text))
+                ):
+                    last_body_blk.text = clean_block_text(f"{last_text} {next_text}")
+                    last_body_blk.continuation_page = p_num + 1
+                    last_body_blk.pages = [p_num, p_num + 1]
+                    first_next_body_blk.is_translatable = False
+                    first_next_body_blk.meta["absorbed_into_page"] = p_num
+
+    pages_dict: Dict[str, List[Dict[str, Any]]] = {}
+    for pno in range(total_pages):
+        p_num = pno + 1
+        p_blocks = [b for b in doc_blocks.get(p_num, []) if not b.meta.get("absorbed_into_page")]
+        p_width = page_widths.get(p_num, 595.0)
+        units = build_translation_units_for_page(p_blocks, page_number=p_num, page_width=p_width)
+        pages_dict[str(p_num)] = [u.to_dict() for u in units]
+
+    return {
+        "total_pages": total_pages,
+        "pages": pages_dict,
+    }
+

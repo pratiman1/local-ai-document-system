@@ -244,6 +244,8 @@ def compute_safe_worker_count(
             hard_cap = 2
         elif avail_mb < 2800.0:
             hard_cap = 3
+        elif avail_mb >= 32000.0 and cores >= 12:
+            hard_cap = min(16, max(6, cores - 2))
         elif avail_mb >= 6000.0 and cores >= 4:
             hard_cap = min(6, cores)
 

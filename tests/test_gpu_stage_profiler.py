@@ -561,6 +561,145 @@ def test_phase4_ct2_unmasked_retry_parity_repairs():
     assert apply_pre_editor_hindi_rules("Contents vi", "सामग्री vi", target_lang="hin", domain_profile="general") == "सामग्री VI"
 
 
+def test_phase5_overlapped_window_pipeline_preserves_order_and_overlaps_cpu_gpu(tmp_path: Path, monkeypatch):
+    import threading
+    import time as _time
+
+    from services.auth_db import AuthDatabase
+    from translation.base_translator import TranslationOutput, Translator
+    from translation.translation_pipeline import run_translation_job
+
+    class _OverlappedStubTranslator(Translator):
+        def __init__(self) -> None:
+            self._batch_size = 64
+            self.gpu_threads = set()
+            self.batch_calls = 0
+
+        def get_name(self) -> str:
+            return "phase5_gpu_stub"
+
+        def is_available(self) -> bool:
+            return True
+
+        def is_pair_supported(self, source: str, target: str) -> bool:
+            return True
+
+        def supported_pairs(self):
+            return [("eng", "hin")]
+
+        def get_installation_instructions(self, pair=None) -> str:
+            return ""
+
+        def translate(self, text: str, source: str, target: str, **kwargs) -> TranslationOutput:
+            import re as _re
+            placeholders = " ".join(_re.findall(r"⟦#\d+#⟧|__TERM_\d+__", text or ""))
+            return TranslationOutput(
+                translated_text=f"कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग सारांश {placeholders}".strip() + "।",
+                source_language=source,
+                target_language=target,
+            )
+
+        def translate_batch(self, texts, source: str, target: str, **kwargs):
+            self.gpu_threads.add(threading.current_thread().name)
+            self.batch_calls += 1
+            _time.sleep(0.01)
+            return [self.translate(t, source, target) for t in texts]
+
+    pages_25 = [
+        {
+            "page_number": p,
+            "text": f"Chapter {p}. Chromosomes carry DNA across dividing cells in sample {p}.",
+            "units": [
+                {
+                    "unit_id": f"p{p}_u0",
+                    "block_type": "paragraph",
+                    "english_text": f"Chromosomes carry DNA across dividing cells in sample {p}.",
+                    "is_translatable": True,
+                }
+            ],
+        }
+        for p in range(1, 26)
+    ]
+
+    adb = AuthDatabase(tmp_path / "auth_p5.db")
+    u = adb.register_user(
+        username="p5_u",
+        email="p5@example.com",
+        password="StrongPass123!Aa",
+        full_name="Phase5 User",
+    )
+    ctx_ov = adb.mint_verified_context_for_session(adb.create_session(u)).with_job("job_p5_ov")
+    ctx_inline = adb.mint_verified_context_for_session(adb.create_session(u)).with_job("job_p5_in")
+
+    # 1. Multi-window overlapped execution (3 windows of 10 pages = 25 pages)
+    monkeypatch.setenv("LOCALAI_INDICTRANS_BATCH_SIZE", "64")
+    monkeypatch.setenv("LOCALAI_TRANSLATION_PAGE_WINDOW", "10")
+    tr_ov = _OverlappedStubTranslator()
+    with GpuStageProfiler(job_id="job_p5_ov", smi_sampler_fn=lambda: None) as prof:
+        prof.switch_stage("translate")
+        res_ov = run_translation_job(
+            [dict(p) for p in pages_25],
+            "eng",
+            "hin",
+            translator=tr_ov,
+            resume_from_recovery=False,
+            tenant_context=ctx_ov,
+            storage_manager=StorageManager(base_dir=tmp_path / "st_ov"),
+        )
+        rep = prof.stop()
+
+    # 2. Single-window inline reference (window=30 > 25 pages)
+    monkeypatch.setenv("LOCALAI_TRANSLATION_PAGE_WINDOW", "30")
+    tr_in = _OverlappedStubTranslator()
+    res_in = run_translation_job(
+        [dict(p) for p in pages_25],
+        "eng",
+        "hin",
+        translator=tr_in,
+        resume_from_recovery=False,
+        tenant_context=ctx_inline,
+        storage_manager=StorageManager(base_dir=tmp_path / "st_in"),
+    )
+
+    assert "phase5-gpu-window-worker" in tr_ov.gpu_threads
+    assert rep["counters"].get("stage2_primary_gpu_calls") == 3
+    assert [p["page_number"] for p in res_ov["translated_pages"]] == list(range(1, 26))
+    assert [p["translated_text"] for p in res_ov["translated_pages"]] == [
+        p["translated_text"] for p in res_in["translated_pages"]
+    ]
+
+
+def test_phase5_20vcpu_worker_scaling_and_multiprocess_unit_builder(tmp_path: Path):
+    import pymupdf
+
+    from extractors.block_preparer import (
+        build_document_translation_units,
+        build_document_translation_units_from_path,
+    )
+    from services.pipeline_controller import compute_safe_worker_count
+
+    # 20-vCPU / 200 GB H100 scales to 16 workers, while 8 GB VPS stays capped at 6
+    assert compute_safe_worker_count(16, stage="ocr", cpu_count=20, available_ram_mb=200000.0) == 16
+    assert compute_safe_worker_count(16, stage="grammar", cpu_count=8, available_ram_mb=8000.0) == 6
+
+    pdf_fp = tmp_path / "book_26p.pdf"
+    doc = pymupdf.open()
+    for p in range(1, 27):
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_textbox(
+            pymupdf.Rect(50, 80, 540, 220),
+            f"Section {p}. Genetic recombination analysis continues across chromosomes.",
+        )
+    doc.save(str(pdf_fp))
+    expected = build_document_translation_units(doc)
+    doc.close()
+
+    actual = build_document_translation_units_from_path(str(pdf_fp), max_workers=3)
+    assert actual["total_pages"] == 26
+    assert actual["pages"] == expected["pages"]
+
+
+
 
 
 

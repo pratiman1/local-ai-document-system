@@ -234,30 +234,24 @@ def _is_unit_translatable(u: Dict[str, Any]) -> bool:
     return True
 
 
-def prebatch_window_units(
+def collect_window_unique_masked_units(
     window_pages: List[Dict[str, Any]],
     *,
-    translator: Translator,
     glossary_manager: GlossaryManager,
     source_lang: str,
     target_lang: str,
     domain_profile: str,
-    batch_size: Optional[int] = None,
-) -> Dict[str, str]:
+) -> List[str]:
     """
-    Phase 2 Book-Level Multi-Page Window Batcher:
-    Collects all translatable units across a window of pages (e.g. 20 pages), masks
-    tokens/terms identically to `translate_units_batch`, deduplicates & length-sorts
-    by subword token count, and executes 64-128 sentence GPU batches in 1-3 calls
-    instead of 50+ tiny per-page calls. Returns `masked_text -> raw_translated_text`.
+    Pure-CPU window preparation step (thread-safe): masks protected tokens and glossary
+    terms across `window_pages`, deduplicates, and sorts ascending by subword token length.
     """
-    if not window_pages or not hasattr(translator, "translate_batch"):
-        return {}
+    if not window_pages:
+        return []
     norm_src = normalize_language_code(source_lang) or "eng"
     norm_tgt = normalize_language_code(target_lang) or "hin"
     profile = normalize_domain_profile(domain_profile, default=DEFAULT_DOMAIN_PROFILE)
     is_hindi_target = (norm_tgt == "hin")
-    eff_bs = max(1, int(batch_size if batch_size is not None else resolve_pipeline_batch_size(translator)))
 
     from translation.fast_batch_scheduler import estimate_subword_tokens
     from translation.token_masker import (
@@ -286,10 +280,26 @@ def prebatch_window_units(
                 seen_masked.add(m_txt)
                 unique_masked.append(m_txt)
 
-    if not unique_masked:
-        return {}
-
     unique_masked.sort(key=estimate_subword_tokens)
+    return unique_masked
+
+
+def execute_window_gpu_batches(
+    unique_masked: List[str],
+    *,
+    translator: Translator,
+    source_lang: str,
+    target_lang: str,
+    batch_size: Optional[int] = None,
+) -> Dict[str, str]:
+    """Executes GPU batch inference on pre-sorted `unique_masked` units and returns `masked -> translated`."""
+    if not unique_masked or not hasattr(translator, "translate_batch"):
+        return {}
+    norm_src = normalize_language_code(source_lang) or "eng"
+    norm_tgt = normalize_language_code(target_lang) or "hin"
+    eff_bs = max(1, int(batch_size if batch_size is not None else resolve_pipeline_batch_size(translator)))
+    if getattr(translator, "_ct2_translator", None) is not None and getattr(translator, "_device", None) == "cuda":
+        eff_bs = max(eff_bs, 512)
     out_cache: Dict[str, str] = {}
     from services.gpu_stage_profiler import record_profiler_counter
 
@@ -301,6 +311,41 @@ def prebatch_window_units(
         for m_in, o_val in zip(chunk, outs):
             out_cache[m_in] = str(getattr(o_val, "translated_text", o_val) or "")
     return out_cache
+
+
+def prebatch_window_units(
+    window_pages: List[Dict[str, Any]],
+    *,
+    translator: Translator,
+    glossary_manager: GlossaryManager,
+    source_lang: str,
+    target_lang: str,
+    domain_profile: str,
+    batch_size: Optional[int] = None,
+) -> Dict[str, str]:
+    """
+    Phase 2 Book-Level Multi-Page Window Batcher:
+    Collects all translatable units across a window of pages (e.g. 20 pages), masks
+    tokens/terms identically to `translate_units_batch`, deduplicates & length-sorts
+    by subword token count, and executes 64-128 sentence GPU batches in 1-3 calls
+    instead of 50+ tiny per-page calls. Returns `masked_text -> raw_translated_text`.
+    """
+    if not window_pages or not hasattr(translator, "translate_batch"):
+        return {}
+    unique_masked = collect_window_unique_masked_units(
+        window_pages,
+        glossary_manager=glossary_manager,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain_profile,
+    )
+    return execute_window_gpu_batches(
+        unique_masked,
+        translator=translator,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        batch_size=batch_size,
+    )
 
 
 def translate_units_batch(
@@ -1912,7 +1957,10 @@ def run_translation_job(
         if pdf_path and Path(pdf_path).is_file():
             try:
                 import pymupdf as fitz
-                from extractors.block_preparer import prepare_document_blocks, build_document_translation_units
+                from extractors.block_preparer import (
+                    build_document_translation_units_from_path,
+                    prepare_document_blocks,
+                )
                 from services.cache_manager import load_document_units, save_document_units
                 units_data = load_document_units(
                     pdf_path,
@@ -1921,9 +1969,7 @@ def run_translation_job(
                     storage_manager=storage_manager,
                 )
                 if not units_data:
-                    doc = fitz.open(pdf_path)
-                    units_data = build_document_translation_units(doc)
-                    doc.close()
+                    units_data = build_document_translation_units_from_path(str(pdf_path))
                     save_document_units(
                         pdf_path,
                         units_data,
@@ -1978,56 +2024,20 @@ def run_translation_job(
                             for u_i, pr_txt in enumerate(_ocr_paras)
                         ]
 
-        window_masked_cache: Dict[str, str] = {}
-        next_window_start = 0
-
-        for idx, page in enumerate(pages):
+        def _consume_single_page(
+            idx: int,
+            page: Dict[str, Any],
+            active_win_cache: Optional[Dict[str, str]],
+        ) -> bool:
+            nonlocal any_pivoted, resumed_count, newly_translated_since_ckpt, units_dirty
             if pause_wait is not None and not pause_wait():
-                break
+                return False
             if _is_cancelled():
-                break
-
-            # Pre-translate the next 20-page window in large length-sorted GPU batches (64-128 sentences/call)
-            if (
-                not effective_compare
-                and hasattr(primary_translator, "translate_batch")
-                and idx >= next_window_start
-            ):
-                win_slice = [
-                    pg_w
-                    for off_w, pg_w in enumerate(pages[idx : idx + window_pages_cap])
-                    if pg_w.get("page_number", pg_w.get("page_num", idx + off_w + 1)) not in recovered_by_page
-                    and pg_w.get("units")
-                ]
-                next_window_start = idx + window_pages_cap
-                if len(win_slice) >= 1 and eff_pipeline_bs >= 8:
-                    try:
-                        with active_cancel_check_scope(_is_cancelled):
-                            window_masked_cache = prebatch_window_units(
-                                win_slice,
-                                translator=primary_translator,
-                                glossary_manager=gm,
-                                source_lang=norm_source,
-                                target_lang=norm_target,
-                                domain_profile=norm_profile,
-                                batch_size=eff_pipeline_bs,
-                            )
-                    except JobCancelledByUser:
-                        break
-                    except (TenantIsolationError, TranslationJobError):
-                        _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                        raise
-                    except TranslationError as te_win:
-                        _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                        raise TranslationJobError(
-                            f"Window batch translation error around page {idx + 1} ({norm_source} -> {norm_target}, "
-                            f"engine={primary_translator.get_name()}): {te_win}",
-                            "Verify model weights are installed or switch to another ready translation model.",
-                        ) from te_win
+                return False
 
             p_num = page.get("page_number", page.get("page_num", idx + 1))
             if p_num in seen_page_nums:
-                continue
+                return True
             seen_page_nums.add(p_num)
 
             if p_num in recovered_by_page:
@@ -2053,11 +2063,11 @@ def run_translation_job(
                             consistency_memory=cm,
                             post_editor=active_post_editor,
                             domain_profile=norm_profile,
-                            masked_translation_cache=window_masked_cache if window_masked_cache else None,
+                            masked_translation_cache=active_win_cache if active_win_cache else None,
                         )
                     if _is_cancelled():
                         # Zero-write-after-stop guarantee: discard in-flight page if Stop fired mid-page
-                        break
+                        return False
                     if units_data and trans_p.get("units"):
                         units_data["pages"][str(p_num)] = trans_p["units"]
                         units_dirty = True
@@ -2080,7 +2090,7 @@ def run_translation_job(
                             )
                     newly_translated_since_ckpt += 1
                 except JobCancelledByUser:
-                    break
+                    return False
                 except (TenantIsolationError, TranslationJobError):
                     _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                     raise
@@ -2172,6 +2182,127 @@ def run_translation_job(
 
             if completed % 20 == 0:
                 gc.collect()
+            return True
+
+        # Phase 5: Overlapped CPU <-> GPU Bounded-Queue Window Execution when >= 2 windows exist
+        use_overlapped_windows = (
+            not effective_compare
+            and hasattr(primary_translator, "translate_batch")
+            and eff_pipeline_bs >= 8
+            and len(pages) > window_pages_cap
+        )
+        if use_overlapped_windows:
+            from services.streaming_book_pipeline import run_overlapped_window_translation
+
+            page_windows: List[List[Tuple[int, Dict[str, Any]]]] = [
+                [(st_w + off_w, pg_w) for off_w, pg_w in enumerate(pages[st_w : st_w + window_pages_cap])]
+                for st_w in range(0, len(pages), window_pages_cap)
+            ]
+
+            def _prep_win(win_pairs: List[Tuple[int, Dict[str, Any]]]) -> List[str]:
+                active_pgs = [
+                    pg_w
+                    for idx_w, pg_w in win_pairs
+                    if pg_w.get("page_number", pg_w.get("page_num", idx_w + 1)) not in recovered_by_page
+                    and pg_w.get("units")
+                ]
+                return collect_window_unique_masked_units(
+                    active_pgs,
+                    glossary_manager=gm,
+                    source_lang=norm_source,
+                    target_lang=norm_target,
+                    domain_profile=norm_profile,
+                )
+
+            def _gpu_win(unique_masked: List[str]) -> Dict[str, str]:
+                return execute_window_gpu_batches(
+                    unique_masked,
+                    translator=primary_translator,
+                    source_lang=norm_source,
+                    target_lang=norm_target,
+                    batch_size=eff_pipeline_bs,
+                )
+
+            def _consume_win(
+                _win_idx: int,
+                win_pairs: List[Tuple[int, Dict[str, Any]]],
+                win_cache: Dict[str, str],
+            ) -> bool:
+                for idx_w, pg_w in win_pairs:
+                    if not _consume_single_page(idx_w, pg_w, win_cache):
+                        return False
+                return True
+
+            _cpu_prep_w = max(2, min(6, (os.cpu_count() or 4) // 3))
+            try:
+                run_overlapped_window_translation(
+                    page_windows,  # type: ignore[arg-type]
+                    prepare_window_fn=_prep_win,  # type: ignore[arg-type]
+                    gpu_translate_window_fn=_gpu_win,
+                    consume_window_fn=_consume_win,  # type: ignore[arg-type]
+                    cancel_check=_is_cancelled,
+                    pause_wait=pause_wait,
+                    queue_maxsize=2,
+                    prep_workers=_cpu_prep_w,
+                )
+            except JobCancelledByUser:
+                pass
+            except (TenantIsolationError, TranslationJobError):
+                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                raise
+            except TranslationError as te_ov:
+                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                raise TranslationJobError(
+                    f"Overlapped window translation error ({norm_source} -> {norm_target}, "
+                    f"engine={primary_translator.get_name()}): {te_ov}",
+                    "Verify model weights are installed or switch to another ready translation model.",
+                ) from te_ov
+        else:
+            window_masked_cache: Dict[str, str] = {}
+            next_window_start = 0
+            for idx, page in enumerate(pages):
+                if pause_wait is not None and not pause_wait():
+                    break
+                if _is_cancelled():
+                    break
+                if (
+                    not effective_compare
+                    and hasattr(primary_translator, "translate_batch")
+                    and idx >= next_window_start
+                ):
+                    win_slice = [
+                        pg_w
+                        for off_w, pg_w in enumerate(pages[idx : idx + window_pages_cap])
+                        if pg_w.get("page_number", pg_w.get("page_num", idx + off_w + 1)) not in recovered_by_page
+                        and pg_w.get("units")
+                    ]
+                    next_window_start = idx + window_pages_cap
+                    if len(win_slice) >= 1 and eff_pipeline_bs >= 8:
+                        try:
+                            with active_cancel_check_scope(_is_cancelled):
+                                window_masked_cache = prebatch_window_units(
+                                    win_slice,
+                                    translator=primary_translator,
+                                    glossary_manager=gm,
+                                    source_lang=norm_source,
+                                    target_lang=norm_target,
+                                    domain_profile=norm_profile,
+                                    batch_size=eff_pipeline_bs,
+                                )
+                        except JobCancelledByUser:
+                            break
+                        except (TenantIsolationError, TranslationJobError):
+                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                            raise
+                        except TranslationError as te_win:
+                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                            raise TranslationJobError(
+                                f"Window batch translation error around page {idx + 1} ({norm_source} -> {norm_target}, "
+                                f"engine={primary_translator.get_name()}): {te_win}",
+                                "Verify model weights are installed or switch to another ready translation model.",
+                            ) from te_win
+                if not _consume_single_page(idx, page, window_masked_cache):
+                    break
 
         # Final flush of batched units.json if any pages updated since last checkpoint
         if units_dirty and units_data and pdf_path:

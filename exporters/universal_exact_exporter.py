@@ -812,24 +812,63 @@ def export_exact_pdf_copy(
         translated_image_labels_count += lbl_cnt_sc
 
     # Step B: Inspect remaining scanned pages (0 native text_regions and NOT already translated in-place)
-    inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
-    try:
-        for pl in page_layouts:
-            if pl.get("text_regions"):
-                continue
+    # Phase 5: Parallelize scanned-page Tesseract bbox extraction across worker threads (up to 16 vCPUs)
+    scanned_candidates: List[Dict[str, Any]] = []
+    for pl in page_layouts:
+        if pl.get("text_regions"):
+            continue
+        p_num = int(pl["page_number"])
+        if p_num in already_translated_photo_pages:
+            # Photo on this page is ALREADY translated in-place — NEVER white it out!
+            continue
+        scanned_candidates.append(pl)
+
+    if scanned_candidates:
+        ocr_regs_by_pnum: Dict[int, List[Dict[str, Any]]] = {}
+        if translate_texts_fn is not None:
+            if len(scanned_candidates) >= 2:
+                from concurrent.futures import ThreadPoolExecutor
+                from ocr.ocr_pipeline import get_optimal_worker_count
+
+                def _ocr_reg_worker(p_num_w: int) -> Tuple[int, List[Dict[str, Any]]]:
+                    w_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
+                    try:
+                        if 1 <= p_num_w <= len(w_doc):
+                            return p_num_w, _extract_ocr_block_regions(
+                                w_doc[p_num_w - 1],
+                                p_num_w,
+                                source_lang=source_lang,
+                                target_lang=target_lang,
+                            )
+                        return p_num_w, []
+                    finally:
+                        w_doc.close()
+
+                _ocr_w = min(len(scanned_candidates), get_optimal_worker_count())
+                with ThreadPoolExecutor(max_workers=max(1, _ocr_w)) as _ocr_pool:
+                    for _pn_done, _regs_done in _ocr_pool.map(
+                        _ocr_reg_worker, [int(pl["page_number"]) for pl in scanned_candidates]
+                    ):
+                        ocr_regs_by_pnum[_pn_done] = _regs_done
+            else:
+                inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
+                try:
+                    for pl in scanned_candidates:
+                        p_num = int(pl["page_number"])
+                        if 1 <= p_num <= len(inspect_doc):
+                            ocr_regs_by_pnum[p_num] = _extract_ocr_block_regions(
+                                inspect_doc[p_num - 1],
+                                p_num,
+                                source_lang=source_lang,
+                                target_lang=target_lang,
+                            )
+                finally:
+                    inspect_doc.close()
+
+        for pl in scanned_candidates:
             p_num = int(pl["page_number"])
-            if p_num in already_translated_photo_pages:
-                # Photo on this page is ALREADY translated in-place — NEVER white it out!
-                continue
             has_embedded_photo = p_num in scanned_photo_pages
-            ocr_regs: List[Dict[str, Any]] = []
-            if translate_texts_fn is not None and 1 <= p_num <= len(inspect_doc):
-                ocr_regs = _extract_ocr_block_regions(
-                    inspect_doc[p_num - 1],
-                    p_num,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                )
+            ocr_regs = ocr_regs_by_pnum.get(p_num, [])
             if ocr_regs:
                 # Filter out full-page background scan obstacle so OCR text blocks can be rendered
                 page_area = max(1.0, float(pl["width"]) * float(pl["height"]))
@@ -850,8 +889,6 @@ def export_exact_pdf_copy(
                 page_txt = text_by_page.get(p_num, "")
                 ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
             # If has_embedded_photo and 0 OCR blocks: leave photo 100% intact (never paint a white box over it!)
-    finally:
-        inspect_doc.close()
 
     # Build 1-to-1 region translation map
     region_map: Dict[str, str] = dict(translated_regions or {})

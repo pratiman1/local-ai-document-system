@@ -406,7 +406,7 @@ def load_server_settings() -> WebServerSettings:
     ocr_max_workers: Optional[int] = None
     if raw_workers:
         try:
-            ocr_max_workers = max(1, min(8, int(raw_workers)))
+            ocr_max_workers = max(1, min(20, int(raw_workers)))
         except ValueError:
             ocr_max_workers = None
 
