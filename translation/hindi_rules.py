@@ -141,14 +141,35 @@ def apply_pre_editor_hindi_rules(
             _num_part = _pm.group(1)
             res = re.sub(rf"(?<!\d){re.escape(_num_part)}\s*प्रतिशत\b", f"{_num_part}%", res)
 
-    # 0a2. Fix glued sentence joins ("clay.These" -> "clay. These", "है।यह" -> "है। यह")
-    # without breaking URLs, emails, decimals (0.68), or abbreviations (e.g., i.e., E. coli).
-    res = re.sub(r"([\u0900-\u097F]{2,})([।!?])([\u0900-\u097FA-Za-z])", r"\1\2 \3", res)
-    res = re.sub(
-        r"(?<![/@\w.])([A-Za-z]{3,})\.([A-Z][a-z]{2,})(?!\.(?:com|org|net|edu|gov|in)\b)",
-        r"\1. \2",
-        res,
+    # Extra 3: One Latin script for DNA/RNA/mRNA/ATP/mtDNA — rewrite standalone Devanagari
+    # acronym spellings back to Latin forms (skipping inside longer Hindi words).
+    _DEV_ACRONYM_TO_LATIN = (
+        (rf"{DEV_LB}एमटीडीएनए{DEV_RB}", "mtDNA"),
+        (rf"{DEV_LB}एमआरएनए{DEV_RB}", "mRNA"),
+        (rf"{DEV_LB}टीआरएनए{DEV_RB}", "tRNA"),
+        (rf"{DEV_LB}आरआरएनए{DEV_RB}", "rRNA"),
+        (rf"{DEV_LB}सीडीएनए{DEV_RB}", "cDNA"),
+        (rf"{DEV_LB}डीएनएचिप्स{DEV_RB}", "DNA चिप्स"),
+        (rf"{DEV_LB}डीएनएचिप{DEV_RB}", "DNA चिप"),
+        (rf"{DEV_LB}डीएनए{DEV_RB}", "DNA"),
+        (rf"{DEV_LB}आरएनए{DEV_RB}", "RNA"),
+        (rf"{DEV_LB}एटीपी{DEV_RB}", "ATP"),
+        (rf"{DEV_LB}एडीपी{DEV_RB}", "ADP"),
+        (rf"{DEV_LB}जीटीपी{DEV_RB}", "GTP"),
+        (rf"{DEV_LB}पीसीआर{DEV_RB}", "PCR"),
     )
+    for _dpat, _drep in _DEV_ACRONYM_TO_LATIN:
+        res = re.sub(_dpat, _drep, res)
+
+    # Extra 1: Canonical glossary safety net for senescence & quiescence when present in source
+    if re.search(r"\bsenescence\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:सेनेसेन्स|संवेदना|संवेदन|वृद्धावस्था){DEV_RB}", "सेनेसेंस", res)
+    if re.search(r"\bquiescence\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:शांति|शांतता){DEV_RB}", "क्वाइएसेंस", res)
+
+    # 0a2 / Extra 2: Fix glued sentence joins & Latin<->Devanagari joins ("DNAनुकसान", "विश्लेषण32", "clay.These", "है।यह")
+    from translation.token_masker import repair_glued_joins
+    res = repair_glued_joins(res)
 
     # 0a3. Repair residual Title-Case & scientific prose English leaks inside Hindi sentences
     # Only replaces known English prose words adjacent to Devanagari; preserves protected acronyms/URLs/emails.

@@ -235,20 +235,91 @@ _SPACED_WWW_RE = re.compile(r"\bwww\s*\.\s*([A-Za-z0-9\-]+(?:\s*\.\s*[A-Za-z0-9\
 
 def repair_glued_joins(text: str) -> str:
     """
-    Inserts a missing space after sentence-ending punctuation glued directly to the next word
-    (e.g. `clay.These` -> `clay. These`, `water.However` -> `water. However`, `है।यह` -> `है। यह`)
-    while preserving URLs, emails, decimals (`0.68`), and abbreviations (`e.g.`, `i.e.`, `E. coli`).
+    Inserts a missing space:
+      1. After sentence-ending punctuation glued directly to the next word (`clay.These`, `signaling.Unregulated`, `है।यह`)
+      2. Between a Latin protected term/acronym and a directly following Devanagari letter (`DNAनुकसान` -> `DNA नुकसान`)
+      3. Between a Devanagari word and a directly following Latin letter or page/section number (`विश्लेषण32` -> `विश्लेषण 32`)
+    Preserves URLs, emails, decimals (`0.68`), hyphenated compounds (`RNA-निर्भर`), and abbreviations (`e.g.`, `i.e.`, `E. coli`).
     """
     if not text:
         return ""
     out = str(text)
+    # 1. Sentence-ending punctuation glued to next word
     out = re.sub(r"([\u0900-\u097F]{2,})([।!?])([\u0900-\u097FA-Za-z])", r"\1\2 \3", out)
     out = re.sub(
         r"(?<![/@\w.])([A-Za-z]{3,})([.!?])([A-Z][a-z]{2,})(?!\.(?:com|org|net|edu|gov|in|uk)\b)",
         r"\1\2 \3",
         out,
     )
+    # 2. Latin letter glued directly to Devanagari letter ("DNAनुकसान" -> "DNA नुकसान")
+    out = re.sub(r"([A-Za-z])([\u0900-\u097F])", r"\1 \2", out)
+    # 3. Devanagari letter glued directly to Latin letter ("कोशिकाDNA" -> "कोशिका DNA")
+    out = re.sub(r"([\u0900-\u097F])([A-Za-z])", r"\1 \2", out)
+    # 4. Devanagari word glued directly to trailing digits ("विश्लेषण32" -> "विश्लेषण 32")
+    out = re.sub(r"([\u0900-\u097F]{2,})(\d+)", r"\1 \2", out)
     return out
+
+
+# Extra 1: Canonical scientific glossary with first-use gloss + subsequent single rendering
+SCIENTIFIC_BOOK_GLOSSARY: Dict[str, Tuple[str, str]] = {
+    # english_lower: (first_use_hindi, subsequent_hindi)
+    "senescence": ("सेनेसेंस (जीर्णता)", "सेनेसेंस"),
+    "quiescence": ("क्वाइएसेंस (निष्क्रियता)", "क्वाइएसेंस"),
+    "cohesion": ("संसंजन", "संसंजन"),
+    "apoptosis": ("एपोप्टोसिस", "एपोप्टोसिस"),
+}
+
+
+def build_book_glossary(book_text: str, *, top_n: int = 150) -> Dict[str, Any]:
+    """
+    Builds a deterministic book-wide glossary dictionary (suitable for JSON persistence
+    with a durable job) seeded with canonical scientific locks + top technical terms by frequency.
+    """
+    from collections import Counter
+    words = [w.lower() for w in re.findall(r"\b[A-Za-z][A-Za-z\-]{4,}\b", book_text or "")]
+    stop = {
+        "which", "their", "there", "these", "those", "about", "other", "would", "could", "should",
+        "where", "while", "between", "through", "during", "within", "without", "because", "however",
+        "therefore", "moreover", "although", "several", "different", "various", "following", "example",
+        "present", "called", "known", "found", "shown", "using", "based", "under", "first", "second",
+    }
+    counts = Counter(w for w in words if w not in stop)
+    top_terms = [w for w, _ in counts.most_common(max(1, int(top_n)))]
+    return {
+        "locked_renderings": {k: {"first": v[0], "subsequent": v[1]} for k, v in SCIENTIFIC_BOOK_GLOSSARY.items()},
+        "top_technical_terms": top_terms,
+    }
+
+
+def apply_scientific_glossary_placeholders(
+    text: str,
+    *,
+    seen_terms: Optional[set] = None,
+    start_counter: int = 500,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Replaces locked scientific glossary terms (e.g. senescence, quiescence) with numeric
+    placeholders `⟦#500#⟧` mapped to their canonical Hindi rendering so NMT cannot vary
+    the translation across a page or chapter.
+    """
+    if not text:
+        return "", {}
+    seen = seen_terms if seen_terms is not None else set()
+    gmap: Dict[str, str] = {}
+    out = str(text)
+    counter = int(start_counter)
+    for en_term, (first_hi, sub_hi) in SCIENTIFIC_BOOK_GLOSSARY.items():
+        pat = re.compile(rf"\b{re.escape(en_term)}\b", re.IGNORECASE)
+        def _sub(_m: re.Match[str], _en: str = en_term, _f: str = first_hi, _s: str = sub_hi) -> str:
+            nonlocal counter
+            val = _f if _en not in seen else _s
+            seen.add(_en)
+            key = f"⟦#{counter:03d}#⟧"
+            counter += 1
+            gmap[key] = val
+            return key
+        out = pat.sub(_sub, out)
+    return out, gmap
 
 
 _PROTECTED_LATIN_ALLOW_WORDS = frozenset({

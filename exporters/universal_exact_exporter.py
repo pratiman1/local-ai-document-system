@@ -399,13 +399,26 @@ def _translate_unique_texts(
             break
         chunk = unique_to_translate[i : i + step]
         from translation.token_masker import (
+            apply_scientific_glossary_placeholders,
+            build_lowercase_word_stoplist,
             find_unprotected_latin_words,
             mask_non_translatable_tokens,
             repair_glued_joins,
             unmask_non_translatable_tokens,
             verify_mask_survival,
         )
-        masked_pairs = [mask_non_translatable_tokens(repair_glued_joins(item[1])) for item in chunk]
+        _lc_book_words = build_lowercase_word_stoplist(" ".join(str(x or "") for x in texts))
+        _is_hi_batch = (target_lang or "").strip().lower() in ("hin", "hi")
+        if "_seen_gloss_terms" not in locals():
+            _seen_gloss_terms: set = set()
+        masked_pairs = []
+        for item in chunk:
+            _repaired_in = repair_glued_joins(item[1])
+            _m_txt, _t_map = mask_non_translatable_tokens(_repaired_in, lowercase_book_words=_lc_book_words)
+            if _is_hi_batch:
+                _m_txt, _g_map = apply_scientific_glossary_placeholders(_m_txt, seen_terms=_seen_gloss_terms)
+                _t_map.update(_g_map)
+            masked_pairs.append((_m_txt, _t_map))
         src_batch = [mp[0] for mp in masked_pairs]
         out_batch = translate_texts_fn(src_batch)
         if len(out_batch) != len(src_batch):
