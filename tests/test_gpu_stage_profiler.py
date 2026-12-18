@@ -1,0 +1,121 @@
+"""
+tests/test_gpu_stage_profiler.py
+--------------------------------
+Unit tests for Phase 0 per-stage wall-clock & `nvidia-smi` GPU telemetry profiler.
+Verifies:
+  1. `parse_nvidia_smi_csv_line` handles normal & `[N/A]` fields safely.
+  2. `switch_stage` + nested `active_profiler_stage("retries")` compute non-overlapping
+     exclusive stage durations while attributing GPU samples to the active stage.
+  3. `write_to_job_log` writes `gpu_stage_profile.json` and `gpu_stage_profile.txt`
+     into the tenant job's `StorageManager` audit folder cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from services.gpu_stage_profiler import (
+    GpuStageProfiler,
+    active_profiler_stage,
+    parse_nvidia_smi_csv_line,
+    record_profiler_counter,
+)
+from services.storage_manager import StorageManager
+from services.tenant_context import TenantJobContext
+
+
+def test_parse_nvidia_smi_csv_line_normal_and_na():
+    parsed = parse_nvidia_smi_csv_line(" 94 , 41 , 15320 , 312.5 ")
+    assert parsed == {
+        "gpu_util_pct": 94.0,
+        "mem_util_pct": 41.0,
+        "vram_used_mib": 15320.0,
+        "power_w": 312.5,
+    }
+    parsed_na = parse_nvidia_smi_csv_line("12, 5, 518, [N/A]")
+    assert parsed_na == {
+        "gpu_util_pct": 12.0,
+        "mem_util_pct": 5.0,
+        "vram_used_mib": 518.0,
+        "power_w": 0.0,
+    }
+    assert parse_nvidia_smi_csv_line("") is None
+    assert parse_nvidia_smi_csv_line("malformed") is None
+
+
+def test_nested_retries_stage_deducts_exclusive_time_and_tracks_counters(tmp_path: Path):
+    fake_now = [100.0]
+
+    def _clock() -> float:
+        return fake_now[0]
+
+    readings = [
+        {"gpu_util_pct": 2.0, "mem_util_pct": 1.0, "vram_used_mib": 518.0, "power_w": 74.0},
+        {"gpu_util_pct": 68.0, "mem_util_pct": 25.0, "vram_used_mib": 4200.0, "power_w": 260.0},
+        {"gpu_util_pct": 15.0, "mem_util_pct": 8.0, "vram_used_mib": 4250.0, "power_w": 130.0},
+        {"gpu_util_pct": 92.0, "mem_util_pct": 48.0, "vram_used_mib": 16200.0, "power_w": 390.0},
+    ]
+    r_idx = [0]
+
+    def _sampler():
+        item = readings[min(r_idx[0], len(readings) - 1)]
+        r_idx[0] += 1
+        return dict(item)
+
+    prof = GpuStageProfiler(
+        job_id="job_test_prof_1",
+        sample_interval_s=10.0,  # disable background race during deterministic clock steps
+        smi_sampler_fn=_sampler,
+        clock_fn=_clock,
+    )
+    prof.start()
+    prof.switch_stage("ocr")
+    fake_now[0] += 3.0
+    prof._collect_one_sample()
+
+    prof.switch_stage("translate")
+    fake_now[0] += 10.0
+    prof._collect_one_sample()
+    record_profiler_counter("stage2_primary_gpu_calls", 5)
+
+    # Nested retry inside translate should NOT double-count into translate's exclusive wall_seconds
+    with active_profiler_stage("retries"):
+        record_profiler_counter("retry_gpu_calls", 2)
+        fake_now[0] += 4.0
+        prof._collect_one_sample()
+
+    fake_now[0] += 6.0  # more translate time -> total exclusive translate = 16.0s, inclusive = 20.0s
+
+    prof.switch_stage("polish")
+    fake_now[0] += 8.0
+    prof._collect_one_sample()
+
+    prof.switch_stage("pdf_build")
+    fake_now[0] += 5.0
+    with active_profiler_stage("retries"):
+        record_profiler_counter("retry_gpu_calls", 1)
+        fake_now[0] += 2.0
+
+    rep = prof.stop()
+    assert rep["total_wall_seconds"] == 38.0
+    assert rep["stages"]["ocr"]["wall_seconds"] == 3.0
+    assert rep["stages"]["translate"]["wall_seconds"] == 16.0
+    assert rep["stages"]["translate"]["inclusive_seconds"] == 20.0
+    assert rep["stages"]["retries"]["wall_seconds"] == 6.0
+    assert rep["stages"]["polish"]["wall_seconds"] == 8.0
+    assert rep["stages"]["pdf_build"]["wall_seconds"] == 5.0
+    assert rep["stages"]["pdf_build"]["inclusive_seconds"] == 7.0
+    assert rep["counters"]["stage2_primary_gpu_calls"] == 5
+    assert rep["counters"]["retry_gpu_calls"] == 3
+
+    # Verify job log persistence via StorageManager
+    sm = StorageManager(base_dir=tmp_path / "storage")
+    ctx = TenantJobContext(tenant_id="ten_a", user_id="usr_a", job_id="job_test_prof_1")
+    out_json = prof.write_to_job_log(storage_manager=sm, ctx=ctx)
+    assert out_json is not None and out_json.is_file()
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["job_id"] == "job_test_prof_1"
+    txt_file = out_json.parent / "gpu_stage_profile.txt"
+    assert txt_file.is_file()
+    assert "GPU & Stage Telemetry" in txt_file.read_text(encoding="utf-8")

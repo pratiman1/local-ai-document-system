@@ -340,6 +340,9 @@ def translate_units_batch(
         if non_cite_indices:
             sub_masked = [masked_batch[s_i] for s_i in non_cite_indices]
             try:
+                from services.gpu_stage_profiler import record_profiler_counter
+                record_profiler_counter("stage2_primary_gpu_calls", 1)
+                record_profiler_counter("stage2_primary_units", len(sub_masked))
                 if hasattr(translator, "translate_batch"):
                     batch_outputs = translator.translate_batch(sub_masked, source=norm_src, target=norm_tgt, max_length=512)
                     sub_raw = [out.translated_text for out in batch_outputs]
@@ -373,7 +376,10 @@ def translate_units_batch(
             # Retry single unit if any placeholder was lost
             if not all_found:
                 try:
-                    retry_out = translator.translate(u["english_text"], source=norm_src, target=norm_tgt)
+                    from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
+                    with active_profiler_stage("retries"):
+                        record_profiler_counter("retry_gpu_calls", 1)
+                        retry_out = translator.translate(u["english_text"], source=norm_src, target=norm_tgt)
                     restored_t = gm.apply_fallback_replacement(
                         retry_out.translated_text,
                         norm_src,
@@ -465,14 +471,18 @@ def translate_units_batch(
                     )
                     sent_masked_pairs = [mask_non_translatable_tokens(detach_fused_footnote_refs(s)) for s in retry_sents]
                     sent_inputs = [p[0] for p in sent_masked_pairs]
-                    if hasattr(translator, "translate_batch"):
-                        single_retry = translator.translate_batch(sent_inputs, source=norm_src, target=norm_tgt, max_length=512)
-                        sent_outs = [o.translated_text for o in single_retry]
-                    else:
-                        sent_outs = [
-                            translator.translate(si, source=norm_src, target=norm_tgt).translated_text
-                            for si in sent_inputs
-                        ]
+                    from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
+                    with active_profiler_stage("retries"):
+                        record_profiler_counter("retry_gpu_calls", 1)
+                        record_profiler_counter("stage2_completeness_retry_units", 1)
+                        if hasattr(translator, "translate_batch"):
+                            single_retry = translator.translate_batch(sent_inputs, source=norm_src, target=norm_tgt, max_length=512)
+                            sent_outs = [o.translated_text for o in single_retry]
+                        else:
+                            sent_outs = [
+                                translator.translate(si, source=norm_src, target=norm_tgt).translated_text
+                                for si in sent_inputs
+                            ]
                     restored_parts = [
                         repair_spaced_urls(unmask_non_translatable_tokens(so, mp[1]))
                         for so, mp in zip(sent_outs, sent_masked_pairs)

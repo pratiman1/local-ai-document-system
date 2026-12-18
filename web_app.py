@@ -1830,7 +1830,9 @@ def run_multilang_processing_stages(
                 )
             )
 
-    with tenant_job_scope(ctx):
+    from services.gpu_stage_profiler import GpuStageProfiler
+
+    with tenant_job_scope(ctx), GpuStageProfiler(job_id=str(ctx.job_id or doc_stem)) as stage_profiler:
         pipeline_t0 = time.perf_counter()
         # Initialize per-tenant SQLite WAL Translation Memory Cache if not provided
         active_tm_cache = tm_cache
@@ -1842,6 +1844,7 @@ def run_multilang_processing_stages(
                 active_tm_cache = TranslationMemoryCache()
 
         # ---- Stage 1 of 5: Universal Parse / OCR (shared across all target languages) ----
+        stage_profiler.switch_stage("ocr")
         first_lang_name = SUPPORTED_LANGUAGES[clean_targets[0]].name
         _emit(
             0.02,
@@ -1960,6 +1963,7 @@ def run_multilang_processing_stages(
             try:
                 with tenant_job_scope(lang_ctx):
                     # Stage 2 of 5: Language Conversion (0% -> 50% of lang_span)
+                    stage_profiler.switch_stage("translate")
                     _emit(
                         lang_base,
                         f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 2 of 5: Language Conversion — page 0 of {total_pages}",
@@ -2143,6 +2147,7 @@ def run_multilang_processing_stages(
                         translated_pages.append(tp_final)
 
                     # Stage 3 of 5: Grammar Check — Parallel Safety-Gated Pass + Live Diffs (50% -> 75% of lang_span)
+                    stage_profiler.switch_stage("polish")
                     _check_ctrl()
                     _emit(
                         lang_base + lang_span * 0.50,
@@ -2531,6 +2536,7 @@ def run_multilang_processing_stages(
                             pass
 
                     # Auto-build Exact Same-Format Translated Copy (preserving 100% of pictures & layout)
+                    stage_profiler.switch_stage("pdf_build")
                     exact_copy_artifact: Optional[Dict[str, Any]] = None
                     exact_saved_path = ""
                     exact_saved_name = ""
@@ -2754,6 +2760,8 @@ def run_multilang_processing_stages(
                     auth_db.fail_job(job_id=lang_job_id, tenant_id=lang_ctx.tenant_id, error_message=str(exc))
                 raise
 
+        gpu_stage_telemetry = stage_profiler.stop()
+        stage_profiler.write_to_job_log(storage_manager=storage_manager, ctx=ctx)
         total_elapsed_ms = round((time.perf_counter() - pipeline_t0) * 1000.0, 2)
         total_processed_units = max(1, total_pages * max(1, total_langs))
         ms_per_page = round(total_elapsed_ms / total_processed_units, 2)
@@ -2796,6 +2804,7 @@ def run_multilang_processing_stages(
                 "ms_per_page": ms_per_page,
                 "pages_per_min": pages_per_min,
             },
+            "gpu_stage_telemetry": gpu_stage_telemetry,
             "languages": languages_out,
         }
 

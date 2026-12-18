@@ -420,7 +420,12 @@ def _translate_unique_texts(
             for item in chunk
         ]
         src_batch = [mp[0] for mp in masked_pairs]
+        from services.gpu_stage_profiler import active_profiler_stage, record_profiler_counter
+        record_profiler_counter("exact_copy_primary_gpu_calls", 1)
+        record_profiler_counter("exact_copy_primary_regions", len(src_batch))
+        _t_eb0 = time.perf_counter()
         out_batch = translate_texts_fn(src_batch)
+        record_profiler_counter("exact_copy_primary_translate_ms", int(round((time.perf_counter() - _t_eb0) * 1000.0)))
         if len(out_batch) != len(src_batch):
             raise RuntimeError(
                 f"Batch translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
@@ -436,7 +441,10 @@ def _translate_unique_texts(
                 try:
                     from translation.indictrans2_translator import IndicTrans2Translator
                     _u_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(repair_glued_joins(_src_norm), max_chars=260)
-                    _u_outs = translate_texts_fn(_u_sents)
+                    with active_profiler_stage("retries"):
+                        record_profiler_counter("retry_gpu_calls", 1)
+                        record_profiler_counter("exact_copy_placeholder_retries", 1)
+                        _u_outs = translate_texts_fn(_u_sents)
                     if len(_u_outs) == len(_u_sents):
                         _cand_u = " ".join(str(o or "").strip() for o in _u_outs if str(o or "").strip()).strip()
                         if _cand_u and not detect_placeholder_corruption(_cand_u):
@@ -473,7 +481,10 @@ def _translate_unique_texts(
                     _sents = IndicTrans2Translator.split_long_paragraph_at_sentences(_src_norm, max_chars=240)
                     if len(_sents) > 1 or not (restored or "").strip() or _trunc_ellip:
                         _s_masked = [mask_non_translatable_tokens(s) for s in _sents]
-                        _s_outs = translate_texts_fn([p[0] for p in _s_masked])
+                        with active_profiler_stage("retries"):
+                            record_profiler_counter("retry_gpu_calls", 1)
+                            record_profiler_counter("exact_copy_completeness_retries", 1)
+                            _s_outs = translate_texts_fn([p[0] for p in _s_masked])
                         _s_restored = [
                             unmask_non_translatable_tokens(str(o or ""), p[1])
                             for o, p in zip(_s_outs, _s_masked)
@@ -485,7 +496,9 @@ def _translate_unique_texts(
                             restored = _cand
                         elif _cand and detect_placeholder_corruption(_cand):
                             # Unmasked fallback for completeness retry too so IT2./ID1> never reaches PDF
-                            _u2_outs = translate_texts_fn(_sents)
+                            with active_profiler_stage("retries"):
+                                record_profiler_counter("retry_gpu_calls", 1)
+                                _u2_outs = translate_texts_fn(_sents)
                             _u2_cand = " ".join(str(o or "").strip() for o in _u2_outs if str(o or "").strip()).strip()
                             if _u2_cand and not detect_placeholder_corruption(_u2_cand):
                                 restored = _u2_cand
@@ -505,7 +518,10 @@ def _translate_unique_texts(
                 ]
                 if _leftovers:
                     try:
-                        _l_outs = translate_texts_fn(_leftovers)
+                        with active_profiler_stage("retries"):
+                            record_profiler_counter("retry_gpu_calls", 1)
+                            record_profiler_counter("exact_copy_leftover_english_retries", 1)
+                            _l_outs = translate_texts_fn(_leftovers)
                         if len(_l_outs) == len(_leftovers):
                             for _ew, _hw in zip(_leftovers, _l_outs):
                                 _hw_c = str(_hw or "").strip()
