@@ -87,6 +87,14 @@ def apply_pre_editor_hindi_rules(
     _ACRONYM_DANDA_REPAIRS = (
         (r"मैसेंजर\s+आर[।.]\s*एन[।.]\s*ए[।.]?", "mRNA"),
         (r"एम[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "mRNA"),
+        (r"एम[।.]\s*आर[।.]\s*एनए", "mRNA"),
+        (r'एम[।.]\s*आर\s*["\']?NE', "mRNA"),
+        (r"3-एम[।.]\s*आई[।.]?", "3-MI"),
+        (r"6-एम[।.]\s*आई[।.]?", "6-MI"),
+        (r"6-मी[।.]", "6-MI"),
+        (r"6-एमएपी", "6-MAP"),
+        (r"पायर?रोलो-(?:डीसी|dC)", "pyrrolo-dC"),
+        (r"एफिमेट्रिक्स", "Affymetrix"),
         (r"टी[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "tRNA"),
         (r"आर[।.]\s*आर[।.]\s*एन[।.]\s*ए[।.]?", "rRNA"),
         (r"डी[।.]\s*एन[।.]\s*ए[।.]?", "DNA"),
@@ -161,11 +169,17 @@ def apply_pre_editor_hindi_rules(
     for _dpat, _drep in _DEV_ACRONYM_TO_LATIN:
         res = re.sub(_dpat, _drep, res)
 
-    # Extra 1: Canonical glossary safety net for senescence & quiescence when present in source
+    # Extra 1 / Item 6: Canonical glossary safety net for senescence, quiescence, damage, mutation, induction
     if re.search(r"\bsenescence\b", src, re.IGNORECASE):
         res = re.sub(rf"{DEV_LB}(?:सेनेसेन्स|संवेदना|संवेदन|वृद्धावस्था){DEV_RB}", "सेनेसेंस", res)
     if re.search(r"\bquiescence\b", src, re.IGNORECASE):
         res = re.sub(rf"{DEV_LB}(?:शांति|शांतता){DEV_RB}", "क्वाइएसेंस", res)
+    if re.search(r"\bdamage\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}(?:नुकसान|हानि){DEV_RB}", "क्षति", res)
+    if re.search(r"\bmutations?\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}परिवर्तन{DEV_RB}", "उत्परिवर्तन", res)
+    if re.search(r"\binduction\b", src, re.IGNORECASE):
+        res = re.sub(rf"{DEV_LB}शामिल\s+करना{DEV_RB}", "प्रेरण", res)
 
     # 0a2 / Extra 2: Fix glued sentence joins & Latin<->Devanagari joins ("DNAनुकसान", "विश्लेषण32", "clay.These", "है।यह")
     from translation.token_masker import repair_glued_joins

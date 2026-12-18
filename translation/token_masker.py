@@ -60,14 +60,14 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         "NUCLEOTIDE_RUN",
         re.compile(r"(?<![A-Za-z0-9_#])[ACGTUN]{4,}(?![A-Za-z0-9_#])"),
     ),
-    # Core genetics/biochemistry acronyms, nucleic acids, cofactors, and lab abbreviations
+    # Core genetics/biochemistry acronyms, nucleic acids (incl. plural s), cofactors, and lab brands
     (
         "BIO_ACRONYM",
         re.compile(
             r"(?<![A-Za-z0-9_#])(?:"
-            r"RT-PCR|qPCR|SDS-PAGE|X-gal|X-ray|mtDNA|cDNA|gDNA|mRNA|miRNA|tRNA|rRNA|siRNA|snRNA|ncRNA|"
-            r"DNA|RNA|ATP|ADP|AMP|GTP|GDP|GMP|CTP|UTP|NADPH|NADP|NADH|NAD|FADH2|FAD|CoA|"
-            r"PCR|UTR|ORF|SNP|STR|RFLP|AFLP|CRISPR|Cas9|HGNC|NCBI|BLAST|OMIM|KEGG|PDB|EMBL|ENCODE|"
+            r"RT-PCR|qPCR|SDS-PAGE|X-gal|X-ray|Affymetrix|mtDNAs?|cDNAs?|gDNAs?|mRNAs?|miRNAs?|tRNAs?|rRNAs?|siRNAs?|snRNAs?|ncRNAs?|"
+            r"DNAs?|RNAs?|ATP|ADP|AMP|GTP|GDP|GMP|CTP|UTP|NADPH|NADP|NADH|NAD|FADH2|FAD|CoA|"
+            r"PCR|UTRs?|ORFs?|SNPs?|STRs?|RFLP|AFLP|CRISPR|Cas9|HGNC|NCBI|BLAST|OMIM|KEGG|PDB|EMBL|ENCODE|"
             r"ELISA|FACS|ChIP|RNAi|FISH|CGH|GWAS|QTL|LOD|HWE|EDTA|HEPES|PBS|DMSO|BSA|DTT|IPTG|"
             r"EGFP|GFP|YFP|CFP|RFP|DAPI|FITC|Cy3|Cy5|MHC|HLA|IgG|IgM|IgA|IgE|NMR|UV|pKa|pH|"
             r"FRET|XNA|SECIS|TAL|GM|GC|AU|NE|"
@@ -194,26 +194,47 @@ def mask_non_translatable_tokens(
     return masked, token_map
 
 
+def _insert_with_boundary_spaces(text: str, start: int, end: int, replacement: str) -> str:
+    """
+    Replaces `text[start:end]` with `replacement`, preserving spaces on BOTH sides whenever
+    the adjacent character is a letter/digit (prevents `सेनेसेंस (जीर्णता)औरएपोप्टोसिस`).
+    """
+    before = text[:start]
+    after = text[end:]
+    rep = replacement
+    if before and re.search(r"[\u0900-\u097FA-Za-z0-9\)]$", before) and rep and re.match(r"^[\u0900-\u097FA-Za-z0-9(]", rep):
+        rep = " " + rep
+    if after and re.match(r"^[\u0900-\u097FA-Za-z0-9(]", after) and rep and re.search(r"[\u0900-\u097FA-Za-z0-9\)]$", rep):
+        rep = rep + " "
+    return before + rep + after
+
+
 def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
     """
-    Restores all `⟦#000#⟧` (and legacy `⟦NT000⟧`) placeholders verbatim, tolerating
-    stray whitespace, bracket changes, or Devanagari transliteration (`एन.टी. 000` / `एनटी000`).
+    Restores all `⟦#000#⟧` (and legacy `⟦NT000⟧`) placeholders verbatim, preserving whitespace
+    on both sides of every restored token and tolerating stray whitespace, bracket changes,
+    or Devanagari transliteration (`एन.टी. 000` / `एनटी000`).
     """
     if not text or not token_map:
         return text or ""
     out = str(text)
     for key, original in token_map.items():
         if key in out:
-            out = out.replace(key, original)
+            idx = out.find(key)
+            while idx != -1:
+                out = _insert_with_boundary_spaces(out, idx, idx + len(key), original)
+                idx = out.find(key, idx + len(original))
             continue
         code = key.strip("⟦⟧")
         digits_m = re.search(r"(\d{3})", code)
         digits = digits_m.group(1) if digits_m else ""
         if code.startswith("#") and digits:
             fuzzy = re.compile(r"[⟦\[\(<]?\s*#\s*" + re.escape(digits) + r"\s*#?\s*[⟧\]\)>]?")
-            out_new = fuzzy.sub(lambda _m, orig=original: orig, out)
-            if out_new != out:
-                out = out_new
+            m = fuzzy.search(out)
+            if m is not None:
+                while m is not None:
+                    out = _insert_with_boundary_spaces(out, m.start(), m.end(), original)
+                    m = fuzzy.search(out, m.start() + len(original))
                 continue
         # Tolerate legacy NT000 or Devanagari transliterations ('एन.टी। 000', 'एनटी000', 'एन.टी.000')
         if digits:
@@ -267,6 +288,10 @@ SCIENTIFIC_BOOK_GLOSSARY: Dict[str, Tuple[str, str]] = {
     "quiescence": ("क्वाइएसेंस (निष्क्रियता)", "क्वाइएसेंस"),
     "cohesion": ("संसंजन", "संसंजन"),
     "apoptosis": ("एपोप्टोसिस", "एपोप्टोसिस"),
+    "damage": ("क्षति", "क्षति"),
+    "mutation": ("उत्परिवर्तन", "उत्परिवर्तन"),
+    "mutations": ("उत्परिवर्तन", "उत्परिवर्तन"),
+    "induction": ("प्रेरण", "प्रेरण"),
 }
 
 

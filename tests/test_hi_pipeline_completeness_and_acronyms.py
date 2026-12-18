@@ -290,3 +290,41 @@ def test_fix3_fix4_and_extras_1_2_3():
     assert rep["dev_acronym_count"] == 0
     assert rep["glued_latin_dev_count"] == 0
     assert rep["all_digits_preserved"] is True
+
+
+def test_items_1_to_7_heading_spaces_mrna_bullets_glossary_and_affymetrix():
+    from tools.hi_quality_audit import audit_page_texts, is_protected_latin_token
+    from translation.token_masker import apply_scientific_glossary_placeholders
+
+    # Item 1: exact-match dC, tC, tCO, Affymetrix
+    for tok in ("dC", "tC", "tCO", "Affymetrix"):
+        assert is_protected_latin_token(tok) is True
+
+    # Item 3: exact heading "सेनेसेंस (जीर्णता) और एपोप्टोसिस" never glues spaces around restored placeholder
+    seen: set = set()
+    m_h, g_h = apply_scientific_glossary_placeholders("Senescence and Apoptosis", seen_terms=seen)
+    # Simulate NMT dropping spaces around placeholder: "⟦#500#⟧और⟦#501#⟧"
+    glued_nmt = m_h.replace(" and ", "और")
+    restored_h = unmask_non_translatable_tokens(glued_nmt, g_h)
+    assert restored_h == "सेनेसेंस (जीर्णता) और एपोप्टोसिस", repr(restored_h)
+
+    # Item 2, 4, 6, 7: mRNAs plural masked, base analogues + Affymetrix repaired, damage/mutation/induction locked
+    m_pl, pl_map = mask_non_translatable_tokens("Eukaryotic mRNAs and Affymetrix chips use 3-MI, 6-MI, 6-MAP, pyrrolo-dC.")
+    for tok in ("mRNAs", "Affymetrix", "3-MI", "6-MI", "6-MAP", "pyrrolo-dC"):
+        assert tok in pl_map.values(), f"Missing {tok!r}"
+    fixed = apply_pre_editor_hindi_rules(
+        "DNA damage and mutation; induction of senescence; Affymetrix; mRNA; 3-MI, 6-MI, 6-MAP, pyrrolo-dC",
+        "DNA नुकसान और परिवर्तन; सेनेसेंस को शामिल करना; एफिमेट्रिक्स; एम.आर.एनए; 3-एम। आई., 6-मी., 6-एमएपी, पायरोलो-डीसी",
+        target_lang="hin",
+        domain_profile="general",
+    )
+    assert "क्षति" in fixed and "नुकसान" not in fixed
+    assert "उत्परिवर्तन" in fixed
+    assert "प्रेरण" in fixed and "शामिल करना" not in fixed
+    assert "Affymetrix" in fixed and "एफिमेट्रिक्स" not in fixed
+    assert "mRNA" in fixed and "3-MI" in fixed and "6-MI" in fixed and "6-MAP" in fixed and "pyrrolo-dC" in fixed
+
+    # Item 4 audit blind spot: mixed period/danda and base-analogue Devanagari caught!
+    bad_p40 = audit_page_texts("3-MI, 6-MI, 6-MAP, pyrrolo-dC", "3-एम। आई., 6-मी., 6-एमएपी, पायररोलो-डीसी", 40)
+    assert bad_p40["acronym_danda_count"] >= 1
+    assert bad_p40["dev_acronym_count"] >= 3

@@ -314,6 +314,10 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             if just_cnt and just_cnt >= max(1, len([p for p in paragraphs if p["line_count"] >= 2])) * 0.6:
                 align = "justify"
         region_text = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", region_text)
+        # Item 5: Unwrap visual line breaks inside bullet blocks so each bullet translates as ONE sentence
+        if re.match(r"^\s*[•●▪◦■◆–—\-]\s+", region_text):
+            region_text = re.sub(r"\n(?![•●▪◦■◆–—\-]\s)", " ", region_text)
+            region_text = re.sub(r"[ \t]{2,}", " ", region_text)
 
         text_regions.append({
             "region_id": f"p{page_number}_t{b_idx}",

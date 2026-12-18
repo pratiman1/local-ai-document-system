@@ -429,11 +429,29 @@ def _translate_unique_texts(
             restored = unmask_non_translatable_tokens(str(raw_tr or ""), t_map)
             surv = verify_mask_survival(restored, t_map)
             if not surv["all_survived"] and t_map:
-                # Re-try unmasked translation if NMT dropped a placeholder token
+                # Items 2 & 4: NEVER retry completely unmasked (which exposes 3-MI, 6-MI, 6-MAP,
+                # pyrrolo-dC, mRNA to raw NMT transliteration!). Instead split into individual
+                # sentences (1-3 placeholders each) and retry MASKED so every placeholder survives.
                 try:
-                    retry_out = translate_texts_fn([_src_norm])
-                    if retry_out and str(retry_out[0] or "").strip():
-                        restored = str(retry_out[0])
+                    from translation.indictrans2_translator import IndicTrans2Translator
+                    _p_sents = IndicTrans2Translator.split_long_paragraph_at_sentences(repair_glued_joins(_src_norm), max_chars=220)
+                    _p_masked = []
+                    for _ps in _p_sents:
+                        _pm, _ptm = mask_non_translatable_tokens(_ps, lowercase_book_words=_lc_book_words)
+                        if _is_hi_batch:
+                            _pm, _pgm = apply_scientific_glossary_placeholders(_pm, seen_terms=_seen_gloss_terms)
+                            _ptm.update(_pgm)
+                        _p_masked.append((_pm, _ptm))
+                    _p_outs = translate_texts_fn([p[0] for p in _p_masked])
+                    if len(_p_outs) == len(_p_masked):
+                        _p_rest = [
+                            unmask_non_translatable_tokens(str(o or ""), p[1])
+                            for o, p in zip(_p_outs, _p_masked)
+                            if str(o or "").strip()
+                        ]
+                        _cand_r = " ".join(_p_rest).strip()
+                        if _cand_r:
+                            restored = _cand_r
                 except Exception as _ph_exc:
                     from services.runtime_incident_store import record_runtime_incident
                     record_runtime_incident("exporters.universal_exact_exporter", "placeholder_retry", _ph_exc, severity="warning")
@@ -740,6 +758,10 @@ def export_exact_pdf_copy(
                     region_map[rid] = str(reg.get("text", ""))
                     continue
                 raw_reg_txt = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", str(reg.get("text", "")))
+                # Item 5: Join all wrapped visual lines of a bullet into ONE sentence before translation
+                if re.match(r"^\s*[•●▪◦■◆–—\-]\s+", raw_reg_txt):
+                    raw_reg_txt = re.sub(r"\n(?![•●▪◦■◆–—\-]\s)", " ", raw_reg_txt)
+                    raw_reg_txt = re.sub(r"[ \t]{2,}", " ", raw_reg_txt)
                 paras = [p for p in raw_reg_txt.split("\n")]
                 slots: List[int] = []
                 for ptxt in paras:
