@@ -119,3 +119,25 @@ def test_nested_retries_stage_deducts_exclusive_time_and_tracks_counters(tmp_pat
     txt_file = out_json.parent / "gpu_stage_profile.txt"
     assert txt_file.is_file()
     assert "GPU & Stage Telemetry" in txt_file.read_text(encoding="utf-8")
+
+
+def test_benchmark_slice_pdf_pages_lossless(tmp_path: Path):
+    import pymupdf
+
+    from tools.benchmark_h100_pipeline import _slice_pdf_pages
+
+    src = tmp_path / "src5.pdf"
+    doc = pymupdf.open()
+    for i in range(1, 6):
+        pg = doc.new_page()
+        pg.insert_text((72, 72), f"Page {i} genetic analysis content")
+    doc.save(str(src))
+    doc.close()
+
+    out_slice = tmp_path / "slice2.pdf"
+    sel = _slice_pdf_pages(src, "2-4", out_slice)
+    assert sel == [2, 3, 4]
+    with pymupdf.open(str(out_slice)) as d_out:
+        assert len(d_out) == 3
+        assert "Page 2" in d_out[0].get_text()
+

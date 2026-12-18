@@ -40,10 +40,7 @@ def _slice_pdf_pages(src_pdf: Path, pages_spec: str, out_slice_pdf: Path) -> Lis
 
     with pymupdf.open(str(src_pdf)) as doc:
         total = len(doc)
-        parsed = parse_page_selection(pages_spec, total_pages=total)
-        if not parsed["ok"]:
-            raise ValueError(f"Invalid --pages '{pages_spec}' for {total}-page PDF: {parsed['error']}")
-        selected: List[int] = list(parsed["pages"])
+        selected: List[int] = list(parse_page_selection(pages_spec, total_pages=total))
         out_doc = pymupdf.open()
         try:
             for p_num in selected:
