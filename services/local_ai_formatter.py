@@ -268,24 +268,26 @@ _LLM_HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 def resolve_ollama_parallel_workers(requested: Optional[int] = None) -> int:
     """
     Resolves concurrent Ollama / polish worker pool size matching `OLLAMA_NUM_PARALLEL`
-    (defaults to 8 on CUDA GPU servers like H100, 2 on CPU-only servers, clamped to 1..16).
+    (defaults to 16 on >= 40 GB VRAM CUDA GPUs like H100, 8 on < 40 GB CUDA GPUs,
+    2 on CPU-only servers, clamped to 1..32).
     """
     if requested is not None:
         try:
-            return max(1, min(16, int(requested)))
+            return max(1, min(32, int(requested)))
         except (TypeError, ValueError):
             pass
     for env_k in ("LOCALAI_OLLAMA_PARALLEL", "OLLAMA_NUM_PARALLEL"):
         raw = os.environ.get(env_k, "").strip()
         if raw:
             try:
-                return max(1, min(16, int(raw)))
+                return max(1, min(32, int(raw)))
             except ValueError:
                 pass
     try:
         from services.hardware_accelerator import detect_hardware_profile
-        if detect_hardware_profile().get("device") == "cuda":
-            return 8
+        hp = detect_hardware_profile()
+        if hp.get("device") == "cuda":
+            return 16 if float(hp.get("vram_total_gb") or 0.0) >= 40.0 else 8
     except Exception as _hw_exc:
         from services.runtime_incident_store import record_runtime_incident
         record_runtime_incident("services.local_ai_formatter", "resolve_ollama_parallel_workers", _hw_exc, severity="debug")
@@ -341,7 +343,8 @@ def _call_local_chat_completion_with_reason(
     Calls the admin-configured loopback OpenAI-compatible `/chat/completions` endpoint
     (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
     """
-    max_tok_cap = min(1800, max(256, int(len(user_prompt or "") * 1.25)))
+    _core_body = (user_prompt or "").split("<page_to_polish>")[-1]
+    max_tok_cap = min(1200, max(192, int(len(_core_body) * 0.85) + 96))
     payload = {
         "model": model_name,
         "temperature": 0.1,
