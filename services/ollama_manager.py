@@ -211,6 +211,8 @@ def start_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict[s
     env["OLLAMA_HOST"] = bind_addr
     env.setdefault("OLLAMA_KEEP_ALIVE", "-1")
     env.setdefault("OLLAMA_NUM_PARALLEL", os.environ.get("LOCALAI_OLLAMA_PARALLEL", "16"))
+    env.setdefault("OLLAMA_CONTEXT_LENGTH", os.environ.get("LOCALAI_OLLAMA_NUM_CTX", "4096"))
+    env.setdefault("OLLAMA_FLASH_ATTENTION", "1")
     _MANAGED_PROC = subprocess.Popen(
         [st["binary_path"], "serve"],
         stdout=subprocess.DEVNULL,
