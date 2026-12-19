@@ -82,6 +82,9 @@ def load_offline_indictrans2(model_variant: str = "auto") -> Any:
         sys.exit(2)
 
 
+_PIPE_INFER_CACHE: Dict[str, str] = {}
+
+
 def translate_text(text: str) -> str:
     """
     TASK 2 PLUG-IN FUNCTION: `translate_text(text: str) -> str`
@@ -97,8 +100,25 @@ def translate_text(text: str) -> str:
     from exporters.universal_exact_exporter import _translate_unique_texts
 
     def _batch_fn(items: List[str]) -> List[str]:
-        outs = tr.translate_batch(items, source="eng", target="hin", max_length=512)
-        return [str(o.translated_text or "") for o in outs]
+        max_tgt = 256
+        if getattr(tr, "_model", None) is not None and hasattr(tr._model, "config"):
+            max_tgt = int(getattr(tr._model.config, "max_target_positions", 256) or 256)
+        out_res: List[Optional[str]] = [None] * len(items)
+        miss_idx: List[int] = []
+        miss_txt: List[str] = []
+        for idx, it in enumerate(items):
+            if it in _PIPE_INFER_CACHE:
+                out_res[idx] = _PIPE_INFER_CACHE[it]
+            else:
+                miss_idx.append(idx)
+                miss_txt.append(it)
+        if miss_txt:
+            outs = tr.translate_batch(miss_txt, source="eng", target="hin", max_length=min(512, max_tgt))
+            for mi, mt, mo in zip(miss_idx, miss_txt, outs):
+                val = str(mo.translated_text or "")
+                _PIPE_INFER_CACHE[mt] = val
+                out_res[mi] = val
+        return [r or "" for r in out_res]
 
     # Split multi-paragraph input on blank lines just as document blocks arrive in production,
     # preserving single-line breaks/bullets inside blocks.
@@ -120,7 +140,10 @@ def translate_text(text: str) -> str:
 # ==============================================================================
 # Task 5: Raw Model Bypass (Unchunked Single Call vs. Sentence-by-Sentence)
 # ==============================================================================
-def _raw_indictrans2_infer_batch(raw_items: List[str], max_decoding_length: int = 512) -> List[str]:
+_RAW_SINGLE_CALL_CACHE: Dict[str, str] = {}
+
+
+def _raw_indictrans2_infer_batch(raw_items: List[str], max_decoding_length: int = 256) -> List[str]:
     """
     Bypasses ALL KLINGUA AI chunking, token masking, retries, and post-processing rules.
     Sends `raw_items` directly through `IndicProcessor` -> `Tokenizer` -> `CT2 / HF Model`.
@@ -128,16 +151,30 @@ def _raw_indictrans2_infer_batch(raw_items: List[str], max_decoding_length: int 
     tr = load_offline_indictrans2()
     from translation.indictrans2_mapping import app_code_to_indictrans
 
-    src_fl = app_code_to_indictrans("eng")
-    tgt_fl = app_code_to_indictrans("hin")
     if not raw_items:
         return []
-    out_all: List[str] = []
-    non_empty_idx = [i for i, s in enumerate(raw_items) if (s or "").strip()]
-    if not non_empty_idx:
-        return ["" for _ in raw_items]
-    clean_items = [raw_items[i] for i in non_empty_idx]
-    batch = tr._ip.preprocess_batch(clean_items, src_lang=src_fl, tgt_lang=tgt_fl)
+    results: List[Optional[str]] = [None] * len(raw_items)
+    uncached_indices: List[int] = []
+    uncached_texts: List[str] = []
+    for idx, s in enumerate(raw_items):
+        if not (s or "").strip():
+            results[idx] = ""
+        elif s in _RAW_SINGLE_CALL_CACHE:
+            results[idx] = _RAW_SINGLE_CALL_CACHE[s]
+        else:
+            uncached_indices.append(idx)
+            uncached_texts.append(s)
+
+    if not uncached_texts:
+        return [r or "" for r in results]
+
+    src_fl = app_code_to_indictrans("eng")
+    tgt_fl = app_code_to_indictrans("hin")
+    is_cuda = getattr(tr, "_device", "cpu") == "cuda"
+    eff_beams = 4 if is_cuda else 2
+    from IndicTransToolkit import IndicProcessor
+    raw_ip = IndicProcessor(inference=True)
+    batch = raw_ip.preprocess_batch(uncached_texts, src_lang=src_fl, tgt_lang=tgt_fl)
 
     if getattr(tr, "_ct2_translator", None) is not None:
         if hasattr(tr._tokenizer, "_switch_to_input_mode"):
@@ -145,8 +182,6 @@ def _raw_indictrans2_infer_batch(raw_items: List[str], max_decoding_length: int 
         src_dec = getattr(tr._tokenizer, "src_decoder", None)
         unk_tok = str(getattr(tr._tokenizer, "unk_token", "<unk>") or "<unk>")
         tok_inputs: List[List[str]] = []
-        # Raw IndicTrans2 positional limit is 256 tokens unless extended; use 512 tokenizer cap
-        # so CTranslate2 / model positional behavior is observed directly without pipeline splits.
         for item in batch:
             enc = tr._tokenizer(item, src_lang=src_fl, truncation=True, max_length=max_decoding_length)
             ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
@@ -156,7 +191,7 @@ def _raw_indictrans2_infer_batch(raw_items: List[str], max_decoding_length: int 
                 tok_inputs.append(list(tr._tokenizer.convert_ids_to_tokens(ids)))
         ct2_res = tr._ct2_translator.translate_batch(
             tok_inputs,
-            beam_size=4,
+            beam_size=eff_beams,
             max_decoding_length=max_decoding_length,
             return_scores=False,
         )
@@ -168,47 +203,76 @@ def _raw_indictrans2_infer_batch(raw_items: List[str], max_decoding_length: int 
                 decoded.append(tr._tokenizer.convert_tokens_to_string(hyp).strip())
             else:
                 decoded.append("".join(hyp).replace("▁", " ").strip())
-        raw_decoded = list(tr._ip.postprocess_batch(decoded, lang=tgt_fl))
-        it_dec = iter(raw_decoded)
-        return [next(it_dec) if i in non_empty_idx else "" for i in range(len(raw_items))]
+        raw_decoded = list(raw_ip.postprocess_batch(decoded, lang=tgt_fl))
+    else:
+        import torch
 
-    import torch
+        max_src_pos = int(getattr(getattr(tr._model, "config", None), "max_source_positions", 256) or 256)
+        max_tgt_pos = int(getattr(getattr(tr._model, "config", None), "max_target_positions", 256) or 256)
+        eff_src_max = min(max_decoding_length, max_src_pos)
+        eff_tgt_max = min(max_decoding_length, max_tgt_pos)
+        dev = next(tr._model.parameters()).device
 
-    inputs = tr._tokenizer(
-        batch,
-        src_lang=src_fl,
-        return_tensors="pt",
-        padding=True,
-        truncation=True,
-        max_length=max_decoding_length,
-    )
-    dev = next(tr._model.parameters()).device
-    inputs = {k: v.to(device=dev) for k, v in inputs.items()}
-    with torch.inference_mode():
-        outputs = tr._model.generate(
-            **inputs,
-            use_cache=True,
-            do_sample=False,
-            max_length=max_decoding_length,
-            num_beams=4,
-            num_return_sequences=1,
-        )
-    decoded = tr._tokenizer.batch_decode(outputs, skip_special_tokens=True)
-    raw_decoded = list(tr._ip.postprocess_batch(decoded, lang=tgt_fl))
-    it_dec = iter(raw_decoded)
-    return [next(it_dec) if i in non_empty_idx else "" for i in range(len(raw_items))]
+        # Sort by preprocessed character length so short sentences aren't padded to long ones
+        order = sorted(range(len(batch)), key=lambda idx: len(batch[idx]))
+        sorted_batch = [batch[idx] for idx in order]
+        sorted_decoded: List[str] = []
+        step_bs = 8 if is_cuda else 1
+        gen_extra: Dict[str, Any] = {}
+        if eff_beams >= 2:
+            gen_extra["no_repeat_ngram_size"] = 3
+            gen_extra["repetition_penalty"] = 1.08
+
+        for sl_i in range(0, len(sorted_batch), step_bs):
+            sub_b = sorted_batch[sl_i : sl_i + step_bs]
+            inputs = tr._tokenizer(
+                sub_b,
+                src_lang=src_fl,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=eff_src_max,
+            )
+            src_seq_len = int(inputs["input_ids"].shape[1])
+            slice_tgt_max = min(eff_tgt_max, max(36, int(src_seq_len * 1.85) + 24))
+            inputs = {k: v.to(device=dev) for k, v in inputs.items()}
+            with torch.inference_mode():
+                outputs = tr._model.generate(
+                    **inputs,
+                    use_cache=True,
+                    do_sample=False,
+                    min_length=0,
+                    max_length=slice_tgt_max,
+                    num_beams=eff_beams,
+                    num_return_sequences=1,
+                    **gen_extra,
+                )
+            dec_sub = tr._tokenizer.batch_decode(outputs, skip_special_tokens=True)
+            sorted_decoded.extend(dec_sub)
+
+        orig_order_decoded = [""] * len(batch)
+        for sorted_pos, orig_pos in enumerate(order):
+            orig_order_decoded[orig_pos] = sorted_decoded[sorted_pos]
+        raw_decoded = list(raw_ip.postprocess_batch(orig_order_decoded, lang=tgt_fl))
+
+    for orig_i, orig_txt, out_txt in zip(uncached_indices, uncached_texts, raw_decoded):
+        _RAW_SINGLE_CALL_CACHE[orig_txt] = out_txt
+        results[orig_i] = out_txt
+    return [r or "" for r in results]
 
 
 def count_model_tokens(text: str) -> int:
     """Returns exact IndicTrans2 SentencePiece subword token count for `text`."""
     tr = load_offline_indictrans2()
+    from IndicTransToolkit import IndicProcessor
     from translation.indictrans2_mapping import app_code_to_indictrans
 
     src_fl = app_code_to_indictrans("eng")
     tgt_fl = app_code_to_indictrans("hin")
     if not (text or "").strip():
         return 0
-    batch = tr._ip.preprocess_batch([text], src_lang=src_fl, tgt_lang=tgt_fl)
+    tok_ip = IndicProcessor(inference=True)
+    batch = tok_ip.preprocess_batch([text], src_lang=src_fl, tgt_lang=tgt_fl)
     enc = tr._tokenizer(batch[0], src_lang=src_fl, truncation=False)
     ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
     return len(ids)
@@ -265,7 +329,7 @@ KNOWN_NAME_TRANSLITERATIONS: Dict[str, Tuple[str, ...]] = {
     "us": ("US", "यूएस", "अमेरिका", "संयुक्त राज्य"),
     "uk": ("UK", "यूके", "ब्रिटेन"),
     "ph.m.": ("Ph.M.", "पीएच.एम.", "पीएचएम", "एम.ए.", "मास्टर"),
-    "giuseppe mazzini": ("ज़ियुसेपे माज़िनी", "ज्यूसेपे माज़िनी", "गिउसेप्पे माज़िनी", "ज्यूसेप माज़िनी", "जुसेपे मात्सिनी"),
+    "giuseppe mazzini": ("ज़ियुसेपे माज़िनी", "ज्यूसेपे माज़िनी", "ग्यूसेप माज़िनी", "गिउसेप्पे माज़िनी", "ज्यूसेप माज़िनी", "जुसेपे मात्सिनी"),
     "social service review": ("सोशल सर्विस रिव्यू", "सामाजिक सेवा समीक्षा"),
     "harry hopkins": ("हैरी हॉपकिंस", "हैरी हॉपकिन्स"),
     "franklin d. roosevelt": ("फ्रैंकलिन डी. रूजवेल्ट", "फ़्रैंकलिन डी. रूज़वेल्ट", "फ्रैंकलिन डी रूजवेल्ट"),
@@ -318,11 +382,12 @@ def check_case_output(
     sent_ok = (out_sent_cnt == in_sent_cnt)
 
     # 3b. Truncation: ellipsis (`...` or `…`) not in source, or missing sentence-final mark when source has one
+    has_non_empty_src = bool(src.strip())
     src_has_ellipsis = ("..." in src) or ("…" in src)
     out_has_ellipsis = (("..." in out) or ("…" in out)) and not src_has_ellipsis
     src_ends_punct = bool(re.search(r"[.!?]\s*$", src.strip()))
     out_ends_punct = bool(re.search(r"[।॥.!?]\s*$", out)) if src_ends_punct else bool(out)
-    truncated = bool(not out or out_has_ellipsis or (src_ends_punct and not out_ends_punct))
+    truncated = bool((has_non_empty_src and not out) or out_has_ellipsis or (src_ends_punct and not out_ends_punct))
 
     # 3c. Names / must_keep (if must_keep lists an English name AND its Hindi transliteration side-by-side,
     # e.g. ["Grace Abbott", "ग्रेस एबॉट"], either form in output satisfies both)
@@ -351,6 +416,10 @@ def check_case_output(
 
     # 3d. Invention: numbers/years, `[नोट]`/`[Note]` headers, or invented text on empty input
     src_nums = set(re.findall(r"\d+(?:\.\d+)?", src.translate(_DEV_TO_ASCII_DIGITS)))
+    # Allow faithful Western-to-Indian unit conversions (e.g. `1.2 million` -> `12 लाख`)
+    for m_mil in re.finditer(r"(\d+(?:\.\d+)?)\s*million\b", src, flags=re.IGNORECASE):
+        lakh_val = round(float(m_mil.group(1)) * 10.0, 2)
+        src_nums.add(str(int(lakh_val)) if lakh_val == int(lakh_val) else str(lakh_val))
     out_nums = set(re.findall(r"\d+(?:\.\d+)?", out.translate(_DEV_TO_ASCII_DIGITS)))
     invented_items: List[str] = sorted(n for n in out_nums if n not in src_nums)
     if not src.strip() and out.strip():
@@ -397,11 +466,17 @@ def check_case_output(
         if opts and not any((o in out or o in norm_out_digits) for o in opts):
             missing_req_translations.append("/".join(opts))
 
-    # 3g. must_not_contain
+    # 3g. must_not_contain (use standalone word boundaries for ASCII-alpha fragments like `EYA` / `RESS`
+    # so preserved `KEYA` / `PRESS` in `must_keep` are not falsely flagged as clipped substrings)
     forbidden_found: List[str] = []
     for bad in (case.get("must_not_contain") or []):
         b_str = str(bad or "").strip()
-        if b_str and (b_str in out or b_str in norm_out_digits):
+        if not b_str:
+            continue
+        if re.fullmatch(r"[A-Za-z]+", b_str):
+            if re.search(rf"(?<![A-Za-z]){re.escape(b_str)}(?![A-Za-z])", out):
+                forbidden_found.append(b_str)
+        elif b_str in out or b_str in norm_out_digits:
             forbidden_found.append(b_str)
 
     # 3h. Separators (bullet count match & unmerged bullet items) + TC05 bracket/quote balance
@@ -465,10 +540,17 @@ def check_case_output(
 # ==============================================================================
 # Task 4: Pipeline Chunking & Joining Inspector
 # ==============================================================================
+def _find_glued_line_joins(text: str) -> List[str]:
+    """Finds glued sentence/line joins without a space (excluding URLs, emails, and degree abbreviations)."""
+    cleaned = re.sub(r"https?://\S+|www\.\S+|\S+@\S+\.\S+", " ", text or "")
+    cleaned = re.sub(r"\b(?:Ph\.D|Ph\.M|B\.A|M\.A|B\.S|M\.S|U\.S|U\.K|Dr|Mr|Mrs|Ms|Prof|Inc|Ltd|Co)\.", " ", cleaned)
+    hits = re.findall(r"[A-Za-z\u0900-\u097F]{2,}[!?।][A-Za-z\u0900-\u097F]+|[A-Za-z\u0900-\u097F]{2,}\.[\u0900-\u097FA-Z][A-Za-z\u0900-\u097F]+", cleaned)
+    return hits
+
+
 def inspect_pipeline_chunking(text: str) -> Dict[str, Any]:
     """Inspects how KLINGUA AI splits long text into chunks, counts tokens per chunk, and checks glued joins."""
     from translation.indictrans2_translator import IndicTrans2Translator
-    from translation.token_masker import find_glued_joins
 
     blocks = [b for b in re.split(r"\n\s*\n", text or "") if b.strip()]
     chunks: List[str] = []
@@ -481,7 +563,7 @@ def inspect_pipeline_chunking(text: str) -> Dict[str, Any]:
     sents_per_chunk = [len(split_english_sentences_strict(c)) for c in chunks]
     tokens_per_chunk = [count_model_tokens(c) for c in chunks]
     joined_out = translate_text(text)
-    glued = find_glued_joins(joined_out)
+    glued = _find_glued_line_joins(joined_out)
 
     return {
         "num_chunks": len(chunks),
@@ -515,11 +597,18 @@ def classify_fault_owner(
         return "none"
     if whole_call_eval["passed"] or sent_by_sent_eval["passed"]:
         if sent_by_sent_eval["passed"] and not whole_call_eval["passed"]:
-            # Whole call hit model input limit AND pipeline failed to protect it
-            return "both"
+            # Whole call hit model input limit; if pipeline ALSO lost sentences or truncated, owner is `both`,
+            # otherwise pipeline chunked safely and the remaining defect (e.g. abbr period -> danda) is `pipeline`.
+            if pipe_eval["output_sentences"] < pipe_eval["input_sentences"] or pipe_eval["truncated"]:
+                return "both"
+            return "pipeline"
         return "pipeline"
-    # Even sentence-by-sentence failed -> model quality issue; check if pipeline made it worse
-    if pipe_eval["output_sentences"] < sent_by_sent_eval["output_sentences"] or not pipe_eval["bullets_ok"]:
+    # Even sentence-by-sentence failed -> model quality issue; check if pipeline added extra pipeline-owned defects
+    if (
+        pipe_eval["output_sentences"] != sent_by_sent_eval["output_sentences"]
+        or not pipe_eval["bullets_ok"]
+        or len(pipe_eval["missing_names"]) > len(sent_by_sent_eval["missing_names"])
+    ):
         return "both"
     return "model"
 
@@ -639,12 +728,13 @@ def run_full_audit(
             f"glued_joins={len(pipe_trace['glued_joins'])}\n"
             f"   Task 5 Model : raw_1by1_sents={sbs_eval['output_sentences']}({'PASS' if sbs_eval['passed'] else 'FAIL'}) | "
             f"raw_whole_1call_sents={whole_eval['output_sentences']}({'PASS' if whole_eval['passed'] else 'FAIL'}) | "
-            f"fault_owner={fault_owner}"
+            f"fault_owner={fault_owner}",
+            flush=True,
         )
         if pipe_eval["reasons"]:
-            print(f"   -> Pipeline fail reasons: {', '.join(pipe_eval['reasons'])}")
+            print(f"   -> Pipeline fail reasons: {', '.join(pipe_eval['reasons'])}", flush=True)
         if diagnostic_note:
-            print(f"   -> Raw model note: {diagnostic_note}")
+            print(f"   -> Raw model note: {diagnostic_note}", flush=True)
 
         row = {
             "case_id": cid,
@@ -677,7 +767,9 @@ def run_full_audit(
                 "tokens": in_tokens,
                 "in_sents": pipe_eval["input_sentences"],
                 "pipe_sents": pipe_eval["output_sentences"],
-                "pipe_complete": (pipe_eval["output_sentences"] == pipe_eval["input_sentences"]) and not pipe_eval["truncated"],
+                "pipe_truncated": pipe_eval["truncated"],
+                "pipe_complete": (pipe_eval["output_sentences"] >= pipe_eval["input_sentences"]) and not pipe_eval["truncated"],
+                "pipe_exact": (pipe_eval["output_sentences"] == pipe_eval["input_sentences"]) and not pipe_eval["truncated"],
                 "raw_whole_sents": whole_eval["output_sentences"],
                 "raw_whole_complete": (whole_eval["output_sentences"] == whole_eval["input_sentences"]) and not whole_eval["truncated"],
                 "raw_sbs_sents": sbs_eval["output_sentences"],
@@ -685,7 +777,8 @@ def run_full_audit(
 
     # Compute Length Ladder Safe Chunk Size (Task 6) — both for Raw Unchunked Model & Pipeline
     first_raw_drop = next((r for r in ladder_results if r["raw_whole_sents"] < r["in_sents"] or not r["raw_whole_complete"]), None)
-    first_pipe_drop = next((r for r in ladder_results if r["pipe_sents"] < r["in_sents"] or not r["pipe_complete"]), None)
+    first_pipe_drop = next((r for r in ladder_results if r["pipe_sents"] < r["in_sents"] or r["pipe_truncated"]), None)
+    first_pipe_split = next((r for r in ladder_results if r["pipe_sents"] > r["in_sents"]), None)
 
     if first_raw_drop is not None:
         raw_idx = ladder_results.index(first_raw_drop)
@@ -718,9 +811,15 @@ def run_full_audit(
             f"safe pipeline input with 20% margin: `{int(last_safe_p['words'] * 0.80)}` words."
         )
     else:
+        split_note = ""
+        if first_pipe_split is not None:
+            split_note = (
+                f" (note: starting at **{first_pipe_split['id']}** `{first_pipe_split['words']}` words, middle-initial period-to-danda "
+                f"`ए.` -> `ए।` adds `+{first_pipe_split['pipe_sents'] - first_pipe_split['in_sents']}` extra danda split without dropping content)"
+            )
         pipe_limit_summary = (
-            f"Chunked Pipeline passed **all {len(ladder_results)}/{len(ladder_results)}** length-ladder rungs "
-            f"up to `{ladder_results[-1]['words']}` words (`0` dropped sentences)."
+            f"Chunked Pipeline lost **0 sentences** across all **{len(ladder_results)}/{len(ladder_results)}** length-ladder rungs "
+            f"up to `{ladder_results[-1]['words']}` words / `{ladder_results[-1]['tokens']}` tokens{split_note}."
         )
 
     # Write CSV (Task 7)
@@ -765,9 +864,15 @@ def run_full_audit(
         "|---|---:|---:|---:|---:|---:|---:|",
     ])
     for lr in ladder_results:
+        if not lr["pipe_complete"]:
+            p_tag = "DROP"
+        elif lr["pipe_exact"]:
+            p_tag = "OK"
+        else:
+            p_tag = f"SPLIT (+{lr['pipe_sents'] - lr['in_sents']} danda)"
         md_lines.append(
             f"| `{lr['id']}` | {lr['words']} | {lr['tokens']} | {lr['in_sents']} | "
-            f"{lr['pipe_sents']} ({'OK' if lr['pipe_complete'] else 'DROP'}) | "
+            f"{lr['pipe_sents']} ({p_tag}) | "
             f"{lr['raw_whole_sents']} ({'OK' if lr['raw_whole_complete'] else 'DROP'}) | "
             f"{lr['raw_sbs_sents']} |"
         )
