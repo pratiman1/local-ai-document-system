@@ -167,6 +167,17 @@ def plan_indian_language_core_models(
     }
 
 
+_SKIP_PREBUILT_EXACT_V1 = True
+
+
+def _has_prebuilt_binary_exact_artifact(bundle: Dict[str, Any]) -> bool:
+    art = bundle.get("exact_copy_artifact")
+    if not isinstance(art, dict) or not art.get("bytes"):
+        return False
+    ext = str(art.get("format_ext") or "").strip().lower()
+    return ext in (".pdf", ".docx", ".pptx", ".xlsx", ".epub", ".jpg", ".jpeg", ".png")
+
+
 def run_indic_core_refinement_pass(
     bundle: Dict[str, Any],
     *,
@@ -218,7 +229,7 @@ def run_indic_core_refinement_pass(
             "benchmark_grade": "D",
         }
 
-    if skip_llm:
+    if skip_llm or (transport_fn is None and _has_prebuilt_binary_exact_artifact(bundle)):
         for pg in pages:
             t = str(pg.get("translated_text") or "").strip()
             if t and not bool(pg.get("is_human_locked")):

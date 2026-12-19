@@ -85,6 +85,13 @@ from exporters.seamless_copy_exporter import (
     build_seamless_converted_copy,
 )
 from exporters.universal_exact_exporter import build_universal_exact_copy
+try:
+    import importlib as _il_hot
+    import services.indic_model_orchestrator as _imo_hot
+    if not getattr(_imo_hot, "_SKIP_PREBUILT_EXACT_V1", False):
+        _il_hot.reload(_imo_hot)
+except Exception:
+    pass
 from exporters.themed_book_exporter import (
     build_animated_flipbook_html,
     build_themed_pdf,
