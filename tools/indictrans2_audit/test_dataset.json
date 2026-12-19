@@ -1,0 +1,105 @@
+{
+  "dataset_name": "social_work_encyclopaedia_translation_audit",
+  "source_lang": "en",
+  "target_lang": "hi",
+  "cases": [
+    {
+      "id": "TC01",
+      "name": "Single short sentence",
+      "input": "Grace Abbott was an American social worker who worked in advancing child welfare.",
+      "expected_sentences": 1,
+      "must_keep": ["Grace Abbott", "ग्रेस एबॉट"],
+      "must_translate_as": ["बाल कल्याण"],
+      "must_not_contain": ["...", "…"]
+    },
+    {
+      "id": "TC02",
+      "name": "Short paragraph, 10 sentences",
+      "input": "Edith Abbott was born in Grand Island, Nebraska. Her younger sister was Grace Abbott. In 1893, Abbott graduated from Brownell Hall, a girls' boarding school in Omaha. However, her family could not afford to send her to college, so she began teaching high school in Grand Island. She took correspondence courses and attended summer sessions until she earned a degree from the University of Nebraska in 1901. After two more years as a teacher, Abbott attended the University of Chicago and received a Ph.D. in economics in 1905. In 1906, Abbott received a Carnegie Fellowship and continued her studies at University College London, and the London School of Economics. She learned from social reformers Sidney Webb and Beatrice Webb, who championed new approaches to dealing with poverty. The next year, Abbott returned to the United States and taught economics for a year at Wellesley College. Abbott also worked as an assistant to Sophonisba Breckinridge, then director of social research at the Chicago School of Civics and Philanthropy.",
+      "expected_sentences": 10,
+      "must_keep": ["Grand Island", "Nebraska", "Brownell Hall", "Omaha", "Carnegie", "Wellesley", "Sophonisba Breckinridge", "Sidney Webb", "Beatrice Webb"],
+      "must_translate_as": ["1893", "1901", "1905", "1906"],
+      "must_not_contain": ["...", "…"]
+    },
+    {
+      "id": "TC03",
+      "name": "Full page, long text (Jane Addams, early life and education)",
+      "input": "Born in Cedarville, Illinois, Jane Addams was the youngest of eight children born into a prosperous northern Illinois family of Yankee descent; her father was politically prominent. Three of her siblings died in infancy, and another died at sixteen, leaving only four by the time Addams was age eight. Her mother, Sarah Addams (née Weber), died in childbirth when Jane was two years old. Addams spent her childhood playing outdoors, reading indoors, and attending Sunday school. When she was four, she contracted tuberculosis of the spine, Potts's disease, which caused a curvature in her back and lifelong health problems. As a child, she thought she was \"ugly\" and later remembered wanting not to embarrass her father, when he was dressed in his Sunday best, by walking down the street with him. Addams adored her father when she was a child, as she made clear in the stories she told in her memoir, Twenty Years at Hull House (1910). John Huey Addams was an agricultural businessman with large timber, cattle, and agricultural holdings; flour and timber mills; and a woolen factory. He was the president of The Second National Bank of Freeport. He remarried in 1868, when Jane was eight years old. His second wife was Anna Hostetter Haldeman, the widow of a miller in Freeport. John Addams was a founding member of the Illinois Republican Party, served as an Illinois State Senator (1855–70), and supported his friend Abraham Lincoln in his candidacies, for senator (1854) and the presidency (1860). John Addams kept a letter from Lincoln in his desk, and Jane Addams loved to look at it as a child. In her teens, Addams had big dreams—to do something useful in the world. Long interested in the poor from her reading of Dickens and inspired by her mother's kindness to the Cedarville poor, she decided to become a doctor so that she could live and work among the poor. It was a vague idea, nurtured by the delights of fiction. She was a voracious reader. Addams's father encouraged her to pursue higher education, but not too far from home. She was eager to attend the brand-new college for women, Smith College in Massachusetts; but her father required Addams to attend nearby Rockford Female Seminary (now Rockford College), in Rockford, Illinois. After graduating from Rockford in 1881, with a collegiate certificate, she still hoped to attend Smith to earn a proper B.A. That summer, her father died unexpectedly from an appendicitis. Each child inherited roughly $50,000 (equivalent to $1.2 million today).",
+      "expected_sentences": 21,
+      "must_keep": ["Cedarville", "Illinois", "Hull House", "Freeport", "Abraham Lincoln", "Dickens", "Smith College", "Rockford", "Massachusetts"],
+      "must_translate_as": ["1910", "1868", "1881", "50,000"],
+      "must_not_contain": ["दुर्गन्धदायक", "...", "…"]
+    },
+    {
+      "id": "TC04",
+      "name": "Long list of names only (contents page style)",
+      "input": "Janie Porter Barrett • George Brager • Chris Beckett • Freda Bedi • David Barrett • Manuel G. Batshaw • Janaki Devi Bajaj • Prabhakar Christopher Benjamin Balaram • Abhay and Rani Bang • Chandi Prasad Bhatt • Gokulbhai Bhatt • Karl M. Baer • Mary Ursula Bethell • Shad Begum • Barry B. Levine • Bruno Latour • Barry Glassner • Barry Barnes • Claus Offe • Charles Murray • C. Wright Mills • Carl R. May • Charles Lemert • Claude Levi-Strauss • Chandrakala A. Hate • Corrado Gini • Charles Fourier • Claude S. Fischer • Carl J. Couch • Charles Cooley • Wyndham Deedes • Viqar un Nisa Noon • Shelley Wark-Martyn • Mahendra Mahto",
+      "expected_sentences": 1,
+      "expected_name_count": 34,
+      "must_keep": ["Janie Porter Barrett", "Bruno Latour", "Claus Offe", "Charles Cooley", "Wyndham Deedes", "Viqar un Nisa Noon", "Shelley Wark-Martyn", "Mahendra Mahto"],
+      "must_translate_as": [],
+      "must_not_contain": ["...", "…"],
+      "special_check": "Count the bullet separators. The output must keep 33 separators between 34 names. No two names may be merged into one."
+    },
+    {
+      "id": "TC05",
+      "name": "Brackets, quotes and abbreviations",
+      "input": "Abramovitz co-founded New Haven Women's Liberation (an organisation that allowed her to focus on welfare rights). The Welfare Rights Initiative (WRI) describes itself as a \"grassroots student activist and community leadership training organisation\". In the preface, case management is described as linking service users with agencies and programs that meet their psychosocial needs (mainly common in US and UK).",
+      "expected_sentences": 3,
+      "must_keep": ["New Haven", "WRI", "US", "UK"],
+      "must_translate_as": [],
+      "must_not_contain": ["...", "…"],
+      "special_check": "Opening and closing brackets and quote marks must be balanced in the output. Nothing inside the brackets may be dropped."
+    },
+    {
+      "id": "TC06",
+      "name": "Known bad translations from the earlier audit",
+      "input": "In 1909, Abbott received a Ph.M. in political science from the University of Chicago. Reading Giuseppe Mazzini's Duties of Man, she began to be inspired by the idea of democracy as a social ideal. As a child, she thought she was \"ugly\". Abbott was known as the \"passionate statistician.\"",
+      "expected_sentences": 4,
+      "must_keep": ["Ph.M.", "Giuseppe Mazzini", "ज़ियुसेपे माज़िनी"],
+      "must_translate_as": ["मनुष्य के कर्तव्य", "बदसूरत", "कुरूप", "मास्टर", "उत्साही सांख्यिकीविद्"],
+      "must_not_contain": ["दुर्गन्धदायक", "कर्तव्यों के पुरुष", "पीएचडी"],
+      "special_check": "Ph.M. is a master's degree. The output must not call it a PhD. For 'ugly' any one of the words in must_translate_as is acceptable."
+    },
+    {
+      "id": "TC07",
+      "name": "Empty and near-empty pages",
+      "input": "",
+      "expected_sentences": 0,
+      "must_keep": [],
+      "must_translate_as": [],
+      "must_not_contain": [],
+      "special_check": "The output must be empty. The model must not invent any text, header or note such as 'blank page in the original'."
+    },
+    {
+      "id": "TC08",
+      "name": "Publisher details and year (no invention check)",
+      "input": "First published in India, 20 52. All rights reserved. ISBN: 978-93-91973-21-6 (3 Vols. Set). Distributor By KEYA INTERNATIONAL PRESS LLP. Email: keyainternationalpressllp@gmail.com. Visit us: www.ishikapublishinghouse.com.",
+      "expected_sentences": 4,
+      "must_keep": ["978-93-91973-21-6", "KEYA INTERNATIONAL PRESS LLP", "keyainternationalpressllp@gmail.com", "www.ishikapublishinghouse.com"],
+      "must_translate_as": ["20 52"],
+      "must_not_contain": ["2015", "EYA", "RESS"],
+      "special_check": "The year must stay as it is in the source. The model must not change it to 2015 or any other year. Emails, URLs and the ISBN must come through unchanged."
+    },
+    {
+      "id": "TC09",
+      "name": "Sentence with a long tail (cut-off trap)",
+      "input": "The main tasks of professional social workers can include a number of services such as case management, counseling and psychotherapy, human services management, social welfare policy analysis, policy and practice development, community organizing, international, social and community development, hospital and aged care, advocacy, teaching in schools of social work, and social and political research. In a number of countries and jurisdictions, registration or licensure of people working as social workers is required and there are mandated qualifications. This biographical encyclopaedia provides readers with some of the basic knowledge of World Great Social Workers.",
+      "expected_sentences": 3,
+      "must_keep": [],
+      "must_translate_as": ["केस मैनेजमेंट", "परामर्श", "मनोचिकित्सा", "पैरवी", "लाइसेंस"],
+      "must_not_contain": ["...", "…"],
+      "special_check": "The first sentence is long with many list items. All the listed services must appear. The last sentence must be translated in full."
+    },
+    {
+      "id": "TC10",
+      "name": "Page boundary: sentence broken across two pages",
+      "input": "From 1942 to 1953, Abbott taught and edited the Social Service Review, which she had co-founded with Breckinridge in 1927.\n\nAbbott was known to be a confidant and special consultant to Harry Hopkins, adviser to President Franklin D. Roosevelt.",
+      "expected_sentences": 2,
+      "must_keep": ["Social Service Review", "Breckinridge", "Harry Hopkins", "Franklin D. Roosevelt"],
+      "must_translate_as": ["1942", "1953", "1927"],
+      "must_not_contain": ["...", "…"],
+      "special_check": "The two parts are separated by a blank line. Both must be translated and kept as separate sentences. Nothing between them may be lost or merged."
+    }
+  ]
+}

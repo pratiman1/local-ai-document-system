@@ -1,0 +1,40 @@
+{
+  "dataset_name": "length_ladder",
+  "source_lang": "en",
+  "target_lang": "hi",
+  "build_rule": "Each case is built from the base sentences below, in order, until the target word count is reached. Do not add new sentences.",
+  "base_sentences": [
+    "Grace Abbott was an American social worker who worked in advancing child welfare.",
+    "Her elder sister was social worker Edith Abbott.",
+    "Abbott was born in Grand Island, Nebraska.",
+    "Abbott graduated from Grand Island College in 1898.",
+    "In 1907, she moved to Chicago, where she began her career in social work.",
+    "She took up residency in the Hull House, an urban centre for women engaged in early proto-feminism and social reform, as well as a safe haven for the poor.",
+    "In 1909, Abbott received a Ph.M. in political science from the University of Chicago.",
+    "Abbott served on several committees and organisations for advancing the societal cause of the child welfare, including the Immigrants' Protective League, Child Labour Division of the U.S. Children's Bureau, and the Women's Trade Union League.",
+    "She was associated with the Social Security Administration from 1934 until her death in 1939.",
+    "She was the first woman to be nominated for a Presidential cabinet position, but was not confirmed.",
+    "Her mother was a Quaker and her father, Othman A. Abbott, was the first Lt. Gov of the state of Nebraska.",
+    "She never married.",
+    "During a 1938 health checkup, doctors discovered that she was suffering from multiple myeloma.",
+    "The disease caused her death one year later.",
+    "Abbott is a member of the Nebraska Hall of Fame."
+  ],
+  "cases": [
+    {"id": "LL01", "target_words": 25,   "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL02", "target_words": 50,   "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL03", "target_words": 100,  "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL04", "target_words": 150,  "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL05", "target_words": 200,  "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL06", "target_words": 300,  "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL07", "target_words": 400,  "expected_sentences_rule": "count of base sentences used"},
+    {"id": "LL08", "target_words": 600,  "expected_sentences_rule": "count of base sentences used"}
+  ],
+  "checks_per_case": [
+    "sentence_count_match",
+    "no_ellipsis",
+    "ends_with_sentence_mark",
+    "names_kept: Grace Abbott, Edith Abbott, Nebraska, Grand Island College, Hull House, Chicago",
+    "no_invented_numbers"
+  ]
+}
