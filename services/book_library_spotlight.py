@@ -11,6 +11,7 @@ originals and internal `.json` / `.prepared_exports` cache files.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from datetime import datetime
@@ -54,12 +55,44 @@ _STAGE_PRIORITY: Dict[str, int] = {
 }
 
 
+def _resolve_display_zoneinfo():
+    tz_name = (os.environ.get("LOCALAI_DISPLAY_TZ") or os.environ.get("TZ") or "Asia/Kolkata").strip() or "Asia/Kolkata"
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(tz_name)
+    except Exception:
+        from datetime import timedelta, timezone
+        return timezone(timedelta(hours=5, minutes=30), name="IST")
+
+
+def format_iso_timestamp_ist(raw_iso: Any) -> str:
+    """
+    Converts a UTC/ISO-8601 database timestamp (e.g. `2026-12-19T07:25:31+00:00` or naive UTC)
+    into `Asia/Kolkata` (`IST`) human-readable format (`19 Dec 2026 · 12:55 PM IST`).
+    """
+    s = str(raw_iso or "").strip()
+    if not s:
+        return ""
+    try:
+        from datetime import timezone
+        norm = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone(_resolve_display_zoneinfo())
+        tz_abbr = local_dt.tzname() or "IST"
+        return f"{local_dt.strftime('%d %b %Y · %I:%M %p')} {tz_abbr}"
+    except Exception:
+        return s[:19].replace("T", " ")
+
+
 def format_human_timestamp(mtime: float, *, now_ts: Optional[float] = None) -> Dict[str, Any]:
-    """Formats a UNIX timestamp into clear local date/time + relative age + `is_new` (<24h)."""
+    """Formats a UNIX timestamp into clear Asia/Kolkata (IST) date/time + relative age + `is_new` (<24h)."""
     now = float(now_ts) if now_ts is not None else time.time()
     age_s = max(0.0, now - float(mtime))
-    dt = datetime.fromtimestamp(float(mtime))
-    abs_str = dt.strftime("%d %b %Y · %I:%M %p")
+    dt = datetime.fromtimestamp(float(mtime), tz=_resolve_display_zoneinfo())
+    tz_abbr = dt.tzname() or "IST"
+    abs_str = f"{dt.strftime('%d %b %Y · %I:%M %p')} {tz_abbr}"
     if age_s < 60:
         rel = "just now"
     elif age_s < 3600:

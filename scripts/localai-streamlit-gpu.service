@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/local-ai-document-system
+Environment="TZ=Asia/Kolkata"
 Environment="APP_EXECUTION_MODE=server"
 Environment="LOCALAI_DEVICE=cuda"
 Environment="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"

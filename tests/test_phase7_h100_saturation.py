@@ -342,3 +342,20 @@ def test_live_h100_gpu_telemetry_and_ollama_only_keep_alive(tmp_path) -> None:
     assert res["provider"] == "openai"
     assert captured_payloads["ollama"].get("keep_alive") == -1
     assert "keep_alive" not in captured_payloads["openai"]
+
+
+def test_asia_kolkata_ist_timestamp_formatting(monkeypatch) -> None:
+    from services.book_library_spotlight import format_human_timestamp, format_iso_timestamp_ist
+
+    monkeypatch.setenv("LOCALAI_DISPLAY_TZ", "Asia/Kolkata")
+    # 07:25:31 UTC == 12:55 PM IST (+05:30)
+    out = format_iso_timestamp_ist("2026-12-19T07:25:31+00:00")
+    assert "19 Dec 2026" in out
+    assert "12:55 PM" in out
+    assert "IST" in out
+
+    # Unix epoch 1797665131 -> 2026-12-19 07:25:31 UTC -> 12:55 PM IST
+    ts_res = format_human_timestamp(1797665131.0, now_ts=1797665191.0)
+    assert "12:55 PM" in ts_res["date_time"]
+    assert "IST" in ts_res["date_time"]
+

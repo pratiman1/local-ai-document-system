@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/local-ai-document-system
+Environment="TZ=Asia/Kolkata"
 Environment="LOCALAI_HEALTH_PORT=8502"
 ExecStart=/root/local-ai-document-system/venv/bin/python /root/local-ai-document-system/scripts/run_health_api.py
 Restart=always

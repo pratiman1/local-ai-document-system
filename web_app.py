@@ -4124,11 +4124,12 @@ def _render_bg_tracker_body(
             with st.container(border=True):
                 uc1, uc2, uc3 = st.columns([3.8, 1.5, 1.0])
                 with uc1:
+                    from services.book_library_spotlight import format_iso_timestamp_ist as _fmt_ist_away
                     st.markdown(
                         f"#### 🎉 Completed While You Were Away — `{u_job.get('original_filename') or ujid}`\n"
                         f"Language: **{_u_lang_lbl}** · Module: `{u_job.get('module', 'translator')}` · "
                         f"`{int(u_job.get('completed_units') or 0)}` unit(s) finished · "
-                        f"Completed at `{str(u_job.get('completed_at') or '')[:19].replace('T', ' ')} UTC`"
+                        f"Completed at `{_fmt_ist_away(u_job.get('completed_at'))}`"
                     )
                     if _u_out_name:
                         st.caption(f"Artifact: `{_u_out_name}`")
@@ -8248,9 +8249,10 @@ def _render_threads_and_cloud_advisor_tab(
                             f"**{status_icons.get(row['status'], row['status'])}** · "
                             f"`{row['task_type']}` · Job `{row['job_id']}`"
                         )
+                        from services.book_library_spotlight import format_iso_timestamp_ist as _fmt_ist_thr
                         st.caption(
                             f"Thread: `{row['thread_name']}` (id `{row['thread_id']}`) · "
-                            f"Tenant: `{row['tenant_id']}` · Started `{row['started_at']}`"
+                            f"Tenant: `{row['tenant_id']}` · Started `{_fmt_ist_thr(row['started_at'])}`"
                         )
                     with tc2:
                         st.write(f"**Stage:** {row['stage']}")
@@ -14681,7 +14683,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         _dur_pct = float((job.get("durable_row") or {}).get("progress_percent") or 0.0)
                         _dur_stg = str((job.get("durable_row") or {}).get("current_stage_label") or "")
                         _ckpt_str = f" · `{_dur_pct:.0f}%` {_dur_stg}" if _dur_stg else ""
-                        st.caption(f"Job `{jid}` · Created `{str(job.get('created_at', ''))[:19]}`{_ckpt_str}")
+                        from services.book_library_spotlight import format_iso_timestamp_ist as _fmt_ist_hist
+                        st.caption(f"Job `{jid}` · Created `{_fmt_ist_hist(job.get('created_at', ''))}`{_ckpt_str}")
 
                         if isinstance(sb, dict):
                             _meta_parts = [
