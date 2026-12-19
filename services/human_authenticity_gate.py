@@ -24,6 +24,7 @@ guarded by `EnhanceSafetyChecker` so zero numbers/facts are altered, and re-scor
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -59,7 +60,7 @@ _ALLOWED_ACRONYMS = frozenset({
     "android", "iphone", "google", "microsoft", "linux", "ubuntu", "python",
     "nato", "asean", "saarc", "brics", "ussr", "unsc", "iaea", "opec", "drdo", "barc",
     "ctbt", "bimstec", "quad", "aukus", "oecd", "interpol", "press", "univ", "ibid",
-    "page", "pages", "chapter", "table", "figure", "edition", "series", "delhi", "india",
+    "page", "pages", "table", "figure", "edition", "series", "delhi", "india",
 })
 _NON_LATIN_LANGS = frozenset({
     "hin", "mar", "nep", "san", "ben", "asm", "tam", "tel", "mal",
@@ -95,12 +96,169 @@ def _lang_display(code: str) -> str:
     return c.upper()
 
 
+_AUDIT_ABBREV_SET = frozenset({
+    "dr.", "prof.", "mr.", "mrs.", "ms.", "fig.", "figs.", "eq.", "vol.",
+    "no.", "pp.", "al.", "etc.", "vs.", "e.g.", "i.e.", "sec.", "art.",
+})
+
+
+def _split_audit_sentences(text: str) -> List[str]:
+    """Splits page prose into logical sentences for alignment parity checking (zero external deps)."""
+    clean = re.sub(r"[ \t]+", " ", (text or "").replace("\r\n", "\n")).strip()
+    if not clean:
+        return []
+    raw_chunks = re.split(r"\n\s*\n|(?<=[.!?।॥۔؟])\s+", clean)
+    sents: List[str] = []
+    for ch in raw_chunks:
+        c = ch.strip()
+        if not c:
+            continue
+        if sents:
+            prev_last = sents[-1].split()[-1].lower().lstrip("([\"'“‘")
+            if prev_last in _AUDIT_ABBREV_SET:
+                sents[-1] = f"{sents[-1]} {c}"
+                continue
+        words = re.findall(r"[\u0900-\u097F\u0980-\u0DFF\u0600-\u06FF\w]+", c)
+        if len(words) >= 3:
+            sents.append(c)
+        elif sents:
+            sents[-1] = f"{sents[-1]} {c}"
+    return sents
+
+
+def audit_page_sentence_parity(
+    source_text: str,
+    translated_text: str,
+    *,
+    prev_page_translated_tail: str = "",
+    target_lang: str = "hin",
+) -> Dict[str, Any]:
+    """
+    Zero-bloat Gale-Church + Anchor-Aware Dynamic-Programming Sentence-Alignment Parity Auditor:
+      - Allows valid `1:1`, `1:2` (literary split), and `2:1` (literary merge) transitions.
+      - Flags `1:0` silently dropped source sentences (`signal = 'sentence_parity'`).
+      - Flags Page `N -> N+1` duplicated boundary sentences (`signal = 'cross_page_duplicate'`).
+    """
+    src_sents = _split_audit_sentences(source_text)
+    tgt_sents = _split_audit_sentences(translated_text)
+
+    def _word_toks(s: str) -> List[str]:
+        return re.findall(r"[\u0900-\u097F\u0980-\u0DFF\u0600-\u06FF\w]{2,}", s.lower())
+
+    cross_page_dup = False
+    if (prev_page_translated_tail or "").strip() and tgt_sents:
+        prev_sents = _split_audit_sentences(prev_page_translated_tail)
+        tail_ref = prev_sents[-1] if prev_sents else prev_page_translated_tail.strip()
+        tail_set = set(_word_toks(tail_ref))
+        head_set = set(_word_toks(tgt_sents[0]))
+        if len(tail_set) >= 5 and len(head_set) >= 5:
+            overlap = len(head_set & tail_set) / float(max(1, len(head_set)))
+            if overlap >= 0.72:
+                cross_page_dup = True
+
+    m_cnt = len(src_sents)
+    n_cnt = len(tgt_sents)
+    if m_cnt < 3 or n_cnt == 0:
+        return {
+            "dropped_source_indices": [],
+            "cross_page_duplicate": cross_page_dup,
+            "src_sentence_count": m_cnt,
+            "tgt_sentence_count": n_cnt,
+        }
+
+    src_wc = [max(1, len(_word_toks(s))) for s in src_sents]
+    tgt_wc = [max(1, len(_word_toks(s))) for s in tgt_sents]
+    src_nums = [set(_NUM_RE.findall(_normalize_digits_ascii(s))) for s in src_sents]
+    tgt_nums = [set(_NUM_RE.findall(_normalize_digits_ascii(s))) for s in tgt_sents]
+
+    exp_ratio = 1.08 if (target_lang or "").strip().lower() in _NON_LATIN_LANGS else 1.0
+    inf = 1e9
+    dp = [[inf] * (n_cnt + 1) for _ in range(m_cnt + 1)]
+    back: List[List[Optional[Tuple[int, int]]]] = [[None] * (n_cnt + 1) for _ in range(m_cnt + 1)]
+    dp[0][0] = 0.0
+
+    def _pair_cost(sw: int, tw: int, s_num_set: set, t_num_set: set, base_pen: float = 0.0) -> float:
+        l_cost = abs(math.log((tw + 2.0) / ((sw * exp_ratio) + 2.0)))
+        a_pen = 1.25 if (s_num_set and not s_num_set.issubset(t_num_set)) else 0.0
+        return base_pen + l_cost + a_pen
+
+    drop_cost = 1.15
+    extra_cost = 1.15
+
+    for i in range(m_cnt + 1):
+        for j in range(n_cnt + 1):
+            if i == 0 and j == 0:
+                continue
+            best_c = inf
+            best_step: Optional[Tuple[int, int]] = None
+            if i >= 1 and dp[i - 1][j] + drop_cost < best_c:
+                best_c = dp[i - 1][j] + drop_cost
+                best_step = (1, 0)
+            if j >= 1 and dp[i][j - 1] + extra_cost < best_c:
+                best_c = dp[i][j - 1] + extra_cost
+                best_step = (0, 1)
+            if i >= 1 and j >= 1:
+                c11 = dp[i - 1][j - 1] + _pair_cost(src_wc[i - 1], tgt_wc[j - 1], src_nums[i - 1], tgt_nums[j - 1], 0.0)
+                if c11 < best_c:
+                    best_c = c11
+                    best_step = (1, 1)
+            if i >= 1 and j >= 2:
+                c12 = dp[i - 1][j - 2] + _pair_cost(
+                    src_wc[i - 1],
+                    tgt_wc[j - 2] + tgt_wc[j - 1],
+                    src_nums[i - 1],
+                    tgt_nums[j - 2] | tgt_nums[j - 1],
+                    0.14,
+                )
+                if c12 < best_c:
+                    best_c = c12
+                    best_step = (1, 2)
+            if i >= 2 and j >= 1:
+                c21 = dp[i - 2][j - 1] + _pair_cost(
+                    src_wc[i - 2] + src_wc[i - 1],
+                    tgt_wc[j - 1],
+                    src_nums[i - 2] | src_nums[i - 1],
+                    tgt_nums[j - 1],
+                    0.18,
+                )
+                if c21 < best_c:
+                    best_c = c21
+                    best_step = (2, 1)
+            dp[i][j] = best_c
+            back[i][j] = best_step
+
+    dropped: List[int] = []
+    ci, cj = m_cnt, n_cnt
+    while ci > 0 or cj > 0:
+        stp = back[ci][cj]
+        if stp is None:
+            break
+        di, dj = stp
+        if di == 1 and dj == 0:
+            dropped.append(ci)  # 1-based sentence index on page
+        ci -= di
+        cj -= dj
+    dropped.reverse()
+
+    total_sw = max(1, sum(src_wc))
+    total_tw = sum(tgt_wc)
+    # Require genuine word-volume deficit (< 0.80x) alongside DP (1,0) drop so natural literary merges never false-flag
+    confirmed_drops = dropped if (dropped and (total_tw / float(total_sw)) < 0.80) else []
+    return {
+        "dropped_source_indices": confirmed_drops,
+        "cross_page_duplicate": cross_page_dup,
+        "src_sentence_count": m_cnt,
+        "tgt_sentence_count": n_cnt,
+    }
+
+
 def audit_page_human_authenticity(
     source_text: str,
     translated_text: str,
     *,
     target_lang: str = "hin",
     page_number: int = 1,
+    prev_page_translated_tail: str = "",
 ) -> Dict[str, Any]:
     """
     Deterministic blind audit of a single translated page against the 6 signals
@@ -199,6 +357,30 @@ def audit_page_human_authenticity(
             "detail": f"Numbers from source missing in output: {', '.join(missing_nums[:5])}",
         })
 
+    # 6. Zero-bloat DP Sentence-Alignment Parity & Cross-Page Boundary Duplicate Audit
+    parity = audit_page_sentence_parity(
+        src,
+        tgt,
+        prev_page_translated_tail=prev_page_translated_tail,
+        target_lang=lang,
+    )
+    dropped_sents = parity["dropped_source_indices"]
+    has_cross_dup = bool(parity["cross_page_duplicate"])
+    if dropped_sents:
+        issues.append({
+            "signal": "sentence_parity",
+            "detail": (
+                f"{len(dropped_sents)} source sentence(s) appear dropped or unaligned "
+                f"(sentence #{', #'.join(str(x) for x in dropped_sents[:4])}; "
+                f"source={parity['src_sentence_count']} vs output={parity['tgt_sentence_count']})."
+            ),
+        })
+    if has_cross_dup:
+        issues.append({
+            "signal": "cross_page_duplicate",
+            "detail": "Opening sentence duplicates the previous page's closing sentence (cross-page bleed).",
+        })
+
     # Compute weighted score (0-100)
     score = 100
     score -= min(30, len(calques_found) * 9)
@@ -207,6 +389,8 @@ def audit_page_human_authenticity(
     score -= min(20, len(english_leaks) * 4)
     score -= punct_penalty
     score -= min(18, len(missing_nums) * 6)
+    score -= min(24, len(dropped_sents) * 12) if dropped_sents else 0
+    score -= 15 if has_cross_dup else 0
     score = max(0, min(100, int(score)))
 
     if score >= 92:
@@ -334,12 +518,21 @@ def run_blind_human_authenticity_certification(
     )
 
     llm_budget = max(0, int(max_llm_pages))
+    prev_p_num: Optional[int] = None
+    prev_tr_tail = ""
     for idx, pg in enumerate(updated_pages):
         p_num = int(pg.get("page_number", idx + 1))
         src = str(pg.get("original_text") or pg.get("source_text") or pg.get("text") or "")
         cur_tr = str(pg.get("translated_text") or pg.get("edited_text") or pg.get("text") or "")
+        eff_prev_tail = prev_tr_tail if (prev_p_num is not None and p_num == prev_p_num + 1) else ""
 
-        rep_before = audit_page_human_authenticity(src, cur_tr, target_lang=target_lang, page_number=p_num)
+        rep_before = audit_page_human_authenticity(
+            src,
+            cur_tr,
+            target_lang=target_lang,
+            page_number=p_num,
+            prev_page_translated_tail=eff_prev_tail,
+        )
         final_rep = rep_before
 
         # Strictly honor `is_human_locked == True` — NEVER overwrite human-locked pages!
@@ -347,12 +540,20 @@ def run_blind_human_authenticity_certification(
             final_rep["score_before"] = rep_before["score"]
             final_rep["human_locked"] = True
             page_reports.append(final_rep)
+            prev_p_num = p_num
+            prev_tr_tail = cur_tr[-360:] if cur_tr else ""
             continue
 
         if auto_polish and rep_before["score"] < int(target_score) and cur_tr.strip():
             # First apply fast deterministic anti-calque cleanup
             cleaned = _deterministic_anti_calque_cleanup(cur_tr, target_lang)
-            rep_clean = audit_page_human_authenticity(src, cleaned, target_lang=target_lang, page_number=p_num)
+            rep_clean = audit_page_human_authenticity(
+                src,
+                cleaned,
+                target_lang=target_lang,
+                page_number=p_num,
+                prev_page_translated_tail=eff_prev_tail,
+            )
 
             candidate_text = cleaned
             engine = "deterministic_rules"
@@ -381,7 +582,13 @@ def run_blind_human_authenticity_certification(
                 and not chk.get("is_flagged", False)
                 and candidate_text.strip()
             ):
-                rep_after = audit_page_human_authenticity(src, candidate_text, target_lang=target_lang, page_number=p_num)
+                rep_after = audit_page_human_authenticity(
+                    src,
+                    candidate_text,
+                    target_lang=target_lang,
+                    page_number=p_num,
+                    prev_page_translated_tail=eff_prev_tail,
+                )
                 if rep_after["score"] >= rep_before["score"]:
                     pg["translated_text"] = candidate_text
                     if "edited_text" in pg:
@@ -398,6 +605,9 @@ def run_blind_human_authenticity_certification(
 
         final_rep["score_before"] = rep_before["score"]
         page_reports.append(final_rep)
+        final_page_txt = str(pg.get("translated_text") or pg.get("edited_text") or cur_tr or "")
+        prev_p_num = p_num
+        prev_tr_tail = final_page_txt[-360:] if final_page_txt else ""
 
     scores = [r["score"] for r in page_reports]
     overall = int(round(sum(scores) / len(scores))) if scores else 0

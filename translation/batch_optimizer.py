@@ -69,6 +69,25 @@ def estimate_token_length(text: str) -> int:
     return max(1, int(round(words * 1.35)) + 2)
 
 
+_LEADING_TRAILING_PAGE_NUM_RE = re.compile(
+    r"^(?:page\s+\d+|\d{1,4}|[ivxlcdm]{1,7})[\s.|–—\-:]+|[\s.|–—\-:]+(?:page\s+\d+|\d{1,4}|[ivxlcdm]{1,7})$",
+    re.IGNORECASE,
+)
+
+
+def normalize_header_near_key(text: str) -> str:
+    """
+    Normalizes repeated running headers / chapter banners by stripping variable
+    leading/trailing page numbers or Roman numerals (`VI INDIA'S...` == `14 INDIA'S...`).
+    """
+    base = normalize_segment_text(text)
+    if not base:
+        return ""
+    stripped = _LEADING_TRAILING_PAGE_NUM_RE.sub("", base).strip()
+    stripped = _LEADING_TRAILING_PAGE_NUM_RE.sub("", stripped).strip()
+    return (stripped or base).lower()
+
+
 def compute_tm_key(
     *,
     tenant_id: str,
@@ -76,10 +95,37 @@ def compute_tm_key(
     target_lang: str,
     domain: str,
     text: str,
+    book_id: str = "",
+    style_profile: str = "",
 ) -> str:
     norm = normalize_segment_text(text)
-    payload = f"{tenant_id}|{source_lang}|{target_lang}|{domain}|{norm}"
+    if book_id or style_profile:
+        payload = f"{tenant_id}|{book_id}|{source_lang}|{target_lang}|{domain}|{style_profile}|{norm}"
+    else:
+        payload = f"{tenant_id}|{source_lang}|{target_lang}|{domain}|{norm}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def make_tm_key(
+    tenant_id: str,
+    source_lang: str,
+    target_lang: str,
+    domain: str,
+    text: str,
+    *,
+    book_id: str = "",
+    style_profile: str = "",
+) -> str:
+    """Positional/keyword book- & style-scoped Translation Memory key builder."""
+    return compute_tm_key(
+        tenant_id=tenant_id,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain=domain,
+        text=text,
+        book_id=book_id,
+        style_profile=style_profile,
+    )
 
 
 class TranslationMemoryCache:

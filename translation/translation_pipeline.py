@@ -207,7 +207,7 @@ def _mask_terms_with_sorted_glossary(
             matches = list(re.finditer(pattern, masked, re.IGNORECASE))
             for m in reversed(matches):
                 orig_matched = m.group(0)
-                tag = f"__TERM_{counter}__"
+                tag = f"⟦#{800 + counter:03d}#⟧"
                 start, end = m.span()
                 masked = masked[:start] + tag + masked[end:]
                 t_map[counter] = (orig_matched, glossary[term])
@@ -263,6 +263,7 @@ def collect_window_unique_masked_units(
     glossary, sorted_terms = _build_unit_glossary_sorted_terms(
         glossary_manager, norm_src, norm_tgt, profile, is_hindi_target
     )
+    _gloss_acr_skip = {k.upper() for k in glossary if k.strip().isupper()}
     unique_masked: List[str] = []
     seen_masked: set = set()
     for pg in window_pages:
@@ -274,7 +275,7 @@ def collect_window_unique_masked_units(
             if _SCHOLARLY_CITE_UNIT_RE.match(src_txt):
                 continue
             detached_src = repair_glued_joins(detach_fused_footnote_refs(src_txt))
-            nt_masked, _ = mask_non_translatable_tokens(detached_src)
+            nt_masked, _ = mask_non_translatable_tokens(detached_src, skip_acronyms=_gloss_acr_skip)
             m_txt, _ = _mask_terms_with_sorted_glossary(nt_masked, glossary, sorted_terms)
             if m_txt not in seen_masked:
                 seen_masked.add(m_txt)
@@ -397,7 +398,12 @@ def translate_units_batch(
         return _mask_terms_with_sorted_glossary(text, glossary, sorted_terms)
 
     term_restore_pat = re.compile(
-        r"(?:_\s*){1,2}TERM\s*_\s*(\d+)(?:\s*_){1,2}|__\s*TERM\s*_\s*(\d+)\s*__|\[\s*TERM\s*_\s*(\d+)\s*\]|__TERM_(\d+)__|\[\s*T\s*(\d+)\s*\]"
+        r"⟦#\s*(\d{3,4})\s*#⟧"
+        r"|(?:_\s*){1,2}TERM\s*_\s*(\d+)(?:\s*_){1,2}"
+        r"|__\s*TERM\s*_\s*(\d+)\s*__"
+        r"|\[\s*TERM\s*_\s*(\d+)\s*\]"
+        r"|__TERM_(\d+)__"
+        r"|\[\s*T\s*(\d+)\s*\]"
     )
 
     def restore_terms(text: str, t_map: Dict[int, Tuple[str, str]]) -> Tuple[str, bool]:
@@ -405,7 +411,14 @@ def translate_units_batch(
             return text, True
         restored_indices = set()
         def _sub(m):
-            idx_str = m.group(1) or m.group(2) or m.group(3) or m.group(4) or m.group(5)
+            if m.group(1) is not None:
+                num_val = int(m.group(1))
+                idx = num_val - 800 if num_val >= 800 else -1
+                if idx in t_map:
+                    restored_indices.add(idx)
+                    return t_map[idx][1]
+                return m.group(0)
+            idx_str = m.group(2) or m.group(3) or m.group(4) or m.group(5) or m.group(6)
             if idx_str is not None:
                 idx = int(idx_str)
                 if idx in t_map:
@@ -532,7 +545,8 @@ def translate_units_batch(
                     continue
             from translation.token_masker import repair_glued_joins
             detached_src = repair_glued_joins(detach_fused_footnote_refs(u["english_text"]))
-            nt_masked, nt_map = mask_non_translatable_tokens(detached_src)
+            _u_acr_skip = {k.upper() for k in glossary if k.strip().isupper()}
+            nt_masked, nt_map = mask_non_translatable_tokens(detached_src, skip_acronyms=_u_acr_skip)
             m_txt, t_map = mask_terms_for_unit(nt_masked)
             masked_batch.append(m_txt)
             maps_batch.append(t_map)
@@ -1942,6 +1956,41 @@ def run_translation_job(
             target_lang=norm_target,
             domain_profile=norm_profile,
         )
+        if len(pages) >= 2 and norm_source == "eng" and norm_target != "eng" and primary_translator is not None:
+            try:
+                from translation.consistency_memory import build_two_track_book_glossary_lock
+                _lock_persist = (
+                    recovery_path.parent / f"glossary_lock_{doc_id}_{norm_target}.json"
+                    if recovery_path is not None
+                    else None
+                )
+
+                def _tr_book_entities(ent_list: List[str]) -> List[str]:
+                    if hasattr(primary_translator, "translate_batch"):
+                        return [
+                            o.translated_text
+                            for o in primary_translator.translate_batch(
+                                ent_list, source=norm_source, target=norm_target, max_length=128
+                            )
+                        ]
+                    return [
+                        primary_translator.translate(e, norm_source, norm_target).translated_text
+                        for e in ent_list
+                    ]
+
+                _book_lock = build_two_track_book_glossary_lock(
+                    pages,
+                    source_lang=norm_source,
+                    target_lang=norm_target,
+                    translate_terms_fn=_tr_book_entities,
+                    persist_path=_lock_persist,
+                    max_entities=40,
+                )
+                if _book_lock.get("track2_entities"):
+                    cm.update_entity_locks(_book_lock["track2_entities"])
+            except Exception as _gl_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_gl
+                _rec_gl("translation.translation_pipeline", "pass0_book_glossary_lock", _gl_exc, severity="debug")
 
         # Wire post-editor ONLY for Hindi target:
         # - Desktop mode: preserves automatic local Ollama post-editor when no custom post-editor supplied.

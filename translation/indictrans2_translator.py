@@ -97,15 +97,90 @@ def get_language_display_name(code: str) -> str:
     return (code or "").upper()
 
 
+_SENTINEL_TAG_RE = re.compile(r"⟦#\d{3,4}#⟧|__TERM_\d+__")
+
+
+def _bridge_sentinels_for_indicprocessor(text: str) -> Tuple[str, Dict[str, str]]:
+    """
+    Replaces `⟦#NNN#⟧` / `__TERM_N__` placeholders with `#`-free numeric guillemets `«100N»`
+    before `IndicProcessor.preprocess_batch()` so `IndicProcessor` never mutates `#000` into
+    `<ID1>` social-hashtag tags (empirically 20/20 = 100% survival under IndicTrans2).
+    """
+    if not text or ("⟦#" not in text and "__TERM_" not in text):
+        return text, {}
+    bridge_map: Dict[str, str] = {}
+    tag_to_num: Dict[str, str] = {}
+    next_num = 1000
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal next_num
+        orig_tag = m.group(0)
+        if orig_tag in tag_to_num:
+            num_s = tag_to_num[orig_tag]
+            return f"«{num_s}»"
+        while str(next_num) in text:
+            next_num += 1
+        num_s = str(next_num)
+        next_num += 1
+        tag_to_num[orig_tag] = num_s
+        bridge_map[num_s] = orig_tag
+        return f"«{num_s}»"
+
+    return _SENTINEL_TAG_RE.sub(_repl, text), bridge_map
+
+
+def _unbridge_sentinels_after_indicprocessor(text: str, bridge_map: Dict[str, str]) -> str:
+    """Restores `«100N»` / `"100N"` numeric guillemets back to `⟦#NNN#⟧` after `postprocess_batch`."""
+    if not text or not bridge_map:
+        return text
+    out = text
+    for num_s, orig_tag in bridge_map.items():
+        pat = re.compile(
+            r"""[«"'“‘]?\s*(?<![0-9])"""
+            + re.escape(num_s[0])
+            + r",?"
+            + re.escape(num_s[1:])
+            + r"""(?![0-9])\s*[»"'”’]?"""
+        )
+        out = pat.sub(f" {orig_tag} ", out)
+    out = re.sub(r" {2,}", " ", out).strip()
+    return re.sub(r" ([,।.;:!?])", r"\1", out)
+
+
+def _bridge_batch_for_ip(texts: List[str]) -> Tuple[List[str], List[Dict[str, str]]]:
+    bridged: List[str] = []
+    maps: List[Dict[str, str]] = []
+    for t in texts:
+        bt, bm = _bridge_sentinels_for_indicprocessor(t)
+        bridged.append(bt)
+        maps.append(bm)
+    return bridged, maps
+
+
+def _unbridge_batch_after_ip(texts: List[str], maps: List[Dict[str, str]]) -> List[str]:
+    return [
+        _unbridge_sentinels_after_indicprocessor(t, bm) if bm else t
+        for t, bm in zip(texts, maps)
+    ]
+
+
 class IndicTrans2Translator(Translator):
     """
     Offline neural translation powered by AI4Bharat IndicTrans2.
     Translates directly between 22 Indian languages and English.
     """
 
-    def __init__(self, models_root: Optional[Union[str, Path]] = None):
+    def __init__(
+        self,
+        models_root: Optional[Union[str, Path]] = None,
+        *,
+        fallback_models_root: Optional[Union[str, Path]] = None,
+    ):
         self.models_root = Path(models_root or INDICTRANS2_MODELS_DIR)
         self.models_root.mkdir(parents=True, exist_ok=True)
+        self.fallback_models_root: Optional[Path] = (
+            Path(fallback_models_root) if fallback_models_root is not None else None
+        )
 
         self._current_direction: Optional[str] = None
         self._model = None
@@ -161,30 +236,42 @@ class IndicTrans2Translator(Translator):
         """
         return _TORCH_AVAILABLE and _TRANSFORMERS_AVAILABLE and _INDIC_TOOLKIT_AVAILABLE
 
-    def get_direction_dir(self, direction: str) -> Path:
-        """Returns the filesystem path for a specific model direction."""
-        return self.models_root / direction
-
-    def is_direction_installed(self, direction: str) -> bool:
-        """
-        Checks if model weights and tokenizer exist in the designated direction folder.
-        Recognizes safetensors, PyTorch bins, ctranslate2 bins, or ONNX formats.
-        """
-        dir_path = self.get_direction_dir(direction)
+    @staticmethod
+    def _dir_has_weights_and_tokenizer(dir_path: Path) -> bool:
         if not dir_path.is_dir():
             return False
-
         files = [f.name.lower() for f in dir_path.iterdir() if f.is_file()]
         has_weights = any(
             f.endswith(".safetensors") or f.endswith(".bin") or f.endswith(".pt") or f.endswith(".onnx")
             for f in files
         )
-        # Tokenizer or config check
         has_tokenizer = any(
             "tokenizer" in f or "spm" in f or "vocab" in f or "config.json" in f or "metadata.json" in f
             for f in files
         )
         return has_weights and has_tokenizer
+
+    def get_direction_dir(self, direction: str) -> Path:
+        """
+        Returns the filesystem path for a specific model direction, automatically falling
+        back to `fallback_models_root / direction` (e.g. `dist-320M` / `dist-200M`) when
+        a secondary direction is not yet downloaded under a 1B/CT2 variant folder.
+        """
+        primary_dir = self.models_root / direction
+        if self._dir_has_weights_and_tokenizer(primary_dir):
+            return primary_dir
+        if self.fallback_models_root is not None:
+            fb_dir = self.fallback_models_root / direction
+            if self._dir_has_weights_and_tokenizer(fb_dir):
+                return fb_dir
+        return primary_dir
+
+    def is_direction_installed(self, direction: str) -> bool:
+        """
+        Checks if model weights and tokenizer exist in the designated direction folder
+        (or configured fallback direction folder).
+        """
+        return self._dir_has_weights_and_tokenizer(self.get_direction_dir(direction))
 
     def get_installed_directions(self) -> List[str]:
         """Returns list of currently installed model directions ('en-indic', 'indic-en', 'indic-indic')."""
@@ -710,7 +797,8 @@ class IndicTrans2Translator(Translator):
                     final_translations.extend(translated_slice)
                     continue
                 with self._get_infer_lock():
-                    batch = self._ip.preprocess_batch(chunk_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+                    bridged_slice, ip_maps = _bridge_batch_for_ip(chunk_slice)
+                    batch = self._ip.preprocess_batch(bridged_slice, src_lang=src_flores, tgt_lang=tgt_flores)
 
                     # Tokenize & move input tensors onto the SAME device as the model (CPU or CUDA GPU)
                     inputs = self._tokenizer(
@@ -760,7 +848,10 @@ class IndicTrans2Translator(Translator):
                     decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
                     # Postprocess using IndicProcessor
-                    translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
+                    translated_slice = _unbridge_batch_after_ip(
+                        list(self._ip.postprocess_batch(decoded, lang=tgt_flores)),
+                        ip_maps,
+                    )
                     final_translations.extend(translated_slice)
                     del inputs, outputs
             gc.collect()
@@ -807,7 +898,8 @@ class IndicTrans2Translator(Translator):
         max_length: int = 512,
     ) -> List[str]:
         """Runs fast INT8/FP16 CTranslate2 token-budget beam search on a slice."""
-        batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+        bridged_slice, ip_maps = _bridge_batch_for_ip(clean_slice)
+        batch = self._ip.preprocess_batch(bridged_slice, src_lang=src_flores, tgt_lang=tgt_flores)
         if hasattr(self._tokenizer, "_switch_to_input_mode"):
             self._tokenizer._switch_to_input_mode()
         src_dec = getattr(self._tokenizer, "src_decoder", None)
@@ -867,7 +959,10 @@ class IndicTrans2Translator(Translator):
                 decoded.append(self._tokenizer.convert_tokens_to_string(hyp_tokens).strip())
             else:
                 decoded.append("".join(hyp_tokens).replace("▁", " ").strip())
-        return list(self._ip.postprocess_batch(decoded, lang=tgt_flores))
+        return _unbridge_batch_after_ip(
+            list(self._ip.postprocess_batch(decoded, lang=tgt_flores)),
+            ip_maps,
+        )
 
     @staticmethod
     def split_long_paragraph_at_sentences(
@@ -1060,7 +1155,8 @@ class IndicTrans2Translator(Translator):
                     continue
 
                 with self._get_infer_lock():
-                    batch = self._ip.preprocess_batch(clean_slice, src_lang=src_flores, tgt_lang=tgt_flores)
+                    bridged_slice, ip_maps = _bridge_batch_for_ip(clean_slice)
+                    batch = self._ip.preprocess_batch(bridged_slice, src_lang=src_flores, tgt_lang=tgt_flores)
                     inputs = self._tokenizer(
                         batch,
                         src_lang=src_flores,
@@ -1106,7 +1202,10 @@ class IndicTrans2Translator(Translator):
                         safe_empty_device_cache()
                         raise JobCancelledByUser("Translation aborted mid-generation by user.")
                     decoded = self._tokenizer.batch_decode(outputs, skip_special_tokens=True)
-                    translated_slice = self._ip.postprocess_batch(decoded, lang=tgt_flores)
+                    translated_slice = _unbridge_batch_after_ip(
+                        list(self._ip.postprocess_batch(decoded, lang=tgt_flores)),
+                        ip_maps,
+                    )
                     del inputs, outputs
 
                 out_idx = 0

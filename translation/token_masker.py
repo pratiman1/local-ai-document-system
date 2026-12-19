@@ -34,6 +34,15 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
     ("ISBN", re.compile(r"\bISBN(?:-1[03])?:?\s*[0-9X][0-9\-X]{8,16}[0-9X]\b|\b97[89]-[0-9\-]{9,14}[0-9X]\b")),
     (
+        "CATALOG_CODE",
+        re.compile(
+            r"\bISSN:?\s*\d{4}-\d{3}[\dX]\b"
+            r"|\bLCC:?\s*[A-Z]{1,3}\d{1,4}(?:\.[A-Z0-9]+)+(?:\s+\d{4})?\b"
+            r"|\bDDC:?\s*\d{3}(?:\.\d+)+(?:\s+\d{1,2})?\b"
+            r"|\b[A-Z]{1,3}\d{2,4}\.[A-Z]\d{2,}[A-Za-z0-9.]*\b"
+        ),
+    ),
+    (
         "STATUTE",
         re.compile(
             r"\b(?:Section|Sec\.|Article|Art\.|Order|Rule)\s+[0-9A-Za-z]+(?:\([0-9A-Za-z]+\))*"
@@ -148,6 +157,7 @@ def mask_non_translatable_tokens(
     text: str,
     *,
     lowercase_book_words: Optional[set] = None,
+    skip_acronyms: Optional[set] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """
     Replaces non-translatable tokens in `text` with transliteration-proof numeric
@@ -184,6 +194,8 @@ def mask_non_translatable_tokens(
                 if raw_tok in _COMMON_ALLCAPS_STOPWORDS:
                     return raw_tok
                 if lowercase_book_words and raw_tok in lowercase_book_words:
+                    return raw_tok
+                if skip_acronyms and raw_tok.upper() in skip_acronyms:
                     return raw_tok
             key = f"⟦#{counter:03d}#⟧"
             counter += 1
@@ -251,8 +263,19 @@ def unmask_non_translatable_tokens(text: str, token_map: Dict[str, str]) -> str:
 
 
 _FUSED_FOOTNOTE_RE = re.compile(r"\b([A-Za-z]{3,})([.,;:])(\d{1,3})\b")
+_FUSED_SUPERSCRIPT_RE = re.compile(r"(?<![/@.\-\w])([A-Za-z][a-z]{4,})(\d{1,2})\b(?![.\-\w])")
+_SUPERSCRIPT_SKIP_WORDS = frozenset({
+    "figure", "figures", "table", "tables", "chapter", "section", "version",
+    "phase", "stage", "group", "class", "grade", "level", "layer", "block",
+    "model", "llama", "gemma", "python", "covid", "omega", "alpha", "delta",
+    "sheet", "track", "point", "route", "annex", "plate", "chart",
+})
 _SPACED_SCHEME_RE = re.compile(r"\b(https?)\s*:\s*/\s*/\s*", re.IGNORECASE)
 _SPACED_WWW_RE = re.compile(r"\bwww\s*\.\s*([A-Za-z0-9\-]+(?:\s*\.\s*[A-Za-z0-9\-]+)+(?:\s*/\s*[^\s,;\"'\)\]]*)?)", re.IGNORECASE)
+_SPACED_BARE_DOMAIN_RE = re.compile(
+    r"\b([A-Za-z0-9][A-Za-z0-9\-]{1,61})\s*\.\s*"
+    r"(?:(co|ac|gov|org|nic)\s*\.\s*(in|uk)|(com|org|net|gov|edu|in))\b"
+)
 
 
 _PLACEHOLDER_CORRUPTION_RE = re.compile(
@@ -396,8 +419,8 @@ def find_unprotected_latin_words(text: str) -> List[str]:
 def detach_fused_footnote_refs(text: str) -> str:
     """
     Detaches PDF superscript footnote numbers fused to English words
-    (e.g., `diversity.1` -> `diversity. 1`, `policy,2` -> `policy, 2`)
-    while avoiding URLs, decimals, and version numbers.
+    (e.g., `diversity.1` -> `diversity. 1`, `policy,2` -> `policy, 2`, `security2` -> `security 2`)
+    while avoiding URLs, decimals, gene/chemical codes (`BRCA1`, `Cas9`, `p53`), and version numbers.
     """
     if not text:
         return ""
@@ -409,13 +432,21 @@ def detach_fused_footnote_refs(text: str) -> str:
             return m.group(0)
         return f"{word}{punct} {num}"
 
-    return _FUSED_FOOTNOTE_RE.sub(_sub, str(text))
+    def _sub_sup(m: re.Match[str]) -> str:
+        word, num = m.group(1), m.group(2)
+        if word.lower() in _SUPERSCRIPT_SKIP_WORDS:
+            return m.group(0)
+        return f"{word} {num}"
+
+    out = _FUSED_FOOTNOTE_RE.sub(_sub, str(text))
+    return _FUSED_SUPERSCRIPT_RE.sub(_sub_sup, out)
 
 
 def repair_spaced_urls(text: str) -> str:
     """
-    Collapses accidental whitespace injected inside URLs by NMT/OCR
-    (e.g., `http: // www. example. com / path` -> `http://www.example.com/path`).
+    Collapses accidental whitespace injected inside URLs and bare domain names by NMT/OCR
+    (e.g., `http: // www. example. com / path` -> `http://www.example.com/path`,
+    `writerschoice . in` -> `writerschoice.in`).
     """
     if not text:
         return ""
@@ -427,6 +458,14 @@ def repair_spaced_urls(text: str) -> str:
         out,
     )
     out = _SPACED_WWW_RE.sub(lambda m: "www." + re.sub(r"\s+", "", m.group(1)), out)
+
+    def _sub_bare(m: re.Match[str]) -> str:
+        host = m.group(1)
+        if m.group(2) and m.group(3):
+            return f"{host}.{m.group(2)}.{m.group(3)}"
+        return f"{host}.{m.group(4)}"
+
+    out = _SPACED_BARE_DOMAIN_RE.sub(_sub_bare, out)
     return out
 
 

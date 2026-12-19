@@ -225,6 +225,72 @@ def strip_duplicated_prev_context(candidate: str, prev_context: str, *, threshol
     return " ".join(kept).strip()
 
 
+def _post_clean_polished_text(
+    source_text: str,
+    candidate: str,
+    *,
+    target_lang: str = "hin",
+    prev_context: str = "",
+    glossary: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    Deterministic post-LLM hygiene & consistency gate shared by single-paragraph
+    and 8-block batch polishers:
+      1. Strips hallucinated `[नोट]:` / `[नोट (Note)]:` / `[Note]:` wrappers (and outer quotes).
+      2. Strips duplicated previous-page / previous-paragraph context bleed.
+      3. Applies target-gated Hindi script-purity & gender/acronym rules ONLY when `target_lang == 'hin'`
+         (leaving Urdu `urd` / Arabic `ara` Perso-Arabic script 100% untouched).
+      4. Enforces Track-2 canonical glossary entity locks when `glossary` is supplied.
+    """
+    out = (candidate or "").strip()
+    if not out:
+        return ""
+    src = source_text or ""
+
+    # 1. Strip hallucinated [नोट]: / [Note]: prefix & surrounding quotes when absent from source
+    if not re.search(r"\[?\s*note\s*\]?\s*:", src, re.IGNORECASE):
+        out = re.sub(
+            r'^\s*\[\s*(?:नोट(?:\s*\(\s*Note\s*\))?|Note)\s*\]\s*:\s*"?([\s\S]+?)"?\s*$',
+            r"\1",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(r"\[\s*(?:नोट(?:\s*\(\s*Note\s*\))?|Note)\s*\]\s*:\s*", "", out, flags=re.IGNORECASE)
+
+    # 2. Strip cross-page / cross-block context echo
+    if (prev_context or "").strip():
+        out = strip_duplicated_prev_context(out, prev_context)
+        if not out:
+            return ""
+
+    # 3. Target-gated Hindi rules (Perso-Arabic leak repair, gender agreement, acronym inner-danda heal)
+    norm_tgt = (target_lang or "").strip().lower()
+    if norm_tgt in ("hin", "hi"):
+        try:
+            from translation.hindi_rules import apply_pre_editor_hindi_rules
+            out = apply_pre_editor_hindi_rules(src, out, target_lang="hin", domain_profile="general")
+        except Exception as _hr_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_hr
+            _rec_hr("services.humanizer_engine", "post_clean_hindi_rules", _hr_exc, severity="debug")
+
+    # 4. Step C Glossary / Canonical Entity Lock enforcement
+    if glossary and out:
+        try:
+            from translation.consistency_memory import ConsistencyMemory
+            cm = ConsistencyMemory(
+                source_lang="eng",
+                target_lang=norm_tgt or "hin",
+                domain_profile="general",
+                entity_locks=dict(glossary),
+            )
+            out = cm.enforce_consistency(src, out)
+        except Exception as _cm_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_cm
+            _rec_cm("services.humanizer_engine", "post_clean_glossary_lock", _cm_exc, severity="debug")
+
+    return out.strip()
+
+
 def humanize_translation_paragraph(
     *,
     source_text: str,
@@ -274,27 +340,33 @@ def humanize_translation_paragraph(
     if (prev_context or "").strip():
         context_block = f"\nPrevious translated context (for pronoun/tone continuity only, do NOT repeat it):\n{prev_context.strip()[-240:]}"
 
-    SCIENTIFIC_HI_REFINE_SYSTEM_PROMPT = (
-        "You are a professional scientific translator, English to Hindi, for a university genetics textbook. "
-        "Translate the whole input. Never summarise, never shorten, never skip a sentence, and never end with an ellipsis. "
-        "Output the same number of sentences as the input. Keep every number, percentage, unit, equation, citation and "
-        "reference exactly as written. Keep the placeholders that look like ⟦T001⟧ or ⟦#000#⟧ exactly where they are. "
-        "Do not transliterate acronyms letter by letter. Use standard Hindi scientific terminology as used in NCERT and "
-        "university textbooks. Use the glossary provided and keep it consistent. Write natural, formal Hindi, not word for word. "
-        "Use the Hindi full stop only at the end of sentences. Do not leave any English word untranslated except the "
-        "protected terms. Return only the translation."
+    _is_genetics_sci_ctx = bool(
+        (target_lang or "").strip().lower() in ("hin", "hi")
+        and tone_profile in ("natural_book", "business_technical")
+        and re.search(
+            r"\b(?:DNA|RNA|mRNA|tRNA|rRNA|ATP|ADP|GTP|PCR|FRET|chromosome|chromosomes|nucleotide|nucleotides|apoptosis|senescence)\b",
+            src,
+        )
     )
-
-    if (target_lang or "").strip().lower() in ("hin", "hi"):
-        system_prompt = SCIENTIFIC_HI_REFINE_SYSTEM_PROMPT
+    if _is_genetics_sci_ctx:
+        system_prompt = (
+            "You are a professional scientific translator, English to Hindi, for a university genetics textbook. "
+            "Translate the whole input. Never summarise, never shorten, never skip a sentence, and never end with an ellipsis. "
+            "Output the same number of sentences as the input. Keep every number, percentage, unit, equation, citation and "
+            "reference exactly as written. Keep the placeholders that look like ⟦T001⟧ or ⟦#000#⟧ exactly where they are. "
+            "Do not transliterate acronyms letter by letter. Use standard Hindi scientific terminology as used in NCERT and "
+            "university textbooks. Use the glossary provided and keep it consistent. Write natural, formal Hindi, not word for word. "
+            "Use the Hindi full stop only at the end of sentences. Do not leave any English word untranslated except the "
+            "protected terms. Return only the translation."
+        )
     else:
         system_prompt = (
-            f"You are a senior native {tgt_name} literary editor post-editing a machine translation from {src_name}.\n"
-            f"Style directive: {tone_spec['instruction']}\n"
-            "STRICT RULES:\n"
-            f"1. Preserve 100% of factual meaning, numbers, dates, and currency amounts. Transliterate/translate all proper names, places, and Title-Case words into native {tgt_name} script — NEVER copy English words into {tgt_name} (keep Latin ONLY for URLs, emails, ISBNs, and catalog codes).\n"
-            "2. Do NOT add explanations, [नोट]/[Note] prefixes, quotes, or markdown formatting. NEVER repeat the previous context.\n"
-            f"3. Output ONLY the polished {tgt_name} paragraph in native script."
+            f"You are a senior native {tgt_name} proofreader and book editor post-editing a draft translation from {src_name}.\n"
+            f"Locked style register: {tone_spec['label']} — {tone_spec['instruction']}\n"
+            "STRICT GRAMMAR-ONLY RULES:\n"
+            f"1. Fix grammar, gender/number agreement, matras, postpositions, and natural {tgt_name} word order ONLY. Do NOT change meaning, facts, numbers, dates, percentages, equations, citations, glossary terms, canonical names, or placeholders like ⟦#000#⟧.\n"
+            f"2. Keep every protected scientific acronym/code (e.g. DNA, mRNA, ATP, ISBN, LCC, DDC, URLs, emails) intact without letter-by-letter transliteration, while rendering all ordinary words and proper names cleanly in native {tgt_name} script.\n"
+            f"3. Return ONLY the corrected {tgt_name} paragraph — zero notes, zero [नोट]:/[Note]: labels, zero explanations, and NEVER repeat the previous context."
         )
     user_prompt = (
         f"Source ({src_name}):\n{src}\n\n"
@@ -336,8 +408,14 @@ def humanize_translation_paragraph(
             "reason": "Local LLM returned empty output; kept Pass-1 draft.",
         }
 
-    # Guard 0: Strip cross-page context bleed (LLM repeating previous page's closing sentence)
-    candidate = strip_duplicated_prev_context(candidate, prev_context)
+    # Guard 0: Strip [नोट]: prefixes, cross-page context bleed, script leaks, and enforce glossary locks
+    candidate = _post_clean_polished_text(
+        src,
+        candidate,
+        target_lang=target_lang,
+        prev_context=prev_context,
+        glossary=glossary,
+    )
     if not candidate:
         return {
             "text": draft_translation,
@@ -700,12 +778,14 @@ def polish_editorial_blocks_batch(
             return {"ok": False, "content": "", "provider": "human_only", "error": str(exc)}
 
     sys_prompt = (
-        f"You are a senior native {tgt_name} literary editor post-editing a {src_name}->{tgt_name} translation.\n"
-        f"Tone directive: {tone_spec['instruction']}\n"
+        f"You are a senior native {tgt_name} proofreader and literary editor post-editing a {src_name}->{tgt_name} translation.\n"
+        f"Locked style register: {tone_spec['label']} — {tone_spec['instruction']}\n"
+        "Fix grammar, gender/number agreement, matras, and natural word order ONLY. Do NOT change meaning, facts, "
+        "numbers, dates, currency amounts, glossary terms, canonical names, or masked placeholders.\n"
         "Return STRICT JSON ONLY: an array of objects with exact 1-to-1 `block_id` parity:\n"
         '[{"block_id": "...", "polished_text": "...", "edit_action": "polished|unchanged", '
         '"issues_fixed": ["..."], "needs_human_review": false, "human_review_reason": ""}]\n'
-        "NEVER alter numbers, dates, currency amounts, or section citations. NEVER merge or drop blocks."
+        "NEVER emit [नोट]:/[Note]: prefixes, NEVER repeat `previous_context_summary` inside `polished_text`, and NEVER merge or drop blocks."
     )
 
     out_blocks: List[Dict[str, Any]] = []
@@ -802,7 +882,15 @@ def polish_editorial_blocks_batch(
                 rolling_ctx = raw_tr[-240:]
                 continue
 
-            cand = str(llm_item["polished_text"]).strip()
+            cand = _post_clean_polished_text(
+                src,
+                str(llm_item["polished_text"]).strip(),
+                target_lang=target_lang,
+                prev_context=rolling_ctx,
+                glossary=glossary,
+            )
+            if not cand:
+                cand = raw_tr
             review_reasons: List[str] = []
             reverted = False
 

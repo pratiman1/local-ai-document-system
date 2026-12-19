@@ -1554,7 +1554,10 @@ def build_translator_for_selection(
     if mid in ("indictrans2_1b", "indictrans2_1b_ct2"):
         from translation.indictrans2_translator import IndicTrans2Translator
         spec = MODEL_CATALOG[mid]
-        tr = IndicTrans2Translator(models_root=base / spec["local_subdir"])
+        tr = IndicTrans2Translator(
+            models_root=base / spec["local_subdir"],
+            fallback_models_root=base / "indictrans2",
+        )
         if "LOCALAI_INDICTRANS_NUM_BEAMS" not in os.environ:
             tr.configure_decoding(num_beams=4)
         return tr
