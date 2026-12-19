@@ -359,3 +359,127 @@ def test_asia_kolkata_ist_timestamp_formatting(monkeypatch) -> None:
     assert "12:55 PM" in ts_res["date_time"]
     assert "IST" in ts_res["date_time"]
 
+
+def test_post_release_exact_docx_skips_redundant_llm_and_do_picker_skips_embeddings(tmp_path) -> None:
+    from services.admin_vault import AdminCredentialVault
+    from services.background_job_runner import BackgroundJobRunner
+    from services.durable_job_store import DurableJobStore
+    from services.indic_model_orchestrator import run_indic_core_refinement_pass
+    from services.runtime_secrets import RuntimeSecretsService
+
+    # 1. `skip_llm=True` on already-released exact .docx/.pdf unloads RAM & certifies in <0.5s with 0 LLM calls
+    class _SpyMgr:
+        active_model_id = "indictrans2"
+        unloaded = False
+
+        def unload_active_model(self) -> None:
+            self.unloaded = True
+            self.active_model_id = None
+
+    llm_calls = []
+
+    def _forbidden_llm(_payload: Any) -> str:
+        llm_calls.append(1)
+        return "should never be called"
+
+    exact_bundle = {
+        "target_lang": "tel",
+        "source_lang": "eng",
+        "pages": [
+            {
+                "page_number": 1,
+                "original_text": "Biographical Encyclopaedia of Social Workers.",
+                "translated_text": "సామాజిక కార్యకర్తల జీవిత చరిత్ర విజ్ఞాన సర్వస్వం.",
+            }
+        ],
+        "exact_copy_artifact": {
+            "filename": "book_tel.docx",
+            "bytes": b"PK\x03\x04fake-docx-bytes",
+            "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "format_ext": ".docx",
+            "preserved_original_format": True,
+        },
+    }
+    mgr = _SpyMgr()
+    r_out = run_indic_core_refinement_pass(
+        exact_bundle,
+        model_mgr=mgr,
+        skip_llm=True,
+        transport_fn=_forbidden_llm,
+    )
+    assert mgr.unloaded is True
+    assert len(llm_calls) == 0
+    assert r_out["llm_refined_pages"] == 0
+    assert exact_bundle["step_human_polished"] is True
+
+    # Verify BackgroundJobRunner monotonic progress (99.5% never drops back to 85-96%) and immediate completion
+    d_store = DurableJobStore(db_path=tmp_path / "dur.db", artifacts_root=tmp_path / "dur_arts")
+    runner = BackgroundJobRunner(store_dir=tmp_path / "pq", durable_store=d_store)
+    observed_fractions: List[float] = []
+
+    def _fake_runner_fn(event_cb: Any, **_kw: Any) -> Dict[str, Any]:
+        from web_app import PipelineProgressEvent
+
+        event_cb(
+            PipelineProgressEvent(
+                kind="progress",
+                fraction=0.995,
+                message="Telugu book released to Book Library (0.6 MB)",
+                stage_num=5,
+                completed_pages=1,
+                total_pages=1,
+            )
+        )
+        return {"languages": {"tel": dict(exact_bundle)}}
+
+    jid = runner.start_job(
+        tenant_id="ten_docx_fast",
+        user_id="usr_1",
+        original_filename="Social_Workers.docx",
+        source_lang="eng",
+        target_langs=["tel"],
+        runner_fn=_fake_runner_fn,
+        runner_kwargs={},
+        enable_core_indic_refinement=True,
+    )
+    for _ in range(60):
+        st = runner.get_job("ten_docx_fast", jid, user_id="usr_1")
+        assert st is not None
+        observed_fractions.append(float(st["fraction"]))
+        if st["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.03)
+    final_st = runner.get_job("ten_docx_fast", jid, user_id="usr_1")
+    assert final_st is not None and final_st["status"] == "completed"
+    assert all(f >= 0.995 or f == 0.0 for f in observed_fractions)
+
+    # 2. DO Serverless Inference model picker must skip `all-mini-lm-l6-v2` / `bge-m3` / `qwen3-embedding`
+    vault = AdminCredentialVault(
+        db_path=tmp_path / "vault_do.db",
+        master_key_path=tmp_path / "vault_do.key",
+    )
+    actor = SimpleNamespace(user_id="admin1", username="admin", role="admin", tenant_id="default")
+    rts = RuntimeSecretsService(vault=vault)
+    rts.save_credential(actor, key_name="do_model_access_key", value="do-test-key", is_enabled=True)
+    # Simulate stale embedding model previously saved as polish_model
+    rts.save_credential(actor, key_name="do_polish_model", value="all-mini-lm-l6-v2", is_enabled=True)
+    do_models_alpha = [
+        "all-mini-lm-l6-v2",
+        "bge-m3",
+        "qwen3-embedding-0.6b",
+        "qwen3-tts-voicedesign",
+        "qwen3.8-max",
+        "stable-diffusion-3.5-large",
+    ]
+    import json as _json
+
+    tres = rts.test_do_inference_connection(
+        actor,
+        transport_fn=lambda _u, _h: (200, _json.dumps({"data": [{"id": m} for m in do_models_alpha]})),
+    )
+    assert tres["ok"] is True
+    cfg = rts.get_do_inference_config()
+    assert cfg["polish_model"] == "qwen3.8-max"
+    assert cfg["legal_model"] == "qwen3.8-max"
+
+

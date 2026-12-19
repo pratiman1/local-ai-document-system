@@ -742,13 +742,24 @@ class BackgroundJobRunner:
                         from services.indic_model_orchestrator import run_indic_core_refinement_pass
 
                         def _on_ref_progress(frac: float, msg: str) -> None:
+                            new_msg = f"🇮🇳 Final Quality Certification: {msg}"
                             with self._lock:
                                 sr = self._jobs.get(key)
                                 if sr is not None:
-                                    sr["stage_num"] = 4
-                                    sr["fraction"] = min(0.99, 0.85 + 0.14 * float(frac))
-                                    sr["message"] = f"🇮🇳 Core Indic Refinement: {msg}"
+                                    prev_frac = float(sr.get("fraction") or 0.96)
+                                    # Monotonic progress: NEVER drop backward (e.g. 99.5% -> 96%)!
+                                    sr["fraction"] = min(0.998, max(prev_frac, 0.96 + 0.038 * float(frac)))
+                                    sr["message"] = new_msg
                                     sr["updated_at"] = _iso_now()
+                                    cur_pct = round(float(sr["fraction"]) * 100.0, 2)
+                                else:
+                                    cur_pct = round(min(99.8, 96.0 + 3.8 * float(frac)), 2)
+                            self._mirror_durable_progress(
+                                clean_job_id,
+                                status="RUNNING",
+                                progress_percent=cur_pct,
+                                current_stage_label=new_msg,
+                            )
 
                         lang_bundles = (
                             [lb for lb in bundle["languages"].values() if isinstance(lb, dict)]
@@ -758,24 +769,6 @@ class BackgroundJobRunner:
                         _src_raw = call_kwargs.get("file_bytes") or call_kwargs.get("raw_bytes")
                         scores_ach: List[str] = []
                         for lb in lang_bundles:
-                            r_out = run_indic_core_refinement_pass(
-                                lb,
-                                model_mgr=model_mgr,
-                                grammar_model_name=grammar_model_name,
-                                dominant_alignment=dominant_alignment,
-                                progress_cb=_on_ref_progress,
-                                cancel_check=controller.is_cancelled_fn,
-                            )
-                            if r_out.get("cancelled") or controller.is_cancelled:
-                                break
-                            # Post-Refinement Exact Artifact Protection:
-                            # NEVER overwrite an exact-layout / photo-preserving artifact (.pdf with images,
-                            # .jpg/.png, .docx/.pptx/.xlsx/.epub) with text-only `render_structured_document`!
-                            _changed_any = bool(
-                                r_out.get("grammar_changed")
-                                or r_out.get("humanized_pages")
-                                or r_out.get("auto_healed_pages")
-                            )
                             _prev_art = lb.get("exact_copy_artifact")
                             _prev_is_exact = bool(
                                 isinstance(_prev_art, dict)
@@ -787,6 +780,25 @@ class BackgroundJobRunner:
                                     or str(_prev_art.get("format_ext") or "").lower()
                                     in (".jpg", ".jpeg", ".png", ".pptx", ".xlsx", ".epub", ".docx", ".pdf")
                                 )
+                            )
+                            # When an exact-format deliverable (.docx/.pdf/.pptx/.xlsx/.epub/.png) was ALREADY
+                            # built and released to Book Library in Stage 5, skip redundant post-release LLM
+                            # re-generation passes (`skip_llm=True` -> <0.4s deterministic certification + RAM unload).
+                            r_out = run_indic_core_refinement_pass(
+                                lb,
+                                model_mgr=model_mgr,
+                                grammar_model_name=grammar_model_name,
+                                dominant_alignment=dominant_alignment,
+                                skip_llm=_prev_is_exact,
+                                progress_cb=_on_ref_progress,
+                                cancel_check=controller.is_cancelled_fn,
+                            )
+                            if r_out.get("cancelled") or controller.is_cancelled:
+                                break
+                            _changed_any = bool(
+                                r_out.get("grammar_changed")
+                                or r_out.get("humanized_pages")
+                                or r_out.get("auto_healed_pages")
                             )
                             if _changed_any and not _prev_is_exact and isinstance(lb.get("pages"), list) and lb["pages"]:
                                 try:

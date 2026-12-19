@@ -184,13 +184,16 @@ class RuntimeSecretsService:
         legal_model, _ = self.resolve("do_legal_model", require_enabled=False)
         rec = self._vault.get_internal_record("do_model_access_key")
         models_cached = list((rec or {}).get("metadata", {}).get("available_models") or [])
+        best_default = self._pick_best_do_model(models_cached) or "llama3.3-70b-instruct"
+        eff_polish = polish_model if (polish_model and not self._is_non_chat_do_model(polish_model)) else best_default
+        eff_legal = legal_model if (legal_model and not self._is_non_chat_do_model(legal_model)) else eff_polish
         return {
             "configured": bool(key),
             "api_key": key,
             "key_source": k_src,
             "base_url": (base_url or "https://inference.do-ai.run/v1").rstrip("/"),
-            "polish_model": polish_model or (models_cached[0] if models_cached else "llama3.3-70b-instruct"),
-            "legal_model": legal_model or polish_model or (models_cached[0] if models_cached else "llama3.3-70b-instruct"),
+            "polish_model": eff_polish,
+            "legal_model": eff_legal,
             "available_models": models_cached,
         }
 
@@ -259,14 +262,15 @@ class RuntimeSecretsService:
                     latency_ms=latency_ms,
                     metadata={"available_models": models},
                 )
-                # Auto-populate default polish & legal models if not yet selected
+                # Auto-populate default polish & legal models using chat-capable selector (never embedding/TTS/image models)
                 if models:
+                    best_chat = self._pick_best_do_model(models) or models[0]
                     cur_pol, _ = self.resolve("do_polish_model", require_enabled=False)
-                    if not cur_pol:
-                        self._vault.save_credential(actor, key_name="do_polish_model", value=models[0], is_enabled=True)
+                    if not cur_pol or self._is_non_chat_do_model(cur_pol):
+                        self._vault.save_credential(actor, key_name="do_polish_model", value=best_chat, is_enabled=True)
                     cur_leg, _ = self.resolve("do_legal_model", require_enabled=False)
-                    if not cur_leg:
-                        self._vault.save_credential(actor, key_name="do_legal_model", value=models[0], is_enabled=True)
+                    if not cur_leg or self._is_non_chat_do_model(cur_leg):
+                        self._vault.save_credential(actor, key_name="do_legal_model", value=best_chat, is_enabled=True)
                 self.invalidate_cache()
                 return {
                     "ok": True,
@@ -408,17 +412,29 @@ class RuntimeSecretsService:
             return []
 
     @staticmethod
-    def _pick_best_do_model(models: Sequence[str]) -> str:
+    def _is_non_chat_do_model(model_id: str) -> bool:
+        low = str(model_id or "").strip().lower()
+        if not low:
+            return True
+        non_chat_markers = (
+            "embed", "mini-lm", "bge-", "e5-", "gte-", "mpnet", "rerank",
+            "whisper", "tts", "stable-diffusion", "gpt-image", "-t2v-", "wan2",
+        )
+        return any(tok in low for tok in non_chat_markers)
+
+    @classmethod
+    def _pick_best_do_model(cls, models: Sequence[str]) -> str:
         if not models:
             return ""
+        chat_models = [m for m in models if not cls._is_non_chat_do_model(m)]
+        pool = chat_models or list(models)
         # Prefer strong multilingual instruction/chat models if present
-        preferred_subs = ("llama3.3", "llama-3.3", "qwen", "gpt", "claude", "mistral", "llama3", "llama")
+        preferred_subs = ("llama3.3", "llama-3.3", "qwen", "deepseek", "gpt", "claude", "mistral", "llama3", "llama")
         for sub in preferred_subs:
-            for m in models:
-                low = m.lower()
-                if sub in low and "embed" not in low and "whisper" not in low and "tts" not in low:
+            for m in pool:
+                if sub in m.lower():
                     return m
-        return str(models[0])
+        return str(pool[0])
 
     def get_available_do_models(self) -> List[str]:
         """Returns cached DigitalOcean Serverless Inference model IDs from Admin Vault metadata."""
