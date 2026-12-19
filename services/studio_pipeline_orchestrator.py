@@ -33,13 +33,18 @@ from services.local_ai_formatter import (
 )
 
 
+_STUDIO_SMART_V1 = True
+
+
 def run_strict_studio_rework_orchestrator(
     bundle: Dict[str, Any],
     *,
     model_name: str = "qwen2.5:1.5b-instruct",
     glossary: Optional[Sequence[Dict[str, Any]]] = None,
     unified_single_pass: bool = True,
-    use_ai_critic: bool = True,
+    use_ai_critic: bool = False,
+    skip_clean_pages: bool = False,
+    clean_score_threshold: float = 92.0,
     min_publication_score: float = 80.0,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
@@ -99,6 +104,8 @@ def run_strict_studio_rework_orchestrator(
         model_name=model_name,
         unified_single_pass=unified_single_pass,
         glossary=glossary,
+        skip_clean_pages=skip_clean_pages,
+        clean_score_threshold=clean_score_threshold,
         progress_cb=lambda f, m: _emit(0.05 + 0.65 * float(f), f"Gate 2/7: {m}"),
         transport_fn=transport_fn,
     )

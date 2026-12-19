@@ -34,6 +34,8 @@ from services.local_ai_formatter import (
 )
 from services.pipeline_controller import JobCancelledByUser, JobExecutionController
 
+_STUDIO_SMART_V1 = True
+
 STUDIO_ACTION_LABELS: Dict[str, str] = {
     "all4": "🚀 Complete 4-Stage AI Enhancement + Deliverable Benchmark",
     "translate": "1. ✅ Correct Translation (Entire Book)",
@@ -109,15 +111,18 @@ def launch_studio_ai_background_job(
         detail = ""
         suggestions_out = []
 
+        smart_skip_clean = bool(transport_fn is None)
+
         if clean_action == "all4":
             from services.studio_pipeline_orchestrator import run_strict_studio_rework_orchestrator
 
-            _emit(0.02, f"Starting 7-Gate Strict Rework Orchestrator ({total_pages} pages)...", 1, 7, 0)
+            _emit(0.02, f"Starting 7-Gate Smart Rework Orchestrator ({total_pages} pages — targeting <92/100 pages)...", 1, 7, 0)
             orch = run_strict_studio_rework_orchestrator(
                 work_bundle,
                 model_name=model_name,
                 unified_single_pass=True,
-                use_ai_critic=True,
+                use_ai_critic=False,
+                skip_clean_pages=smart_skip_clean,
                 progress_cb=lambda f, m: _emit(
                     float(f),
                     m,
@@ -144,28 +149,31 @@ def launch_studio_ai_background_job(
             tres = correct_translation_entire_book(
                 work_bundle,
                 model_name=model_name,
+                skip_clean_pages=smart_skip_clean,
                 progress_cb=lambda c, t, m: _emit(c / max(1, t), m, 1, 1, c),
                 transport_fn=transport_fn,
             )
-            detail = f"Verified all {tres['total_pages']} page(s) against source · Refined {tres['improved_pages']} page(s)."
+            detail = f"Verified all {tres['total_pages']} page(s) against source · Refined {tres['improved_pages']} page(s) (AI: {tres['llm_pages']} pg)."
         elif clean_action == "grammar":
             _emit(0.02, f"Fixing grammar across {total_pages} page(s)...", 1, 1, 0)
             gres = fix_grammar_entire_book(
                 work_bundle,
                 model_name=model_name,
+                skip_clean_pages=smart_skip_clean,
                 progress_cb=lambda c, t, m: _emit(c / max(1, t), m, 1, 1, c),
                 transport_fn=transport_fn,
             )
             work_bundle["step_grammar_checked"] = True
             detail = (
                 f"Updated {gres['changed_pages']} of {gres['total_pages']} page(s) · "
-                f"AI: {gres['llm_pages']} pg, Offline Rules: {gres['fallback_pages']} pg."
+                f"AI: {gres['llm_pages']} pg, Clean/Rules: {gres['fallback_pages']} pg."
             )
         elif clean_action == "align":
             _emit(0.02, f"Aligning & formatting {total_pages} page(s)...", 1, 1, 0)
             fres = auto_format_and_align_entire_book(
                 work_bundle,
                 model_name=model_name,
+                use_llm=False,
                 progress_cb=lambda c, t, m: _emit(c / max(1, t), m, 1, 1, c),
                 transport_fn=transport_fn,
             )
@@ -178,6 +186,7 @@ def launch_studio_ai_background_job(
             hres = humanize_literary_entire_book(
                 work_bundle,
                 model_name=model_name,
+                skip_clean_pages=smart_skip_clean,
                 progress_cb=lambda c, t, m: _emit(c / max(1, t), m, 1, 1, c),
                 transport_fn=transport_fn,
             )

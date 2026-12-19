@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 from unittest.mock import patch
 
 import pymupdf
@@ -481,5 +481,81 @@ def test_post_release_exact_docx_skips_redundant_llm_and_do_picker_skips_embeddi
     cfg = rts.get_do_inference_config()
     assert cfg["polish_model"] == "qwen3.8-max"
     assert cfg["legal_model"] == "qwen3.8-max"
+
+
+def test_studio_smart_skip_clean_pages_and_hydrated_5_of_5_status(tmp_path) -> None:
+    from services.local_ai_formatter import (
+        compute_book_quality_scorecard,
+        run_complete_book_ai_pipeline,
+    )
+    from web_app import normalize_hydrated_multi_bundle
+
+    # 1. Build 10 pages: 8 clean publication-grade Hindi pages (>=92) + 2 defective pages with English leaks
+    pages = []
+    for i in range(1, 11):
+        if i in (3, 7):
+            pages.append({
+                "page_number": i,
+                "original_text": f"In {1950 + i}, 14 social workers established village schools across the district.",
+                "translated_text": f"वर्ष {1950 + i} में यह ध्यान दिया जाना चाहिए कि 14 social workers ने district में village schools खोले।",
+            })
+        else:
+            pages.append({
+                "page_number": i,
+                "original_text": f"In {1950 + i}, fourteen scholars established rural schools across the region.",
+                "translated_text": f"वर्ष {1950 + i} में चौदह विद्वानों ने पूरे क्षेत्र में ग्रामीण विद्यालय स्थापित किए। इस पहल से शिक्षा का व्यापक प्रसार हुआ।",
+            })
+
+    bundle = {"source_lang": "eng", "target_lang": "hin", "pages": pages}
+    llm_calls: List[str] = []
+    progress_events: List[Tuple[float, str]] = []
+    c_lock = threading.Lock()
+
+    def _mock_llm(req: Dict[str, Any]) -> str:
+        msg = req["messages"][-1]["content"]
+        with c_lock:
+            llm_calls.append(msg)
+        for yr in (1953, 1957):
+            if str(yr) in msg:
+                return f"वर्ष {yr} में 14 सामाजिक कार्यकर्ताओं ने ज़िले भर में ग्रामीण विद्यालय स्थापित किए।"
+        return msg
+
+    res = run_complete_book_ai_pipeline(
+        bundle,
+        unified_single_pass=True,
+        skip_clean_pages=True,
+        clean_score_threshold=92.0,
+        progress_cb=lambda f, m: progress_events.append((float(f), str(m))),
+        transport_fn=_mock_llm,
+    )
+    # Only the 2 defective pages should invoke the LLM (80% GPU savings on 10 pages!)
+    assert len(llm_calls) == 2, f"Expected only 2 flagged pages sent to LLM, got {len(llm_calls)}"
+    assert res["step1_translation"]["llm_pages"] == 2
+    assert any(0.05 < f < 0.76 for f, _ in progress_events), f"Expected live intermediate progress events, got {progress_events}"
+    assert "सामाजिक कार्यकर्ताओं" in bundle["pages"][2]["translated_text"]
+
+    # 2. Hydrated completed book with exact_copy_artifact must open at 5/5 (never falsely '1/5 Locked')
+    exact_docx = tmp_path / "hin" / "book_hin.docx"
+    exact_docx.parent.mkdir(parents=True, exist_ok=True)
+    exact_docx.write_bytes(b"PK\x03\x04valid-docx")
+    hyd = normalize_hydrated_multi_bundle(
+        original_filename="Social_Workers.docx",
+        source_lang="eng",
+        languages={
+            "hin": {
+                "pages": [{"page_number": 1, "original_text": "Hello", "translated_text": "नमस्ते।"}],
+                "exact_copy_artifact": {
+                    "path": str(exact_docx),
+                    "filename": "book_hin.docx",
+                    "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "format_ext": ".docx",
+                },
+            }
+        },
+    )
+    sc = compute_book_quality_scorecard(hyd["languages"]["hin"])
+    assert all(sc["steps_done"].values()), f"Expected all 5 steps marked done for saved deliverable, got {sc}"
+    assert sc["next_step_key"] == "done"
+
 
 

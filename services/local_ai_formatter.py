@@ -314,20 +314,93 @@ def _map_ordered_polish_pool(
     worker_fn: Callable[[Any], Any],
     *,
     max_workers: Optional[int] = None,
+    on_item_done: Optional[Callable[[int, int], None]] = None,
 ) -> List[Any]:
-    """Executes `worker_fn` across `items` concurrently while returning results in exact input order."""
+    """
+    Executes `worker_fn` across `items` concurrently while returning results in exact input order
+    and streaming live `on_item_done(completed_count, total_count)` updates as each future finishes.
+    """
     import contextvars
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     n = len(items)
     if n == 0:
         return []
     workers = min(n, resolve_ollama_parallel_workers(max_workers))
     if workers <= 1:
-        return [worker_fn(it) for it in items]
+        out_seq: List[Any] = []
+        for idx_s, it in enumerate(items, start=1):
+            out_seq.append(worker_fn(it))
+            if callable(on_item_done):
+                try:
+                    on_item_done(idx_s, n)
+                except Exception:
+                    pass
+        return out_seq
+
+    results: List[Any] = [None] * n
+    done_count = 0
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-ollama") as pool:
-        futs = [pool.submit(contextvars.copy_context().run, worker_fn, it) for it in items]
-        return [f.result() for f in futs]
+        fut_to_idx = {
+            pool.submit(contextvars.copy_context().run, worker_fn, it): idx
+            for idx, it in enumerate(items)
+        }
+        for fut in as_completed(fut_to_idx):
+            orig_idx = fut_to_idx[fut]
+            results[orig_idx] = fut.result()
+            done_count += 1
+            if callable(on_item_done):
+                try:
+                    on_item_done(done_count, n)
+                except Exception:
+                    pass
+    return results
+
+
+def _is_page_already_publication_clean(
+    orig_text: str,
+    trans_text: str,
+    *,
+    target_lang: str,
+    threshold: float = 92.0,
+) -> bool:
+    """
+    Fast (<0.5ms) deterministic check: returns True when a page ALREADY meets publication-grade
+    readability (`>= threshold`), has zero dropped numbers, zero English leaks, and zero MT calques,
+    so Studio skips burning redundant LLM tokens on already-clean pages.
+    """
+    clean_t = (trans_text or "").strip()
+    if not clean_t:
+        return False
+    try:
+        from services.first_time_right_gate import evaluate_page_first_time_right
+        from services.human_authenticity_gate import audit_page_human_authenticity
+        from services.publishing_pipeline import score_human_readability
+
+        ftr = evaluate_page_first_time_right(
+            orig_text or "",
+            clean_t,
+            target_lang=target_lang,
+            alignment="justify",
+        )
+        if not ftr.get("passed") or float(ftr.get("score") or 0.0) < 88.0:
+            return False
+        auth = audit_page_human_authenticity(
+            orig_text or "",
+            clean_t,
+            target_lang=target_lang,
+        )
+        if (
+            float(auth.get("score") or 0.0) < float(threshold)
+            or auth.get("english_leaks")
+            or auth.get("calques")
+            or auth.get("missing_numbers")
+        ):
+            return False
+        rd = score_human_readability(orig_text or "", clean_t, target_lang=target_lang)
+        return float(rd.get("score") or 0.0) >= float(threshold)
+    except Exception:
+        return False
 
 
 def _call_local_chat_completion_with_reason(
@@ -736,6 +809,8 @@ def fix_grammar_entire_book(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     use_llm: bool = True,
+    skip_clean_pages: bool = False,
+    clean_score_threshold: float = 92.0,
 ) -> Dict[str, Any]:
     """Fixes grammar, spelling, and punctuation across ALL pages of the book automatically."""
     pages = bundle.get("pages") or []
@@ -750,6 +825,13 @@ def fix_grammar_entire_book(
         raw_txt = str(pg_g.get("translated_text") or "").strip()
         if not raw_txt or pg_g.get("is_human_locked"):
             return None
+        orig_txt = str(pg_g.get("original_text") or "").strip()
+        if skip_clean_pages:
+            det_clean = fix_indic_punctuation_and_spacing(raw_txt, target_lang=target_lang)
+            if _is_page_already_publication_clean(
+                orig_txt, det_clean, target_lang=target_lang, threshold=clean_score_threshold
+            ):
+                return raw_txt, {"text": det_clean, "used_fallback": True, "engine": "offline_rules"}
         res_g = local_ai_fix_grammar(
             raw_txt,
             target_lang=target_lang,
@@ -758,8 +840,12 @@ def fix_grammar_entire_book(
         )
         return raw_txt, res_g
 
+    def _on_gram_done(done_n: int, tot_n: int) -> None:
+        if progress_cb is not None:
+            progress_cb(done_n, tot_n, f"Fixing grammar — {done_n}/{tot_n} page(s)...")
+
     gram_outs = (
-        _map_ordered_polish_pool(pages, _gram_page_worker)
+        _map_ordered_polish_pool(pages, _gram_page_worker, on_item_done=_on_gram_done)
         if use_llm and len(pages) >= 2
         else [_gram_page_worker(p) for p in pages]
     )
@@ -914,6 +1000,8 @@ def correct_translation_entire_book(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     book_bible_terms: Optional[Sequence[str]] = None,
+    skip_clean_pages: bool = False,
+    clean_score_threshold: float = 92.0,
 ) -> Dict[str, Any]:
     """
     Step 1: Verifies each page's translation against the original source text and corrects
@@ -940,6 +1028,10 @@ def correct_translation_entire_book(
         trans_c = str(pg_c.get("translated_text") or "").strip()
         if not trans_c or pg_c.get("is_human_locked"):
             return None
+        if skip_clean_pages and _is_page_already_publication_clean(
+            orig_c, trans_c, target_lang=target_lang, threshold=clean_score_threshold
+        ):
+            return trans_c, None, False
         user_p = f"Source:\n{orig_c}\n\nCurrent {lang_name} Translation:\n{trans_c}" if orig_c else trans_c
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
@@ -956,7 +1048,11 @@ def correct_translation_entire_book(
                 return trans_c, cand.strip(), True
         return trans_c, None, False
 
-    corr_outs = _map_ordered_polish_pool(pages, _corr_page_worker)
+    def _on_corr_done(done_n: int, tot_n: int) -> None:
+        if progress_cb is not None:
+            progress_cb(done_n, tot_n, f"Step 1/4: Verified {done_n}/{tot_n} page(s)...")
+
+    corr_outs = _map_ordered_polish_pool(pages, _corr_page_worker, on_item_done=_on_corr_done)
     for idx, (pg, c_out) in enumerate(zip(pages, corr_outs), start=1):
         p_num = int(pg.get("page_number") or idx)
         if progress_cb is not None:
@@ -991,6 +1087,8 @@ def humanize_literary_entire_book(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     book_bible_terms: Optional[Sequence[str]] = None,
+    skip_clean_pages: bool = False,
+    clean_score_threshold: float = 92.0,
 ) -> Dict[str, Any]:
     """
     Step 4: Source-grounded literary polish transforming literal MT into authentic,
@@ -1019,6 +1117,12 @@ def humanize_literary_entire_book(
         trans_h = str(pg_h.get("translated_text") or "").strip()
         if not trans_h or pg_h.get("is_human_locked"):
             return None
+        if skip_clean_pages:
+            det_clean = fix_indic_punctuation_and_spacing(trans_h, target_lang=target_lang)
+            if _is_page_already_publication_clean(
+                orig_h, det_clean, target_lang=target_lang, threshold=clean_score_threshold
+            ):
+                return trans_h, det_clean, False
         user_p = f"Source:\n{orig_h}\n\nDraft {lang_name} Translation:\n{trans_h}" if orig_h else trans_h
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
@@ -1036,7 +1140,11 @@ def humanize_literary_entire_book(
         cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans_h), target_lang=target_lang)
         return trans_h, cleaned, False
 
-    hum_outs = _map_ordered_polish_pool(pages, _hum_page_worker)
+    def _on_hum_done(done_n: int, tot_n: int) -> None:
+        if progress_cb is not None:
+            progress_cb(done_n, tot_n, f"Step 4/4: Literary polish — {done_n}/{tot_n} page(s)...")
+
+    hum_outs = _map_ordered_polish_pool(pages, _hum_page_worker, on_item_done=_on_hum_done)
     for idx, (pg, h_out) in enumerate(zip(pages, hum_outs), start=1):
         p_num = int(pg.get("page_number") or idx)
         if progress_cb is not None:
@@ -1130,6 +1238,8 @@ def run_complete_book_ai_pipeline(
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     unified_single_pass: bool = True,
     glossary: Optional[Sequence[Dict[str, Any]]] = None,
+    skip_clean_pages: bool = False,
+    clean_score_threshold: float = 92.0,
 ) -> Dict[str, Any]:
     """
     1-Click Hero Pipeline across the entire book:
@@ -1178,6 +1288,37 @@ def run_complete_book_ai_pipeline(
         improved_n = 0
         llm_n = 0
         fallback_n = 0
+        skipped_clean_n = 0
+
+        # Pre-filter clean (>=92) pages in <0.2s when `skip_clean_pages=True` so we ONLY invoke
+        # Ollama on pages that actually have defects (zero wasted GPU compute on 100/100 pages!).
+        flagged_indices: List[int] = []
+        pre_cleaned_by_idx: Dict[int, str] = {}
+        if skip_clean_pages:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.04, f"Scanning {total} page(s) to target only pages needing AI polish (<{clean_score_threshold:.0f}/100)...")
+                except Exception:
+                    pass
+            for idx_p, pg_p in enumerate(pages):
+                orig_p = str(pg_p.get("original_text") or "").strip()
+                trans_p = str(pg_p.get("translated_text") or "").strip()
+                if not trans_p or pg_p.get("is_human_locked"):
+                    continue
+                det_p = fix_indic_punctuation_and_spacing(trans_p, target_lang=target_lang)
+                if _is_page_already_publication_clean(
+                    orig_p, det_p, target_lang=target_lang, threshold=clean_score_threshold
+                ):
+                    pre_cleaned_by_idx[idx_p] = det_p
+                    skipped_clean_n += 1
+                else:
+                    flagged_indices.append(idx_p)
+        else:
+            flagged_indices = [
+                idx_p for idx_p, pg_p in enumerate(pages)
+                if str(pg_p.get("translated_text") or "").strip() and not pg_p.get("is_human_locked")
+            ]
+
         def _unified_page_worker(pg_u: Dict[str, Any]) -> Optional[Tuple[str, str, bool]]:
             orig_u = str(pg_u.get("original_text") or "").strip()
             trans_u = str(pg_u.get("translated_text") or "").strip()
@@ -1201,17 +1342,42 @@ def run_complete_book_ai_pipeline(
             cleaned = fix_indic_punctuation_and_spacing(join_broken_lines(trans_u), target_lang=target_lang)
             return trans_u, cleaned, False
 
-        uni_outs = _map_ordered_polish_pool(pages, _unified_page_worker)
-        for idx, (pg, u_out) in enumerate(zip(pages, uni_outs), start=1):
-            p_num = int(pg.get("page_number") or idx)
+        flagged_pages = [pages[i] for i in flagged_indices]
+
+        def _on_uni_done(done_n: int, tot_n: int) -> None:
+            if progress_cb is not None:
+                progress_cb(
+                    min(0.75, 0.05 + 0.70 * (done_n / float(max(1, tot_n)))),
+                    f"Unified Publication Pass — Polished {done_n}/{tot_n} flagged page(s) ({skipped_clean_n} already clean)...",
+                )
+
+        if flagged_pages:
             if progress_cb is not None:
                 try:
                     progress_cb(
-                        min(0.75, 0.75 * (idx / float(max(1, total)))),
-                        f"Unified Publication Pass (Fidelity + Grammar + Human Polish) — Page {p_num}/{total}...",
+                        0.05,
+                        f"Polishing {len(flagged_pages)} flagged page(s) ({skipped_clean_n}/{total} already >= {clean_score_threshold:.0f}/100)...",
                     )
                 except Exception:
                     pass
+            flagged_outs = _map_ordered_polish_pool(flagged_pages, _unified_page_worker, on_item_done=_on_uni_done)
+        else:
+            flagged_outs = []
+            if progress_cb is not None:
+                try:
+                    progress_cb(0.75, f"All {total} page(s) already score >= {clean_score_threshold:.0f}/100 — 0 redundant LLM calls needed!")
+                except Exception:
+                    pass
+
+        uni_by_idx: Dict[int, Optional[Tuple[str, str, bool]]] = {
+            f_idx: u_out for f_idx, u_out in zip(flagged_indices, flagged_outs)
+        }
+        for c_idx, det_txt in pre_cleaned_by_idx.items():
+            orig_tr_c = str(pages[c_idx].get("translated_text") or "").strip()
+            uni_by_idx[c_idx] = (orig_tr_c, det_txt, False)
+
+        for idx0, pg in enumerate(pages):
+            u_out = uni_by_idx.get(idx0)
             if u_out is None:
                 continue
             trans, new_txt, accepted = u_out

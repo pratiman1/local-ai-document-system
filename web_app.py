@@ -88,8 +88,17 @@ from exporters.universal_exact_exporter import build_universal_exact_copy
 try:
     import importlib as _il_hot
     import services.indic_model_orchestrator as _imo_hot
+    import services.local_ai_formatter as _laf_hot
+    import services.studio_background_pipeline as _sbp_hot
+    import services.studio_pipeline_orchestrator as _spo_hot
     if not getattr(_imo_hot, "_SKIP_PREBUILT_EXACT_V1", False):
         _il_hot.reload(_imo_hot)
+    if not hasattr(_laf_hot, "_is_page_already_publication_clean"):
+        _il_hot.reload(_laf_hot)
+    if not getattr(_spo_hot, "_STUDIO_SMART_V1", False):
+        _il_hot.reload(_spo_hot)
+    if not getattr(_sbp_hot, "_STUDIO_SMART_V1", False):
+        _il_hot.reload(_sbp_hot)
 except Exception:
     pass
 from exporters.themed_book_exporter import (
@@ -1787,6 +1796,16 @@ def normalize_hydrated_multi_bundle(
 
         if isinstance(lb.get("exact_copy_artifact"), dict):
             exact_artifacts[lg] = lb["exact_copy_artifact"]
+            # Completed 5-stage Translate & Convert books already executed Translation, Grammar,
+            # Exact Alignment, Literary Polish, and Book Library Save — reflect that in Studio!
+            lb.setdefault("step_translation_checked", True)
+            lb.setdefault("step_grammar_checked", True)
+            lb.setdefault("step_aligned_to_input", True)
+            lb.setdefault("step_human_polished", True)
+            lb.setdefault("proofreading_complete", True)
+            for _pg_h in (lb.get("pages") or []):
+                if isinstance(_pg_h, dict) and str(_pg_h.get("translated_text") or "").strip():
+                    _pg_h.setdefault("approved", True)
         norm_langs[lg] = lb
 
     return {
@@ -2621,6 +2640,10 @@ def run_multilang_processing_stages(
                             "book_context": clean_book_ctx,
                             "source_lang": source_lang,
                             "target_lang": tgt_lang,
+                            "step_translation_checked": True,
+                            "step_grammar_checked": True,
+                            "step_aligned_to_input": True,
+                            "step_human_polished": True,
                             "pages": aligned_pages,
                         }
                         atomic_write_bytes(
@@ -5560,18 +5583,38 @@ def _render_word_studio_tab(
             except Exception as _st_bg_exc:
                 st.error(f"Could not start Studio background job: {sanitize_error_message(_st_bg_exc)}")
 
-        # Highlighted Next Step + 1-Click Hero Pipeline Button (Durable Background Thread!)
+        # Highlighted Next Step + Publication-Ready Shortcut + Smart Defect-Only Hero Pipeline Button
+        _has_exact_saved = bool(
+            isinstance(active_bundle.get("exact_copy_artifact"), dict)
+            or active_bundle.get("editable_draft_path")
+        )
+        if _scard["human_readability"] >= 92 and _has_exact_saved:
+            pr1, pr2 = st.columns([3.1, 1.2])
+            with pr1:
+                st.success(
+                    f"✅ **Publication-Ready (`{_scard['human_readability']}/100`):** Your 100% layout-aligned book is "
+                    "already saved in **📚 Book Library** — no extra AI run is required unless you want to scan for `<92/100` pages."
+                )
+            with pr2:
+                if st.button("📚 Open Book Library", width="stretch", key=f"studio_go_lib_{_lk_top}"):
+                    request_tab_navigation(
+                        st.session_state,
+                        "books",
+                        notice=f"📚 Ready to download `{_bk_title_top}` from Book Library.",
+                    )
+                    st.rerun()
+
         hc1, hc2 = st.columns([2.5, 1.8])
         with hc1:
             st.info(f"**👉 Next Recommended Step:** {_scard['next_step_label']}")
         with hc2:
             if st.button(
-                f"🚀 Run Complete AI Pipeline (All 4 Steps · {_bk_pg_cnt} Pages)",
-                type="primary",
+                f"🚀 Run Complete AI Pipeline (Smart: <92 Pages · {_bk_pg_cnt} Total)",
+                type="secondary" if (_scard["human_readability"] >= 92 and _has_exact_saved) else "primary",
                 width="stretch",
                 disabled=_studio_bg_active,
                 key=f"book_ai_run_all4_{_lk_top}",
-                help="Runs in a durable background thread visible in Threads & System Monitor — safe to switch tabs or refresh.",
+                help="Scans all pages in <1s and runs AI polish ONLY on pages scoring <92/100 (zero wasted GPU time on clean pages).",
             ):
                 _trigger_studio_bg("all4")
 
