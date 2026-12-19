@@ -98,7 +98,7 @@ def test_issue1_save_editor_bundle_writes_into_target_lang_subfolder(tmp_path: P
     from services.tenant_context import TenantJobContext
 
     sm = StorageManager(base_dir=tmp_path)
-    ctx = TenantJobContext(tenant_id="ten_demo", user_id="usr_demo", job_id="job_save_1")
+    ctx = TenantJobContext.from_verified_auth(tenant_id="ten_demo", user_id="usr_demo", job_id="job_save_1")
     book_root = tmp_path / "tenants" / "ten_demo" / "books" / "1_Advanced_Genetic_Analysis"
     (book_root / "hin").mkdir(parents=True, exist_ok=True)
     stale_root_copy = book_root / "1-Advanced-Genetic-Analysis_EN-to-HI_EXACT-DRAFT_20261217_v1.txt"
@@ -223,7 +223,7 @@ def test_issue3_resolve_job_download_bytes_supports_selected_lang(tmp_path: Path
     from services.tenant_context import TenantJobContext
 
     sm = StorageManager(base_dir=tmp_path)
-    ctx = TenantJobContext(tenant_id="ten_ml", user_id="usr_ml", job_id="job_ml_1")
+    ctx = TenantJobContext.from_verified_auth(tenant_id="ten_ml", user_id="usr_ml", job_id="job_ml_1")
     b_root = tmp_path / "tenants" / "ten_ml" / "books" / "My_Bio_Book"
     (b_root / "hin").mkdir(parents=True, exist_ok=True)
     (b_root / "tel").mkdir(parents=True, exist_ok=True)
@@ -495,3 +495,41 @@ def test_issue2_and_6_in_place_resume_preserves_same_job_id_and_selected_model(t
     assert row2["checkpoint_data"]["selected_model_id"] == "indictrans2_1b"
     assert "hin" in row2["checkpoint_data"]["released_languages"]
     assert len(store.list_jobs_for_user(user_id="usr_1", tenant_id="ten_1")) == 1
+
+
+def test_step3_hydrated_multi_bundle_has_page_count_doc_stem_and_exact_artifact(tmp_path: Path) -> None:
+    from web_app import normalize_hydrated_multi_bundle
+
+    books_root = tmp_path / "books"
+    hi_dir = books_root / "1_Advanced_Genetic_Analysis" / "hin"
+    hi_dir.mkdir(parents=True, exist_ok=True)
+    hi_pdf = hi_dir / "1-Advanced-Genetic-Analysis_EN-to-HI_EXACT-DRAFT_20261219_v1.pdf"
+    hi_pdf.write_bytes(b"%PDF-1.4 SAMPLE_HI_PDF")
+
+    langs_map = {
+        "hin": {
+            "pages": [
+                {"page_number": 1, "original_text": "Page 1", "translated_text": "पृष्ठ 1"},
+                {"page_number": 2, "original_text": "Page 2", "translated_text": "पृष्ठ 2"},
+            ],
+            "book_context": "1_Advanced_Genetic_Analysis",
+        }
+    }
+    mb = normalize_hydrated_multi_bundle(
+        original_filename="1. Advanced Genetic Analysis.pdf",
+        source_lang="eng",
+        languages=langs_map,
+        book_context="1_Advanced_Genetic_Analysis",
+        books_root=books_root,
+    )
+    # Must NEVER raise KeyError('page_count') or KeyError('doc_stem') in Step 3 / Step 4!
+    assert mb["page_count"] == 2
+    assert mb["doc_stem"] == "1_Advanced_Genetic_Analysis"
+    assert mb["book_context"] == "1_Advanced_Genetic_Analysis"
+    assert mb["original_filename"] == "1. Advanced Genetic Analysis.pdf"
+    assert mb["target_langs"] == ["hin"]
+    # Hydrated language bundle must also auto-attach on-disk exact_copy_artifact so Step 3 Download appears!
+    eart = mb["languages"]["hin"].get("exact_copy_artifact")
+    assert isinstance(eart, dict)
+    assert eart["path"] == str(hi_pdf)
+    assert eart["format_ext"] == ".pdf"

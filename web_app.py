@@ -1696,6 +1696,104 @@ def _text_matches_target_script(text: str, target_lang: str) -> bool:
     return is_target_script_clean(text, target_lang, max_foreign_ratio=0.15)
 
 
+def normalize_hydrated_multi_bundle(
+    *,
+    original_filename: str,
+    source_lang: str,
+    languages: Dict[str, Dict[str, Any]],
+    book_context: str = "",
+    released_languages: Optional[Dict[str, Any]] = None,
+    books_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Canonicalizes any hydrated/partial `multi_bundle` so Step 3 (`First-Time-Right Certification,
+    Exact Download & Review`) and Step 4 (`Save & Publish`) always have `page_count`, `doc_stem`,
+    `book_context`, `target_langs`, and on-disk `exact_copy_artifact` references.
+    """
+    clean_fn = str(original_filename or "document.pdf").strip() or "document.pdf"
+    doc_stem = sanitize_stem(Path(clean_fn).stem or "document", default="document")
+    first_lb = next(iter(languages.values()), {}) if languages else {}
+    clean_bctx = sanitize_stem(
+        str(book_context or first_lb.get("book_context") or doc_stem),
+        default="my_book",
+    )
+    page_count = max(
+        [int(lb.get("page_count") or len(lb.get("pages") or [])) for lb in languages.values()] + [0]
+    )
+    mime_by_ext = {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".epub": "application/epub+zip",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".html": "text/html",
+    }
+    norm_langs: Dict[str, Dict[str, Any]] = {}
+    exact_artifacts: Dict[str, Dict[str, Any]] = {}
+    rel_map = released_languages if isinstance(released_languages, dict) else {}
+
+    for lg_raw, lb_in in (languages or {}).items():
+        lg = str(lg_raw or "").strip().lower()
+        if not lg or not isinstance(lb_in, dict):
+            continue
+        lb = dict(lb_in)
+        lb.setdefault("original_filename", clean_fn)
+        lb.setdefault("doc_stem", doc_stem)
+        lb.setdefault("book_context", clean_bctx)
+        lb.setdefault("source_lang", str(source_lang or "eng"))
+        lb.setdefault("target_lang", lg)
+        lb.setdefault("page_count", int(len(lb.get("pages") or []) or page_count))
+
+        if not isinstance(lb.get("exact_copy_artifact"), dict):
+            cand_path: Optional[Path] = None
+            rel_entry = rel_map.get(lg)
+            if isinstance(rel_entry, dict) and rel_entry.get("path"):
+                rp = Path(str(rel_entry["path"]))
+                if rp.is_file() and rp.stat().st_size > 0:
+                    cand_path = rp
+            if cand_path is None and books_root is not None:
+                try:
+                    lg_dir = resolve_within(Path(books_root), clean_bctx, lg)
+                    if lg_dir.is_dir():
+                        primary_files = sorted(
+                            (
+                                fp for fp in lg_dir.iterdir()
+                                if fp.is_file()
+                                and fp.suffix.lower() in mime_by_ext
+                                and fp.stat().st_size > 0
+                            ),
+                            key=lambda p: (0 if p.suffix.lower() == ".pdf" else 1, -p.stat().st_mtime),
+                        )
+                        if primary_files:
+                            cand_path = primary_files[0]
+                except Exception:
+                    cand_path = None
+            if cand_path is not None:
+                ext = cand_path.suffix.lower()
+                lb["exact_copy_artifact"] = {
+                    "path": str(cand_path),
+                    "filename": cand_path.name,
+                    "mime": mime_by_ext.get(ext, "application/octet-stream"),
+                    "format_ext": ext,
+                    "preserved_images": int(lb.get("preserved_images", 0)),
+                    "collision_count": int(lb.get("collision_count", 0)),
+                }
+
+        if isinstance(lb.get("exact_copy_artifact"), dict):
+            exact_artifacts[lg] = lb["exact_copy_artifact"]
+        norm_langs[lg] = lb
+
+    return {
+        "original_filename": clean_fn,
+        "doc_stem": doc_stem,
+        "book_context": clean_bctx,
+        "source_lang": str(source_lang or "eng"),
+        "target_langs": list(norm_langs.keys()),
+        "page_count": page_count,
+        "languages": norm_langs,
+        "exact_artifacts": exact_artifacts,
+    }
+
+
 def _resolve_exact_artifact_bytes(eart: Optional[Dict[str, Any]]) -> Tuple[bytes, str]:
     """
     Returns verified downloadable bytes for an exact-copy artifact, falling back to
@@ -4185,13 +4283,15 @@ def _render_bg_tracker_body(
                                 )
                                 if isinstance(_rel_bundle, dict) and _rel_bundle.get("pages"):
                                     _rel_bundle["origin_route"] = "Translate & Convert (Step 2 — Released Edition)"
-                                    st.session_state["processed_bundle"] = _rel_bundle
-                                    st.session_state["multi_bundle"] = {
-                                        "original_filename": latest.get("original_filename", "document.pdf"),
-                                        "source_lang": latest.get("source_lang", "eng"),
-                                        "target_langs": [_rlg],
-                                        "languages": {_rlg: _rel_bundle},
-                                    }
+                                    _norm_rel_mb = normalize_hydrated_multi_bundle(
+                                        original_filename=str(latest.get("original_filename") or "document.pdf"),
+                                        source_lang=str(latest.get("source_lang") or "eng"),
+                                        languages={_rlg: _rel_bundle},
+                                        book_context=str(latest.get("book_context") or ""),
+                                        released_languages=_released_langs if isinstance(_released_langs, dict) else None,
+                                    )
+                                    st.session_state["processed_bundle"] = _norm_rel_mb["languages"][_rlg]
+                                    st.session_state["multi_bundle"] = _norm_rel_mb
                                     st.session_state.pop("word_active_page", None)
                                     request_tab_navigation(
                                         st.session_state,
@@ -4238,13 +4338,14 @@ def _render_bg_tracker_body(
                     bg_runner.cancel_job(current_user.tenant_id, latest["job_id"], user_id=current_user.user_id)
                     if isinstance(_part_bundle, dict) and _part_bundle.get("pages"):
                         _t_lg = str(_part_bundle.get("target_lang") or (latest.get("target_langs") or ["hin"])[0])
-                        st.session_state["processed_bundle"] = _part_bundle
-                        st.session_state["multi_bundle"] = {
-                            "original_filename": latest.get("original_filename", "document.pdf"),
-                            "source_lang": latest.get("source_lang", "eng"),
-                            "target_langs": [_t_lg],
-                            "languages": {_t_lg: _part_bundle},
-                        }
+                        _norm_part_mb = normalize_hydrated_multi_bundle(
+                            original_filename=str(latest.get("original_filename") or "document.pdf"),
+                            source_lang=str(latest.get("source_lang") or "eng"),
+                            languages={_t_lg: _part_bundle},
+                            book_context=str(latest.get("book_context") or ""),
+                        )
+                        st.session_state["processed_bundle"] = _norm_part_mb["languages"][_t_lg]
+                        st.session_state["multi_bundle"] = _norm_part_mb
                         st.session_state["pipeline_step"] = 3
                     st.session_state.pop("active_bg_job_id", None)
                     st.rerun()
@@ -11481,13 +11582,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 return
             _avail_hydrated = list(_langs_map.keys())
             _pick_lg = _j_tgt if _j_tgt in _langs_map else _avail_hydrated[0]
-            st.session_state["processed_bundle"] = _langs_map[_pick_lg]
-            st.session_state["multi_bundle"] = {
-                "original_filename": _fn_common,
-                "source_lang": str(jrec.get("source_lang") or "eng"),
-                "target_langs": _avail_hydrated,
-                "languages": _langs_map,
-            }
+            _hyd_books_root = None
+            try:
+                _ctx_hyd_b = auth_db.mint_verified_context_for_session(session_token)
+                _hyd_books_root = resolve_within(storage_manager.get_tenant_root(_ctx_hyd_b), "books")
+            except Exception:
+                _hyd_books_root = None
+            _norm_hyd_mb = normalize_hydrated_multi_bundle(
+                original_filename=_fn_common,
+                source_lang=str(jrec.get("source_lang") or "eng"),
+                languages=_langs_map,
+                book_context=str(_rj_ckpt.get("book_context") or _langs_map[_pick_lg].get("book_context") or ""),
+                released_languages=_rj_ckpt.get("released_languages") if isinstance(_rj_ckpt.get("released_languages"), dict) else None,
+                books_root=_hyd_books_root,
+            )
+            st.session_state["processed_bundle"] = _norm_hyd_mb["languages"][_pick_lg]
+            st.session_state["multi_bundle"] = _norm_hyd_mb
             st.session_state["word_active_lang"] = _pick_lg
             st.session_state.pop("studio_local_bundle", None)
             st.session_state["_pending_studio_source_mode"] = "conversion"
@@ -12760,7 +12870,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
         multi_bundle = st.session_state.get("multi_bundle")
         if multi_bundle is not None and multi_bundle.get("languages"):
             st.divider()
-            avail_langs = multi_bundle["target_langs"]
+            avail_langs = [
+                lg
+                for lg in (multi_bundle.get("target_langs") or list(multi_bundle["languages"].keys()))
+                if lg in multi_bundle["languages"]
+            ] or list(multi_bundle["languages"].keys())
             ready_langs = [
                 lg for lg in avail_langs if multi_bundle["languages"][lg].get("proofreading_complete")
             ]
@@ -13228,9 +13342,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             except Exception as _nf_push_exc:
                                 st.error(f"Ingestion failed: {sanitize_error_message(_nf_push_exc)}")
                     st.divider()
+                _mb_orig_fn = str(
+                    multi_bundle.get("original_filename")
+                    or (multi_bundle["languages"].get(avail_langs[0]) or {}).get("original_filename")
+                    or "document.pdf"
+                )
+                _mb_page_cnt = int(
+                    multi_bundle.get("page_count")
+                    or max(
+                        (len((multi_bundle["languages"].get(lg) or {}).get("pages") or []) for lg in avail_langs),
+                        default=0,
+                    )
+                )
                 st.write(
-                    f"**Document:** `{multi_bundle['original_filename']}` · "
-                    f"**Pages:** {multi_bundle['page_count']} · "
+                    f"**Document:** `{_mb_orig_fn}` · "
+                    f"**Pages:** {_mb_page_cnt} · "
                     f"**Proofread:** {len(ready_langs)} / {len(avail_langs)} language(s)"
                 )
                 p13_summary = format_phase13_telemetry_summary(
@@ -13419,8 +13545,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             disabled=(not save_local_book),
                         )
                         if save_local_book:
+                            _mb_doc_stem = str(
+                                multi_bundle.get("doc_stem")
+                                or Path(str(multi_bundle.get("original_filename") or "my_book")).stem
+                                or "my_book"
+                            )
                             st.caption(
-                                f"Local folder: `books/{sanitize_stem(final_book_ctx or multi_bundle['doc_stem'])}/<lang>/`"
+                                f"Local folder: `books/{sanitize_stem(final_book_ctx or _mb_doc_stem)}/<lang>/`"
                             )
 
                     if st.button(
@@ -14581,13 +14712,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                                 pass
                                     if _rev_langs_map:
                                         _pick_rev_lg = _rev_lg if _rev_lg in _rev_langs_map else next(iter(_rev_langs_map.keys()))
-                                        st.session_state["processed_bundle"] = _rev_langs_map[_pick_rev_lg]
-                                        st.session_state["multi_bundle"] = {
-                                            "original_filename": job.get("original_filename", "document.pdf"),
-                                            "source_lang": job.get("source_lang", "eng"),
-                                            "target_langs": list(_rev_langs_map.keys()),
-                                            "languages": _rev_langs_map,
-                                        }
+                                        _rev_books_root = None
+                                        try:
+                                            _ctx_rev_b = auth_db.mint_verified_context_for_session(session_token)
+                                            _rev_books_root = resolve_within(storage_manager.get_tenant_root(_ctx_rev_b), "books")
+                                        except Exception:
+                                            _rev_books_root = None
+                                        _norm_rev_mb = normalize_hydrated_multi_bundle(
+                                            original_filename=str(job.get("original_filename") or "document.pdf"),
+                                            source_lang=str(job.get("source_lang") or "eng"),
+                                            languages=_rev_langs_map,
+                                            book_context=str(_ck_rev.get("book_context") or job.get("book_slug") or ""),
+                                            released_languages=_ck_rev.get("released_languages") if isinstance(_ck_rev.get("released_languages"), dict) else None,
+                                            books_root=_rev_books_root,
+                                        )
+                                        st.session_state["processed_bundle"] = _norm_rev_mb["languages"][_pick_rev_lg]
+                                        st.session_state["multi_bundle"] = _norm_rev_mb
                                         st.session_state["word_active_lang"] = _pick_rev_lg
                                         st.session_state.pop("studio_local_bundle", None)
                                         st.session_state["_pending_studio_source_mode"] = "conversion"
