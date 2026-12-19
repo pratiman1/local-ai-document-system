@@ -2625,30 +2625,74 @@ def run_multilang_processing_stages(
                     except Exception:
                         pass
 
-                    # Seed Translation Memory with already-translated Stage 2 paragraphs so
-                    # Exact Same-Format Copy gets instant 0ms cache hits instead of re-translating!
+                    # Seed Translation Memory with already-translated Stage 2/3 units & paragraphs so
+                    # Exact Same-Format Copy gets instant 0ms cache hits instead of re-translating 3,000+ regions!
                     if active_tm_cache is not None:
                         try:
-                            _seed_pairs: List[Tuple[str, str]] = []
-                            for _sp in aligned_pages:
-                                _s_paras = [x.strip() for x in str(_sp.get("original_text") or "").split("\n") if x.strip()]
-                                _t_paras = [x.strip() for x in str(_sp.get("translated_text") or "").split("\n") if x.strip()]
-                                if len(_s_paras) == len(_t_paras):
-                                    for _so, _to in zip(_s_paras, _t_paras):
-                                        if not _text_matches_target_script(_to, tgt_lang):
-                                            continue
-                                        _nk = compute_tm_key(
+                            _tp_by_pnum: Dict[int, Dict[str, Any]] = {
+                                int(_tp_i.get("page_number", _idx_tp + 1)): _tp_i
+                                for _idx_tp, _tp_i in enumerate(translated_pages or [])
+                            }
+                            _seed_map: Dict[str, str] = {}
+
+                            def _add_seed_pair(_src_seg: str, _tgt_seg: str) -> None:
+                                _s_clean = (_src_seg or "").strip()
+                                _t_clean = (_tgt_seg or "").strip()
+                                if not _s_clean or not _t_clean:
+                                    return
+                                if not _text_matches_target_script(_t_clean, tgt_lang):
+                                    return
+                                for _variant in (
+                                    normalize_segment_text(_s_clean),
+                                    normalize_segment_text(re.sub(r"\s+", " ", _s_clean)),
+                                ):
+                                    if _variant:
+                                        _nk_v = compute_tm_key(
                                             tenant_id=lang_ctx.tenant_id,
                                             source_lang=source_lang,
                                             target_lang=tgt_lang,
                                             domain=domain_profile,
-                                            text=normalize_segment_text(_so),
+                                            text=_variant,
                                         )
-                                        _seed_pairs.append((_nk, _to))
-                            if _seed_pairs:
-                                active_tm_cache.put_many(lang_ctx.tenant_id, _seed_pairs)
-                        except Exception:
-                            pass
+                                        _seed_map[_nk_v] = _t_clean
+
+                            for _sp in aligned_pages:
+                                _pnum_sp = int(_sp.get("page_number", 0) or 0)
+                                _tp_orig = _tp_by_pnum.get(_pnum_sp) or {}
+                                _raw_units = _tp_orig.get("units") or _tp_orig.get("translated_blocks") or []
+                                _valid_units: List[Tuple[str, str]] = []
+                                for _u_item in _raw_units:
+                                    if not isinstance(_u_item, dict):
+                                        continue
+                                    _u_src = str(_u_item.get("english_text") or _u_item.get("text") or "").strip()
+                                    _u_tgt = str(_u_item.get("translated_text") or _u_item.get("hindi_text") or "").strip()
+                                    if _u_src and _u_tgt:
+                                        _valid_units.append((_u_src, _u_tgt))
+
+                                _aligned_paras = [
+                                    x.strip()
+                                    for x in re.split(r"\n\s*\n", str(_sp.get("translated_text") or "").replace("\r\n", "\n"))
+                                    if x.strip()
+                                ]
+                                if _valid_units:
+                                    if len(_aligned_paras) == len(_valid_units):
+                                        for (_u_src, _u_tgt_s2), _u_tgt_s4 in zip(_valid_units, _aligned_paras):
+                                            _add_seed_pair(_u_src, _u_tgt_s4 or _u_tgt_s2)
+                                    else:
+                                        for _u_src, _u_tgt_s2 in _valid_units:
+                                            _add_seed_pair(_u_src, _u_tgt_s2)
+
+                                _s_paras = [x.strip() for x in str(_sp.get("original_text") or "").split("\n") if x.strip()]
+                                _t_paras = [x.strip() for x in str(_sp.get("translated_text") or "").split("\n") if x.strip()]
+                                if len(_s_paras) == len(_t_paras):
+                                    for _so, _to in zip(_s_paras, _t_paras):
+                                        _add_seed_pair(_so, _to)
+
+                            if _seed_map:
+                                active_tm_cache.put_many(lang_ctx.tenant_id, list(_seed_map.items()))
+                        except Exception as _tm_seed_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_tm_inc
+                            _rec_tm_inc("web_app", "seed_stage4_tm_from_units", _tm_seed_exc, severity="debug")
 
                     # Auto-build Exact Same-Format Translated Copy (preserving 100% of pictures & layout)
                     stage_profiler.switch_stage("pdf_build")
@@ -8159,11 +8203,25 @@ def _render_threads_and_cloud_advisor_tab(
         c3.metric("Completed", str(summary["completed"]))
         c4.metric("Failed (Errors)", str(summary["failed"]))
 
-        oc1, oc2, oc3, oc4 = st.columns(4)
-        oc1.metric("OS CPU", f"{os_m['cpu_percent']}%", f"{os_m['cpu_count']} cores")
-        oc2.metric("System RAM", f"{os_m['ram_percent']}%", f"{os_m['ram_used_gb']} / {os_m['ram_total_gb']} GB")
-        oc3.metric("App RSS", f"{os_m['process_rss_mb']} MB")
-        oc4.metric("Disk Free", f"{os_m['disk_free_gb']} GB")
+        from services.elastic_resource_scheduler import probe_live_infra_metrics as _probe_gpu_thr
+        _thr_live_m = _probe_gpu_thr()
+        if _thr_live_m.get("cuda_available") or float(_thr_live_m.get("vram_total_gb") or 0.0) > 0.0:
+            oc1, oc2, oc3, oc4, oc5 = st.columns(5)
+            oc1.metric("OS CPU", f"{os_m['cpu_percent']}%", f"{os_m['cpu_count']} cores")
+            oc2.metric("System RAM", f"{os_m['ram_percent']}%", f"{os_m['ram_used_gb']} / {os_m['ram_total_gb']} GB")
+            oc3.metric(
+                "GPU Load",
+                f"{_thr_live_m.get('gpu_util_pct', 0.0):.0f}%",
+                f"{_thr_live_m.get('vram_used_gb', 0.0):.1f}/{_thr_live_m.get('vram_total_gb', 0.0):.0f} GB · {_thr_live_m.get('gpu_power_w', 0.0):.0f}W",
+            )
+            oc4.metric("App RSS", f"{os_m['process_rss_mb']} MB")
+            oc5.metric("Disk Free", f"{os_m['disk_free_gb']} GB")
+        else:
+            oc1, oc2, oc3, oc4 = st.columns(4)
+            oc1.metric("OS CPU", f"{os_m['cpu_percent']}%", f"{os_m['cpu_count']} cores")
+            oc2.metric("System RAM", f"{os_m['ram_percent']}%", f"{os_m['ram_used_gb']} / {os_m['ram_total_gb']} GB")
+            oc3.metric("App RSS", f"{os_m['process_rss_mb']} MB")
+            oc4.metric("Disk Free", f"{os_m['disk_free_gb']} GB")
 
         rows = thread_registry.list_threads(
             tenant_id=current_user.tenant_id,
@@ -8432,12 +8490,25 @@ def _render_admin_governance_tab(
         _el_m = _el_alloc["metrics"]
         _el_pol = _get_el_pol()
 
-        em1, em2, em3, em4, em5 = st.columns(5)
-        em1.metric("CPU Usage", f"{_el_m['cpu_usage_pct']}%", f"{_el_m['cpu_cores']} vCPU")
-        em2.metric("RAM Usage", f"{_el_m['ram_usage_pct']}%", f"{_el_m['available_ram_gb']:.1f} / {_el_m['total_ram_gb']:.1f} GB free")
-        em3.metric("Elastic Mode", _el_alloc["mode_badge"].split(" ", 1)[-1], f"Threads: {_el_alloc['torch_threads']} · Batch: {_el_alloc['indictrans_batch_size']}")
-        em4.metric("Running Jobs", f"{_q_sum['active_count']} / {_el_alloc['max_concurrent_jobs']}", f"Workers: {_el_alloc['parallel_workers']}")
-        em5.metric("FIFO Queue", str(_q_sum["queued_count"]), "Auto-Starts When Free")
+        if _el_m.get("cuda_available") or float(_el_m.get("vram_total_gb") or 0.0) > 0.0:
+            em1, em2, em_gpu, em3, em4, em5 = st.columns(6)
+            em1.metric("CPU Usage", f"{_el_m['cpu_usage_pct']}%", f"{_el_m['cpu_cores']} vCPU")
+            em2.metric("RAM Usage", f"{_el_m['ram_usage_pct']}%", f"{_el_m['available_ram_gb']:.1f} / {_el_m['total_ram_gb']:.1f} GB free")
+            em_gpu.metric(
+                "GPU Usage",
+                f"{_el_m.get('gpu_util_pct', 0.0):.0f}%",
+                f"{_el_m.get('vram_used_gb', 0.0):.1f}/{_el_m.get('vram_total_gb', 0.0):.0f} GB · {_el_m.get('gpu_power_w', 0.0):.0f}W",
+            )
+            em3.metric("Elastic Mode", _el_alloc["mode_badge"].split(" ", 1)[-1], f"Threads: {_el_alloc['torch_threads']} · Batch: {_el_alloc['indictrans_batch_size']}")
+            em4.metric("Running Jobs", f"{_q_sum['active_count']} / {_el_alloc['max_concurrent_jobs']}", f"Workers: {_el_alloc['parallel_workers']}")
+            em5.metric("FIFO Queue", str(_q_sum["queued_count"]), "Auto-Starts When Free")
+        else:
+            em1, em2, em3, em4, em5 = st.columns(5)
+            em1.metric("CPU Usage", f"{_el_m['cpu_usage_pct']}%", f"{_el_m['cpu_cores']} vCPU")
+            em2.metric("RAM Usage", f"{_el_m['ram_usage_pct']}%", f"{_el_m['available_ram_gb']:.1f} / {_el_m['total_ram_gb']:.1f} GB free")
+            em3.metric("Elastic Mode", _el_alloc["mode_badge"].split(" ", 1)[-1], f"Threads: {_el_alloc['torch_threads']} · Batch: {_el_alloc['indictrans_batch_size']}")
+            em4.metric("Running Jobs", f"{_q_sum['active_count']} / {_el_alloc['max_concurrent_jobs']}", f"Workers: {_el_alloc['parallel_workers']}")
+            em5.metric("FIFO Queue", str(_q_sum["queued_count"]), "Auto-Starts When Free")
 
         ec1, ec2, ec3, ec4 = st.columns([1.2, 1.3, 1.3, 1.2])
         with ec1:

@@ -127,12 +127,28 @@ def probe_live_infra_metrics() -> Dict[str, Any]:
 
     cuda_available = False
     gpu_rec_bs = 0
+    gpu_name = ""
+    gpu_util_pct = 0.0
+    gpu_mem_util_pct = 0.0
+    vram_used_gb = 0.0
+    vram_total_gb = 0.0
+    gpu_power_w = 0.0
     try:
         from services.hardware_accelerator import detect_hardware_profile
         _hp = detect_hardware_profile()
+        gpu_name = str(_hp.get("gpu_name") or "")
+        vram_total_gb = round(float(_hp.get("vram_total_gb") or 0.0), 2)
         if _hp.get("device") == "cuda" and _hp.get("cuda_available"):
             cuda_available = True
             gpu_rec_bs = int(_hp.get("recommended_batch_size") or 64)
+        if cuda_available or vram_total_gb > 0.0:
+            from services.gpu_stage_profiler import _default_query_nvidia_smi
+            _smi = _default_query_nvidia_smi()
+            if isinstance(_smi, dict):
+                gpu_util_pct = round(float(_smi.get("gpu_util_pct") or 0.0), 1)
+                gpu_mem_util_pct = round(float(_smi.get("mem_util_pct") or 0.0), 1)
+                vram_used_gb = round(float(_smi.get("vram_used_mib") or 0.0) / 1024.0, 2)
+                gpu_power_w = round(float(_smi.get("power_w") or 0.0), 1)
     except Exception as _sup_exc:
         from services.runtime_incident_store import record_runtime_incident as _rec_inc
         _rec_inc("services.elastic_resource_scheduler", "probe_gpu_profile", _sup_exc, severity="debug")
@@ -149,6 +165,12 @@ def probe_live_infra_metrics() -> Dict[str, Any]:
         "headroom_status": headroom,
         "cuda_available": cuda_available,
         "recommended_gpu_batch_size": gpu_rec_bs,
+        "gpu_name": gpu_name,
+        "gpu_util_pct": gpu_util_pct,
+        "gpu_mem_util_pct": gpu_mem_util_pct,
+        "vram_used_gb": vram_used_gb,
+        "vram_total_gb": vram_total_gb,
+        "gpu_power_w": gpu_power_w,
     }
 
 

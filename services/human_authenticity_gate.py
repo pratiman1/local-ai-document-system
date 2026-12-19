@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -518,6 +519,10 @@ def run_blind_human_authenticity_certification(
     )
 
     llm_budget = max(0, int(max_llm_pages))
+
+    # Pass 1: Fast deterministic pre-audit + anti-calque cleanup + exact ascending LLM budget selection
+    pre_states: List[Dict[str, Any]] = []
+    llm_tasks: List[Tuple[int, str, str, str]] = []
     prev_p_num: Optional[int] = None
     prev_tr_tail = ""
     for idx, pg in enumerate(updated_pages):
@@ -533,19 +538,14 @@ def run_blind_human_authenticity_certification(
             page_number=p_num,
             prev_page_translated_tail=eff_prev_tail,
         )
-        final_rep = rep_before
+        is_locked = bool(pg.get("is_human_locked"))
+        needs_polish = (not is_locked) and bool(auto_polish and rep_before["score"] < int(target_score) and cur_tr.strip())
+        cleaned = ""
+        rep_clean: Optional[Dict[str, Any]] = None
+        token_map: Dict[str, str] = {}
+        use_llm = False
 
-        # Strictly honor `is_human_locked == True` — NEVER overwrite human-locked pages!
-        if bool(pg.get("is_human_locked")):
-            final_rep["score_before"] = rep_before["score"]
-            final_rep["human_locked"] = True
-            page_reports.append(final_rep)
-            prev_p_num = p_num
-            prev_tr_tail = cur_tr[-360:] if cur_tr else ""
-            continue
-
-        if auto_polish and rep_before["score"] < int(target_score) and cur_tr.strip():
-            # First apply fast deterministic anti-calque cleanup
+        if needs_polish:
             cleaned = _deterministic_anti_calque_cleanup(cur_tr, target_lang)
             rep_clean = audit_page_human_authenticity(
                 src,
@@ -554,26 +554,103 @@ def run_blind_human_authenticity_certification(
                 page_number=p_num,
                 prev_page_translated_tail=eff_prev_tail,
             )
-
-            candidate_text = cleaned
-            engine = "deterministic_rules"
-            token_map: Dict[str, str] = {}
             if rep_clean["score"] < int(target_score) and llm_budget > 0:
                 llm_budget -= 1
+                use_llm = True
                 hint = "; ".join(it["detail"] for it in rep_clean["issues"][:4])
                 masked_draft, token_map = mask_non_translatable_tokens(cleaned)
-                llm_out, engine = _call_active_humanizer_llm(
-                    src,
-                    masked_draft,
-                    target_lang=target_lang,
-                    tone_profile=tone_profile,
-                    issues_hint=hint,
-                    llm_fn=llm_fn,
-                )
+                llm_tasks.append((idx, src, masked_draft, hint))
+
+        pre_states.append({
+            "idx": idx,
+            "p_num": p_num,
+            "src": src,
+            "cur_tr": cur_tr,
+            "is_locked": is_locked,
+            "needs_polish": needs_polish,
+            "rep_before": rep_before,
+            "cleaned": cleaned,
+            "rep_clean": rep_clean,
+            "token_map": token_map,
+            "use_llm": use_llm,
+        })
+        prev_p_num = p_num
+        prev_tr_tail = cur_tr[-360:] if cur_tr else ""
+
+    # Pass 2: Fan out LLM polish calls concurrently across up to 16 workers (`LOCALAI_OLLAMA_PARALLEL`)
+    # propagating ContextVars so tenant isolation & request-scoped credentials stay 100% intact.
+    llm_results_by_idx: Dict[int, Tuple[str, str]] = {}
+    if llm_tasks:
+        try:
+            from services.local_ai_formatter import resolve_ollama_parallel_workers
+            max_llm_workers = max(1, min(16, int(resolve_ollama_parallel_workers())))
+        except Exception:
+            try:
+                max_llm_workers = max(1, min(16, int(os.environ.get("LOCALAI_OLLAMA_PARALLEL", "16"))))
+            except ValueError:
+                max_llm_workers = 4
+
+        def _run_one_llm(task_tuple: Tuple[int, str, str, str]) -> Tuple[int, str, str]:
+            t_idx, t_src, t_masked, t_hint = task_tuple
+            out_txt, eng_name = _call_active_humanizer_llm(
+                t_src,
+                t_masked,
+                target_lang=target_lang,
+                tone_profile=tone_profile,
+                issues_hint=t_hint,
+                llm_fn=llm_fn,
+            )
+            return t_idx, out_txt, eng_name
+
+        if len(llm_tasks) >= 2 and max_llm_workers >= 2:
+            import contextvars
+            from concurrent.futures import ThreadPoolExecutor
+
+            eff_w = min(len(llm_tasks), max_llm_workers)
+            with ThreadPoolExecutor(max_workers=eff_w) as pool:
+                futs = [
+                    pool.submit(contextvars.copy_context().run, _run_one_llm, task_t)
+                    for task_t in llm_tasks
+                ]
+                for fut in futs:
+                    r_idx, r_out, r_eng = fut.result()
+                    llm_results_by_idx[r_idx] = (r_out, r_eng)
+        else:
+            for task_t in llm_tasks:
+                r_idx, r_out, r_eng = _run_one_llm(task_t)
+                llm_results_by_idx[r_idx] = (r_out, r_eng)
+
+    # Pass 3: Deterministic mask-survival + zero-hallucination safety gate + sequential cross-page tail audit
+    prev_p_num = None
+    prev_tr_tail = ""
+    for st_item in pre_states:
+        idx = int(st_item["idx"])
+        pg = updated_pages[idx]
+        p_num = int(st_item["p_num"])
+        src = str(st_item["src"])
+        cur_tr = str(st_item["cur_tr"])
+        eff_prev_tail = prev_tr_tail if (prev_p_num is not None and p_num == prev_p_num + 1) else ""
+        rep_before = st_item["rep_before"]
+        final_rep = rep_before
+
+        if st_item["is_locked"]:
+            final_rep["score_before"] = rep_before["score"]
+            final_rep["human_locked"] = True
+            page_reports.append(final_rep)
+            prev_p_num = p_num
+            prev_tr_tail = cur_tr[-360:] if cur_tr else ""
+            continue
+
+        if st_item["needs_polish"]:
+            cleaned = str(st_item["cleaned"])
+            token_map = st_item["token_map"]
+            candidate_text = cleaned
+            engine = "deterministic_rules"
+            if st_item["use_llm"] and idx in llm_results_by_idx:
+                llm_out, engine = llm_results_by_idx[idx]
                 unmasked = unmask_non_translatable_tokens(llm_out, token_map)
                 candidate_text = _deterministic_anti_calque_cleanup(unmasked, target_lang)
 
-            # Mask-Survival + Zero-hallucination safety verification against original draft
             surv = verify_mask_survival(candidate_text, token_map)
             chk = safety.check_safety(src, cur_tr, candidate_text, target_lang=target_lang)
             if (

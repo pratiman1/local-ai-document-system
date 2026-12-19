@@ -671,6 +671,37 @@ def erase_text_region_adaptive(
     return bg_rgb, "bilinear_inpaint"
 
 
+def extract_diagram_candidate_labels(
+    image_bytes: bytes,
+    *,
+    source_lang: str = "eng",
+    min_conf: float = 55.0,
+    ocr_boxes_fn: Optional[Callable[[Image.Image, str], List[Dict[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Thread-safe CPU/Tesseract OCR label extraction pass for parallel diagram pipelines.
+    Returns grouped OCR label dicts (or `[]` for pure photos / tiny icons / oversized images).
+    """
+    if not image_bytes:
+        return []
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as pil_img:
+            w0, h0 = pil_img.size
+            if (w0 * h0) > MAX_DIAGRAM_PIXELS:
+                return []
+            if w0 < MIN_DIAGRAM_WIDTH_PX or h0 < MIN_DIAGRAM_HEIGHT_PX:
+                return []
+            pil_rgb = _to_rgb_white_bg(pil_img)
+    except Exception:
+        return []
+    raw_words = (
+        ocr_boxes_fn(pil_rgb, source_lang)
+        if ocr_boxes_fn is not None
+        else extract_diagram_word_boxes(pil_rgb, source_lang=source_lang, min_conf=min_conf)
+    )
+    return group_ocr_words_into_labels(raw_words, min_conf=min_conf)
+
+
 def translate_image_bytes(
     image_bytes: bytes,
     *,
@@ -687,6 +718,8 @@ def translate_image_bytes(
     label_overrides: Optional[Dict[int, str]] = None,
     vlm_escalate_fn: Optional[Callable[[bytes, List[Dict[str, Any]], str], Dict[int, str]]] = None,
     vlm_conf_threshold: float = 75.0,
+    pregrouped_labels: Optional[List[Dict[str, Any]]] = None,
+    pretranslated_label_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Translates text labels inside an embedded diagram or picture image in-place.
@@ -750,12 +783,15 @@ def translate_image_bytes(
             "labels": [],
         }
 
-    raw_words = (
-        ocr_boxes_fn(pil_rgb, source_lang)
-        if ocr_boxes_fn is not None
-        else extract_diagram_word_boxes(pil_rgb, source_lang=source_lang, min_conf=min_conf)
-    )
-    grouped_labels = group_ocr_words_into_labels(raw_words, min_conf=min_conf)
+    if pregrouped_labels is not None:
+        grouped_labels = [dict(g) for g in pregrouped_labels]
+    else:
+        raw_words = (
+            ocr_boxes_fn(pil_rgb, source_lang)
+            if ocr_boxes_fn is not None
+            else extract_diagram_word_boxes(pil_rgb, source_lang=source_lang, min_conf=min_conf)
+        )
+        grouped_labels = group_ocr_words_into_labels(raw_words, min_conf=min_conf)
     if not grouped_labels:
         return {
             "bytes": image_bytes,
@@ -795,15 +831,18 @@ def translate_image_bytes(
                 needs_human_review_count += 1
 
     source_texts = [item["text"] for item in grouped_labels]
-    translated_texts = _translate_diagram_labels(
-        source_texts,
-        translate_texts_fn=translate_texts_fn,
-        source_lang=source_lang,
-        target_lang=target_lang,
-        domain=domain,
-        tenant_id=tenant_id,
-        tm_cache=tm_cache,
-    )
+    if pretranslated_label_map is not None and all(st in pretranslated_label_map for st in source_texts):
+        translated_texts = [pretranslated_label_map[st] for st in source_texts]
+    else:
+        translated_texts = _translate_diagram_labels(
+            source_texts,
+            translate_texts_fn=translate_texts_fn,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            domain=domain,
+            tenant_id=tenant_id,
+            tm_cache=tm_cache,
+        )
 
     # Check if any label actually changed (applying optional glossary & human label_overrides)
     norm_glossary = {str(k).strip().lower(): str(v).strip() for k, v in (glossary or {}).items() if str(k).strip() and str(v).strip()}

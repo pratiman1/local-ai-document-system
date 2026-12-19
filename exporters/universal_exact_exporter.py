@@ -40,7 +40,11 @@ from xml.etree import ElementTree as ET
 
 import pymupdf
 
-from exporters.image_text_translator import translate_image_bytes
+from exporters.image_text_translator import (
+    _translate_diagram_labels,
+    extract_diagram_candidate_labels,
+    translate_image_bytes,
+)
 from exporters.layout_math import (
     ensure_scanned_page_text_region,
     is_rtl_language,
@@ -94,6 +98,11 @@ def _translate_embedded_pdf_images_detailed(
         max_unique_diagrams = 40
 
     try:
+        # Stage 1: Fast scan of all candidate raster xrefs & vector diagram crops in exact page order
+        candidates_by_key: Dict[str, Tuple[bytes, str]] = {}
+        placements: List[Tuple[int, pymupdf.Rect, str]] = []
+        unique_budget_used = 0
+
         for p_idx, page in enumerate(doc, start=1):
             if only_pages is not None and p_idx not in only_pages:
                 continue
@@ -105,46 +114,27 @@ def _translate_embedded_pdf_images_detailed(
                 if xref <= 0 or not bbox or len(bbox) != 4:
                     continue
                 rect = pymupdf.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
-                # Skip tiny decorative icons/bullets so they never consume diagram budget
                 if rect.width < 70.0 or rect.height < 40.0:
                     continue
                 covered_img_rects.append(rect)
-                if xref not in xref_cache:
-                    if len(xref_cache) >= max_unique_diagrams:
+                ckey = f"xref:{xref}"
+                if ckey not in candidates_by_key:
+                    if unique_budget_used >= max_unique_diagrams:
                         continue
+                    unique_budget_used += 1
                     try:
                         extracted = doc.extract_image(xref)
                     except Exception:
                         extracted = None
                     img_bytes = extracted.get("image") if isinstance(extracted, dict) else None
                     img_ext = str(extracted.get("ext") or "png").upper() if isinstance(extracted, dict) else "PNG"
-                    if not img_bytes:
-                        xref_cache[xref] = {"changed": False, "bytes": b"", "translated_count": 0}
-                    else:
-                        xref_cache[xref] = translate_image_bytes(
-                            img_bytes,
-                            translate_texts_fn=translate_texts_fn,
-                            source_lang=source_lang,
-                            target_lang=target_lang,
-                            domain=domain,
-                            tenant_id=tenant_id,
-                            tm_cache=tm_cache,
-                            output_format="JPEG" if img_ext in ("JPG", "JPEG") else "PNG",
-                            ocr_boxes_fn=ocr_boxes_fn,
-                        )
-                res = xref_cache[xref]
-                if res.get("changed") and res.get("bytes"):
-                    page.insert_image(rect, stream=res["bytes"], overlay=True)
-                    translated_images += 1
-                    translated_labels += int(res.get("translated_count") or 0)
-                    translated_pages.add(p_idx)
-                    any_modified = True
+                    fmt = "JPEG" if img_ext in ("JPG", "JPEG") else "PNG"
+                    candidates_by_key[ckey] = (img_bytes or b"", fmt)
+                if candidates_by_key[ckey][0]:
+                    placements.append((p_idx, rect, ckey))
 
-            # Vector-diagram fallback (PyMuPDF cluster_drawings): catches outlined-text vector
-            # diagrams (e.g. InDesign/CorelDraw pyramids & flowcharts with 0 raster xrefs and
-            # 0 native text blocks inside the diagram bbox). Pure text-free decorative shapes
-            # return changed=False and remain 100% untouched.
-            if hasattr(page, "cluster_drawings") and translated_images < max_unique_diagrams:
+            # Vector-diagram fallback (PyMuPDF cluster_drawings)
+            if hasattr(page, "cluster_drawings") and unique_budget_used < max_unique_diagrams:
                 try:
                     clusters = list(page.cluster_drawings() or [])
                 except Exception:
@@ -156,43 +146,125 @@ def _translate_embedded_pdf_images_detailed(
                         for b in (page.get_text("blocks") or [])
                         if len(b) >= 5 and str(b[4] or "").strip()
                     ]
-                    for cl in clusters:
+                    for cl_i, cl in enumerate(clusters):
+                        if unique_budget_used >= max_unique_diagrams:
+                            break
                         cr = pymupdf.Rect(cl)
                         if cr.width < 120.0 or cr.height < 70.0:
                             continue
-                        # Skip full-page decorative borders/frames
                         if (cr.width * cr.height) / pg_area >= 0.80:
                             continue
-                        # Skip clusters already covered by a raster image
                         if any((cr & ir).get_area() >= 0.5 * cr.get_area() for ir in covered_img_rects):
                             continue
-                        # Skip clusters that already contain native PDF text (already translated in Pass 2)
                         if any((cr & tr).get_area() >= 0.35 * tr.get_area() for tr in native_text_rects):
                             continue
                         try:
                             crop_pix = page.get_pixmap(clip=cr, dpi=200, alpha=False)
                             crop_png = crop_pix.tobytes("png")
-                            vres = translate_image_bytes(
-                                crop_png,
-                                translate_texts_fn=translate_texts_fn,
-                                source_lang=source_lang,
-                                target_lang=target_lang,
-                                domain=domain,
-                                tenant_id=tenant_id,
-                                tm_cache=tm_cache,
-                                output_format="PNG",
-                                ocr_boxes_fn=ocr_boxes_fn,
-                            )
-                            if vres.get("changed") and vres.get("bytes"):
-                                page.insert_image(cr, stream=vres["bytes"], overlay=True)
-                                translated_images += 1
-                                translated_labels += int(vres.get("translated_count") or 0)
-                                translated_pages.add(p_idx)
-                                any_modified = True
+                            ckey_v = f"vec:{p_idx}:{cl_i}"
+                            candidates_by_key[ckey_v] = (crop_png, "PNG")
+                            unique_budget_used += 1
+                            placements.append((p_idx, cr, ckey_v))
                         except Exception as _sup_exc:
                             from services.runtime_incident_store import record_runtime_incident as _rec_inc
-                            _rec_inc("exporters.universal_exact_exporter", "line_192", _sup_exc, severity="debug")
+                            _rec_inc("exporters.universal_exact_exporter", "cluster_drawings_crop", _sup_exc, severity="debug")
                             continue
+
+        active_keys = [k for k, (b_data, _) in candidates_by_key.items() if b_data]
+        if not active_keys:
+            return pdf_bytes, 0, 0, set()
+
+        # Stage 2: Parallel CPU/Tesseract OCR across up to 16 worker threads
+        from concurrent.futures import ThreadPoolExecutor
+        from ocr.ocr_pipeline import get_optimal_worker_count
+
+        def _ocr_one(ckey_item: str) -> Tuple[str, List[Dict[str, Any]]]:
+            b_data, _fmt = candidates_by_key[ckey_item]
+            lbls = extract_diagram_candidate_labels(
+                b_data,
+                source_lang=source_lang,
+                ocr_boxes_fn=ocr_boxes_fn,
+            )
+            return ckey_item, lbls
+
+        labels_by_key: Dict[str, List[Dict[str, Any]]] = {}
+        if len(active_keys) >= 2:
+            n_w = max(1, min(len(active_keys), get_optimal_worker_count()))
+            with ThreadPoolExecutor(max_workers=n_w) as ocr_pool:
+                for ck_done, lbls_done in ocr_pool.map(_ocr_one, active_keys):
+                    if lbls_done:
+                        labels_by_key[ck_done] = lbls_done
+        else:
+            ck0, lbls0 = _ocr_one(active_keys[0])
+            if lbls0:
+                labels_by_key[ck0] = lbls0
+
+        if not labels_by_key:
+            return pdf_bytes, 0, 0, set()
+
+        # Stage 3: ONE single pooled H100 GPU batch call across all diagram labels in the book
+        unique_src_labels: List[str] = []
+        seen_src_lbls: set = set()
+        for ck_l in active_keys:
+            for g_it in labels_by_key.get(ck_l, []):
+                st_txt = str(g_it.get("text") or "")
+                if st_txt and st_txt not in seen_src_lbls:
+                    seen_src_lbls.add(st_txt)
+                    unique_src_labels.append(st_txt)
+
+        pooled_label_map: Dict[str, str] = {}
+        if unique_src_labels:
+            pooled_tr = _translate_diagram_labels(
+                unique_src_labels,
+                translate_texts_fn=translate_texts_fn,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                domain=domain,
+                tenant_id=tenant_id,
+                tm_cache=tm_cache,
+            )
+            for s_lbl, t_lbl in zip(unique_src_labels, pooled_tr):
+                pooled_label_map[s_lbl] = t_lbl
+
+        # Stage 4: Parallel CPU inpainting & HarfBuzz canvas rendering for labeled diagrams
+        labeled_keys = [k for k in active_keys if k in labels_by_key]
+
+        def _render_one(ckey_r: str) -> Tuple[str, Dict[str, Any]]:
+            b_data, fmt = candidates_by_key[ckey_r]
+            res_r = translate_image_bytes(
+                b_data,
+                translate_texts_fn=translate_texts_fn,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                domain=domain,
+                tenant_id=tenant_id,
+                tm_cache=tm_cache,
+                output_format=fmt,
+                ocr_boxes_fn=ocr_boxes_fn,
+                pregrouped_labels=labels_by_key[ckey_r],
+                pretranslated_label_map=pooled_label_map,
+            )
+            return ckey_r, res_r
+
+        rendered_by_key: Dict[str, Dict[str, Any]] = {}
+        if len(labeled_keys) >= 2:
+            n_rw = max(1, min(len(labeled_keys), get_optimal_worker_count()))
+            with ThreadPoolExecutor(max_workers=n_rw) as ren_pool:
+                for ck_r, res_r in ren_pool.map(_render_one, labeled_keys):
+                    rendered_by_key[ck_r] = res_r
+        else:
+            ck_r0, res_r0 = _render_one(labeled_keys[0])
+            rendered_by_key[ck_r0] = res_r0
+
+        # Stamp rendered diagram overlays onto `doc` in exact deterministic placement order
+        for p_idx, rect, ckey in placements:
+            res = rendered_by_key.get(ckey)
+            if res and res.get("changed") and res.get("bytes"):
+                doc[p_idx - 1].insert_image(rect, stream=res["bytes"], overlay=True)
+                translated_images += 1
+                translated_labels += int(res.get("translated_count") or 0)
+                translated_pages.add(p_idx)
+                any_modified = True
 
         if not any_modified:
             return pdf_bytes, 0, 0, set()
@@ -290,6 +362,26 @@ def _apply_target_domain_rules(src_text: str, out_text: str, target_lang: str, d
         return out_text
 
 
+def _tm_lookup_variants(raw_text: str) -> List[str]:
+    """
+    Returns deduplicated normalized text variants (exact, line-unwrapped, and de-hyphenated)
+    so Stage-4 PDF layout regions match Stage-2 unwrapped paragraph units in 0ms.
+    """
+    s = str(raw_text or "")
+    collapsed = re.sub(r"\s+", " ", s)
+    dehyph = re.sub(r"(?<=[A-Za-z])-\s+(?=[a-z])", "", s)
+    dehyph_col = re.sub(r"\s+", " ", dehyph)
+    out: List[str] = []
+    for cand in (
+        normalize_segment_text(s),
+        normalize_segment_text(collapsed),
+        normalize_segment_text(dehyph_col),
+    ):
+        if cand and cand not in out:
+            out.append(cand)
+    return out
+
+
 def _translate_unique_texts(
     texts: Sequence[str],
     translate_texts_fn: Callable[[List[str]], List[str]],
@@ -331,6 +423,7 @@ def _translate_unique_texts(
             results[idx] = s
             continue
         norm = normalize_segment_text(s)
+        variants = _tm_lookup_variants(s)
         t_key = compute_tm_key(
             tenant_id=tenant_id,
             source_lang=source_lang,
@@ -339,17 +432,33 @@ def _translate_unique_texts(
             text=norm,
         )
         if tm_cache is not None:
-            cached = (
-                tm_cache.get_validated(t_key, norm)
-                if hasattr(tm_cache, "get_validated")
-                else tm_cache.get(t_key)
-            )
-            if cached is not None:
-                if is_target_script_clean(cached, target_lang):
-                    results[idx] = _apply_target_domain_rules(norm, cached, target_lang, domain)
-                    tm_hits += 1
-                    continue
-                poisoned_tm_keys.append(t_key)
+            hit_cached: Optional[str] = None
+            for v_norm in (variants or [norm]):
+                v_key = (
+                    t_key
+                    if v_norm == norm
+                    else compute_tm_key(
+                        tenant_id=tenant_id,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        domain=domain,
+                        text=v_norm,
+                    )
+                )
+                cached = (
+                    tm_cache.get_validated(v_key, v_norm)
+                    if hasattr(tm_cache, "get_validated")
+                    else tm_cache.get(v_key)
+                )
+                if cached is not None:
+                    if is_target_script_clean(cached, target_lang):
+                        hit_cached = cached
+                        break
+                    poisoned_tm_keys.append(v_key)
+            if hit_cached is not None:
+                results[idx] = _apply_target_domain_rules(norm, hit_cached, target_lang, domain)
+                tm_hits += 1
+                continue
         if t_key in key_to_indices:
             key_to_indices[t_key].append(idx)
         else:
@@ -763,11 +872,56 @@ def export_exact_pdf_copy(
     page_layouts = routed["pages"]
 
     text_by_page: Dict[int, str] = {}
+    preseeded_unit_map: Dict[str, str] = {}
+    from translation.script_guard import is_target_script_clean as _is_tgt_clean_exp
+
     for idx, p in enumerate(translated_pages or []):
         pn = int(p.get("page_number", idx + 1))
-        text_by_page[pn] = str(
+        page_tr_txt = str(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
+        text_by_page[pn] = page_tr_txt
+        raw_p_units = p.get("units") or p.get("translated_blocks") or []
+        if isinstance(raw_p_units, list) and raw_p_units:
+            valid_u: List[Tuple[str, str]] = []
+            for u_it in raw_p_units:
+                if not isinstance(u_it, dict):
+                    continue
+                u_s = str(u_it.get("english_text") or u_it.get("text") or "").strip()
+                u_t = str(u_it.get("translated_text") or u_it.get("hindi_text") or "").strip()
+                if u_s and u_t and _is_tgt_clean_exp(u_t, target_lang):
+                    valid_u.append((u_s, u_t))
+            page_paras = [x.strip() for x in re.split(r"\n\s*\n", page_tr_txt.replace("\r\n", "\n")) if x.strip()]
+            use_aligned = (
+                len(page_paras) == len(valid_u)
+                and all(_is_tgt_clean_exp(pp, target_lang) for pp in page_paras)
+            )
+            for u_i, (u_s, u_t) in enumerate(valid_u):
+                best_t = page_paras[u_i] if use_aligned else u_t
+                for v_norm in _tm_lookup_variants(u_s):
+                    preseeded_unit_map[v_norm] = best_t
+
+    if preseeded_unit_map and tm_cache is not None:
+        try:
+            tm_cache.put_many(
+                tenant_id,
+                [
+                    (
+                        compute_tm_key(
+                            tenant_id=tenant_id,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            domain=domain,
+                            text=vn,
+                        ),
+                        vt,
+                    )
+                    for vn, vt in preseeded_unit_map.items()
+                ],
+            )
+        except Exception as _sup_tm_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.universal_exact_exporter", "preseed_unit_tm", _sup_tm_exc, severity="debug")
 
     # Load raw PDF bytes once so scanned/photo pages can be translated in-place
     # BEFORE deterministic text reconstruction (so we NEVER paint a white rectangle over a photo!).
@@ -935,19 +1089,48 @@ def export_exact_pdf_copy(
                         from services.runtime_incident_store import record_runtime_incident as _rec_inc
                         _rec_inc("exporters.universal_exact_exporter", "line_718", _sup_exc, severity="debug")
 
-            translated_units = _translate_unique_texts(
-                unit_texts,
-                translate_texts_fn,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                domain=domain,
-                tenant_id=tenant_id,
-                tm_cache=tm_cache,
-                progress_cb=_reg_prog,
-                cancel_check=cancel_check,
-                pause_wait=pause_wait,
-                deadline_monotonic=deadline_monotonic,
-            )
+            def _lookup_preseeded(u_txt: str) -> Optional[str]:
+                if not preseeded_unit_map:
+                    return None
+                for vn in _tm_lookup_variants(u_txt):
+                    if vn in preseeded_unit_map:
+                        return preseeded_unit_map[vn]
+                return None
+
+            unmatched_indices: List[int] = []
+            unmatched_texts: List[str] = []
+            translated_units: List[str] = [""] * len(unit_texts)
+            for u_idx, u_txt in enumerate(unit_texts):
+                if not _is_translatable_text(u_txt):
+                    translated_units[u_idx] = u_txt
+                    continue
+                hit_pre = _lookup_preseeded(u_txt)
+                if hit_pre is not None:
+                    translated_units[u_idx] = _apply_target_domain_rules(
+                        normalize_segment_text(u_txt), hit_pre, target_lang, domain
+                    )
+                else:
+                    unmatched_indices.append(u_idx)
+                    unmatched_texts.append(u_txt)
+
+            if unmatched_texts:
+                inferred_sub = _translate_unique_texts(
+                    unmatched_texts,
+                    translate_texts_fn,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    domain=domain,
+                    tenant_id=tenant_id,
+                    tm_cache=tm_cache,
+                    progress_cb=_reg_prog,
+                    cancel_check=cancel_check,
+                    pause_wait=pause_wait,
+                    deadline_monotonic=deadline_monotonic,
+                )
+                for u_idx, inf_val in zip(unmatched_indices, inferred_sub):
+                    translated_units[u_idx] = inf_val
+            elif callable(progress_cb):
+                _reg_prog(len(unit_texts), len(unit_texts), f"TM cache hits: {len(unit_texts)} · Remaining regions: 0")
             for rid, slots in region_unit_slots.items():
                 orig_joined = "\n".join(unit_texts[i].strip() for i in slots if unit_texts[i].strip())
                 tr_joined = re.sub(

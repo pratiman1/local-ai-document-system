@@ -20,6 +20,7 @@ Guarantees:
 from __future__ import annotations
 
 import html as html_lib
+import os
 import re
 import statistics
 import time
@@ -1414,6 +1415,256 @@ def ensure_scanned_page_text_region(
     return rid
 
 
+def _reconstruct_pages_on_doc(
+    doc: Any,
+    layout_by_page: Dict[int, Dict[str, Any]],
+    translated_texts_by_region: Dict[str, str],
+    *,
+    page_number_offset: int = 0,
+    target_lang: str = "eng",
+    delta: float = 4.0,
+    s_min: float = 6.0,
+) -> Dict[str, Any]:
+    """
+    Canonical per-page deterministic redaction + HarfBuzz fitting loop shared by both
+    single-process and multi-core `ProcessPoolExecutor` PDF reconstruction paths.
+    """
+    rtl = is_rtl_language(target_lang)
+    all_placed_lines: List[Dict[str, Any]] = []
+    reading_order_by_page: Dict[int, List[str]] = {}
+    overflow_warnings: List[Dict[str, Any]] = []
+    fit_tiers_used: Dict[int, int] = {1: 0, 2: 0, 3: 0}
+    total_overlap_area = 0.0
+    total_collisions = 0
+    paragraph_mode_regions = 0
+
+    for idx in range(len(doc)):
+        p_num = int(page_number_offset) + idx + 1
+        page = doc[idx]
+        pl = layout_by_page.get(p_num)
+        if not pl:
+            reading_order_by_page[p_num] = []
+            continue
+
+        obstacles = pl.get("graphics", [])
+        ordered_regions = recursive_xy_cut_order(pl.get("text_regions", []), rtl=rtl)
+        reading_order_by_page[p_num] = [str(r.get("region_id", "")) for r in ordered_regions]
+
+        # Pass 1: True text-only redaction for native digital text (deletes old source glyphs
+        # without touching underlying photos, banners, or table borders), and tight local
+        # background-RGB fill ONLY for rasterized OCR text regions.
+        # NEVER redact or white-out a region if we have NO non-empty replacement text for it!
+        has_vector_redactions = False
+        for reg in ordered_regions:
+            rid = str(reg.get("region_id", ""))
+            _rep_txt_chk = str(translated_texts_by_region.get(rid, reg.get("text", "")) or "").strip()
+            if not _rep_txt_chk:
+                continue
+            bbox = _as_rect(reg["bbox"])
+            bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
+            is_raster_ocr = bool(reg.get("synthetic_scanned_fallback") or reg.get("is_ocr_region"))
+            if is_raster_ocr:
+                for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
+                    page.draw_rect(
+                        pymupdf.Rect(*sub_rect),
+                        color=bg_rgb,
+                        fill=bg_rgb,
+                        width=0,
+                    )
+            else:
+                # True text-only redaction never touches images or vector art, so redact full text bbox
+                # cleanly even when text sits on top of a colored banner, table cell, or photo!
+                try:
+                    page.add_redact_annot(pymupdf.Rect(*bbox), fill=False)
+                    has_vector_redactions = True
+                except Exception:
+                    for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
+                        page.draw_rect(
+                            pymupdf.Rect(*sub_rect),
+                            color=bg_rgb,
+                            fill=bg_rgb,
+                            width=0,
+                        )
+        if has_vector_redactions:
+            try:
+                img_none = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
+                gfx_none = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
+                page.apply_redactions(images=img_none, graphics=gfx_none)
+            except Exception as _sup_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.layout_math", "apply_redactions", _sup_exc, severity="debug")
+
+        # Pass 2: Deterministic obstacle-aware fitting & rendering
+        _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
+        for reg in ordered_regions:
+            rid = str(reg.get("region_id", ""))
+            t_text = translated_texts_by_region.get(rid, reg.get("text", ""))
+            if not str(t_text or "").strip():
+                continue
+            rb = _as_rect(reg["bbox"])
+            # Exclude enclosing background banners/table cells AND full-page scanned background images
+            # (>= 70% of page area) so obstacle avoidance NEVER blocks text from rendering on scanned books!
+            reg_obstacles = [
+                obs
+                for obs in obstacles
+                if not (
+                    obs.get("bbox")
+                    and (
+                        (
+                            obs.get("kind") == "vector_graphic"
+                            and float(obs["bbox"][0]) <= rb[0] + 2.0
+                            and float(obs["bbox"][1]) <= rb[1] + 2.0
+                            and float(obs["bbox"][2]) >= rb[2] - 2.0
+                            and float(obs["bbox"][3]) >= rb[3] - 2.0
+                        )
+                        or (
+                            obs.get("kind") == "image"
+                            and (
+                                max(0.0, float(obs["bbox"][2]) - float(obs["bbox"][0]))
+                                * max(0.0, float(obs["bbox"][3]) - float(obs["bbox"][1]))
+                            ) / _pg_area_p2 >= 0.70
+                        )
+                    )
+                )
+            ]
+            src_paras = reg.get("paragraphs") or None
+            if src_paras and not any(
+                compute_rect_intersection_area(reg["bbox"], obs["bbox"]) > 0.0
+                for obs in reg_obstacles
+                if obs.get("bbox")
+            ):
+                if _render_region_as_html_paragraphs(
+                    page,
+                    reg["bbox"],
+                    t_text,
+                    source_paragraphs=src_paras,
+                    font_size=float(reg.get("font_size", 11.0)),
+                    bold=bool(reg.get("bold", False)),
+                    color_rgb=reg.get("color_rgb", [0.0, 0.0, 0.0]),
+                    target_lang=target_lang,
+                    alignment=str(reg.get("alignment", "left")),
+                    s_min=s_min,
+                ):
+                    paragraph_mode_regions += 1
+                    continue
+            t_paras = [pp for pp in (t_text or "").splitlines() if pp.strip()]
+            fit = solve_text_fit_3tier(
+                t_text,
+                reg["bbox"],
+                reg_obstacles,
+                orig_font_size=float(reg.get("font_size", 11.0)),
+                target_lang=target_lang,
+                s_min=s_min,
+                delta=delta,
+                alignment=str(reg.get("alignment", "left")),
+                first_line_indents_em=map_source_indents_em(src_paras, len(t_paras)) or None,
+                is_footnote=float(reg.get("font_size", 11.0)) <= 9.0,
+            )
+            tier_num = int(fit.get("fit_tier", 1))
+            fit_tiers_used[tier_num] = fit_tiers_used.get(tier_num, 0) + 1
+            total_overlap_area += float(fit["overlap_area"])
+            total_collisions += int(fit["collisions"])
+            if not fit.get("fits_strictly", True):
+                placed_chars = sum(len(str(ln.get("text") or "")) for ln in fit.get("placed_lines", []))
+                total_chars = max(1, len((t_text or "").strip()))
+                overflow_warnings.append({
+                    "code": "OVERFLOW_NEEDS_HUMAN_REVIEW",
+                    "page_number": p_num,
+                    "region_id": str(rid),
+                    "bbox": [round(float(v), 2) for v in reg["bbox"]],
+                    "font_size_used": float(fit.get("fitted_font_size", s_min)),
+                    "overflow_ratio": round(max(0.0, 1.0 - (placed_chars / float(total_chars))), 3),
+                    "snippet": (t_text or "").strip()[:120],
+                })
+
+            color_rgb = reg.get("color_rgb", [0.0, 0.0, 0.0])
+            bold = bool(reg.get("bold", False))
+            placed_lines = list(fit.get("placed_lines") or [])
+            if (not placed_lines or not fit.get("fits_strictly", True)) and str(t_text or "").strip():
+                # Hard anti-truncation & anti-blank guard: NEVER drop overflowing lines!
+                exp_y1 = float(rb[3])
+                page_bottom_lim = float(page.rect.y1) - 20.0
+                next_floor = page_bottom_lim
+                for obs in reg_obstacles:
+                    ob = obs.get("bbox")
+                    if ob and len(ob) >= 4:
+                        if float(ob[2]) > float(rb[0]) + 4.0 and float(ob[0]) < float(rb[2]) - 4.0 and float(ob[1]) >= float(rb[3]) - 2.0:
+                            next_floor = min(next_floor, float(ob[1]) - 3.0)
+                for other_reg in ordered_regions:
+                    if str(other_reg.get("region_id", "")) == rid:
+                        continue
+                    ob = other_reg.get("bbox")
+                    if ob and len(ob) >= 4:
+                        if float(ob[2]) > float(rb[0]) + 4.0 and float(ob[0]) < float(rb[2]) - 4.0 and float(ob[1]) >= float(rb[3]) - 1.0:
+                            next_floor = min(next_floor, float(ob[1]) - 2.0)
+                exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
+                expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
+                if _render_region_as_html_paragraphs(
+                    page,
+                    expanded_bbox,
+                    t_text,
+                    source_paragraphs=src_paras,
+                    font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
+                    bold=bold,
+                    color_rgb=color_rgb,
+                    target_lang=target_lang,
+                    alignment=str(reg.get("alignment", "left")),
+                    s_min=min(float(s_min), 5.5),
+                ):
+                    paragraph_mode_regions += 1
+                    continue
+            for ln in placed_lines:
+                ln_record = {
+                    **ln,
+                    "page_number": p_num,
+                    "region_id": rid,
+                }
+                all_placed_lines.append(ln_record)
+                _draw_line_safe(
+                    page,
+                    ln["text"],
+                    float(ln["x"]),
+                    float(ln["baseline_y"]),
+                    float(ln["font_size"]),
+                    color_rgb,
+                    bold=bold,
+                    target_lang=target_lang,
+                    line_bbox=ln.get("bbox"),
+                    alignment=str(ln.get("alignment", "left")),
+                )
+
+    return {
+        "placed_lines": all_placed_lines,
+        "reading_order_by_page": reading_order_by_page,
+        "overflow_warnings": overflow_warnings,
+        "fit_tiers_used": fit_tiers_used,
+        "total_overlap_area": total_overlap_area,
+        "total_collisions": total_collisions,
+        "paragraph_mode_regions": paragraph_mode_regions,
+    }
+
+
+def _reconstruct_pdf_chunk_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Top-level picklable `ProcessPoolExecutor` worker for multi-core PDF chunk reconstruction."""
+    sub_doc = pymupdf.open(stream=payload["sub_pdf_bytes"], filetype="pdf")
+    try:
+        stats = _reconstruct_pages_on_doc(
+            sub_doc,
+            payload["layout_by_page"],
+            payload["translated_texts_by_region"],
+            page_number_offset=int(payload["page_number_offset"]),
+            target_lang=str(payload["target_lang"]),
+            delta=float(payload["delta"]),
+            s_min=float(payload["s_min"]),
+        )
+        # Fast uncompressed in-memory handoff; parent runs `finalize_pdf_bytes_compact` once after merge
+        stats["chunk_pdf_bytes"] = sub_doc.tobytes(garbage=1, deflate=False)
+        stats["chunk_index"] = int(payload["chunk_index"])
+        return stats
+    finally:
+        sub_doc.close()
+
+
 def reconstruct_pdf_deterministic(
     pdf_bytes_or_path: Any,
     page_layouts: Sequence[Dict[str, Any]],
@@ -1426,7 +1677,8 @@ def reconstruct_pdf_deterministic(
     """
     Reconstructs a PDF with 100% deterministic reading order, obstacle-aware text reflow,
     background-preserving selective redaction, and exact page count preservation
-    (`output_pages == input_pages`).
+    (`output_pages == input_pages`). Automatically fans out across multi-core workers
+    (`ProcessPoolExecutor`, up to 16 vCPUs) on multi-page books (`>= 16` pages by default).
     """
     t0 = time.perf_counter()
     if isinstance(pdf_bytes_or_path, (bytes, bytearray)):
@@ -1435,7 +1687,6 @@ def reconstruct_pdf_deterministic(
         doc = pymupdf.open(str(pdf_bytes_or_path))
 
     input_page_count = len(doc)
-    rtl = is_rtl_language(target_lang)
     layout_by_page = {int(pl["page_number"]): pl for pl in page_layouts}
 
     all_placed_lines: List[Dict[str, Any]] = []
@@ -1445,211 +1696,143 @@ def reconstruct_pdf_deterministic(
     total_overlap_area = 0.0
     total_collisions = 0
     paragraph_mode_regions = 0
+    parallel_workers_used = 1
 
     try:
-        for idx in range(input_page_count):
-            p_num = idx + 1
-            page = doc[idx]
-            pl = layout_by_page.get(p_num)
-            if not pl:
-                reading_order_by_page[p_num] = []
-                continue
+        min_parallel_pages = max(2, int(os.environ.get("LOCALAI_PARALLEL_PDF_MIN_PAGES", "16")))
+    except ValueError:
+        min_parallel_pages = 16
+    try:
+        max_cfg_workers = int(os.environ.get("LOCALAI_PARALLEL_PDF_WORKERS", "0"))
+    except ValueError:
+        max_cfg_workers = 0
 
-            obstacles = pl.get("graphics", [])
-            ordered_regions = recursive_xy_cut_order(pl.get("text_regions", []), rtl=rtl)
-            reading_order_by_page[p_num] = [str(r.get("region_id", "")) for r in ordered_regions]
+    cpu_avail = max(1, (os.cpu_count() or 2) - 2)
+    target_workers = max_cfg_workers if max_cfg_workers > 0 else min(16, cpu_avail)
+    use_parallel = input_page_count >= min_parallel_pages and target_workers >= 2
 
-            # Pass 1: True text-only redaction for native digital text (deletes old source glyphs
-            # without touching underlying photos, banners, or table borders), and tight local
-            # background-RGB fill ONLY for rasterized OCR text regions.
-            # NEVER redact or white-out a region if we have NO non-empty replacement text for it!
-            region_bg_colors: Dict[str, Tuple[float, float, float]] = {}
-            has_vector_redactions = False
-            for reg in ordered_regions:
-                rid = str(reg.get("region_id", ""))
-                _rep_txt_chk = str(translated_texts_by_region.get(rid, reg.get("text", "")) or "").strip()
-                if not _rep_txt_chk:
-                    continue
-                bbox = _as_rect(reg["bbox"])
-                bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
-                region_bg_colors[rid] = bg_rgb
-                is_raster_ocr = bool(reg.get("synthetic_scanned_fallback") or reg.get("is_ocr_region"))
-                if is_raster_ocr:
-                    for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
-                        page.draw_rect(
-                            pymupdf.Rect(*sub_rect),
-                            color=bg_rgb,
-                            fill=bg_rgb,
-                            width=0,
-                        )
-                else:
-                    # True text-only redaction never touches images or vector art, so redact full text bbox
-                    # cleanly even when text sits on top of a colored banner, table cell, or photo!
-                    try:
-                        page.add_redact_annot(pymupdf.Rect(*bbox), fill=False)
-                        has_vector_redactions = True
-                    except Exception:
-                        for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
-                            page.draw_rect(
-                                pymupdf.Rect(*sub_rect),
-                                color=bg_rgb,
-                                fill=bg_rgb,
-                                width=0,
-                            )
-            if has_vector_redactions:
+    try:
+        ran_parallel = False
+        if use_parallel:
+            try:
+                from concurrent.futures import ProcessPoolExecutor
+
+                n_chunks = min(target_workers, max(2, (input_page_count + 1) // 2))
+                chunk_size = (input_page_count + n_chunks - 1) // n_chunks
+                orig_meta = dict(doc.metadata or {})
                 try:
-                    img_none = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
-                    gfx_none = getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0)
-                    page.apply_redactions(images=img_none, graphics=gfx_none)
-                except Exception as _sup_exc:
-                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
-                    _rec_inc("exporters.layout_math", "line_1363", _sup_exc, severity="debug")
+                    orig_toc = doc.get_toc(simple=False)
+                    toc_is_simple = False
+                except Exception:
+                    orig_toc = doc.get_toc(simple=True)
+                    toc_is_simple = True
 
-            # Pass 2: Deterministic obstacle-aware fitting & rendering
-            _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
-            for reg in ordered_regions:
-                rid = str(reg.get("region_id", ""))
-                t_text = translated_texts_by_region.get(rid, reg.get("text", ""))
-                if not str(t_text or "").strip():
-                    continue
-                rb = _as_rect(reg["bbox"])
-                # Exclude enclosing background banners/table cells AND full-page scanned background images
-                # (>= 70% of page area) so obstacle avoidance NEVER blocks text from rendering on scanned books!
-                reg_obstacles = [
-                    obs
-                    for obs in obstacles
-                    if not (
-                        obs.get("bbox")
-                        and (
-                            (
-                                obs.get("kind") == "vector_graphic"
-                                and float(obs["bbox"][0]) <= rb[0] + 2.0
-                                and float(obs["bbox"][1]) <= rb[1] + 2.0
-                                and float(obs["bbox"][2]) >= rb[2] - 2.0
-                                and float(obs["bbox"][3]) >= rb[3] - 2.0
-                            )
-                            or (
-                                obs.get("kind") == "image"
-                                and (
-                                    max(0.0, float(obs["bbox"][2]) - float(obs["bbox"][0]))
-                                    * max(0.0, float(obs["bbox"][3]) - float(obs["bbox"][1]))
-                                ) / _pg_area_p2 >= 0.70
-                            )
-                        )
-                    )
-                ]
-                src_paras = reg.get("paragraphs") or None
-                if src_paras and not any(
-                    compute_rect_intersection_area(reg["bbox"], obs["bbox"]) > 0.0
-                    for obs in reg_obstacles
-                    if obs.get("bbox")
-                ):
-                    if _render_region_as_html_paragraphs(
-                        page,
-                        reg["bbox"],
-                        t_text,
-                        source_paragraphs=src_paras,
-                        font_size=float(reg.get("font_size", 11.0)),
-                        bold=bool(reg.get("bold", False)),
-                        color_rgb=reg.get("color_rgb", [0.0, 0.0, 0.0]),
-                        target_lang=target_lang,
-                        alignment=str(reg.get("alignment", "left")),
-                        s_min=s_min,
-                    ):
-                        paragraph_mode_regions += 1
-                        continue
-                t_paras = [pp for pp in (t_text or "").splitlines() if pp.strip()]
-                fit = solve_text_fit_3tier(
-                    t_text,
-                    reg["bbox"],
-                    reg_obstacles,
-                    orig_font_size=float(reg.get("font_size", 11.0)),
-                    target_lang=target_lang,
-                    s_min=s_min,
-                    delta=delta,
-                    alignment=str(reg.get("alignment", "left")),
-                    first_line_indents_em=map_source_indents_em(src_paras, len(t_paras)) or None,
-                    is_footnote=float(reg.get("font_size", 11.0)) <= 9.0,
-                )
-                tier_num = int(fit.get("fit_tier", 1))
-                fit_tiers_used[tier_num] = fit_tiers_used.get(tier_num, 0) + 1
-                total_overlap_area += float(fit["overlap_area"])
-                total_collisions += int(fit["collisions"])
-                if not fit.get("fits_strictly", True):
-                    placed_chars = sum(len(str(ln.get("text") or "")) for ln in fit.get("placed_lines", []))
-                    total_chars = max(1, len((t_text or "").strip()))
-                    overflow_warnings.append({
-                        "code": "OVERFLOW_NEEDS_HUMAN_REVIEW",
-                        "page_number": p_num,
-                        "region_id": str(rid),
-                        "bbox": [round(float(v), 2) for v in reg["bbox"]],
-                        "font_size_used": float(fit.get("fitted_font_size", s_min)),
-                        "overflow_ratio": round(max(0.0, 1.0 - (placed_chars / float(total_chars))), 3),
-                        "snippet": (t_text or "").strip()[:120],
+                chunk_payloads: List[Dict[str, Any]] = []
+                for c_idx, start_i in enumerate(range(0, input_page_count, chunk_size)):
+                    end_i = min(input_page_count, start_i + chunk_size)
+                    sub_src = pymupdf.open()
+                    try:
+                        sub_src.insert_pdf(doc, from_page=start_i, to_page=end_i - 1)
+                        sub_bytes = sub_src.tobytes(garbage=0, deflate=False)
+                    finally:
+                        sub_src.close()
+                    sub_layouts: Dict[int, Dict[str, Any]] = {}
+                    sub_reg_texts: Dict[str, str] = {}
+                    for p_num_c in range(start_i + 1, end_i + 1):
+                        pl_c = layout_by_page.get(p_num_c)
+                        if pl_c is not None:
+                            sub_layouts[p_num_c] = pl_c
+                            for reg_c in pl_c.get("text_regions", []):
+                                rid_c = str(reg_c.get("region_id", ""))
+                                if rid_c in translated_texts_by_region:
+                                    sub_reg_texts[rid_c] = translated_texts_by_region[rid_c]
+                    chunk_payloads.append({
+                        "chunk_index": c_idx,
+                        "page_number_offset": start_i,
+                        "sub_pdf_bytes": sub_bytes,
+                        "layout_by_page": sub_layouts,
+                        "translated_texts_by_region": sub_reg_texts,
+                        "target_lang": target_lang,
+                        "delta": delta,
+                        "s_min": s_min,
                     })
 
-                color_rgb = reg.get("color_rgb", [0.0, 0.0, 0.0])
-                bold = bool(reg.get("bold", False))
-                placed_lines = list(fit.get("placed_lines") or [])
-                if (not placed_lines or not fit.get("fits_strictly", True)) and str(t_text or "").strip():
-                    # Hard anti-truncation & anti-blank guard: NEVER drop overflowing lines!
-                    # Expand downward into any clear vertical space before the next obstacle/region
-                    # and let HarfBuzz `insert_htmlbox` step the font size down smoothly so 100% of
-                    # the paragraph renders without losing a single word.
-                    exp_y1 = float(rb[3])
-                    page_bottom_lim = float(page.rect.y1) - 20.0
-                    # Find nearest blocking obstacle or subsequent text region below rb[3] in same horizontal column
-                    next_floor = page_bottom_lim
-                    for obs in reg_obstacles:
-                        ob = obs.get("bbox")
-                        if ob and len(ob) >= 4:
-                            if float(ob[2]) > float(rb[0]) + 4.0 and float(ob[0]) < float(rb[2]) - 4.0 and float(ob[1]) >= float(rb[3]) - 2.0:
-                                next_floor = min(next_floor, float(ob[1]) - 3.0)
-                    for other_reg in ordered_regions:
-                        if str(other_reg.get("region_id", "")) == rid:
-                            continue
-                        ob = other_reg.get("bbox")
-                        if ob and len(ob) >= 4:
-                            if float(ob[2]) > float(rb[0]) + 4.0 and float(ob[0]) < float(rb[2]) - 4.0 and float(ob[1]) >= float(rb[3]) - 1.0:
-                                next_floor = min(next_floor, float(ob[1]) - 2.0)
-                    exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
-                    expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
-                    if _render_region_as_html_paragraphs(
-                        page,
-                        expanded_bbox,
-                        t_text,
-                        source_paragraphs=src_paras,
-                        font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
-                        bold=bold,
-                        color_rgb=color_rgb,
-                        target_lang=target_lang,
-                        alignment=str(reg.get("alignment", "left")),
-                        s_min=min(float(s_min), 5.5),
-                    ):
-                        paragraph_mode_regions += 1
-                        continue
-                for ln in placed_lines:
-                    ln_record = {
-                        **ln,
-                        "page_number": p_num,
-                        "region_id": rid,
-                    }
-                    all_placed_lines.append(ln_record)
-                    _draw_line_safe(
-                        page,
-                        ln["text"],
-                        float(ln["x"]),
-                        float(ln["baseline_y"]),
-                        float(ln["font_size"]),
-                        color_rgb,
-                        bold=bold,
-                        target_lang=target_lang,
-                        line_bbox=ln.get("bbox"),
-                        alignment=str(ln.get("alignment", "left")),
+                with ProcessPoolExecutor(max_workers=len(chunk_payloads)) as pool:
+                    chunk_results = sorted(
+                        list(pool.map(_reconstruct_pdf_chunk_worker, chunk_payloads)),
+                        key=lambda item: int(item["chunk_index"]),
                     )
 
-        pdf_bytes = finalize_pdf_bytes_compact(doc)
-        output_page_count = len(doc)
+                merged_doc = pymupdf.open()
+                try:
+                    for cres in chunk_results:
+                        with pymupdf.open(stream=cres["chunk_pdf_bytes"], filetype="pdf") as c_doc:
+                            merged_doc.insert_pdf(c_doc)
+                        all_placed_lines.extend(cres["placed_lines"])
+                        reading_order_by_page.update(cres["reading_order_by_page"])
+                        overflow_warnings.extend(cres["overflow_warnings"])
+                        for k_t, v_t in cres["fit_tiers_used"].items():
+                            fit_tiers_used[int(k_t)] = fit_tiers_used.get(int(k_t), 0) + int(v_t)
+                        total_overlap_area += float(cres["total_overlap_area"])
+                        total_collisions += int(cres["total_collisions"])
+                        paragraph_mode_regions += int(cres["paragraph_mode_regions"])
+                    if len(merged_doc) != input_page_count:
+                        raise RuntimeError(
+                            f"Parallel PDF merge page mismatch ({len(merged_doc)} != {input_page_count})"
+                        )
+                    if orig_meta:
+                        try:
+                            merged_doc.set_metadata(orig_meta)
+                        except Exception as _meta_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("exporters.layout_math", "restore_pdf_metadata", _meta_exc, severity="debug")
+                    if orig_toc:
+                        try:
+                            merged_doc.set_toc(orig_toc)
+                        except Exception:
+                            if not toc_is_simple:
+                                try:
+                                    merged_doc.set_toc(doc.get_toc(simple=True))
+                                except Exception as _toc_exc:
+                                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                                    _rec_inc("exporters.layout_math", "restore_pdf_toc", _toc_exc, severity="debug")
+                    pdf_bytes = finalize_pdf_bytes_compact(merged_doc)
+                    output_page_count = len(merged_doc)
+                    parallel_workers_used = len(chunk_payloads)
+                    ran_parallel = True
+                finally:
+                    merged_doc.close()
+            except Exception as _par_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("exporters.layout_math", "parallel_pdf_reconstruct_fallback", _par_exc, severity="warning")
+                all_placed_lines = []
+                reading_order_by_page = {}
+                overflow_warnings = []
+                fit_tiers_used = {1: 0, 2: 0, 3: 0}
+                total_overlap_area = 0.0
+                total_collisions = 0
+                paragraph_mode_regions = 0
+                ran_parallel = False
+
+        if not ran_parallel:
+            serial_stats = _reconstruct_pages_on_doc(
+                doc,
+                layout_by_page,
+                translated_texts_by_region,
+                page_number_offset=0,
+                target_lang=target_lang,
+                delta=delta,
+                s_min=s_min,
+            )
+            all_placed_lines = serial_stats["placed_lines"]
+            reading_order_by_page = serial_stats["reading_order_by_page"]
+            overflow_warnings = serial_stats["overflow_warnings"]
+            fit_tiers_used = serial_stats["fit_tiers_used"]
+            total_overlap_area = float(serial_stats["total_overlap_area"])
+            total_collisions = int(serial_stats["total_collisions"])
+            paragraph_mode_regions = int(serial_stats["paragraph_mode_regions"])
+            pdf_bytes = finalize_pdf_bytes_compact(doc)
+            output_page_count = len(doc)
     finally:
         doc.close()
 
@@ -1695,6 +1878,7 @@ def reconstruct_pdf_deterministic(
             "elapsed_ms": elapsed_ms,
             "ms_per_page": ms_per_page,
             "pages_per_min": pages_per_min,
+            "parallel_workers_used": parallel_workers_used,
         },
     }
 

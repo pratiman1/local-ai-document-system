@@ -626,9 +626,12 @@ class RuntimeSecretsService:
                 def_m, _ = self.resolve("ollama_default_model", require_enabled=False)
                 model = select_best_installed_ollama_model(ol_st.get("models") or [], preferred_model or def_m)
                 url = f"{clean_host}/v1/chat/completions"
+                _raw_ka = str(os.environ.get("OLLAMA_KEEP_ALIVE", "-1")).strip()
+                _ka_val: Any = int(_raw_ka) if _raw_ka.lstrip("-").isdigit() else (_raw_ka or -1)
                 payload = {
                     "model": model,
                     "temperature": float(temperature),
+                    "keep_alive": _ka_val,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
