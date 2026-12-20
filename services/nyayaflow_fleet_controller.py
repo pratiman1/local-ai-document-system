@@ -287,14 +287,31 @@ for link_n in ("storage", "logs", "models"):
 venv_py = root / "shared" / "venv" / "bin" / "python"
 venv_st = root / "shared" / "venv" / "bin" / "streamlit"
 if not venv_st.exists():
-    # Wait briefly if unattended-upgrades holds dpkg lock on fresh cloud boot
+    # Wait for first-boot unattended-upgrades on BOTH apt/lists/lock and dpkg/lock-frontend
     subprocess.run(
-        ["bash", "-lc", "for i in $(seq 1 30); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 3; done"],
+        [
+            "bash",
+            "-lc",
+            "for i in $(seq 1 60); do fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 3; done",
+        ],
         check=False,
     )
-    subprocess.run(["apt-get", "update", "-qq"], check=True)
+    subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=180", "update", "-qq"], check=True)
     subprocess.run(
-        ["apt-get", "install", "-y", "-qq", "python3-venv", "python3-pip", "fonts-noto-core", "libharfbuzz0b", "libfribidi0", "curl"],
+        [
+            "apt-get",
+            "-o",
+            "DPkg::Lock::Timeout=180",
+            "install",
+            "-y",
+            "-qq",
+            "python3-venv",
+            "python3-pip",
+            "fonts-noto-core",
+            "libharfbuzz0b",
+            "libfribidi0",
+            "curl",
+        ],
         check=True,
     )
     subprocess.run(["python3", "-m", "venv", str(root / "shared" / "venv")], check=True)
