@@ -75,8 +75,10 @@ from services.publishing_pipeline import (
     run_literary_copy_editor_pass,
 )
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
-from services.tenant_context import TenantJobContext, tenant_job_scope
+from services.tenant_context import TenantJobContext, create_verified_context_issuer, tenant_job_scope
 from services.translation_models import build_translator_for_selection
+
+_WORKER_CTX_ISSUER = create_verified_context_issuer("ephemeral_gpu_worker")
 from translation.batch_optimizer import (
     SPEED_MODE_CONFIGS,
     TranslationMemoryCache,
@@ -265,7 +267,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
             seeded_locked_count = worker_tm.import_human_locked_entries(seed_entries)
 
     storage_manager = StorageManager(base_dir=ephem_storage_root)
-    ctx = TenantJobContext(tenant_id=tenant_id, user_id=user_id, job_id=job_id)
+    ctx = _WORKER_CTX_ISSUER.issue(tenant_id=tenant_id, user_id=user_id, job_id=job_id)
     controller = JobExecutionController()
 
     peak_gpu = {"util": 0.0, "mem_mb": 0.0, "last_sample_mono": 0.0, "cached": _sample_nvidia_smi()}
