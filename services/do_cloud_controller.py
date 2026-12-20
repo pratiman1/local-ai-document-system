@@ -124,6 +124,7 @@ def get_node_role(env_override: Optional[str] = None) -> str:
     return raw if raw in VALID_NODE_ROLES else ""
 
 DO_DROPLET_PRESETS: Dict[str, Dict[str, Any]] = {
+    "s-2vcpu-2gb-amd": {"label": "2 vCPU / 2 GB AMD (Dedicated NyayaFlow Legal Node)", "monthly_usd": 14, "gpu": False},
     "s-2vcpu-4gb": {"label": "2 vCPU / 4 GB RAM (Dev / Light)", "monthly_usd": 24, "gpu": False},
     "s-4vcpu-8gb": {"label": "4 vCPU / 8 GB RAM (CPU VPS — CT2 INT8 1B)", "monthly_usd": 48, "gpu": False},
     "s-8vcpu-16gb": {"label": "8 vCPU / 16 GB RAM (Multi-User + Qwen/Gemma)", "monthly_usd": 96, "gpu": False},

@@ -119,6 +119,8 @@ def should_include_in_bundle(rel_posix: str, *, role: str) -> bool:
     leaf = parts[-1]
     if leaf.endswith((".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".key", ".pem", ".pdf", ".whl", ".tar.gz")):
         return False
+    if role == "nyayaflow_dedicated" and leaf == "ArialUnicode.ttf":
+        return False
 
     if role == "ephemeral_gpu_worker":
         if top in GPU_WORKER_EXCLUDED_TOP_DIRS:

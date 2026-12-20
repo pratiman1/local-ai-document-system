@@ -74,10 +74,31 @@ def render_send_to_nyayaflow_widget(
     active_lang: str,
 ) -> None:
     """1-Click Document Conversion -> NyayaFlow AI Handoff bar rendered in Step 3/4."""
+    from services.nyayaflow_fleet_controller import (
+        is_remote_nyayaflow_bridge_active,
+        list_remote_nyayaflow_matters,
+        push_bundle_to_remote_nyayaflow,
+    )
+
     with st.container(border=True):
         st.markdown("##### ⚖️ Send Converted Document Directly to NyayaFlow AI Case")
-        db, rag = get_tenant_nyayaflow_services(storage_root, tenant_id)
-        matters = db.list_matters(tenant_id)
+        remote_mode = is_remote_nyayaflow_bridge_active()
+        if remote_mode:
+            rem_list = list_remote_nyayaflow_matters(
+                tenant_id=tenant_id,
+                storage_root=storage_root,
+                timeout_seconds=4.0,
+            )
+            if rem_list.get("offline"):
+                st.warning(rem_list.get("error") or "Dedicated NyayaFlow Server is currently powered off.")
+                return
+            matters = list(rem_list.get("matters") or [])
+            db = None
+            rag = None
+        else:
+            db, rag = get_tenant_nyayaflow_services(storage_root, tenant_id)
+            matters = db.list_matters(tenant_id)
+
         c1, c2, c3 = st.columns([2.2, 1.5, 1.3])
         with c1:
             if matters:
@@ -101,33 +122,56 @@ def render_send_to_nyayaflow_widget(
         with c3:
             st.write("")
             if st.button("⚖️ Send to NyayaFlow AI", type="primary", key="nf_handoff_send_btn", width="stretch"):
-                target_mid = chosen_mid
-                if not target_mid:
+                if remote_mode:
                     doc_nm = str(multi_bundle.get("original_filename") or "Converted Legal Document")
-                    created = db.create_matter(
+                    rem_res = push_bundle_to_remote_nyayaflow(
+                        multi_bundle=multi_bundle,
                         tenant_id=tenant_id,
-                        title=f"Matter — {Path(doc_nm).stem}",
-                        case_category="Civil / Commercial Recovery Suit",
-                        client_name="Client (Update in Stage 0)",
-                        opposite_party="Opposite Party (Update in Stage 0)",
-                        owner_user_id=user_id,
+                        user_id=user_id,
+                        target_lang=active_lang,
+                        storage_root=storage_root,
+                        matter_id=chosen_mid,
+                        new_matter_title=f"Matter — {Path(doc_nm).stem}",
+                        doc_role=doc_role,
                     )
-                    target_mid = created["matter_id"]
-                res = ingest_conversion_bundle(
-                    db,
-                    rag,
-                    tenant_id=tenant_id,
-                    matter_id=target_mid,
-                    bundle=multi_bundle,
-                    target_lang=active_lang,
-                    doc_role=doc_role,
-                    actor_user_id=user_id,
-                )
-                st.session_state["nf_active_matter_id"] = target_mid
-                st.success(
-                    f"✅ Sent `{res['title']}` to NyayaFlow AI! Indexed **{res['rag_chunks_indexed']}** RAG chunk(s) "
-                    f"& extracted **{res['chronology_events_added']}** chronology event(s). Open the **⚖️ NyayaFlow AI** tab!"
-                )
+                    if not rem_res.get("ok"):
+                        st.warning(rem_res.get("error") or "Dedicated NyayaFlow Server is currently unreachable.")
+                    else:
+                        st.session_state["nf_active_matter_id"] = rem_res.get("matter_id", "")
+                        url_note = f" Open Dedicated Legal Server: {rem_res['studio_url']}" if rem_res.get("studio_url") else ""
+                        st.success(
+                            f"✅ Sent `{rem_res.get('title')}` to Dedicated NyayaFlow Server! "
+                            f"Indexed **{rem_res.get('rag_chunks_indexed', 0)}** RAG chunk(s).{url_note}"
+                        )
+                else:
+                    assert db is not None and rag is not None
+                    target_mid = chosen_mid
+                    if not target_mid:
+                        doc_nm = str(multi_bundle.get("original_filename") or "Converted Legal Document")
+                        created = db.create_matter(
+                            tenant_id=tenant_id,
+                            title=f"Matter — {Path(doc_nm).stem}",
+                            case_category="Civil / Commercial Recovery Suit",
+                            client_name="Client (Update in Stage 0)",
+                            opposite_party="Opposite Party (Update in Stage 0)",
+                            owner_user_id=user_id,
+                        )
+                        target_mid = created["matter_id"]
+                    res = ingest_conversion_bundle(
+                        db,
+                        rag,
+                        tenant_id=tenant_id,
+                        matter_id=target_mid,
+                        bundle=multi_bundle,
+                        target_lang=active_lang,
+                        doc_role=doc_role,
+                        actor_user_id=user_id,
+                    )
+                    st.session_state["nf_active_matter_id"] = target_mid
+                    st.success(
+                        f"✅ Sent `{res['title']}` to NyayaFlow AI! Indexed **{res['rag_chunks_indexed']}** RAG chunk(s) "
+                        f"& extracted **{res['chronology_events_added']}** chronology event(s). Open the **⚖️ NyayaFlow AI** tab!"
+                    )
 
 
 def render_nyayaflow_workspace(

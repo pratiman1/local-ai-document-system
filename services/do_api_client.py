@@ -39,6 +39,25 @@ DEFAULT_H100_SNAPSHOT_NAME = "snapshots-gpu-h100x1-80gb-nyc2-1797755598147"
 DEFAULT_H100_SIZE_SLUG = "gpu-h100x1-80gb"
 DEFAULT_NODE1_PUBLIC_IP = "168.144.24.182"
 
+NYAYAFLOW_NODE3_TAG = "NAYAY"
+NYAYAFLOW_NODE3_NAME = "ubuntu-s-2vcpu-2gb-amd-blr1"
+NYAYAFLOW_NODE3_DEFAULT_VPC = "8edd299d-4543-4d62-a846-7f36444a8077"
+NYAYAFLOW_PROTECTED_TAGS = frozenset({NYAYAFLOW_NODE3_TAG, "nayay", "klingua-nyayaflow"})
+
+NYAYAFLOW_NODE3_BLUEPRINT: Dict[str, Any] = {
+    "region": "blr1",
+    "size": "s-2vcpu-2gb-amd",
+    "image": "ubuntu-24-04-x64",
+    "ssh_keys": [61736052, 61313410],
+    "backups": False,
+    "ipv6": False,
+    "monitoring": True,
+    "tags": [NYAYAFLOW_NODE3_TAG],
+    "user_data": "",
+    "vpc_uuid": NYAYAFLOW_NODE3_DEFAULT_VPC,
+    "name": NYAYAFLOW_NODE3_NAME,
+}
+
 
 def extract_droplet_ipv4_set(droplet: Dict[str, Any]) -> set[str]:
     """Extracts all public and private IPv4 address strings from a DigitalOcean droplet record."""
@@ -59,6 +78,18 @@ def extract_droplet_public_ipv4(droplet: Dict[str, Any]) -> str:
     v4_list = networks.get("v4") if isinstance(networks, dict) else []
     for item in (v4_list or []):
         if isinstance(item, dict) and item.get("type") == "public":
+            ip = str(item.get("ip_address") or "").strip()
+            if ip:
+                return ip
+    return ""
+
+
+def extract_droplet_private_ipv4(droplet: Dict[str, Any]) -> str:
+    """Returns the private VPC IPv4 address of a DigitalOcean droplet record, or `''`."""
+    networks = (droplet or {}).get("networks") or {}
+    v4_list = networks.get("v4") if isinstance(networks, dict) else []
+    for item in (v4_list or []):
+        if isinstance(item, dict) and item.get("type") == "private":
             ip = str(item.get("ip_address") or "").strip()
             if ip:
                 return ip
@@ -856,10 +887,15 @@ class DigitalOceanAPIClient:
                 f"SAFETY GATE BLOCKED DELETE on droplet {clean_target_id} ({live_name!r}): "
                 f"matches protected Node 1 controller (id={live_id}, ips={sorted(v4_ips)})."
             )
-        if (clean_nyaya_id and live_id == clean_nyaya_id) or (clean_nyaya_host and clean_nyaya_host in v4_ips):
+        if (
+            (clean_nyaya_id and live_id == clean_nyaya_id)
+            or (clean_nyaya_host and clean_nyaya_host in v4_ips)
+            or bool(live_tags & NYAYAFLOW_PROTECTED_TAGS)
+            or live_name == NYAYAFLOW_NODE3_NAME
+        ):
             raise PermissionError(
                 f"SAFETY GATE BLOCKED DELETE on droplet {clean_target_id} ({live_name!r}): "
-                f"matches protected NyayaFlow Node 3 (id={live_id}, ips={sorted(v4_ips)})."
+                f"matches protected NyayaFlow Node 3 (id={live_id}, tags={sorted(live_tags)}, ips={sorted(v4_ips)})."
             )
         if not live_name.startswith(EPHEMERAL_GPU_NAME_PREFIX):
             raise PermissionError(
@@ -890,4 +926,94 @@ class DigitalOceanAPIClient:
             }
         raise RuntimeError(
             f"DELETE /droplets/{clean_target_id} failed (HTTP {del_status}): {del_res.get('error')}"
+        )
+
+    # ---- Dedicated NyayaFlow AI Server (Node 3) Create / Start / Stop ----
+    def find_nyayaflow_droplet(
+        self,
+        *,
+        current_user: Any,
+        tag_name: str = NYAYAFLOW_NODE3_TAG,
+        exact_name: str = NYAYAFLOW_NODE3_NAME,
+    ) -> Optional[Dict[str, Any]]:
+        """Finds the persistent Dedicated NyayaFlow Node 3 Droplet by tag (`NAYAY`) or exact name."""
+        require_admin(current_user)
+        res = self._request("GET", "/droplets?per_page=100")
+        if not res.get("ok"):
+            raise RuntimeError(f"Failed to query DigitalOcean droplets (HTTP {res.get('status')}): {res.get('error')}")
+        droplets = list((res.get("data") or {}).get("droplets") or [])
+        for d in droplets:
+            d_tags = {str(t) for t in (d.get("tags") or [])}
+            if tag_name in d_tags or str(d.get("name") or "") == exact_name:
+                return dict(d)
+        return None
+
+    def ensure_nyayaflow_droplet(
+        self,
+        *,
+        current_user: Any,
+        blueprint: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Idempotently returns the existing `NAYAY` Droplet or provisions it using the exact
+        `NYAYAFLOW_NODE3_BLUEPRINT` (`blr1`, `s-2vcpu-2gb-amd`, `ubuntu-24-04-x64`, VPC `8edd299d-...`).
+        """
+        require_admin(current_user)
+        spec = dict(NYAYAFLOW_NODE3_BLUEPRINT)
+        if blueprint:
+            spec.update(blueprint)
+        if not dry_run:
+            existing = self.find_nyayaflow_droplet(
+                current_user=current_user,
+                tag_name=str((spec.get("tags") or [NYAYAFLOW_NODE3_TAG])[0]),
+                exact_name=str(spec.get("name") or NYAYAFLOW_NODE3_NAME),
+            )
+            if existing is not None:
+                return {"ok": True, "created": False, "status": 200, "droplet": existing}
+            for tg in (spec.get("tags") or [NYAYAFLOW_NODE3_TAG]):
+                self.ensure_tag_exists(current_user=current_user, tag_name=str(tg))
+
+        create_res = self._request("POST", "/droplets", payload=spec, dry_run=dry_run)
+        if dry_run:
+            return create_res
+        if not create_res.get("ok"):
+            raise RuntimeError(
+                f"Failed to create NyayaFlow Node 3 droplet (HTTP {create_res.get('status')}): {create_res.get('error')}"
+            )
+        return {
+            "ok": True,
+            "created": True,
+            "status": int(create_res.get("status") or 202),
+            "droplet": dict((create_res.get("data") or {}).get("droplet") or {}),
+        }
+
+    def power_action_nyayaflow_droplet(
+        self,
+        *,
+        current_user: Any,
+        droplet_id: Any,
+        action_type: str,
+        node1_droplet_id: Any = "625526865",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Executes `power_on`, `shutdown`, or `power_off` on the Dedicated NyayaFlow Node 3 Droplet.
+        Hard-blocks any power action against `node1_droplet_id` (`Booker.AI`).
+        """
+        require_admin(current_user)
+        clean_id = str(droplet_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid numeric droplet_id: {clean_id!r}")
+        clean_n1 = str(node1_droplet_id or "").strip()
+        if clean_n1 and clean_id == clean_n1:
+            raise PermissionError(f"Refusing power action {action_type!r} on protected Node 1 controller ({clean_id})!")
+        clean_act = (action_type or "").strip().lower()
+        if clean_act not in ("power_on", "power_off", "shutdown"):
+            raise ValueError(f"Unsupported NyayaFlow power action: {action_type!r}")
+        return self._request(
+            "POST",
+            f"/droplets/{clean_id}/actions",
+            payload={"type": clean_act},
+            dry_run=dry_run,
         )

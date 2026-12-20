@@ -8984,6 +8984,14 @@ def _render_admin_governance_tab(
     with st.container(border=True):
         st.markdown("##### ⚖️ Optional Module Controls — NyayaFlow AI [ON / OFF]")
         nf_cfg = auth_db.get_module_config(NYAYAFLOW_MODULE_KEY, default_enabled=True)
+        from services.nyayaflow_fleet_controller import (
+            NyayaFlowFleetStateStore as _NfFleetStore,
+            handle_admin_nyayaflow_module_toggle as _handle_nf_toggle,
+            is_remote_nyayaflow_bridge_active as _is_nf_remote,
+        )
+        _nf_storage_root = (load_server_settings().storage_root or (PROJECT_ROOT / "storage"))
+        _nf_node3_st = _NfFleetStore(db_path=_nf_storage_root / "nyayaflow_fleet_state.db").get_state()
+
         mc1, mc2 = st.columns([2.2, 1.4])
         with mc1:
             nf_on_now = bool(nf_cfg["is_enabled"])
@@ -8992,20 +9000,74 @@ def _render_admin_governance_tab(
                 f"Last updated by `{nf_cfg.get('updated_by') or 'default'}`"
                 + (f" at `{str(nf_cfg.get('updated_at'))[:19]}`" if nf_cfg.get("updated_at") else "")
             )
+            if _is_nf_remote() or _nf_node3_st.get("droplet_id"):
+                _n3_id = _nf_node3_st.get("droplet_id") or "pending"
+                _n3_pwr = _nf_node3_st.get("power_status") or "not_created"
+                _n3_pub = _nf_node3_st.get("public_ip") or "—"
+                _n3_priv = _nf_node3_st.get("private_ip") or "—"
+                st.caption(
+                    f"🖥️ **Dedicated NyayaFlow Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1` · Tag `NAYAY`):** "
+                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · Public `{_n3_pub}:8501`"
+                )
             st.caption(
-                "Switching NyayaFlow AI OFF hides its navigation tab and Translator push buttons cleanly "
-                "with zero data loss — re-enabling restores all cases, vault documents & audit logs immediately."
+                "Switching NyayaFlow AI OFF powers down the Dedicated Node 3 Droplet (`power_off`) and hides its tab "
+                "with zero data loss — switching ON starts (or auto-provisions) Node 3 and restores all cases immediately."
             )
         with mc2:
+            def _resolve_do_pat_and_inf_for_nf() -> Tuple[str, Dict[str, str]]:
+                try:
+                    from services.runtime_secrets import get_runtime_secrets_service as _get_rts_nf
+                    _v_nf = _get_rts_nf().vault
+                    _pat_v = str(((_v_nf.get_internal_record("do_personal_access_token") or {}).get("value")) or "").strip()
+                    _inf_s = {
+                        _k: str(((_v_nf.get_internal_record(_k) or {}).get("value")) or "").strip()
+                        for _k in ("do_model_access_key", "do_base_url", "do_legal_model", "do_polish_model")
+                    }
+                    return _pat_v, _inf_s
+                except Exception as _sec_nf_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_nf_sec
+                    _rec_nf_sec("web_app", "resolve_do_pat_for_nyayaflow_toggle", _sec_nf_exc, severity="debug")
+                    return "", {}
+
             if nf_on_now:
                 if st.button("🔴 Switch NyayaFlow AI OFF", width="stretch", key="admin_nf_toggle_off"):
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, False)
-                    st.warning("NyayaFlow AI module switched OFF. All case data is safely preserved.")
+                    _pat_nf, _inf_nf = _resolve_do_pat_and_inf_for_nf()
+                    if _pat_nf:
+                        try:
+                            _handle_nf_toggle(
+                                current_user=current_user,
+                                enabled=False,
+                                repo_root=PROJECT_ROOT,
+                                storage_root=_nf_storage_root,
+                                do_api_token=_pat_nf,
+                                node1_droplet_id=os.environ.get("LOCALAI_NODE1_DROPLET_ID", "625526865"),
+                                inference_secrets=_inf_nf,
+                            )
+                        except Exception as _nf_off_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_nf_off
+                            _rec_nf_off("web_app", "admin_nf_toggle_off", _nf_off_exc, severity="warning")
+                    st.warning("NyayaFlow AI switched OFF and Dedicated Node 3 Droplet stop (`power_off`) issued.")
                     st.rerun()
             else:
                 if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, True)
-                    st.success("NyayaFlow AI module switched ON!")
+                    _pat_nf, _inf_nf = _resolve_do_pat_and_inf_for_nf()
+                    if _pat_nf:
+                        try:
+                            _handle_nf_toggle(
+                                current_user=current_user,
+                                enabled=True,
+                                repo_root=PROJECT_ROOT,
+                                storage_root=_nf_storage_root,
+                                do_api_token=_pat_nf,
+                                node1_droplet_id=os.environ.get("LOCALAI_NODE1_DROPLET_ID", "625526865"),
+                                inference_secrets=_inf_nf,
+                            )
+                        except Exception as _nf_on_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_nf_on
+                            _rec_nf_on("web_app", "admin_nf_toggle_on", _nf_on_exc, severity="warning")
+                    st.success("NyayaFlow AI switched ON and Dedicated Node 3 Droplet start (`power_on`) issued!")
                     st.rerun()
 
         st.divider()
@@ -11685,7 +11747,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
     active_main_tab, _nav_notice = consume_pending_tab_navigation(
         st.session_state,
         valid_tab_keys,
-        default_tab="translate",
+        default_tab=(
+            "nyayaflow"
+            if os.environ.get("LOCALAI_NODE_ROLE") == "nyayaflow_dedicated" and "nyayaflow" in valid_tab_keys
+            else "translate"
+        ),
     )
 
     active_main_tab = st.radio(
@@ -12473,17 +12539,34 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     if nyayaflow_enabled and "nyayaflow" in valid_tab_keys:
         if active_main_tab == "nyayaflow":
-            from nyayaflow.ui import render_nyayaflow_workspace
-
-            _render_with_error_boundary(
-                "nyayaflow_ai",
-                lambda: render_nyayaflow_workspace(
-                    current_user=current_user,
-                    storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
-                    converted_bundle=st.session_state.get("multi_bundle") or st.session_state.get("processed_bundle"),
-                    auth_db=auth_db,
-                ),
+            from services.nyayaflow_fleet_controller import (
+                is_remote_nyayaflow_bridge_active as _is_nf_tab_rem,
+                probe_remote_nyayaflow_status as _probe_nf_tab,
             )
+            if _is_nf_tab_rem():
+                _nf_st_tab = _probe_nf_tab(
+                    storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                    timeout_seconds=4.0,
+                )
+                if not _nf_st_tab["online"]:
+                    st.warning(_nf_st_tab["offline_banner"])
+                else:
+                    st.success(
+                        f"🟢 **Dedicated NyayaFlow AI Legal Server (`{_nf_st_tab['droplet_name']}` · VPC `{_nf_st_tab['private_ip']}`) is Online!** "
+                        + (f"Open Dedicated Legal Workspace: {_nf_st_tab['studio_url']}" if _nf_st_tab.get("studio_url") else "")
+                    )
+            else:
+                from nyayaflow.ui import render_nyayaflow_workspace
+
+                _render_with_error_boundary(
+                    "nyayaflow_ai",
+                    lambda: render_nyayaflow_workspace(
+                        current_user=current_user,
+                        storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                        converted_bundle=st.session_state.get("multi_bundle") or st.session_state.get("processed_bundle"),
+                        auth_db=auth_db,
+                    ),
+                )
 
     if invoiceflow_enabled and "invoiceflow" in valid_tab_keys:
         if active_main_tab == "invoiceflow":
@@ -13947,92 +14030,134 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     suggest_target_stage_and_slot,
                                 )
                                 from nyayaflow.stage_blueprint import STAGE_BLUEPRINTS
-                                from nyayaflow.ui import get_tenant_nyayaflow_services
+                                from services.nyayaflow_fleet_controller import (
+                                    is_remote_nyayaflow_bridge_active as _is_s3_nf_rem,
+                                    list_remote_nyayaflow_matters as _list_s3_nf_rem,
+                                    push_bundle_to_remote_nyayaflow as _push_s3_nf_rem,
+                                )
 
-                                _nf_db, _nf_rag = get_tenant_nyayaflow_services(
-                                    settings.storage_root or (PROJECT_ROOT / "storage"),
-                                    current_user.tenant_id,
-                                )
-                                _nf_matters = _nf_db.list_matters(current_user.tenant_id)
-                                _push_lg = exact_ready_langs[0]
-                                _push_contract = build_contract_from_bundle(
-                                    multi_bundle,
-                                    tenant_id=current_user.tenant_id,
-                                    target_lang=_push_lg,
-                                )
-                                _sug = suggest_target_stage_and_slot(
-                                    filename=_push_contract.original_filename,
-                                    text=_push_contract.translated_text or _push_contract.original_text,
-                                )
-                                st.info(f"🤖 **AI Suggested Route:** `{_sug['stage_title']}` → `{_sug['slot_key']}` ({_sug['reason']})")
-                                pc1, pc2 = st.columns(2)
-                                with pc1:
-                                    _m_opts = {"__new__": "➕ Quick-Create New Case from Document"}
-                                    for _m in _nf_matters:
-                                        _m_opts[_m["matter_id"]] = f"{_m['title']} ({_m.get('case_category', '')})"
-                                    _chosen_mid = st.selectbox(
-                                        "Target NyayaFlow Case",
-                                        options=list(_m_opts.keys()),
-                                        format_func=lambda k: _m_opts[k],
-                                        key="tr_push_nf_mid",
+                                _s3_storage_root = settings.storage_root or (PROJECT_ROOT / "storage")
+                                _s3_remote = _is_s3_nf_rem()
+                                _s3_offline_err = ""
+                                if _s3_remote:
+                                    _rem_m_res = _list_s3_nf_rem(
+                                        tenant_id=current_user.tenant_id,
+                                        storage_root=_s3_storage_root,
+                                        timeout_seconds=4.0,
                                     )
-                                    _new_m_title = (
-                                        st.text_input(
-                                            "New Case Title",
-                                            value=Path(_push_contract.original_filename).stem.replace("_", " "),
-                                            key="tr_push_nf_new_t",
+                                    if _rem_m_res.get("offline"):
+                                        _s3_offline_err = str(_rem_m_res.get("error") or "")
+                                    _nf_matters = list(_rem_m_res.get("matters") or [])
+                                    _nf_db, _nf_rag = None, None
+                                else:
+                                    from nyayaflow.ui import get_tenant_nyayaflow_services
+                                    _nf_db, _nf_rag = get_tenant_nyayaflow_services(
+                                        _s3_storage_root,
+                                        current_user.tenant_id,
+                                    )
+                                    _nf_matters = _nf_db.list_matters(current_user.tenant_id)
+
+                                if _s3_offline_err:
+                                    st.warning(_s3_offline_err)
+                                else:
+                                    _push_lg = exact_ready_langs[0]
+                                    _push_contract = build_contract_from_bundle(
+                                        multi_bundle,
+                                        tenant_id=current_user.tenant_id,
+                                        target_lang=_push_lg,
+                                    )
+                                    _sug = suggest_target_stage_and_slot(
+                                        filename=_push_contract.original_filename,
+                                        text=_push_contract.translated_text or _push_contract.original_text,
+                                    )
+                                    st.info(f"🤖 **AI Suggested Route:** `{_sug['stage_title']}` → `{_sug['slot_key']}` ({_sug['reason']})")
+                                    pc1, pc2 = st.columns(2)
+                                    with pc1:
+                                        _m_opts = {"__new__": "➕ Quick-Create New Case from Document"}
+                                        for _m in _nf_matters:
+                                            _m_opts[_m["matter_id"]] = f"{_m['title']} ({_m.get('case_category', '')})"
+                                        _chosen_mid = st.selectbox(
+                                            "Target NyayaFlow Case",
+                                            options=list(_m_opts.keys()),
+                                            format_func=lambda k: _m_opts[k],
+                                            key="tr_push_nf_mid",
                                         )
-                                        if _chosen_mid == "__new__"
-                                        else ""
-                                    )
-                                with pc2:
-                                    _st_idx_sel = st.selectbox(
-                                        "Target Stage (Override Optional)",
-                                        options=[bp["stage_index"] for bp in STAGE_BLUEPRINTS],
-                                        index=int(_sug["stage_index"]),
-                                        format_func=lambda i: STAGE_BLUEPRINTS[i]["title"],
-                                        key="tr_push_nf_stage",
-                                    )
-                                    _st_slots = STAGE_BLUEPRINTS[_st_idx_sel]["slots"]
-                                    _slot_keys = [s["slot_key"] for s in _st_slots]
-                                    _def_s_idx = _slot_keys.index(_sug["slot_key"]) if _sug["slot_key"] in _slot_keys else 0
-                                    _slot_sel = st.selectbox(
-                                        "Target Document Slot",
-                                        options=_slot_keys,
-                                        index=_def_s_idx,
-                                        format_func=lambda sk: next(s["label"] for s in _st_slots if s["slot_key"] == sk),
-                                        key="tr_push_nf_slot",
-                                    )
-                                if st.button("✅ Confirm & Ingest into NyayaFlow Case", type="primary", key="tr_push_nf_confirm"):
-                                    target_mid = _chosen_mid
-                                    if target_mid == "__new__":
-                                        created_m = _nf_db.create_matter(
-                                            tenant_id=current_user.tenant_id,
-                                            title=(_new_m_title or _push_contract.original_filename).strip(),
-                                            client_name=current_user.full_name or current_user.username,
-                                            opposite_party="Opposite Party",
-                                            case_category="Civil / Commercial Recovery Suit",
-                                            owner_user_id=current_user.user_id,
+                                        _new_m_title = (
+                                            st.text_input(
+                                                "New Case Title",
+                                                value=Path(_push_contract.original_filename).stem.replace("_", " "),
+                                                key="tr_push_nf_new_t",
+                                            )
+                                            if _chosen_mid == "__new__"
+                                            else ""
                                         )
-                                        target_mid = created_m["matter_id"]
-                                    ing_res = ingest_translator_contract(
-                                        _nf_db,
-                                        _nf_rag,
-                                        auth_db=auth_db,
-                                        contract=_push_contract,
-                                        matter_id=target_mid,
-                                        stage_index=int(_st_idx_sel),
-                                        slot_key=str(_slot_sel),
-                                        actor_user_id=current_user.user_id,
-                                    )
-                                    st.session_state["nf_active_matter_id"] = target_mid
-                                    st.session_state["nf_guided_stage_idx"] = int(_st_idx_sel)
-                                    request_tab_navigation(
-                                        st.session_state,
-                                        "nyayaflow",
-                                        notice=f"✅ {ing_res['prompt_review_message']}",
-                                    )
-                                    st.rerun()
+                                    with pc2:
+                                        _st_idx_sel = st.selectbox(
+                                            "Target Stage (Override Optional)",
+                                            options=[bp["stage_index"] for bp in STAGE_BLUEPRINTS],
+                                            index=int(_sug["stage_index"]),
+                                            format_func=lambda i: STAGE_BLUEPRINTS[i]["title"],
+                                            key="tr_push_nf_stage",
+                                        )
+                                        _st_slots = STAGE_BLUEPRINTS[_st_idx_sel]["slots"]
+                                        _slot_keys = [s["slot_key"] for s in _st_slots]
+                                        _def_s_idx = _slot_keys.index(_sug["slot_key"]) if _sug["slot_key"] in _slot_keys else 0
+                                        _slot_sel = st.selectbox(
+                                            "Target Document Slot",
+                                            options=_slot_keys,
+                                            index=_def_s_idx,
+                                            format_func=lambda sk: next(s["label"] for s in _st_slots if s["slot_key"] == sk),
+                                            key="tr_push_nf_slot",
+                                        )
+                                    if st.button("✅ Confirm & Ingest into NyayaFlow Case", type="primary", key="tr_push_nf_confirm"):
+                                        if _s3_remote:
+                                            _rem_ing = _push_s3_nf_rem(
+                                                multi_bundle=multi_bundle,
+                                                tenant_id=current_user.tenant_id,
+                                                user_id=current_user.user_id,
+                                                target_lang=_push_lg,
+                                                storage_root=_s3_storage_root,
+                                                matter_id=_chosen_mid,
+                                                new_matter_title=(_new_m_title or _push_contract.original_filename).strip(),
+                                                stage_index=int(_st_idx_sel),
+                                                slot_key=str(_slot_sel),
+                                            )
+                                            if not _rem_ing.get("ok"):
+                                                st.warning(_rem_ing.get("error") or "Dedicated NyayaFlow Server is offline.")
+                                            else:
+                                                st.session_state["nf_active_matter_id"] = _rem_ing.get("matter_id", "")
+                                                st.success(f"✅ {_rem_ing.get('prompt_review_message')}")
+                                        else:
+                                            assert _nf_db is not None and _nf_rag is not None
+                                            target_mid = _chosen_mid
+                                            if target_mid == "__new__":
+                                                created_m = _nf_db.create_matter(
+                                                    tenant_id=current_user.tenant_id,
+                                                    title=(_new_m_title or _push_contract.original_filename).strip(),
+                                                    client_name=current_user.full_name or current_user.username,
+                                                    opposite_party="Opposite Party",
+                                                    case_category="Civil / Commercial Recovery Suit",
+                                                    owner_user_id=current_user.user_id,
+                                                )
+                                                target_mid = created_m["matter_id"]
+                                            ing_res = ingest_translator_contract(
+                                                _nf_db,
+                                                _nf_rag,
+                                                auth_db=auth_db,
+                                                contract=_push_contract,
+                                                matter_id=target_mid,
+                                                stage_index=int(_st_idx_sel),
+                                                slot_key=str(_slot_sel),
+                                                actor_user_id=current_user.user_id,
+                                            )
+                                            st.session_state["nf_active_matter_id"] = target_mid
+                                            st.session_state["nf_guided_stage_idx"] = int(_st_idx_sel)
+                                            request_tab_navigation(
+                                                st.session_state,
+                                                "nyayaflow",
+                                                notice=f"✅ {ing_res['prompt_review_message']}",
+                                            )
+                                            st.rerun()
                             except Exception as _nf_push_exc:
                                 st.error(f"Ingestion failed: {sanitize_error_message(_nf_push_exc)}")
                     st.divider()
