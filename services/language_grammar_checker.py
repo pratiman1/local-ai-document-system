@@ -61,6 +61,50 @@ def normalize_grammar_lang(lang: str) -> str:
     return _LANG_ALIASES.get(key, key)
 
 
+_DEVANAGARI_ABBREV_STEMS = frozenset({
+    # Titles & honorifics
+    "डॉ", "प्रो", "श्री", "श्रीमती", "सुश्री", "स्व", "पं",
+    # Bibliographic, corporate & academic degree abbreviations
+    "पृ", "सं", "लि", "प्रा", "वोल", "वोल्स", "वॉल", "खंड", "अध्याय", "अनु", "क्र", "नं",
+    "पीएच", "एमए", "बीए", "बीएससी", "एमएससी", "एलएलबी", "एलएलएम", "ई", "पू",
+    # Transliterated Latin initials A..Z (excludes है/हैं/था/थी/थे/की so sentence verbs convert to `।`)
+    "ए", "बी", "सी", "डी", "एफ", "एफ़", "जी", "एच", "आई", "जे",
+    "एल", "एम", "एन", "ओ", "पी", "क्यू", "आर", "एस", "टी", "यू", "वी",
+    "डब्ल्यू", "एक्स", "वाई", "जेड", "ज़ेड",
+    # Uninflected bare single Devanagari consonants/vowels used as Indian name initials
+    "अ", "आ", "इ", "उ", "ऊ", "ऋ", "ऐ", "औ",
+    "क", "ख", "ग", "घ", "च", "छ", "ज", "झ", "ट", "ठ", "ड", "ढ",
+    "त", "थ", "द", "ध", "न", "प", "फ", "ब", "भ", "म", "य", "र", "ल", "व", "श", "ष", "स", "ह",
+})
+
+
+def _convert_indic_sentence_periods_to_danda(text: str) -> str:
+    """
+    Converts sentence-final ASCII periods `.` after Indic words into `।` while strictly
+    preserving `.` after initials (`ए.`, `डी.`, `के.`), honorifics (`डॉ.`, `प्रो.`),
+    bibliographic/volume markers (`वोल.`, `पृ.`), and multi-dot degrees (`पीएच.एम.`).
+    """
+    # Compact spaced Devanagari degree abbreviations first (`पीएच. एम.` -> `पीएच.एम.`)
+    compact = re.sub(r"(?<![\u0900-\u097F])(पीएच|एम|बी|एलएल)\.\s+(एम|डी|ए|एससी|बी)\.", r"\1.\2.", text)
+
+    def _repl_dot(m: re.Match[str]) -> str:
+        pos = m.start()
+        prefix = compact[max(0, pos - 32):pos]
+        tok_m = re.search(r"([^\s\(\[\{\"']+)$", prefix)
+        tok = tok_m.group(1) if tok_m else ""
+        if not tok:
+            return "."
+        # Multi-dot acronyms/degrees (e.g. `पीएच.एम`, `आई.एस.बी.एन`, `यू.एस`) always keep `.`
+        if "." in tok or tok in _DEVANAGARI_ABBREV_STEMS:
+            return "."
+        # Mid-sentence `के.` initial (e.g. `डी. के. शर्मा` — Hindi postposition `के` never ends a sentence)
+        if tok == "के" and (pos + 1) < len(compact):
+            return "."
+        return "।"
+
+    return re.sub(r"(?<=[^\x00-\x7F])\.(?=\s|$|\))", _repl_dot, compact)
+
+
 def _has_non_ascii_letters(text: str) -> bool:
     return any(ord(ch) > 127 and ch.isalpha() for ch in text)
 
@@ -143,8 +187,8 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
             out = sp_punct
         # Only convert sentence-ending ASCII periods to danda `।` if text actually has Indic letters
         if _has_non_ascii_letters(out):
-            # Replace period after Indic letters (not decimals like 1.2 or abbreviations) with `।`
-            danda_fixed = re.sub(r"(?<=[^\x00-\x7F])\.(?=\s|$)", "।", out)
+            # Replace period after Indic letters (not decimals like 1.2 or initials/abbreviations) with `।`
+            danda_fixed = _convert_indic_sentence_periods_to_danda(out)
             if danda_fixed != out:
                 fixes += 1
                 applied.append("indic_sentence_danda")
@@ -210,8 +254,23 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
             applied.append("latin_punctuation_spacing")
             out = sp_punct
         # Capitalize first letter after sentence terminator `. ` / `? ` / `! `
+        # (never after Latin abbreviations/degrees like `Ph.M. from`, `Ph.D. in`, `e.g. `, `et al. `)
+        _LATIN_ABBREV_LOW = frozenset({
+            "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "lt", "gov", "gen", "col",
+            "vs", "etc", "al", "cf", "ca", "approx", "appr", "vol", "vols", "pp", "fig", "figs",
+            "no", "nos", "sec", "art", "inc", "ltd", "corp", "co", "pvt", "plc",
+        })
+
         def _cap_sentence(m: re.Match[str]) -> str:
-            return m.group(1) + m.group(2).upper()
+            punct_ws = m.group(1)
+            ch = m.group(2)
+            if punct_ws.startswith("."):
+                prefix = out[max(0, m.start() - 24):m.start()]
+                tok_m = re.search(r"([A-Za-z0-9.]+)$", prefix)
+                tok = tok_m.group(1) if tok_m else ""
+                if "." in tok or len(tok) == 1 or tok.lower() in _LATIN_ABBREV_LOW:
+                    return punct_ws + ch
+            return punct_ws + ch.upper()
 
         cap_fixed = re.sub(r"([.?!]\s+)([a-z])", _cap_sentence, out)
         if cap_fixed != out:

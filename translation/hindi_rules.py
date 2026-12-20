@@ -153,8 +153,22 @@ def apply_pre_editor_hindi_rules(
         trail = " " if raw_m and raw_m[-1].isspace() else ""
         toks = [t.strip() for t in re.split(r"[।.]\s*", raw_m) if t.strip()]
         if len(toks) >= 2 and all(t in _DEV_LETTER_TO_LATIN for t in toks):
-            return "".join(_DEV_LETTER_TO_LATIN[t] for t in toks) + trail
+            cand_latin = "".join(_DEV_LETTER_TO_LATIN[t] for t in toks)
+            # Only collapse back to an unspaced Latin acronym (e.g. FRET, ATCGA, GM) if that unspaced
+            # acronym actually existed in `src` (prevents turning spaced initials `D. K.` into `DK`).
+            if not src or re.search(rf"(?<![A-Za-z]){re.escape(cand_latin)}(?![A-Za-z])", src, re.IGNORECASE):
+                return cand_latin + trail
         return raw_m
+
+    # Heal NMT-emitted dandas on academic degrees (`पीएच। एम।` -> `पीएच.एम.`) and initials/titles
+    # (`फ्रैंकलिन डी। रूजवेल्ट` -> `फ्रैंकलिन डी. रूजवेल्ट`, `3 वोल। सेट` -> `3 वोल. सेट`) BEFORE generic acronym repair
+    res = re.sub(r"(?<![\u0900-\u097F])(पीएच|एम|बी|एलएल)[।.]\s*(एम|डी|ए|एससी|बी)[।.]?", r"\1.\2.", res)
+    res = re.sub(
+        r"(?<![\u0900-\u097F])(डॉ|प्रो|श्री|श्रीमती|सुश्री|स्व|पं|पृ|सं|लि|प्रा|वोल|वोल्स|वॉल|पीएच|"
+        r"ए|बी|सी|डी|एफ|एफ़|जी|एच|आई|जे|एल|एम|एन|ओ|पी|क्यू|आर|एस|टी|यू|वी|डब्ल्यू)[।](?=\s+[\u0900-\u097FA-Za-z])",
+        r"\1.",
+        res,
+    )
 
     res = re.sub(r"(?:[\u0900-\u097F]{1,4}[।.]\s*){2,}", _repair_generic_acronym_danda, res)
 

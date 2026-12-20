@@ -11,21 +11,21 @@
 | `TC01` | 13 | 1 | 1 | no | none | none | 1.23 | **PASS** | `none` |
 | `TC02` | 167 | 10 | 10 | no | none | none | 1.09 | **PASS** | `none` |
 | `TC03` | 420 | 21 | 22 | no | none | none | 1.25 | **FAIL** | `model` |
-| `TC04` | 119 | 1 | 8 | no | Bruno Latour; Claus Offe; Wyndham Deedes; Viqar un Nisa Noon | none | 0.62 | **FAIL** | `both` |
+| `TC04` | 119 | 1 | 1 | no | none | none | 1.00 | **PASS** | `none` |
 | `TC05` | 59 | 3 | 3 | no | none | none | 1.44 | **PASS** | `none` |
-| `TC06` | 49 | 4 | 6 | no | Ph.M. | none | 1.12 | **FAIL** | `both` |
+| `TC06` | 49 | 4 | 4 | no | none | none | 1.10 | **FAIL** | `model` |
 | `TC07` | 0 | 0 | 0 | no | none | none | 1.00 | **PASS** | `none` |
-| `TC08` | 25 | 4 | 2 | no | KEYA INTERNATIONAL PRESS LLP | none | 1.08 | **FAIL** | `both` |
+| `TC08` | 25 | 4 | 5 | no | none | none | 1.20 | **FAIL** | `both` |
 | `TC09` | 93 | 3 | 4 | no | none | none | 1.03 | **FAIL** | `both` |
-| `TC10` | 39 | 2 | 3 | no | Franklin D. Roosevelt | none | 1.13 | **FAIL** | `pipeline` |
+| `TC10` | 39 | 2 | 2 | no | none | none | 1.13 | **PASS** | `none` |
 | `LL01` | 28 | 3 | 3 | no | none | none | 1.18 | **PASS** | `none` |
 | `LL02` | 50 | 5 | 5 | no | none | none | 1.22 | **PASS** | `none` |
-| `LL03` | 128 | 8 | 8 | no | none | none | 1.08 | **PASS** | `none` |
+| `LL03` | 128 | 8 | 8 | no | none | none | 1.09 | **PASS** | `none` |
 | `LL04` | 160 | 10 | 10 | no | none | none | 1.06 | **PASS** | `none` |
-| `LL05` | 206 | 14 | 15 | no | none | none | 1.07 | **FAIL** | `pipeline` |
-| `LL06` | 309 | 22 | 23 | no | none | none | 1.05 | **FAIL** | `pipeline` |
-| `LL07` | 400 | 27 | 29 | no | none | none | 1.04 | **FAIL** | `pipeline` |
-| `LL08` | 613 | 41 | 44 | no | none | none | 1.04 | **FAIL** | `pipeline` |
+| `LL05` | 206 | 14 | 14 | no | none | none | 1.07 | **PASS** | `none` |
+| `LL06` | 309 | 22 | 22 | no | none | none | 1.05 | **PASS** | `none` |
+| `LL07` | 400 | 27 | 27 | no | none | none | 1.04 | **PASS** | `none` |
+| `LL08` | 613 | 41 | 41 | no | none | none | 1.04 | **PASS** | `none` |
 
 ## 2. Length Ladder (`LL01` – `LL08`): Pipeline vs. Unchunked Raw Model
 
@@ -35,23 +35,22 @@
 | `LL02` | 50 | 62 | 5 | 5 (OK) | 5 (OK) | 5 |
 | `LL03` | 128 | 169 | 8 | 8 (OK) | 7 (DROP) | 8 |
 | `LL04` | 160 | 204 | 10 | 10 (OK) | 9 (DROP) | 10 |
-| `LL05` | 206 | 265 | 14 | 15 (SPLIT (+1 danda)) | 10 (DROP) | 14 |
-| `LL06` | 309 | 392 | 22 | 23 (SPLIT (+1 danda)) | 10 (DROP) | 22 |
-| `LL07` | 400 | 510 | 27 | 29 (SPLIT (+2 danda)) | 10 (DROP) | 27 |
-| `LL08` | 613 | 779 | 41 | 44 (SPLIT (+3 danda)) | 10 (DROP) | 41 |
+| `LL05` | 206 | 265 | 14 | 14 (OK) | 10 (DROP) | 14 |
+| `LL06` | 309 | 392 | 22 | 22 (OK) | 10 (DROP) | 22 |
+| `LL07` | 400 | 510 | 27 | 27 (OK) | 10 (DROP) | 27 |
+| `LL08` | 613 | 779 | 41 | 41 (OK) | 10 (DROP) | 41 |
 
 ## 3. Final Verdict & Recommendations
 
-- **Overall Pass Rate:** **8 / 18 (`44.4%`)**
+- **Overall Pass Rate:** **14 / 18 (`77.8%`)**
 - **Raw Model Input Limit & Safe Chunk Size:** Raw single-call IndicTrans2 first dropped sentences at **LL03** (`128` words / `169` tokens -> `7/8` sentences). Last 100% complete single-call rung: **LL02** (`50` words / `62` tokens). **Safe Raw Model Chunk Size (with 20% safety margin): `40` words / `49` tokens.**
-- **Pipeline Chunking Status:** Chunked Pipeline lost **0 sentences** across all **8/8** length-ladder rungs up to `613` words / `779` tokens (note: starting at **LL05** `206` words, middle-initial period-to-danda `ए.` -> `ए।` adds `+1` extra danda split without dropping content).
+- **Pipeline Chunking Status:** Chunked Pipeline lost **0 sentences** across all **8/8** length-ladder rungs up to `613` words / `779` tokens.
 
 ### Top 5 Most Serious Failures
-1. **`TC08` (Publisher details and year (no invention check))** — Owner: `both` · Issues: `sentence_mismatch(2!=4); missing_names(KEYA INTERNATIONAL PRESS LLP)`
-2. **`TC04` (Long list of names only (contents page style))** — Owner: `both` · Issues: `sentence_mismatch(8!=1); missing_names(Bruno Latour,Claus Offe,Wyndham Deedes,Viqar un Nisa Noon); ratio_out_of_range(0.62); bullet_separator_mismatch(0!=33)`
-3. **`TC06` (Known bad translations from the earlier audit)** — Owner: `both` · Issues: `sentence_mismatch(6!=4); missing_names(Ph.M.); missing_must_translate(मनुष्य के कर्तव्य,मास्टर,उत्साही सांख्यिकीविद्)`
-4. **`TC10` (Page boundary: sentence broken across two pages)** — Owner: `pipeline` · Issues: `sentence_mismatch(3!=2); missing_names(Franklin D. Roosevelt)`
-5. **`TC09` (Sentence with a long tail (cut-off trap))** — Owner: `both` · Issues: `sentence_mismatch(4!=3); missing_must_translate(केस मैनेजमेंट,पैरवी)`
+1. **`TC09` (Sentence with a long tail (cut-off trap))** — Owner: `both` · Issues: `sentence_mismatch(4!=3); missing_must_translate(केस मैनेजमेंट,पैरवी)`
+2. **`TC08` (Publisher details and year (no invention check))** — Owner: `both` · Issues: `sentence_mismatch(5!=4)`
+3. **`TC06` (Known bad translations from the earlier audit)** — Owner: `model` · Issues: `missing_must_translate(मनुष्य के कर्तव्य,मास्टर,उत्साही सांख्यिकीविद्)`
+4. **`TC03` (Full page, long text (Jane Addams, early life and education))** — Owner: `model` · Issues: `sentence_mismatch(22!=21)`
 
 ### Recommended Architectural Fix
 1. **Enforce Sentence-Boundary Chunking Below Safe Token Limit:** Never feed paragraphs exceeding the safe subword token budget in a single unchunked IndicTrans2 call; split strictly on abbreviation-safe sentence boundaries (`max_chars <= 350` / `<= safe_tokens`) before `IndicProcessor.preprocess_batch()`.

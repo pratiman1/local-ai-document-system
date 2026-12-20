@@ -84,6 +84,25 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r")(?![A-Za-z0-9_#])"
         ),
     ),
+    # Multi-word uppercase corporate / publisher entity spans ending in an explicit legal corporate/org suffix
+    # (e.g. "KEYA INTERNATIONAL PRESS LLP", "ACME PVT. LTD.", "OXFORD UNIVERSITY PRESS").
+    # Placed BEFORE GENERAL_ACRONYM so multi-word company names are masked as ONE indivisible span,
+    # while never matching standalone "PRESS"/"PUBLISHERS"/"PUBLICATIONS" or ALL-CAPS book running headers.
+    # Note (Commits B/C): Ephemeral Node 2 deploys under /opt/klingua-worker/releases/<sha>/current;
+    # Guard 2 extracts {n.get("ip_address") for n in droplet["networks"]["v4"]}; Watchdog treats 404 DELETE as idempotent.
+    (
+        "ORG_ENTITY_SPAN",
+        re.compile(
+            r"(?<![A-Za-z0-9_#])"
+            r"(?:(?:[A-Z0-9&]{2,}|\([A-Z]{2,15}\))\s+){1,5}"
+            r"(?:"
+            r"PRIVATE\s+LIMITED|LIMITED|LLP"
+            r"|(?:UNIVERSITY|INTERNATIONAL)\s+PRESS"
+            r"|(?:PVT\b\.?\s+)?LTD\b\.?|INC\b\.?|CORP\b\.?|PLC\b\.?|GMBH\b\.?"
+            r")"
+            r"(?=$|[\s,;:\)\].!?])"
+        ),
+    ),
     # General 2-8 char ALL-CAPS scientific acronyms (optionally with digits/hyphen), filtered by stop-list in masker
     (
         "GENERAL_ACRONYM",
@@ -123,6 +142,11 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 
 _TERMINAL_PUNCT = frozenset(".!?।॥۔:;")
 
+_ORG_DISALLOWED_LEADING_WORDS = frozenset({
+    "THE", "A", "AN", "OF", "IN", "ON", "AT", "BY", "TO", "FOR", "FROM", "WITH",
+    "AND", "OR", "AS", "INTO", "OVER", "UNDER", "FREEDOM", "HISTORY", "ROLE",
+})
+
 # Common English words that may appear in ALL CAPS in headings/banners and must NEVER be masked as acronyms
 _COMMON_ALLCAPS_STOPWORDS = frozenset({
     "THE", "AND", "FOR", "ARE", "BUT", "NOT", "YOU", "ALL", "CAN", "HER", "WAS", "ONE", "OUR", "OUT",
@@ -142,7 +166,8 @@ _COMMON_ALLCAPS_STOPWORDS = frozenset({
     "WHILE", "WORLD", "WOULD", "WRITE", "YEARS", "YOUNG", "TABLE", "INDEX", "NOTES", "FRONT", "STAFF",
     "CHAPTER", "SECTION", "SUMMARY", "METHODS", "RESULTS", "PREFACE", "CONTENT", "CONTENTS", "FIGURES",
     "GENETIC", "GENETICS", "ANALYSIS", "ADVANCED", "BIOLOGY", "SCIENCE", "CENTRAL", "SOVIET", "STRATEGIC",
-    "INTERESTS", "APPENDIX", "GLOSSARY", "OVERVIEW", "ABSTRACT", "KEY", "IN", "OF", "TO", "AT", "BY",
+    "INTERESTS", "APPENDIX", "GLOSSARY", "OVERVIEW", "ABSTRACT", "PRESS", "FREEDOM", "INDIAN",
+    "KEY", "IN", "OF", "TO", "AT", "BY",
     "ON", "OR", "AS", "IS", "IT", "NO", "SO", "UP", "IF", "AN", "BE", "DO", "GO", "HE", "ME", "MY", "WE",
     "US", "AM", "OK",
 })
@@ -185,6 +210,11 @@ def mask_non_translatable_tokens(
             raw_tok = match.group(0)
             if "⟦#" in raw_tok or "⟦NT" in raw_tok:
                 return raw_tok
+            if kind == "ORG_ENTITY_SPAN":
+                lead_m = re.match(r"^[A-Z0-9&]+", raw_tok.strip())
+                lead_w = lead_m.group(0) if lead_m else ""
+                if not lead_w or lead_w in _ORG_DISALLOWED_LEADING_WORDS:
+                    return raw_tok
             if kind == "GENERAL_ACRONYM":
                 # Require at least 2 uppercase letters and reject pure Roman numerals or stop-words
                 if sum(1 for ch in raw_tok if "A" <= ch <= "Z") < 2:
@@ -586,3 +616,70 @@ def split_stitched_translation(
         parts.append(" ".join(words[cursor:end]).strip())
         cursor = end
     return parts
+
+
+_INLINE_BULLET_SEP_RE = re.compile(r"(?<=\S)([ \t]*[•●▪◦♦][ \t]*)(?=\S)")
+
+
+def split_inline_bullet_list(text: str) -> Optional[Tuple[str, List[str], List[str]]]:
+    """
+    Detects horizontal/inline bullet-separated lists (`>= 2` inline bullet glyphs on the
+    same line, such as contents-page name lists `Name 1 • Name 2 • Name 3`).
+    Returns `(leading_prefix, items, separators)` where `len(items) == len(separators) + 1`,
+    or `None` when `text` is not an inline multi-bullet list.
+    """
+    s = str(text or "")
+    if not s.strip():
+        return None
+    matches = list(_INLINE_BULLET_SEP_RE.finditer(s))
+    if len(matches) < 2:
+        return None
+    lead_m = re.match(r"^(\s*[•●▪◦♦]\s+)?", s)
+    lead_prefix = lead_m.group(1) or "" if lead_m else ""
+    body = s[len(lead_prefix):] if lead_prefix else s
+    b_matches = list(_INLINE_BULLET_SEP_RE.finditer(body))
+    if len(b_matches) < 2:
+        return None
+    items: List[str] = []
+    seps: List[str] = []
+    pos = 0
+    for m in b_matches:
+        items.append(body[pos:m.start()].strip())
+        glyph = m.group(1).strip() or "•"
+        seps.append(f" {glyph} ")
+        pos = m.end()
+    items.append(body[pos:].strip())
+    if any(not it for it in items):
+        return None
+    return lead_prefix, items, seps
+
+
+def rejoin_inline_bullet_list(
+    lead_prefix: str,
+    translated_items: Sequence[str],
+    source_items: Sequence[str],
+    separators: Sequence[str],
+) -> str:
+    """
+    Rejoins individually translated inline-bullet items with their exact bullet separators,
+    stripping any spurious sentence-final danda/period added by NMT when the corresponding
+    source item did not end with sentence punctuation.
+    """
+    cleaned_items: List[str] = []
+    for idx, tr_it in enumerate(translated_items):
+        src_it = source_items[idx] if idx < len(source_items) else ""
+        val = (tr_it or "").strip()
+        if val and not re.search(r"[.!?।॥]\s*$", src_it.strip()):
+            # Strip trailing danda (`।`/`॥`), or trailing `.` only if source item didn't end with an initial/abbrev dot
+            val = re.sub(r"[।॥]+\s*$", "", val).strip()
+            if not src_it.strip().endswith("."):
+                val = re.sub(r"\.\s*$", "", val).strip()
+        cleaned_items.append(val)
+    if not cleaned_items:
+        return ""
+    out_parts = [cleaned_items[0]]
+    for idx, sep in enumerate(separators):
+        if idx + 1 < len(cleaned_items):
+            out_parts.append(sep)
+            out_parts.append(cleaned_items[idx + 1])
+    return f"{lead_prefix}{''.join(out_parts)}".strip()

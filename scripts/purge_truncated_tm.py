@@ -129,9 +129,16 @@ def purge_truncated_tm_and_scan_pages(
             ).fetchone()
             if tbl is None:
                 continue
-            rows = conn.execute(
-                "SELECT tm_key, tenant_id, translated_text FROM translation_memory ORDER BY tenant_id, tm_key"
-            ).fetchall()
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(translation_memory)").fetchall()}
+            if "is_human_locked" in cols:
+                rows = conn.execute(
+                    "SELECT tm_key, tenant_id, translated_text FROM translation_memory "
+                    "WHERE COALESCE(is_human_locked, 0) = 0 ORDER BY tenant_id, tm_key"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT tm_key, tenant_id, translated_text FROM translation_memory ORDER BY tenant_id, tm_key"
+                ).fetchall()
 
         bad_keys: List[Tuple[str, str]] = []
         db_checked = 0

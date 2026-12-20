@@ -2,18 +2,18 @@ case_id,input_words,input_sentences,output_sentences,truncated,missing_names,inv
 TC01,13,1,1,no,none,none,1.231,PASS,none
 TC02,167,10,10,no,none,none,1.09,PASS,none
 TC03,420,21,22,no,none,none,1.245,FAIL,model
-TC04,119,1,8,no,Bruno Latour; Claus Offe; Wyndham Deedes; Viqar un Nisa Noon,none,0.622,FAIL,both
+TC04,119,1,1,no,none,none,1.0,PASS,none
 TC05,59,3,3,no,none,none,1.441,PASS,none
-TC06,49,4,6,no,Ph.M.,none,1.122,FAIL,both
+TC06,49,4,4,no,none,none,1.102,FAIL,model
 TC07,0,0,0,no,none,none,1.0,PASS,none
-TC08,25,4,2,no,KEYA INTERNATIONAL PRESS LLP,none,1.08,FAIL,both
+TC08,25,4,5,no,none,none,1.2,FAIL,both
 TC09,93,3,4,no,none,none,1.032,FAIL,both
-TC10,39,2,3,no,Franklin D. Roosevelt,none,1.128,FAIL,pipeline
+TC10,39,2,2,no,none,none,1.128,PASS,none
 LL01,28,3,3,no,none,none,1.179,PASS,none
 LL02,50,5,5,no,none,none,1.22,PASS,none
-LL03,128,8,8,no,none,none,1.078,PASS,none
+LL03,128,8,8,no,none,none,1.086,PASS,none
 LL04,160,10,10,no,none,none,1.056,PASS,none
-LL05,206,14,15,no,none,none,1.068,FAIL,pipeline
-LL06,309,22,23,no,none,none,1.055,FAIL,pipeline
-LL07,400,27,29,no,none,none,1.045,FAIL,pipeline
-LL08,613,41,44,no,none,none,1.041,FAIL,pipeline
+LL05,206,14,14,no,none,none,1.068,PASS,none
+LL06,309,22,22,no,none,none,1.055,PASS,none
+LL07,400,27,27,no,none,none,1.045,PASS,none
+LL08,613,41,41,no,none,none,1.041,PASS,none

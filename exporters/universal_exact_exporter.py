@@ -409,6 +409,51 @@ def _translate_unique_texts(
     if not texts:
         return []
 
+    from translation.token_masker import rejoin_inline_bullet_list, split_inline_bullet_list
+
+    bullet_specs: Dict[int, Tuple[str, List[str], List[str], int, int]] = {}
+    flat_texts: List[str] = []
+    has_inline_bullets = False
+    for idx, raw in enumerate(texts):
+        s_raw = str(raw or "")
+        b_split = split_inline_bullet_list(s_raw)
+        if b_split is not None:
+            has_inline_bullets = True
+            lead_pfx, b_items, b_seps = b_split
+            st_pos = len(flat_texts)
+            flat_texts.extend(b_items)
+            bullet_specs[idx] = (lead_pfx, b_items, b_seps, st_pos, len(flat_texts))
+        else:
+            st_pos = len(flat_texts)
+            flat_texts.append(s_raw)
+            bullet_specs[idx] = ("", [], [], st_pos, st_pos + 1)
+
+    if has_inline_bullets:
+        flat_out = _translate_unique_texts(
+            flat_texts,
+            translate_texts_fn,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            domain=domain,
+            tenant_id=tenant_id,
+            tm_cache=tm_cache,
+            batch_size=batch_size,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+            pause_wait=pause_wait,
+            deadline_monotonic=deadline_monotonic,
+        )
+        rejoined_results: List[str] = []
+        for idx in range(len(texts)):
+            lead_pfx, b_items, b_seps, st_pos, en_pos = bullet_specs[idx]
+            if b_seps:
+                rejoined_results.append(
+                    rejoin_inline_bullet_list(lead_pfx, flat_out[st_pos:en_pos], b_items, b_seps)
+                )
+            else:
+                rejoined_results.append(flat_out[st_pos])
+        return rejoined_results
+
     results: List[Optional[str]] = [None] * len(texts)
     key_to_indices: Dict[str, List[int]] = {}
     unique_to_translate: List[Tuple[str, str]] = []
@@ -577,9 +622,12 @@ def _translate_unique_texts(
     def _within_deadline() -> bool:
         return deadline_monotonic is None or time.monotonic() < float(deadline_monotonic)
 
-    # Phase 3 Batched Retry 1: Placeholder-safety unmasked retry in ONE batched GPU call across all failed items
+    # Phase 3 Batched Retry 1: Per-sentence masked retry (1-2 placeholders per short sentence instead of 4+ in a long block),
+    # with unmasked fallback only for individual sentences that still corrupt placeholders.
     if pending_items and _within_deadline():
-        ph_all_sents: List[str] = []
+        ph_all_masked: List[str] = []
+        ph_all_raw: List[str] = []
+        ph_all_maps: List[Dict[str, str]] = []
         ph_spans: List[Tuple[Dict[str, Any], int, int]] = []
         for it in pending_items:
             surv = verify_mask_survival(it["restored"], it["t_map"])
@@ -589,19 +637,37 @@ def _translate_unique_texts(
                     repair_glued_joins(it["src_norm"]), max_chars=360, pack_sentences=False
                 )
                 if _u_sents:
-                    st_i = len(ph_all_sents)
-                    ph_all_sents.extend(_u_sents)
-                    ph_spans.append((it, st_i, len(ph_all_sents)))
-        if ph_all_sents:
+                    st_i = len(ph_all_masked)
+                    for _us in _u_sents:
+                        _ms, _mm = mask_non_translatable_tokens(_us, lowercase_book_words=_lc_book_words)
+                        ph_all_masked.append(_ms)
+                        ph_all_raw.append(_us)
+                        ph_all_maps.append(_mm)
+                    ph_spans.append((it, st_i, len(ph_all_masked)))
+        if ph_all_masked:
             try:
                 with active_profiler_stage("retries"):
                     record_profiler_counter("retry_gpu_calls", 1)
                     record_profiler_counter("exact_copy_placeholder_retries", len(ph_spans))
-                    ph_outs = translate_texts_fn(ph_all_sents)
-                if len(ph_outs) == len(ph_all_sents):
+                    ph_outs = translate_texts_fn(ph_all_masked)
+                if len(ph_outs) == len(ph_all_masked):
+                    still_bad_idx: List[int] = []
+                    restored_sents: List[str] = []
+                    for idx_s, (_ro, _rmap) in enumerate(zip(ph_outs, ph_all_maps)):
+                        _rs = unmask_non_translatable_tokens(str(_ro or ""), _rmap) if _rmap else str(_ro or "")
+                        restored_sents.append(_rs)
+                        if detect_placeholder_corruption(_rs) or (_rmap and not verify_mask_survival(_rs, _rmap)["all_survived"]):
+                            still_bad_idx.append(idx_s)
+                    if still_bad_idx and _within_deadline():
+                        unmasked_outs = translate_texts_fn([ph_all_raw[i] for i in still_bad_idx])
+                        if len(unmasked_outs) == len(still_bad_idx):
+                            for bi, uo in zip(still_bad_idx, unmasked_outs):
+                                _uo_clean = str(uo or "").strip()
+                                if _uo_clean and not detect_placeholder_corruption(_uo_clean):
+                                    restored_sents[bi] = _uo_clean
                     for it, st_i, en_i in ph_spans:
                         _cand_u = " ".join(
-                            str(o or "").strip() for o in ph_outs[st_i:en_i] if str(o or "").strip()
+                            str(o or "").strip() for o in restored_sents[st_i:en_i] if str(o or "").strip()
                         ).strip()
                         if _cand_u and not detect_placeholder_corruption(_cand_u):
                             it["restored"] = _cand_u

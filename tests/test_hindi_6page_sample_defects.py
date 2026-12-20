@@ -159,3 +159,129 @@ def test_cross_page_duplicate_stripping_and_canonical_name_consistency():
     assert "जज्ञेश्वर सेठी" in pages[3]["translated_text"]
     # Human-locked page 5 MUST remain 100% untouched!
     assert "ज्ञानेश्वर सेठी" in pages[4]["translated_text"]
+
+
+def test_commit_a_suffix_bounded_org_span_mask_positive_and_negative_cases():
+    # Positive: multi-word corporate / publisher entity spans ending in explicit legal/org suffixes
+    pos_src = (
+        "Distributor By KEYA INTERNATIONAL PRESS LLP. "
+        "Co-published with ACME PVT. LTD., OXFORD UNIVERSITY PRESS, THOMSON PRESS (INDIA) LTD., and ACME TECH PRIVATE LIMITED."
+    )
+    masked, tmap = mask_non_translatable_tokens(pos_src)
+    restored_vals = set(tmap.values())
+    assert "KEYA INTERNATIONAL PRESS LLP" in restored_vals
+    assert "ACME PVT. LTD." in restored_vals
+    assert "OXFORD UNIVERSITY PRESS" in restored_vals
+    assert "THOMSON PRESS (INDIA) LTD." in restored_vals
+    assert "ACME TECH PRIVATE LIMITED" in restored_vals
+    assert unmask_non_translatable_tokens(masked, tmap) == pos_src
+
+    # Negative: ALL-CAPS running headers, chapter headings, and standalone PRESS/PUBLISHERS phrases MUST NOT be masked!
+    for neg_heading in (
+        "VI INDIA'S STRATEGIC INTERESTS IN THE POST-SOVIET CENTRAL ASIA",
+        "ACKNOWLEDGEMENTS",
+        "FREEDOM OF THE PRESS",
+        "THE INDIAN PRESS",
+        "INDIAN PUBLISHERS AND PUBLICATIONS",
+    ):
+        neg_masked, neg_map = mask_non_translatable_tokens(neg_heading)
+        assert neg_map == {}, f"Expected zero masked spans for '{neg_heading}', got {neg_map}"
+        assert neg_masked == neg_heading
+
+
+def test_commit_a_inline_bullet_presplit_and_initial_degree_period_guard():
+    from exporters.universal_exact_exporter import _translate_unique_texts
+    from services.language_grammar_checker import check_and_fix_language_grammar
+
+    bullet_src = "Janie Porter Barrett • Bruno Latour • Claus Offe • Wyndham Deedes • Viqar un Nisa Noon"
+    seen_batches = []
+
+    def _fake_batch_fn(items):
+        seen_batches.append(list(items))
+        mapping = {
+            "Janie Porter Barrett": "जेनी पोर्टर बैरेट।",
+            "Bruno Latour": "ब्रूनो लातूर।",
+            "Claus Offe": "क्लॉस ऑफे।",
+            "Wyndham Deedes": "विंडहैम डीड्स।",
+            "Viqar un Nisa Noon": "विकार उन निसा नून।",
+        }
+        return [mapping.get(it, it) for it in items]
+
+    out_list = _translate_unique_texts([bullet_src], _fake_batch_fn, source_lang="eng", target_lang="hin")
+    assert len(out_list) == 1
+    out_bullet = out_list[0]
+    assert out_bullet.count("•") == 4
+    assert "।" not in out_bullet
+    assert "ब्रूनो लातूर" in out_bullet and "क्लॉस ऑफे" in out_bullet and "विकार उन निसा नून" in out_bullet
+
+    # Language grammar checker must preserve periods on Devanagari honorifics, initials & degrees while converting sentence ends
+    raw_hi = (
+        "डॉ. सेठी और प्रो. आचार्य ने डी.के. प्रिंटवर्ल्ड के आई.एस.बी.एन. का उल्लेख किया. "
+        "1909 में एबॉट ने राजनीति विज्ञान में पीएच. एम. प्राप्त की. "
+        "राष्ट्रपति फ्रैंकलिन डी. रूजवेल्ट और ओथमन ए. एबॉट ने (3 वोल. सेट) पढ़ा."
+    )
+    fixed_hi = check_and_fix_language_grammar(raw_hi, target_lang="hin")["corrected_text"]
+    assert "डॉ." in fixed_hi and "डॉ।" not in fixed_hi
+    assert "प्रो." in fixed_hi and "प्रो।" not in fixed_hi
+    assert "डी.के." in fixed_hi and "डी.के।" not in fixed_hi
+    assert "आई.एस.बी.एन." in fixed_hi and "आई.एस.बी.एन।" not in fixed_hi
+    assert "पीएच.एम." in fixed_hi and "पीएच।" not in fixed_hi
+    assert "फ्रैंकलिन डी. रूजवेल्ट" in fixed_hi and "डी।" not in fixed_hi
+    assert "ओथमन ए. एबॉट" in fixed_hi and "ए।" not in fixed_hi
+    assert "(3 वोल. सेट)" in fixed_hi and "वोल।" not in fixed_hi
+    assert "उल्लेख किया।" in fixed_hi
+    assert "प्राप्त की।" in fixed_hi
+    assert "पढ़ा।" in fixed_hi
+
+    # Strict no-op blast-radius checks for Urdu (`urd`) and English (`eng`)
+    urdu_src = "ڈاکٹر سیٹھی اور پروفیسر آچاریہ نے یہ فیصلہ کیا تھا۔"
+    eng_src = "Dr. Sethi and Prof. Acharya received a Ph.M. from Franklin D. Roosevelt."
+    assert check_and_fix_language_grammar(urdu_src, target_lang="urd")["corrected_text"] == urdu_src
+    assert check_and_fix_language_grammar(eng_src, target_lang="eng")["corrected_text"] == eng_src
+    assert apply_pre_editor_hindi_rules(eng_src, urdu_src, target_lang="urd") == urdu_src
+    assert apply_pre_editor_hindi_rules(eng_src, eng_src, target_lang="eng") == eng_src
+
+
+def test_commit_a_tm_human_lock_migration_precedence_and_seed_export(tmp_path):
+    import sqlite3
+    from translation.batch_optimizer import TranslationMemoryCache
+
+    db_file = tmp_path / "legacy_tm.db"
+    # 1. Create a legacy 3-column translation_memory table (without is_human_locked)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute(
+            "CREATE TABLE translation_memory (tm_key TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, translated_text TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO translation_memory VALUES ('k_legacy', 'ten_a', 'पुरानी मशीन पंक्ति')")
+
+    tm = TranslationMemoryCache(db_path=db_file)
+    assert tm.get("k_legacy") == "पुरानी मशीन पंक्ति"
+    assert not tm.is_key_human_locked("k_legacy")
+
+    # 2. Human Studio save locks k_human=1 and upgrades k_legacy to human-locked
+    tm.put_many("ten_a", [("k_human", "मानव स्वीकृत अनुवाद"), ("k_legacy", "मानव संशोधित पंक्ति")], is_human_locked=True)
+    assert tm.is_key_human_locked("k_human")
+    assert tm.is_key_human_locked("k_legacy")
+
+    # 3. Subsequent machine / GPU handoff put_many(is_human_locked=False) MUST NOT overwrite locked rows!
+    tm.put_many(
+        "ten_a",
+        [("k_human", "मशीन ओवरराइट प्रयास"), ("k_legacy", "मशीन ओवरराइट 2"), ("k_machine", "नई मशीन पंक्ति")],
+        is_human_locked=False,
+    )
+    assert tm.get("k_human") == "मानव स्वीकृत अनुवाद"
+    assert tm.get("k_legacy") == "मानव संशोधित पंक्ति"
+    assert tm.get("k_machine") == "नई मशीन पंक्ति"
+
+    # Verify across a brand-new SQLite instance + seed export into fresh ephemeral worker_tm.db
+    tm_reloaded = TranslationMemoryCache(db_path=db_file)
+    assert tm_reloaded.get("k_human") == "मानव स्वीकृत अनुवाद"
+    exported = tm_reloaded.export_human_locked_entries(tenant_id="ten_a")
+    assert {r["tm_key"] for r in exported} == {"k_human", "k_legacy"}
+
+    ephemeral_worker_tm = TranslationMemoryCache(db_path=tmp_path / "worker_tm.db")
+    seeded_cnt = ephemeral_worker_tm.import_human_locked_entries(exported)
+    assert seeded_cnt == 2
+    assert ephemeral_worker_tm.get("k_human") == "मानव स्वीकृत अनुवाद"
+    assert ephemeral_worker_tm.is_key_human_locked("k_human")
+    assert ephemeral_worker_tm.get("k_machine") is None

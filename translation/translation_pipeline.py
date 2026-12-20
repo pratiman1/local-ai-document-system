@@ -543,7 +543,29 @@ def translate_units_batch(
                     maps_batch.append({})
                     nt_maps_batch.append({})
                     continue
-            from translation.token_masker import repair_glued_joins
+            from translation.token_masker import (
+                rejoin_inline_bullet_list,
+                repair_glued_joins,
+                split_inline_bullet_list,
+            )
+            _b_split = split_inline_bullet_list(u["english_text"])
+            if _b_split is not None:
+                _b_lead, _b_items, _b_seps = _b_split
+                _b_masked = [mask_non_translatable_tokens(repair_glued_joins(it)) for it in _b_items]
+                _b_srcs = [p[0] for p in _b_masked]
+                if hasattr(translator, "translate_batch"):
+                    _b_raws = [o.translated_text for o in translator.translate_batch(_b_srcs, source=norm_src, target=norm_tgt, max_length=256)]
+                else:
+                    _b_raws = [translator.translate(x, norm_src, norm_tgt).translated_text for x in _b_srcs]
+                _b_restored = [
+                    unmask_non_translatable_tokens(r_it, p[1]) if p[1] else r_it
+                    for r_it, p in zip(_b_raws, _b_masked)
+                ]
+                cite_overrides[s_i] = rejoin_inline_bullet_list(_b_lead, _b_restored, _b_items, _b_seps)
+                masked_batch.append(u["english_text"])
+                maps_batch.append({})
+                nt_maps_batch.append({})
+                continue
             detached_src = repair_glued_joins(detach_fused_footnote_refs(u["english_text"]))
             _u_acr_skip = {k.upper() for k in glossary if k.strip().isupper()}
             nt_masked, nt_map = mask_non_translatable_tokens(detached_src, skip_acronyms=_u_acr_skip)

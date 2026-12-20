@@ -133,6 +133,7 @@ class TranslationMemoryCache:
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self._mem: Dict[str, str] = {}
+        self._locked_keys: set[str] = set()
         self.db_path = Path(db_path) if db_path is not None else None
         if self.db_path is not None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,10 +145,40 @@ class TranslationMemoryCache:
                     CREATE TABLE IF NOT EXISTS translation_memory (
                         tm_key TEXT PRIMARY KEY,
                         tenant_id TEXT NOT NULL,
-                        translated_text TEXT NOT NULL
+                        translated_text TEXT NOT NULL,
+                        is_human_locked INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
+                cols_info = conn.execute("PRAGMA table_info(translation_memory)").fetchall()
+                col_names = {str(r[1]) for r in cols_info}
+                if "is_human_locked" not in col_names:
+                    conn.execute(
+                        "ALTER TABLE translation_memory ADD COLUMN is_human_locked INTEGER NOT NULL DEFAULT 0"
+                    )
+                    cols_info = conn.execute("PRAGMA table_info(translation_memory)").fetchall()
+                # Verify tm_key has a PRIMARY KEY or explicit UNIQUE index before ON CONFLICT(tm_key)
+                tm_key_is_pk = any(str(r[1]) == "tm_key" and int(r[5] or 0) > 0 for r in cols_info)
+                if not tm_key_is_pk:
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_translation_memory_tm_key_uniq "
+                        "ON translation_memory (tm_key)"
+                    )
+
+    def is_key_human_locked(self, key: str) -> bool:
+        """Returns True if `key` is marked `is_human_locked = 1` in memory or SQLite."""
+        if key in self._locked_keys:
+            return True
+        if self.db_path is not None:
+            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+                row = conn.execute(
+                    "SELECT is_human_locked FROM translation_memory WHERE tm_key = ? LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if row is not None and int(row[0] or 0) == 1:
+                    self._locked_keys.add(key)
+                    return True
+        return False
 
     def get(self, key: str) -> Optional[str]:
         if key in self._mem:
@@ -155,11 +186,13 @@ class TranslationMemoryCache:
         if self.db_path is not None:
             with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
                 row = conn.execute(
-                    "SELECT translated_text FROM translation_memory WHERE tm_key = ? LIMIT 1",
+                    "SELECT translated_text, is_human_locked FROM translation_memory WHERE tm_key = ? LIMIT 1",
                     (key,),
                 ).fetchone()
                 if row is not None:
                     self._mem[key] = row[0]
+                    if int(row[1] or 0) == 1:
+                        self._locked_keys.add(key)
                     return row[0]
         return None
 
@@ -169,10 +202,13 @@ class TranslationMemoryCache:
         (< 30% of source length for multi-word sources >= 15 chars), and does not end
         with a synthetic truncation ellipsis absent from the source. Otherwise evicts
         the poisoned key from memory & SQLite WAL and returns None.
+        Human-locked entries (`is_human_locked = 1`) are never auto-evicted.
         """
         val = self.get(key)
         if val is None:
             return None
+        if self.is_key_human_locked(key):
+            return val
         clean_src = normalize_segment_text(source_text)
         clean_val = normalize_segment_text(val)
         is_poisoned = False
@@ -189,38 +225,153 @@ class TranslationMemoryCache:
             return None
         return val
 
-    def put_many(self, tenant_id: str, items: Sequence[Tuple[str, str]]) -> None:
+    def put_many(
+        self,
+        tenant_id: str,
+        items: Sequence[Tuple[str, str]],
+        *,
+        is_human_locked: bool = False,
+    ) -> None:
         if not items:
             return
-        for k, v in items:
-            self._mem[k] = v
+        if is_human_locked:
+            for k, v in items:
+                self._mem[k] = v
+                self._locked_keys.add(k)
+            if self.db_path is not None:
+                with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO translation_memory (tm_key, tenant_id, translated_text, is_human_locked)
+                        VALUES (?, ?, ?, 1)
+                        ON CONFLICT(tm_key) DO UPDATE SET
+                            translated_text = excluded.translated_text,
+                            tenant_id = excluded.tenant_id,
+                            is_human_locked = 1
+                        """,
+                        [(k, tenant_id, v) for k, v in items],
+                    )
+            return
+
+        # Machine / handoff write (`is_human_locked=False`): NEVER overwrite existing `is_human_locked = 1` rows!
+        existing_locked: set[str] = {k for k, _ in items if k in self._locked_keys}
         if self.db_path is not None:
             with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
-                conn.executemany(
-                    """
-                    INSERT INTO translation_memory (tm_key, tenant_id, translated_text)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(tm_key) DO UPDATE SET translated_text = excluded.translated_text
-                    """,
-                    [(k, tenant_id, v) for k, v in items],
-                )
+                keys_to_check = [k for k, _ in items if k not in existing_locked]
+                if keys_to_check:
+                    for sl_start in range(0, len(keys_to_check), 400):
+                        chunk_k = keys_to_check[sl_start : sl_start + 400]
+                        ph = ",".join("?" for _ in chunk_k)
+                        rows = conn.execute(
+                            f"SELECT tm_key, translated_text FROM translation_memory "
+                            f"WHERE is_human_locked = 1 AND tm_key IN ({ph})",
+                            chunk_k,
+                        ).fetchall()
+                        for lk, lval in rows:
+                            s_lk = str(lk)
+                            existing_locked.add(s_lk)
+                            self._locked_keys.add(s_lk)
+                            self._mem[s_lk] = str(lval)
+                unlocked_rows = [(k, tenant_id, v) for k, v in items if k not in existing_locked]
+                if unlocked_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO translation_memory (tm_key, tenant_id, translated_text, is_human_locked)
+                        VALUES (?, ?, ?, 0)
+                        ON CONFLICT(tm_key) DO UPDATE SET
+                            translated_text = excluded.translated_text,
+                            tenant_id = excluded.tenant_id
+                        WHERE translation_memory.is_human_locked = 0
+                        """,
+                        unlocked_rows,
+                    )
+        for k, v in items:
+            if k not in existing_locked:
+                self._mem[k] = v
 
-    def delete_keys(self, keys: Sequence[str]) -> int:
+    def export_human_locked_entries(self, tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Exports all `is_human_locked = 1` rows (optionally filtered by `tenant_id`) as a
+        serializable list so an ephemeral GPU worker's fresh `/tmp/worker_tm.db` can be
+        seeded strictly with human-approved translations without reading stale snapshot DBs.
+        """
+        out: List[Dict[str, Any]] = []
+        if self.db_path is not None:
+            with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
+                if tenant_id:
+                    rows = conn.execute(
+                        "SELECT tm_key, tenant_id, translated_text FROM translation_memory "
+                        "WHERE is_human_locked = 1 AND tenant_id = ? ORDER BY tm_key",
+                        (tenant_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT tm_key, tenant_id, translated_text FROM translation_memory "
+                        "WHERE is_human_locked = 1 ORDER BY tm_key"
+                    ).fetchall()
+                for rk, rtid, rtxt in rows:
+                    out.append({
+                        "tm_key": str(rk),
+                        "tenant_id": str(rtid),
+                        "translated_text": str(rtxt),
+                        "is_human_locked": 1,
+                    })
+            return out
+        eff_tid = str(tenant_id or "default")
+        for lk in sorted(self._locked_keys):
+            if lk in self._mem:
+                out.append({
+                    "tm_key": lk,
+                    "tenant_id": eff_tid,
+                    "translated_text": self._mem[lk],
+                    "is_human_locked": 1,
+                })
+        return out
+
+    def import_human_locked_entries(self, entries: Sequence[Dict[str, Any]]) -> int:
+        """Seeds exported `is_human_locked = 1` entries into this cache instance."""
+        by_tenant: Dict[str, List[Tuple[str, str]]] = {}
+        count = 0
+        for row in entries or ():
+            if not isinstance(row, dict):
+                continue
+            tk = str(row.get("tm_key") or "").strip()
+            tid = str(row.get("tenant_id") or "default").strip()
+            val = str(row.get("translated_text") or "")
+            if tk and val:
+                by_tenant.setdefault(tid, []).append((tk, val))
+                count += 1
+        for tid, pairs in by_tenant.items():
+            self.put_many(tid, pairs, is_human_locked=True)
+        return count
+
+    def delete_keys(self, keys: Sequence[str], *, include_human_locked: bool = False) -> int:
         """Evicts poisoned or stale keys from both in-memory cache and SQLite WAL store."""
         clean_keys = [str(k) for k in (keys or []) if k]
         if not clean_keys:
             return 0
+        if not include_human_locked:
+            clean_keys = [k for k in clean_keys if not self.is_key_human_locked(k)]
+        if not clean_keys:
+            return 0
         removed = 0
         for k in clean_keys:
+            self._locked_keys.discard(k)
             if k in self._mem:
                 self._mem.pop(k, None)
                 removed += 1
         if self.db_path is not None:
             with sqlite3.connect(str(self.db_path), timeout=10.0) as conn:
-                cur = conn.executemany(
-                    "DELETE FROM translation_memory WHERE tm_key = ?",
-                    [(k,) for k in clean_keys],
-                )
+                if include_human_locked:
+                    cur = conn.executemany(
+                        "DELETE FROM translation_memory WHERE tm_key = ?",
+                        [(k,) for k in clean_keys],
+                    )
+                else:
+                    cur = conn.executemany(
+                        "DELETE FROM translation_memory WHERE tm_key = ? AND is_human_locked = 0",
+                        [(k,) for k in clean_keys],
+                    )
                 removed = max(removed, int(cur.rowcount or 0))
         return removed
 
