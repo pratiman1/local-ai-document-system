@@ -604,8 +604,10 @@ class BackgroundJobRunner:
                         }
                         existing = st_rec["completed_pages"].setdefault(p_int, dict(page_defaults))
                         existing_lg = lang_bucket.setdefault(p_int, dict(page_defaults))
-                        orig_t = getattr(ev, "original_text", None)
-                        trans_t = getattr(ev, "translated_text", None)
+                        orig_full = getattr(ev, "original_text_full", None)
+                        trans_full = getattr(ev, "translated_text_full", None)
+                        orig_t = orig_full if orig_full is not None else getattr(ev, "original_text", None)
+                        trans_t = trans_full if trans_full is not None else getattr(ev, "translated_text", None)
                         if orig_t is not None:
                             existing["original_text"] = orig_t
                             existing_lg["original_text"] = orig_t

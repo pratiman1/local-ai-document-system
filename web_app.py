@@ -543,6 +543,8 @@ class PipelineProgressEvent:
     page_number: Optional[int] = None
     original_text: Optional[str] = None
     translated_text: Optional[str] = None
+    original_text_full: Optional[str] = None
+    translated_text_full: Optional[str] = None
     grammar_report: Optional[Dict[str, Any]] = None
     stage_elapsed_ms: Optional[float] = None
     worker_count: Optional[int] = None
@@ -613,6 +615,8 @@ def run_web_pipeline(
         page_number: Optional[int] = None,
         original_text: Optional[str] = None,
         translated_text: Optional[str] = None,
+        original_text_full: Optional[str] = None,
+        translated_text_full: Optional[str] = None,
     ) -> None:
         clamped = max(0.0, min(1.0, float(frac)))
         if stage_cb is not None:
@@ -630,6 +634,8 @@ def run_web_pipeline(
                     page_number=page_number,
                     original_text=original_text,
                     translated_text=translated_text,
+                    original_text_full=original_text_full,
+                    translated_text_full=translated_text_full,
                 )
             )
 
@@ -675,6 +681,7 @@ def run_web_pipeline(
                     eta=eta,
                     page_number=p_num,
                     original_text=_truncate_preview(src_txt),
+                    original_text_full=src_txt,
                 )
 
             ocr_res = run_ocr_job(
@@ -718,6 +725,8 @@ def run_web_pipeline(
             def _trans_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
                 pct = 0.25 + 0.45 * (completed / max(1, total))
                 p_num = int(page_dict.get("page_number", completed))
+                _orig_s2 = page_dict.get("original_text", "")
+                _tran_s2 = page_dict.get("translated_text", "")
                 _emit(
                     pct,
                     f"Stage 2 of 4: Translating page {completed} of {total}",
@@ -726,8 +735,10 @@ def run_web_pipeline(
                     total=total,
                     eta=eta,
                     page_number=p_num,
-                    original_text=_truncate_preview(page_dict.get("original_text", "")),
-                    translated_text=_truncate_preview(page_dict.get("translated_text", "")),
+                    original_text=_truncate_preview(_orig_s2),
+                    translated_text=_truncate_preview(_tran_s2),
+                    original_text_full=_orig_s2,
+                    translated_text_full=_tran_s2,
                 )
 
             with indictrans2_inference_slot(
@@ -773,6 +784,7 @@ def run_web_pipeline(
                     if page_res.get("status") == "Done" and page_res.get("enhanced_translation")
                     else page_res.get("current_translation", "")
                 )
+                _src_s3 = page_res.get("source_text", "")
                 _emit(
                     pct,
                     f"Stage 3 of 4: Enhancing page {completed} of {total}",
@@ -780,8 +792,10 @@ def run_web_pipeline(
                     completed=completed,
                     total=total,
                     page_number=p_num,
-                    original_text=_truncate_preview(page_res.get("source_text", "")),
+                    original_text=_truncate_preview(_src_s3),
                     translated_text=_truncate_preview(best_txt),
+                    original_text_full=_src_s3,
+                    translated_text_full=best_txt,
                 )
 
             if norm_mode == "online":
@@ -1177,6 +1191,8 @@ def run_processing_stages(
         page_number: Optional[int] = None,
         original_text: Optional[str] = None,
         translated_text: Optional[str] = None,
+        original_text_full: Optional[str] = None,
+        translated_text_full: Optional[str] = None,
     ) -> None:
         if event_cb is not None:
             event_cb(
@@ -1191,6 +1207,8 @@ def run_processing_stages(
                     page_number=page_number,
                     original_text=original_text,
                     translated_text=translated_text,
+                    original_text_full=original_text_full,
+                    translated_text_full=translated_text_full,
                 )
             )
 
@@ -1237,6 +1255,7 @@ def run_processing_stages(
                     eta=eta,
                     page_number=p_num,
                     original_text=_truncate_preview(src_txt),
+                    original_text_full=src_txt,
                 )
 
             ocr_res = run_ocr_job(
@@ -1280,6 +1299,8 @@ def run_processing_stages(
             def _trans_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
                 pct = 0.25 + 0.40 * (completed / max(1, total))
                 p_num = int(page_dict.get("page_number", completed))
+                _orig_p2 = page_dict.get("original_text", "")
+                _tran_p2 = page_dict.get("translated_text", "")
                 _emit(
                     pct,
                     f"Stage 2 of 4: Language Conversion — page {completed} of {total}",
@@ -1288,8 +1309,10 @@ def run_processing_stages(
                     total=total,
                     eta=eta,
                     page_number=p_num,
-                    original_text=_truncate_preview(page_dict.get("original_text", "")),
-                    translated_text=_truncate_preview(page_dict.get("translated_text", "")),
+                    original_text=_truncate_preview(_orig_p2),
+                    translated_text=_truncate_preview(_tran_p2),
+                    original_text_full=_orig_p2,
+                    translated_text_full=_tran_p2,
                 )
 
             with indictrans2_inference_slot(
@@ -1335,6 +1358,7 @@ def run_processing_stages(
                     if page_res.get("status") == "Done" and page_res.get("enhanced_translation")
                     else page_res.get("current_translation", "")
                 )
+                _src_p3 = page_res.get("source_text", "")
                 _emit(
                     pct,
                     f"Stage 3 of 4: Grammar Correction — page {completed} of {total}",
@@ -1342,8 +1366,10 @@ def run_processing_stages(
                     completed=completed,
                     total=total,
                     page_number=p_num,
-                    original_text=_truncate_preview(page_res.get("source_text", "")),
+                    original_text=_truncate_preview(_src_p3),
                     translated_text=_truncate_preview(best_txt),
+                    original_text_full=_src_p3,
+                    translated_text_full=best_txt,
                 )
 
             if norm_mode == "online":
@@ -1434,6 +1460,8 @@ def run_processing_stages(
                         page_number=p_num,
                         original_text=_truncate_preview(orig_text),
                         translated_text=_truncate_preview(final_text),
+                        original_text_full=orig_text,
+                        translated_text_full=final_text,
                     )
             finally:
                 src_doc.close()
@@ -1930,6 +1958,8 @@ def run_multilang_processing_stages(
         page_number: Optional[int] = None,
         original_text: Optional[str] = None,
         translated_text: Optional[str] = None,
+        original_text_full: Optional[str] = None,
+        translated_text_full: Optional[str] = None,
         grammar_report: Optional[Dict[str, Any]] = None,
         stage_elapsed_ms: Optional[float] = None,
         worker_count: Optional[int] = None,
@@ -1948,6 +1978,8 @@ def run_multilang_processing_stages(
                     page_number=page_number,
                     original_text=original_text,
                     translated_text=translated_text,
+                    original_text_full=original_text_full,
+                    translated_text_full=translated_text_full,
                     grammar_report=grammar_report,
                     stage_elapsed_ms=stage_elapsed_ms,
                     worker_count=worker_count if worker_count is not None else safe_parallel_workers,
@@ -1998,6 +2030,7 @@ def run_multilang_processing_stages(
                     eta=eta,
                     page_number=p_num,
                     original_text=_truncate_preview(src_txt),
+                    original_text_full=src_txt,
                 )
 
             ocr_res = run_ocr_job(
@@ -2027,6 +2060,7 @@ def run_multilang_processing_stages(
             input_pdf_path = synthesize_reference_pdf_from_pages(extracted_pages, ref_pdf_path)
             for idx, pg_d in enumerate(extracted_pages, start=1):
                 pct = 0.02 + 0.14 * (idx / max(1, len(extracted_pages)))
+                _parsed_src_txt = pg_d.get("text", "")
                 _emit(
                     pct,
                     f"Language 1 of {total_langs}: {first_lang_name} — Stage 1 of 5: Parsed section {idx} of {len(extracted_pages)}",
@@ -2034,7 +2068,8 @@ def run_multilang_processing_stages(
                     completed=idx,
                     total=len(extracted_pages),
                     page_number=int(pg_d.get("page_number", idx)),
-                    original_text=_truncate_preview(pg_d.get("text", "")),
+                    original_text=_truncate_preview(_parsed_src_txt),
+                    original_text_full=_parsed_src_txt,
                 )
 
         # Stage A & B (Human-Grade Publishing): Pre-translation OCR repair, duplicate heading filter & Pass 0 Book Bible
@@ -2099,6 +2134,8 @@ def run_multilang_processing_stages(
                     def _trans_prog(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
                         pct = lang_base + lang_span * (0.50 * (completed / max(1, total)))
                         p_num = int(page_dict.get("page_number", completed))
+                        _orig_m2 = page_dict.get("original_text", "")
+                        _tran_m2 = page_dict.get("translated_text", "")
                         _emit(
                             pct,
                             f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 2 of 5: Language Conversion — page {completed} of {total}",
@@ -2107,8 +2144,10 @@ def run_multilang_processing_stages(
                             total=total,
                             eta=eta,
                             page_number=p_num,
-                            original_text=_truncate_preview(page_dict.get("original_text", "")),
-                            translated_text=_truncate_preview(page_dict.get("translated_text", "")),
+                            original_text=_truncate_preview(_orig_m2),
+                            translated_text=_truncate_preview(_tran_m2),
+                            original_text_full=_orig_m2,
+                            translated_text_full=_tran_m2,
                         )
 
                     # Copy page dicts so each language starts cleanly, and check per-tenant TM cache + dedup
@@ -2295,6 +2334,7 @@ def run_multilang_processing_stages(
                             if page_res.get("status") == "Done" and page_res.get("enhanced_translation")
                             else page_res.get("current_translation", "")
                         )
+                        _src_m3 = page_res.get("source_text", "")
                         _emit(
                             pct,
                             f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Enhancement — page {c_n} of {tot_n}",
@@ -2302,8 +2342,10 @@ def run_multilang_processing_stages(
                             completed=c_n,
                             total=tot_n,
                             page_number=p_num,
-                            original_text=_truncate_preview(page_res.get("source_text", "")),
+                            original_text=_truncate_preview(_src_m3),
                             translated_text=_truncate_preview(best_txt),
+                            original_text_full=_src_m3,
+                            translated_text_full=best_txt,
                         )
 
                     skip_enh = bool(controller is not None and controller.skip_grammar)
@@ -2469,6 +2511,8 @@ def run_multilang_processing_stages(
                         pct = lang_base + lang_span * (0.62 + 0.13 * (done_c / tot_g))
                         fixes_n = int(g_rep.get("corrections_count", 0))
                         safety_lbl = "Reverted ⚠️" if g_rep.get("safety_status") == "reverted" else f"{fixes_n} fix(es)"
+                        _orig_g3 = res_item.get("original_text", "")
+                        _corr_g3 = g_rep.get("corrected_text", "")
                         _emit(
                             pct,
                             f"Language {lang_idx} of {total_langs}: {lang_name} — Stage 3 of 5: Grammar Check — page {done_c} of {tot_g} ({safety_lbl})",
@@ -2476,8 +2520,10 @@ def run_multilang_processing_stages(
                             completed=done_c,
                             total=tot_g,
                             page_number=p_num,
-                            original_text=_truncate_preview(res_item.get("original_text", "")),
-                            translated_text=_truncate_preview(g_rep.get("corrected_text", "")),
+                            original_text=_truncate_preview(_orig_g3),
+                            translated_text=_truncate_preview(_corr_g3),
+                            original_text_full=_orig_g3,
+                            translated_text_full=_corr_g3,
                             grammar_report=g_rep,
                             stage_elapsed_ms=ms,
                             worker_count=safe_parallel_workers,
@@ -2563,6 +2609,8 @@ def run_multilang_processing_stages(
                                 page_number=p_num,
                                 original_text=_truncate_preview(orig_text),
                                 translated_text=_truncate_preview(final_text),
+                                original_text_full=orig_text,
+                                translated_text_full=final_text,
                             )
                     finally:
                         src_doc.close()
@@ -4653,7 +4701,7 @@ def _render_bg_tracker_body(
                                             st.markdown("**Original Source**")
                                             st.text_area(
                                                 "orig_drawer",
-                                                value=str(page_obj.get("original_text") or ""),
+                                                value=_truncate_preview(str(page_obj.get("original_text") or "")),
                                                 height=240,
                                                 disabled=True,
                                                 label_visibility="collapsed",
@@ -4663,7 +4711,7 @@ def _render_bg_tracker_body(
                                             st.markdown("**Converted Target Language**")
                                             st.text_area(
                                                 "trans_drawer",
-                                                value=str(page_obj.get("translated_text") or ""),
+                                                value=_truncate_preview(str(page_obj.get("translated_text") or "")),
                                                 height=240,
                                                 disabled=True,
                                                 label_visibility="collapsed",
