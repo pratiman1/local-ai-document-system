@@ -2202,7 +2202,11 @@ def run_multilang_processing_stages(
                                 "translated_text": precomp_for_lang[pn_c],
                             }
                             continue
-                        hit_txt = active_tm_cache.get(t_key)
+                        hit_txt = (
+                            active_tm_cache.get_validated(t_key, src_raw)
+                            if hasattr(active_tm_cache, "get_validated")
+                            else active_tm_cache.get(t_key)
+                        )
                         if hit_txt is not None:
                             if _text_matches_target_script(hit_txt, tgt_lang):
                                 tm_cache_hits += 1
@@ -2289,7 +2293,13 @@ def run_multilang_processing_stages(
                             tp_final = inferred_by_pnum[pn_r]
                         elif pn_r in dup_pnum_to_key:
                             src_raw = str(pg_item.get("cleaned_text") or pg_item.get("text") or "").strip()
-                            dedup_txt = active_tm_cache.get(dup_pnum_to_key[pn_r]) or ""
+                            _dup_tk = dup_pnum_to_key[pn_r]
+                            _dup_first_pn = seen_key_to_first_pnum.get(_dup_tk)
+                            dedup_txt = (
+                                active_tm_cache.get_validated(_dup_tk, src_raw)
+                                if hasattr(active_tm_cache, "get_validated")
+                                else active_tm_cache.get(_dup_tk)
+                            ) or str((inferred_by_pnum.get(_dup_first_pn or 0) or {}).get("translated_text") or "")
                             tp_final = {
                                 **pg_item,
                                 "page_number": pn_r,
