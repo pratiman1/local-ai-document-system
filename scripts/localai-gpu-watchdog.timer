@@ -1,0 +1,11 @@
+[Unit]
+Description=Every-5-Minute Standalone Ephemeral H100 GPU Orphan & Stall Sweeper
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

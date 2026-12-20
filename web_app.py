@@ -1910,6 +1910,9 @@ def run_multilang_processing_stages(
     tone_profile: str = "natural_book",
     precompleted_pages_by_lang: Optional[Dict[str, Dict[int, str]]] = None,
     page_number_map: Optional[Dict[int, int]] = None,
+    selected_model_id: str = "indictrans2_1b",
+    force_ephemeral_gpu: bool = False,
+    gpu_tuning_overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1987,7 +1990,300 @@ def run_multilang_processing_stages(
                 )
             )
 
+    from services.gpu_ephemeral_orchestrator import (
+        run_ephemeral_gpu_translation_job,
+        should_bypass_ephemeral_gpu,
+    )
     from services.gpu_stage_profiler import GpuStageProfiler
+
+    # ---- Commit C: Controller Hub Ephemeral H100 Dispatch (with <=2-page CPU Bypass) ----
+    _quick_pages = 0
+    if norm_mode == "offline" and custom_provider is None:
+        try:
+            if ext == ".pdf" and file_bytes[:8].startswith(b"%PDF-"):
+                _qdoc = pymupdf.open(stream=file_bytes, filetype="pdf")
+                try:
+                    _quick_pages = len(_qdoc)
+                finally:
+                    _qdoc.close()
+            elif ext in (".png", ".jpg", ".jpeg"):
+                _quick_pages = 1
+            else:
+                _quick_pages = len(parse_document_to_pages(file_bytes, original_filename, prefer_docling=False).get("pages") or [])
+        except Exception:
+            _quick_pages = 0
+
+    _bypass_gpu, _dispatch_route = should_bypass_ephemeral_gpu(
+        total_pages=_quick_pages,
+        force_gpu=bool(force_ephemeral_gpu),
+    )
+    _do_pat_for_burst = ""
+    _node1_id_for_burst = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
+    if not _bypass_gpu and norm_mode == "offline" and custom_provider is None:
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service as _get_rts_gpu
+            _pat_rec_g = _get_rts_gpu().vault.get_internal_record("do_personal_access_token") or {}
+            _cand_pat = str(_pat_rec_g.get("value") or "").strip()
+            if _cand_pat.startswith("dop_v1_") and _node1_id_for_burst.isdigit():
+                _do_pat_for_burst = _cand_pat
+        except Exception:
+            _do_pat_for_burst = ""
+
+    if not _bypass_gpu and _do_pat_for_burst:
+        with tenant_job_scope(ctx):
+            _burst_t0 = time.perf_counter()
+            if ext in (".pdf", ".png", ".jpg", ".jpeg"):
+                _local_ref_pdf = prepare_uploaded_pdf(
+                    file_bytes,
+                    original_filename,
+                    ctx=ctx,
+                    storage_manager=storage_manager,
+                    max_upload_mb=cfg.max_upload_mb,
+                )
+            else:
+                _parsed_ref = parse_document_to_pages(file_bytes, original_filename, prefer_docling=False)
+                _alloc_ref = storage_manager.allocate_upload_path(f"{doc_stem}.pdf", context=ctx)
+                _local_ref_pdf = synthesize_reference_pdf_from_pages(_parsed_ref["pages"], _alloc_ref)
+
+            _doc_id_burst: Optional[str] = None
+            if auth_db is not None and ctx.user_id:
+                _doc_id_burst = auth_db.record_document(
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    original_filename=original_filename or "document.pdf",
+                    sha256=hashlib.sha256(file_bytes).hexdigest(),
+                    size_bytes=len(file_bytes),
+                    page_count=max(1, _quick_pages),
+                    storage_path=str(_local_ref_pdf),
+                )
+                for _tl_b in clean_targets:
+                    _ljid_b = ctx.job_id if total_langs == 1 else f"{ctx.job_id[:48]}_{_tl_b}"
+                    auth_db.create_job(
+                        job_id=_ljid_b,
+                        tenant_id=ctx.tenant_id,
+                        user_id=ctx.user_id,
+                        document_id=_doc_id_burst,
+                        original_filename=original_filename or "document.pdf",
+                        source_lang=source_lang,
+                        target_lang=_tl_b,
+                        mode=norm_mode,
+                        domain_profile=domain_profile,
+                    )
+
+            def _on_gpu_burst_progress(p_info: Dict[str, Any]) -> None:
+                _g_pct = float(p_info.get("gpu_util_pct") or 0.0)
+                _g_mem = float(p_info.get("gpu_mem_used_mb") or 0.0)
+                _gpu_tag = f" [H100 GPU {int(_g_pct)}% · {int(_g_mem)} MiB]" if (_g_pct > 0 or _g_mem > 0) else ""
+                _emit(
+                    float(p_info.get("fraction") or 0.02),
+                    f"{p_info.get('message') or 'Running on Ephemeral H100...'}{_gpu_tag}",
+                    stage_num=int(p_info.get("stage_num") or 1),
+                    completed=int(p_info.get("completed_pages") or 0),
+                    total=int(p_info.get("total_pages") or _quick_pages),
+                )
+
+            _burst_handoff = run_ephemeral_gpu_translation_job(
+                file_bytes=file_bytes,
+                original_filename=original_filename or "document.pdf",
+                source_lang=source_lang,
+                target_langs=clean_targets,
+                domain_profile=domain_profile,
+                book_context=clean_book_ctx,
+                ctx=ctx,
+                storage_manager=storage_manager,
+                repo_root=PROJECT_ROOT,
+                api_token=_do_pat_for_burst,
+                node1_droplet_id=_node1_id_for_burst,
+                speed_mode=speed_mode,
+                quality_mode=quality_mode,
+                tone_profile=tone_profile,
+                literary_polish_mode=literary_polish_mode,
+                preferred_output_format=preferred_output_format,
+                translate_images=bool(translate_images),
+                selected_model_id=str(selected_model_id or "indictrans2_1b"),
+                page_number_map=page_number_map,
+                total_pages_hint=_quick_pages,
+                tuning_overrides=gpu_tuning_overrides,
+                progress_cb=_on_gpu_burst_progress,
+                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+            )
+
+            _mf_b = _burst_handoff["manifest"]
+            _prom_b = _burst_handoff["promoted_languages"]
+            _tot_pg_b = int(_mf_b.get("page_count") or _quick_pages or 1)
+            _ocr_pg_b = int(_mf_b.get("ocr_pages") or 0)
+            _dir_pg_b = int(_mf_b.get("direct_pages") or _tot_pg_b)
+            _langs_out_b: Dict[str, Dict[str, Any]] = {}
+
+            for _tl_b in clean_targets:
+                _ljid_b = ctx.job_id if total_langs == 1 else f"{ctx.job_id[:48]}_{_tl_b}"
+                _lrec = _prom_b.get(_tl_b) or {}
+                _ed_pl = _lrec.get("editable_payload") or {}
+                _pgs_b = list(_ed_pl.get("pages") or [])
+                _deliv_p = str(_lrec.get("deliverable_path") or "")
+                _deliv_fn = str(_lrec.get("deliverable_filename") or "")
+                _deliv_meta = _lrec.get("deliverable_meta") or {}
+                _deliv_bytes = Path(_deliv_p).read_bytes() if _deliv_p and Path(_deliv_p).is_file() else b""
+                _draft_p = str(_lrec.get("editable_draft_path") or "")
+                _trunc_b = list(_deliv_meta.get("truncated_pages") or _lrec.get("truncated_pages") or [])
+                _trunc_w_b = str(_deliv_meta.get("truncation_warning") or "")
+
+                _exact_art_b = {
+                    "filename": _deliv_fn,
+                    "path": _deliv_p,
+                    "bytes": _deliv_bytes,
+                    "mime": _deliv_meta.get("mime", "application/pdf"),
+                    "format_ext": _deliv_meta.get("format_ext", ".pdf"),
+                    "preserved_images": int(_deliv_meta.get("preserved_images", 0)),
+                    "collision_count": 0,
+                    "preserved_original_format": True,
+                    "translated_images_count": int(_deliv_meta.get("translated_images_count", 0)),
+                    "translated_image_labels_count": int(_deliv_meta.get("translated_image_labels_count", 0)),
+                    "truncated_pages": _trunc_b,
+                    "truncation_warning": _trunc_w_b,
+                } if _deliv_p else None
+
+                try:
+                    from datetime import datetime as _dt_rb, timezone as _tz_rb
+                    get_default_background_job_runner().record_released_language(
+                        ctx.tenant_id,
+                        ctx.job_id,
+                        _tl_b,
+                        {
+                            "target_lang": _tl_b,
+                            "lang_name": SUPPORTED_LANGUAGES[_tl_b].name,
+                            "filename": _deliv_fn,
+                            "path": _deliv_p,
+                            "draft_path": _draft_p,
+                            "size_bytes": len(_deliv_bytes),
+                            "page_count": len(_pgs_b),
+                            "released_at": _dt_rb.now(_tz_rb.utc).isoformat(),
+                            "truncated_pages": _trunc_b,
+                            "truncation_warning": _trunc_w_b,
+                        },
+                    )
+                except Exception as _rel_b_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_b1
+                    _rec_b1("web_app", "gpu_burst_record_released_language", _rel_b_exc, severity="debug")
+                try:
+                    from services.book_lineage_store import get_book_lineage_store as _get_bls_b
+                    _bls_b = _get_bls_b()
+                    _sbs_b = _bls_b.list_source_books(tenant_id=ctx.tenant_id, limit=100)
+                    _ofn_l = str(original_filename or "").strip().lower()
+                    _msb = next((_s for _s in _sbs_b if str(_s.get("original_filename") or "").strip().lower() == _ofn_l), None)
+                    if _msb is not None and _deliv_p:
+                        _bls_b.register_or_update_translation(
+                            source_book_id=str(_msb["id"]),
+                            tenant_id=ctx.tenant_id,
+                            user_id=str(ctx.user_id or ""),
+                            target_lang=_tl_b,
+                            output_format=str(_deliv_meta.get("format_ext") or "pdf").lstrip(".").lower(),
+                            filename=_deliv_fn,
+                            stored_path=_deliv_p,
+                            status="converted",
+                            job_id=_ljid_b,
+                        )
+                except Exception as _lin_b_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_b2
+                    _rec_b2("web_app", "gpu_burst_register_lineage", _lin_b_exc, severity="debug")
+                if auth_db is not None:
+                    try:
+                        auth_db.complete_job(
+                            job_id=_ljid_b,
+                            tenant_id=ctx.tenant_id,
+                            document_id=_doc_id_burst,
+                            page_count=len(_pgs_b),
+                            ocr_pages=_ocr_pg_b,
+                            direct_pages=_dir_pg_b,
+                            export_filename=_deliv_fn or original_filename,
+                            export_path=_deliv_p or _draft_p or str(_local_ref_pdf),
+                        )
+                    except Exception as _cmp_b_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_b3
+                        _rec_b3("web_app", "gpu_burst_complete_job", _cmp_b_exc, severity="debug")
+
+                _exp_dict_b = {
+                    str(int(_p["page_number"])): {
+                        "page_number": int(_p["page_number"]),
+                        "original_text": _p.get("original_text", ""),
+                        "translated_text": _p.get("translated_text", ""),
+                    }
+                    for _p in _pgs_b
+                }
+                _langs_out_b[_tl_b] = {
+                    "job_id": _ljid_b,
+                    "tenant_id": ctx.tenant_id,
+                    "user_id": ctx.user_id,
+                    "document_id": _doc_id_burst,
+                    "input_pdf_path": str(_local_ref_pdf),
+                    "editable_draft_path": _draft_p,
+                    "exact_copy_artifact": _exact_art_b,
+                    "translated_regions": None,
+                    "original_filename": original_filename,
+                    "doc_stem": doc_stem,
+                    "book_context": clean_book_ctx,
+                    "source_lang": source_lang,
+                    "target_lang": _tl_b,
+                    "mode": norm_mode,
+                    "page_count": len(_pgs_b),
+                    "ocr_pages": _ocr_pg_b,
+                    "direct_pages": _dir_pg_b,
+                    "export_pages_dict": _exp_dict_b,
+                    "pages": _pgs_b,
+                    "suggestions": list(_ed_pl.get("suggestions") or []),
+                    "publishing_quality": dict(_ed_pl.get("publishing_quality") or {}),
+                    "book_bible_entities": list(_ed_pl.get("book_bible_entities") or []),
+                    "page_number_map": dict(page_number_map or {}),
+                    "proofreading_complete": False,
+                }
+
+            _burst_ms = round((time.perf_counter() - _burst_t0) * 1000.0, 2)
+            _units_b = max(1, _tot_pg_b * max(1, total_langs))
+            _mspp_b = round(_burst_ms / _units_b, 2)
+            _ppm_b = round((_units_b / max(0.001, _burst_ms / 1000.0)) * 60.0, 1)
+            return {
+                "execution_route": "ephemeral_h100_burst",
+                "ephemeral_droplet_id": _burst_handoff.get("ephemeral_droplet_id"),
+                "peak_gpu_util_pct": _burst_handoff.get("peak_gpu_util_pct", 0.0),
+                "peak_gpu_mem_mb": _burst_handoff.get("peak_gpu_mem_mb", 0.0),
+                "handoff_manifest": _mf_b,
+                "tenant_id": ctx.tenant_id,
+                "user_id": ctx.user_id,
+                "document_id": _doc_id_burst,
+                "input_pdf_path": str(_local_ref_pdf),
+                "original_filename": original_filename,
+                "original_upload_bytes": file_bytes,
+                "doc_stem": doc_stem,
+                "book_context": clean_book_ctx,
+                "source_lang": source_lang,
+                "target_langs": clean_targets,
+                "mode": norm_mode,
+                "speed_mode": speed_mode,
+                "page_count": _tot_pg_b,
+                "ocr_pages": _ocr_pg_b,
+                "direct_pages": _dir_pg_b,
+                "router_telemetry": {
+                    "digital_pages": _dir_pg_b,
+                    "ocr_pages": _ocr_pg_b,
+                    "total_pages": _tot_pg_b,
+                    "ms_per_page": _mspp_b,
+                },
+                "batch_telemetry": {
+                    "total_segments": _units_b,
+                    "cache_hits": 0,
+                    "dedup_hits": 0,
+                    "inferred_segments": _units_b,
+                    "hit_rate_pct": 0.0,
+                    "elapsed_ms": float(_mf_b.get("elapsed_seconds") or 0.0) * 1000.0,
+                },
+                "layout_telemetry": {
+                    "collision_count": 0,
+                    "ms_per_page": _mspp_b,
+                    "pages_per_min": _ppm_b,
+                },
+                "gpu_stage_telemetry": _burst_handoff.get("gpu_stage_telemetry") or {},
+                "languages": _langs_out_b,
+            }
 
     with tenant_job_scope(ctx), GpuStageProfiler(job_id=str(ctx.job_id or doc_stem)) as stage_profiler:
         pipeline_t0 = time.perf_counter()
@@ -3083,6 +3379,7 @@ def run_multilang_processing_stages(
                 "pages_per_min": pages_per_min,
             },
             "gpu_stage_telemetry": gpu_stage_telemetry,
+            "execution_route": _dispatch_route,
             "languages": languages_out,
         }
 
@@ -13032,6 +13329,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "quality_mode": _bg_q_mode,
                                 "tone_profile": _bg_tone,
                                 "page_number_map": _page_num_map_bg,
+                                "selected_model_id": str(selected_translation_model_id or "indictrans2_1b"),
                             },
                             thread_registry=thread_registry,
                             auth_db=auth_db,
