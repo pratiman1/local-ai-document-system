@@ -4439,12 +4439,15 @@ def _render_bg_tracker_body(
                                     target_lang=_rlg,
                                     user_id=current_user.user_id,
                                 )
+                                _rel_draft_str = str(_rinfo.get("draft_path") or "")
                                 _rel_books_root = None
-                                try:
-                                    _ctx_rel_st = auth_db.mint_verified_context_for_session(session_token)
-                                    _rel_books_root = resolve_within(storage_manager.get_tenant_root(_ctx_rel_st), "books")
-                                except Exception:
-                                    _rel_books_root = None
+                                if _rel_draft_str:
+                                    try:
+                                        _dp_obj = Path(_rel_draft_str)
+                                        if len(_dp_obj.parents) >= 3:
+                                            _rel_books_root = _dp_obj.parents[2]
+                                    except Exception:
+                                        _rel_books_root = None
                                 _rel_bundle = resolve_preferred_job_bundle_or_pages(
                                     partial_bundle=_rel_part,
                                     books_root=_rel_books_root,
@@ -4453,7 +4456,7 @@ def _render_bg_tracker_body(
                                     target_lang=_rlg,
                                     original_filename=str(latest.get("original_filename") or "document.pdf"),
                                     job_id=str(latest.get("job_id") or ""),
-                                    draft_path=str(_rinfo.get("draft_path") or ""),
+                                    draft_path=_rel_draft_str,
                                 )
                                 if isinstance(_rel_bundle, dict) and _rel_bundle.get("pages"):
                                     _rel_bundle["origin_route"] = "Translate & Convert (Step 2 — Released Edition)"

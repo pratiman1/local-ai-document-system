@@ -836,14 +836,10 @@ _SOURCE_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)\s*[\"')\]»”’]*$"
 def _matches_1200_preview_cut_signature(cleaned_text: str) -> bool:
     """
     Detects the exact signature produced by `_truncate_preview(text, limit=1200)`:
-    `cleaned[:1200].rstrip() + " …"` (~1,190–1,210 characters ending in space + ellipsis).
+    `cleaned[:1200].rstrip() + " …"` (~1,190–1,210 characters ending in space + U+2026 ellipsis).
     """
     n = len(cleaned_text)
-    if _PREVIEW_CUT_MIN_LEN <= n <= _PREVIEW_CUT_MAX_LEN and cleaned_text.endswith(" …"):
-        return True
-    if 1190 <= n <= 1210 and cleaned_text.endswith("..."):
-        return True
-    return False
+    return _PREVIEW_CUT_MIN_LEN <= n <= _PREVIEW_CUT_MAX_LEN and cleaned_text.endswith(" …")
 
 
 def looks_truncated(text: Optional[str], source: Optional[str] = None) -> bool:
