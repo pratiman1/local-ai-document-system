@@ -321,6 +321,7 @@ from translation.batch_optimizer import (
     normalize_segment_text,
 )
 from translation.domain_profiles import DEFAULT_DOMAIN_PROFILE, VALID_DOMAIN_PROFILES
+from translation.quality_checker import looks_truncated
 from translation.translation_pipeline import TranslationJobError, run_translation_job
 from translation.translator_factory import get_translator
 
@@ -2193,7 +2194,11 @@ def run_multilang_processing_stages(
                             text=normalize_segment_text(src_raw),
                         )
                         pnum_to_tm_key[pn_c] = t_key
-                        if pn_c in precomp_for_lang and _text_matches_target_script(precomp_for_lang[pn_c], tgt_lang):
+                        if (
+                            pn_c in precomp_for_lang
+                            and _text_matches_target_script(precomp_for_lang[pn_c], tgt_lang)
+                            and not looks_truncated(precomp_for_lang[pn_c], src_raw)
+                        ):
                             tm_cache_hits += 1
                             cached_by_pnum[pn_c] = {
                                 **pg_item,
@@ -11350,11 +11355,18 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     for _clg, _cmap in _ckpt_pages_map.items():
                         if isinstance(_cmap, dict):
                             _clg_s = str(_clg).strip().lower()
-                            _precomp_by_lang[_clg_s] = {
-                                int(_k): str(_v)
-                                for _k, _v in _cmap.items()
-                                if str(_v or "").strip() and _text_matches_target_script(str(_v), _clg_s)
-                            }
+                            _clean_ck_lg: Dict[int, str] = {}
+                            for _k, _v in _cmap.items():
+                                _v_tr = str(_v.get("translated_text") or "").strip() if isinstance(_v, dict) else str(_v or "").strip()
+                                _v_sr = str(_v.get("original_text") or "").strip() if isinstance(_v, dict) else ""
+                                if (
+                                    _v_tr
+                                    and _text_matches_target_script(_v_tr, _clg_s)
+                                    and not looks_truncated(_v_tr, _v_sr or None)
+                                ):
+                                    _clean_ck_lg[int(_k)] = _v_tr
+                            if _clean_ck_lg:
+                                _precomp_by_lang[_clg_s] = _clean_ck_lg
                 for _lg_p in tgt_ls:
                     _lg_key = str(_lg_p).strip().lower()
                     _lang_map = dict(_precomp_by_lang.get(_lg_key) or {})
@@ -11370,7 +11382,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 for _pp in (_pb.get("pages") or []):
                                     _ppn = int(_pp.get("page_number") or 0)
                                     _ptx = str(_pp.get("translated_text") or "").strip()
-                                    if _ppn > 0 and _ptx and _text_matches_target_script(_ptx, _lg_key):
+                                    _psr = str(_pp.get("original_text") or "").strip()
+                                    if (
+                                        _ppn > 0
+                                        and _ptx
+                                        and _text_matches_target_script(_ptx, _lg_key)
+                                        and not looks_truncated(_ptx, _psr or None)
+                                    ):
                                         _lang_map[_ppn] = _ptx
                         except Exception:
                             pass
@@ -11391,7 +11409,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     for _pp in ((_dj_pre.get("pages") or []) if isinstance(_dj_pre, dict) else []):
                                         _ppn = int(_pp.get("page_number") or 0)
                                         _ptx = str(_pp.get("translated_text") or "").strip()
-                                        if _ppn > 0 and _ptx and _text_matches_target_script(_ptx, _lg_key):
+                                        _psr = str(_pp.get("original_text") or "").strip()
+                                        if (
+                                            _ppn > 0
+                                            and _ptx
+                                            and _text_matches_target_script(_ptx, _lg_key)
+                                            and not looks_truncated(_ptx, _psr or None)
+                                        ):
                                             _lang_map[_ppn] = _ptx
                                     if _lang_map:
                                         break
@@ -11405,7 +11429,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 _dp = bg_runner._page_store.load_page(current_user.tenant_id, target_jid, _pn_s)
                                 if isinstance(_dp, dict):
                                     _dtx = str(_dp.get("translated_text") or "").strip()
-                                    if _dtx and _text_matches_target_script(_dtx, _lg_key):
+                                    _dsr = str(_dp.get("original_text") or "").strip()
+                                    if (
+                                        _dtx
+                                        and _text_matches_target_script(_dtx, _lg_key)
+                                        and not looks_truncated(_dtx, _dsr or None)
+                                    ):
                                         _lang_map[_pn_s] = _dtx
                         except Exception:
                             pass

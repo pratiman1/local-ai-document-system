@@ -827,3 +827,59 @@ def check_translation_quality(
         page_number=page_number,
     )
 
+
+_PREVIEW_CUT_MIN_LEN = 1185
+_PREVIEW_CUT_MAX_LEN = 1215
+_SOURCE_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)\s*[\"')\]»”’]*$")
+
+
+def _matches_1200_preview_cut_signature(cleaned_text: str) -> bool:
+    """
+    Detects the exact signature produced by `_truncate_preview(text, limit=1200)`:
+    `cleaned[:1200].rstrip() + " …"` (~1,190–1,210 characters ending in space + ellipsis).
+    """
+    n = len(cleaned_text)
+    if _PREVIEW_CUT_MIN_LEN <= n <= _PREVIEW_CUT_MAX_LEN and cleaned_text.endswith(" …"):
+        return True
+    if 1190 <= n <= 1210 and cleaned_text.endswith("..."):
+        return True
+    return False
+
+
+def looks_truncated(text: Optional[str], source: Optional[str] = None) -> bool:
+    """
+    Returns True if `text` appears truncated (either cut at ~1,200 chars by `_truncate_preview`,
+    ending in a synthetic ellipsis absent from `source`, or < 30% of `source` length when
+    `source` has >= 8 words). Avoids false positives on real prose legitimately ending in `...`/`…`.
+    """
+    t = str(text or "").strip()
+    s = str(source or "").strip() if source is not None else ""
+
+    if not s:
+        if not t:
+            return False
+        return _matches_1200_preview_cut_signature(t)
+
+    # Note: in legacy pre-fix PageQueueStore JSONs, `original_text` itself was ALSO cut by
+    # `_truncate_preview` (`len ~ 1202` ending in `" …"`). Never let a preview-cut `source`
+    # excuse a preview-cut `text`.
+    if _matches_1200_preview_cut_signature(t) and _matches_1200_preview_cut_signature(s):
+        return True
+
+    s_ends_ellipsis = bool(_SOURCE_TRAILING_ELLIPSIS_RE.search(s))
+    t_ends_ellipsis = t.endswith(" …") or t.endswith("...") or t.endswith("…")
+    if t_ends_ellipsis and not s_ends_ellipsis:
+        return True
+
+    s_words = s.split()
+    if len(s_words) >= 8:
+        if not t:
+            return True
+        s_norm_len = len(" ".join(s_words))
+        t_norm_len = len(" ".join(t.split()))
+        if t_norm_len < max(4, int(s_norm_len * 0.30)):
+            return True
+
+    return False
+
+
