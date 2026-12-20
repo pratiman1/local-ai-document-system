@@ -388,24 +388,30 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
 
             st.session_state["vault_pat_enabled"] = bool(pat_rec.get("is_enabled"))
             st.toggle("Active ON/OFF", key="vault_pat_enabled", on_change=_on_toggle_pat)
-        pat_in = st.text_input(
-            f"Personal Access Token (Saved: `{pat_rec['masked_preview'] or 'None'}`)",
-            value="",
-            type="password",
-            key="vault_pat_in",
-        )
-        pb1, pb2 = st.columns(2)
-        with pb1:
-            if st.button("💾 Save DO PAT", width="stretch", key="vault_save_pat_btn"):
-                if pat_in.strip():
-                    rts.save_credential(current_user, key_name="do_personal_access_token", value=pat_in.strip(), is_enabled=True)
-                    st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Personal Access Token.")
-                    st.rerun()
-        with pb2:
-            if st.button("🗑️ Clear DO PAT", width="stretch", key="vault_clear_pat_btn"):
-                rts.clear_credential(current_user, key_name="do_personal_access_token")
-                st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Personal Access Token.")
+        with st.form("vault_pat_form", clear_on_submit=True, border=False):
+            pat_in = st.text_input(
+                f"Personal Access Token (Saved: `{pat_rec['masked_preview'] or 'None'}`)",
+                value="",
+                type="password",
+                key="vault_pat_in",
+            )
+            pb1, pb2 = st.columns(2)
+            with pb1:
+                save_pat_clicked = st.form_submit_button("💾 Save DO PAT", type="primary", width="stretch")
+            with pb2:
+                clear_pat_clicked = st.form_submit_button("🗑️ Clear DO PAT", width="stretch")
+        if save_pat_clicked:
+            if pat_in.strip():
+                rts.save_credential(current_user, key_name="do_personal_access_token", value=pat_in.strip(), is_enabled=True)
+                st.session_state["admin_vault_notice"] = ("success", "Saved DigitalOcean Personal Access Token.")
                 st.rerun()
+            else:
+                st.session_state["admin_vault_notice"] = ("warning", "Paste a DigitalOcean Personal Access Token (`dop_v1_...`) before clicking Save.")
+                st.rerun()
+        if clear_pat_clicked:
+            rts.clear_credential(current_user, key_name="do_personal_access_token")
+            st.session_state["admin_vault_notice"] = ("warning", "Cleared DigitalOcean Personal Access Token.")
+            st.rerun()
 
     # =========================================================================
     # CARD 5: Optional External AI / Translation Keys (Gemini, OpenAI, Bhashini)

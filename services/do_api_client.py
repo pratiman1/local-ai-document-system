@@ -33,6 +33,37 @@ from services.do_cloud_controller import (
 
 DO_API_BASE = "https://api.digitalocean.com/v2"
 
+EPHEMERAL_GPU_TAG = "klingua-ephemeral-gpu"
+EPHEMERAL_GPU_NAME_PREFIX = "klingua-ephemeral-gpu-"
+DEFAULT_H100_SNAPSHOT_NAME = "snapshots-gpu-h100x1-80gb-nyc2-1797755598147"
+DEFAULT_H100_SIZE_SLUG = "gpu-h100x1-80gb"
+DEFAULT_NODE1_PUBLIC_IP = "168.144.24.182"
+
+
+def extract_droplet_ipv4_set(droplet: Dict[str, Any]) -> set[str]:
+    """Extracts all public and private IPv4 address strings from a DigitalOcean droplet record."""
+    networks = (droplet or {}).get("networks") or {}
+    v4_list = networks.get("v4") if isinstance(networks, dict) else []
+    out: set[str] = set()
+    for item in (v4_list or []):
+        if isinstance(item, dict):
+            ip = str(item.get("ip_address") or "").strip()
+            if ip:
+                out.add(ip)
+    return out
+
+
+def extract_droplet_public_ipv4(droplet: Dict[str, Any]) -> str:
+    """Returns the primary public IPv4 address of a DigitalOcean droplet record, or `''`."""
+    networks = (droplet or {}).get("networks") or {}
+    v4_list = networks.get("v4") if isinstance(networks, dict) else []
+    for item in (v4_list or []):
+        if isinstance(item, dict) and item.get("type") == "public":
+            ip = str(item.get("ip_address") or "").strip()
+            if ip:
+                return ip
+    return ""
+
 DO_SERVICE_MONTHLY_ESTIMATES: Dict[str, int] = {
     "vpc": 0,
     "firewall": 0,
@@ -600,3 +631,263 @@ class DigitalOceanAPIClient:
             "estimated_monthly_usd": est_monthly_usd,
             "steps": steps,
         }
+
+    # ---- Ephemeral H100 GPU Fleet Lifecycle & 4-Check Verified Destroy ----
+    def resolve_snapshot_by_name(
+        self,
+        *,
+        current_user: Any,
+        exact_name: str = DEFAULT_H100_SNAPSHOT_NAME,
+    ) -> Dict[str, Any]:
+        """
+        Resolves a DigitalOcean Droplet snapshot strictly by exact name equality.
+        Fails closed (raises LookupError on 0 matches or RuntimeError on >1 matches)
+        so `...-nyc` vs `...-nyc2` ambiguity can never boot the wrong snapshot.
+        """
+        require_admin(current_user)
+        target_name = (exact_name or "").strip()
+        if not target_name:
+            raise ValueError("Snapshot exact_name must not be empty.")
+
+        all_snaps: List[Dict[str, Any]] = []
+        for page in range(1, 11):
+            res = self._request("GET", f"/snapshots?resource_type=droplet&per_page=200&page={page}")
+            if not res.get("ok"):
+                raise RuntimeError(
+                    f"Failed to query DigitalOcean droplet snapshots (HTTP {res.get('status')}): {res.get('error')}"
+                )
+            batch = list((res.get("data") or {}).get("snapshots") or [])
+            all_snaps.extend(batch)
+            links = ((res.get("data") or {}).get("links") or {}).get("pages") or {}
+            if not batch or not links.get("next"):
+                break
+
+        matches = [s for s in all_snaps if str(s.get("name") or "") == target_name]
+        if len(matches) == 0:
+            available = [str(s.get("name") or "") for s in all_snaps[:15]]
+            raise LookupError(
+                f"Snapshot exact-match failed: 0 droplet snapshots named '{target_name}' "
+                f"(available: {available})."
+            )
+        if len(matches) > 1:
+            ids = [str(s.get("id") or "") for s in matches]
+            raise RuntimeError(
+                f"Snapshot ambiguity error: {len(matches)} droplet snapshots share exact name "
+                f"'{target_name}' (ids={ids}). Refuse to guess."
+            )
+        return dict(matches[0])
+
+    def ensure_tag_exists(
+        self,
+        *,
+        current_user: Any,
+        tag_name: str = EPHEMERAL_GPU_TAG,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Idempotently ensures a DigitalOcean tag exists before droplet provisioning."""
+        require_admin(current_user)
+        clean_tag = (tag_name or "").strip()
+        if not clean_tag:
+            raise ValueError("tag_name must not be empty.")
+        if dry_run:
+            return self._request("POST", "/tags", payload={"name": clean_tag}, dry_run=True)
+        chk = self._request("GET", f"/tags/{clean_tag}")
+        if chk.get("ok"):
+            return {"ok": True, "status": int(chk.get("status") or 200), "created": False, "tag": clean_tag}
+        created = self._request("POST", "/tags", payload={"name": clean_tag})
+        if created.get("ok") or int(created.get("status") or 0) == 422:
+            return {"ok": True, "status": int(created.get("status") or 201), "created": True, "tag": clean_tag}
+        return created
+
+    def get_droplet(self, *, current_user: Any, droplet_id: Any) -> Dict[str, Any]:
+        """Fetches a single Droplet record by numeric ID."""
+        require_admin(current_user)
+        clean_id = str(droplet_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid numeric droplet_id: {clean_id!r}")
+        return self._request("GET", f"/droplets/{clean_id}")
+
+    def list_ephemeral_gpu_droplets(
+        self,
+        *,
+        current_user: Any,
+        tag_name: str = EPHEMERAL_GPU_TAG,
+    ) -> List[Dict[str, Any]]:
+        """Lists all active/booting Droplets carrying the `klingua-ephemeral-gpu` tag."""
+        require_admin(current_user)
+        clean_tag = (tag_name or EPHEMERAL_GPU_TAG).strip()
+        res = self._request("GET", f"/droplets?tag_name={clean_tag}&per_page=50")
+        if not res.get("ok"):
+            raise RuntimeError(
+                f"Failed to list ephemeral GPU droplets (HTTP {res.get('status')}): {res.get('error')}"
+            )
+        return list((res.get("data") or {}).get("droplets") or [])
+
+    def create_ephemeral_gpu_droplet(
+        self,
+        *,
+        current_user: Any,
+        name: str,
+        snapshot_id: Any,
+        ssh_keys: Sequence[Any],
+        region: str = "nyc2",
+        size_slug: str = DEFAULT_H100_SIZE_SLUG,
+        vpc_uuid: str = "",
+        extra_tags: Sequence[str] = (),
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Provisions an ephemeral GPU worker Droplet from a verified Golden Snapshot ID.
+        Enforces `klingua-ephemeral-gpu-` name prefix, `klingua-ephemeral-gpu` tag,
+        and non-empty `ssh_keys` so DO never triggers a root-password email reset.
+        """
+        require_admin(current_user)
+        clean_name = (name or "").strip()
+        if not clean_name.startswith(EPHEMERAL_GPU_NAME_PREFIX):
+            raise ValueError(
+                f"Ephemeral GPU droplet name must start with '{EPHEMERAL_GPU_NAME_PREFIX}' (got {clean_name!r})."
+            )
+        clean_snap = str(snapshot_id or "").strip()
+        if not clean_snap.isdigit():
+            raise ValueError(f"snapshot_id must be numeric (got {clean_snap!r}).")
+        key_list = [k for k in (ssh_keys or []) if str(k or "").strip()]
+        if not key_list:
+            raise ValueError("At least one registered SSH key ID or fingerprint is required in ssh_keys.")
+        if region not in DO_ALLOWED_REGIONS:
+            raise ValueError(f"Region {region!r} is not in DO_ALLOWED_REGIONS.")
+        if size_slug not in DO_DROPLET_PRESETS:
+            raise ValueError(f"Size slug {size_slug!r} is not in DO_DROPLET_PRESETS.")
+
+        tags = [EPHEMERAL_GPU_TAG]
+        for t in (extra_tags or ()):
+            ct = str(t or "").strip()
+            if ct and ct not in tags:
+                tags.append(ct)
+
+        payload: Dict[str, Any] = {
+            "name": clean_name,
+            "region": region,
+            "size": size_slug,
+            "image": int(clean_snap),
+            "ssh_keys": key_list,
+            "backups": False,
+            "ipv6": False,
+            "monitoring": True,
+            "tags": tags,
+        }
+        if vpc_uuid.strip():
+            payload["vpc_uuid"] = vpc_uuid.strip()
+        return self._request("POST", "/droplets", payload=payload, dry_run=dry_run)
+
+    def destroy_droplet_verified(
+        self,
+        *,
+        current_user: Any,
+        droplet_id: Any,
+        node1_droplet_id: Any,
+        node1_ip: str = DEFAULT_NODE1_PUBLIC_IP,
+        nyayaflow_droplet_id: Any = "",
+        nyayaflow_server_host: str = "",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        4-Check Hard Safety Gate before issuing `DELETE /v2/droplets/{id}`:
+          1. Fails closed if `node1_droplet_id` is empty/non-numeric or equals `droplet_id`.
+          2. `GET /v2/droplets/{id}` (treats HTTP 404 as idempotent `already_gone=True` success).
+          3. Verifies live droplet record satisfies ALL 4 guards:
+             - Tag `klingua-ephemeral-gpu` is present.
+             - ID != `node1_droplet_id` AND `node1_ip` is NOT in `networks.v4[*].ip_address`.
+             - ID != `nyayaflow_droplet_id` AND `nyayaflow_server_host` is NOT in `networks.v4[*].ip_address`.
+             - Name starts with `klingua-ephemeral-gpu-`.
+          4. Issues `DELETE /v2/droplets/{id}` (treating HTTP 204 or 404 as clean destroyed success).
+        """
+        require_admin(current_user)
+        clean_target_id = str(droplet_id or "").strip()
+        if not clean_target_id.isdigit():
+            raise ValueError(f"Refusing DELETE: target droplet_id must be numeric (got {clean_target_id!r}).")
+
+        clean_node1_id = str(node1_droplet_id or "").strip()
+        if not clean_node1_id.isdigit():
+            raise ValueError(
+                "Refusing DELETE (fail-closed): node1_droplet_id is required and must be numeric."
+            )
+
+        clean_node1_ip = (node1_ip or "").strip()
+        clean_nyaya_id = str(nyayaflow_droplet_id or "").strip()
+        clean_nyaya_host = (nyayaflow_server_host or "").strip()
+
+        if clean_target_id == clean_node1_id:
+            raise PermissionError(
+                f"SAFETY GATE BLOCKED DELETE: target droplet_id {clean_target_id} matches Node 1 controller ID!"
+            )
+        if clean_nyaya_id and clean_target_id == clean_nyaya_id:
+            raise PermissionError(
+                f"SAFETY GATE BLOCKED DELETE: target droplet_id {clean_target_id} matches NyayaFlow Node 3 ID!"
+            )
+
+        inspect_res = self._request("GET", f"/droplets/{clean_target_id}")
+        if int(inspect_res.get("status") or 0) == 404:
+            return {
+                "ok": True,
+                "status": 404,
+                "droplet_id": clean_target_id,
+                "already_gone": True,
+                "dry_run": dry_run,
+            }
+        if not inspect_res.get("ok"):
+            raise RuntimeError(
+                f"Refusing DELETE: pre-delete GET /droplets/{clean_target_id} failed "
+                f"(HTTP {inspect_res.get('status')}): {inspect_res.get('error')}"
+            )
+
+        droplet = (inspect_res.get("data") or {}).get("droplet") or {}
+        live_id = str(droplet.get("id") or "").strip()
+        live_name = str(droplet.get("name") or "").strip()
+        live_tags = {str(t) for t in (droplet.get("tags") or [])}
+        v4_ips = extract_droplet_ipv4_set(droplet)
+
+        if EPHEMERAL_GPU_TAG not in live_tags:
+            raise PermissionError(
+                f"SAFETY GATE BLOCKED DELETE on droplet {clean_target_id} ({live_name!r}): "
+                f"missing required tag '{EPHEMERAL_GPU_TAG}' (tags={sorted(live_tags)})."
+            )
+        if live_id == clean_node1_id or (clean_node1_ip and clean_node1_ip in v4_ips):
+            raise PermissionError(
+                f"SAFETY GATE BLOCKED DELETE on droplet {clean_target_id} ({live_name!r}): "
+                f"matches protected Node 1 controller (id={live_id}, ips={sorted(v4_ips)})."
+            )
+        if (clean_nyaya_id and live_id == clean_nyaya_id) or (clean_nyaya_host and clean_nyaya_host in v4_ips):
+            raise PermissionError(
+                f"SAFETY GATE BLOCKED DELETE on droplet {clean_target_id} ({live_name!r}): "
+                f"matches protected NyayaFlow Node 3 (id={live_id}, ips={sorted(v4_ips)})."
+            )
+        if not live_name.startswith(EPHEMERAL_GPU_NAME_PREFIX):
+            raise PermissionError(
+                f"SAFETY GATE BLOCKED DELETE on droplet {clean_target_id}: "
+                f"name {live_name!r} does not start with '{EPHEMERAL_GPU_NAME_PREFIX}'."
+            )
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "status": 200,
+                "droplet_id": clean_target_id,
+                "verified_name": live_name,
+                "verified_ips": sorted(v4_ips),
+            }
+
+        del_res = self._request("DELETE", f"/droplets/{clean_target_id}")
+        del_status = int(del_res.get("status") or 0)
+        if del_res.get("ok") or del_status in (204, 404):
+            return {
+                "ok": True,
+                "status": del_status or 204,
+                "droplet_id": clean_target_id,
+                "already_gone": del_status == 404,
+                "verified_name": live_name,
+                "verified_ips": sorted(v4_ips),
+            }
+        raise RuntimeError(
+            f"DELETE /droplets/{clean_target_id} failed (HTTP {del_status}): {del_res.get('error')}"
+        )

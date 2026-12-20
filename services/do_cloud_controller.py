@@ -102,12 +102,26 @@ DO_ALLOWED_ACTIONS: Dict[str, Dict[str, Any]] = {
 DO_ALLOWED_REGIONS: Dict[str, str] = {
     "blr1": "blr1 — Bengaluru, India (Recommended for India)",
     "sgp1": "sgp1 — Singapore",
+    "nyc2": "nyc2 — New York 2 (H100 GPU Fleet)",
     "nyc3": "nyc3 — New York 3",
+    "tor1": "tor1 — Toronto 1 (GPU Fleet)",
     "sfo3": "sfo3 — San Francisco 3",
     "lon1": "lon1 — London 1",
     "fra1": "fra1 — Frankfurt 1",
     "ams3": "ams3 — Amsterdam 3",
 }
+
+VALID_NODE_ROLES: Tuple[str, ...] = (
+    "controller_studio_hub",
+    "ephemeral_gpu_worker",
+    "nyayaflow_dedicated",
+)
+
+
+def get_node_role(env_override: Optional[str] = None) -> str:
+    """Returns canonical fleet node role (`controller_studio_hub`, `ephemeral_gpu_worker`, `nyayaflow_dedicated`, or `''`)."""
+    raw = (env_override if env_override is not None else os.environ.get("LOCALAI_NODE_ROLE", "")).strip().lower()
+    return raw if raw in VALID_NODE_ROLES else ""
 
 DO_DROPLET_PRESETS: Dict[str, Dict[str, Any]] = {
     "s-2vcpu-4gb": {"label": "2 vCPU / 4 GB RAM (Dev / Light)", "monthly_usd": 24, "gpu": False},
@@ -132,7 +146,7 @@ def scrub_cloud_secrets(text: str, secrets: Sequence[str] = ()) -> str:
         if len(clean) >= 6:
             out = out.replace(clean, "***REDACTED***")
     # Also redact any standard DO token prefixes (`dop_v1_...`, `doo_v1_...`)
-    out = re.sub(r"\bdo[po]_v1_[A-Za-z0-9]{16,}\b", "***REDACTED_DO_TOKEN***", out)
+    out = re.sub(r"\bdo[po]_v1_[A-Za-z0-9_\-]{12,}\b", "***REDACTED_DO_TOKEN***", out)
     return out
 
 

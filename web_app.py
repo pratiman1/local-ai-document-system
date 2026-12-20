@@ -10012,7 +10012,11 @@ def _render_admin_governance_tab(
         render_do_full_cloud_automation_panel(
             st,
             current_user=current_user,
-            do_api_token=str(st.session_state.get("gov_do_api_token") or ""),
+            do_api_token=str(
+                st.session_state.get("do_session_api_token")
+                or st.session_state.get("gov_do_api_token")
+                or ""
+            ),
         )
 
 

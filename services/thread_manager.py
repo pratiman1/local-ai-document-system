@@ -53,6 +53,7 @@ VALID_THREAD_STATUSES = (
 )
 
 _SECRET_PATTERNS = (
+    re.compile(r"\bdo[po]_v1_[A-Za-z0-9_\-]{12,}\b"),
     re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{6,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{12,}\b"),
