@@ -334,10 +334,12 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
     try:
         translator = build_translator_for_selection(
             selected_model_id,
-            quality_mode=quality_mode,
-            speed_mode=speed_mode,
+            models_root=WORKER_ROOT / "models",
         )
-    except Exception:
+        if hasattr(translator, "configure_decoding"):
+            translator.configure_decoding(num_beams=int(os.environ.get("LOCALAI_INDICTRANS_NUM_BEAMS", "4")))
+    except Exception as _tr_init_exc:
+        print(f"WARN: build_translator_for_selection({selected_model_id!r}) fallback: {_tr_init_exc}", file=sys.stderr)
         translator = get_translator("indictrans2")
 
     ollama_ps_boot = _probe_ollama_ps()
@@ -901,6 +903,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
         beam_results: Dict[str, Any] = {}
         for bm in (2, 4):
             os.environ["LOCALAI_INDICTRANS_NUM_BEAMS"] = str(bm)
+            if hasattr(translator, "configure_decoding"):
+                translator.configure_decoding(num_beams=bm)
             tb0 = time.perf_counter()
             if hasattr(translator, "translate_batch"):
                 b_outs = translator.translate_batch(bench_sents, source=source_lang, target=target_langs[0], max_length=256)
@@ -920,6 +924,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                 "sample_hi_words": sum(len(x.split()) for x in out_txts),
             }
         os.environ["LOCALAI_INDICTRANS_NUM_BEAMS"] = str(int(spec.get("num_beams") or 4))
+        if hasattr(translator, "configure_decoding"):
+            translator.configure_decoding(num_beams=int(spec.get("num_beams") or 4))
 
         cpu_worker_results: Dict[str, Any] = {}
         for cw in (10, 12, 16):
