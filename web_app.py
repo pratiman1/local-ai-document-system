@@ -4413,11 +4413,27 @@ def _render_bg_tracker_body(
                                 key=f"rel_open_studio_{latest['job_id']}_{_rlg}",
                                 width="stretch",
                             ):
-                                _rel_bundle = bg_runner.get_partial_editor_bundle(
+                                _rel_part = bg_runner.get_partial_editor_bundle(
                                     current_user.tenant_id,
                                     latest["job_id"],
                                     target_lang=_rlg,
                                     user_id=current_user.user_id,
+                                )
+                                _rel_books_root = None
+                                try:
+                                    _ctx_rel_st = auth_db.mint_verified_context_for_session(session_token)
+                                    _rel_books_root = resolve_within(storage_manager.get_tenant_root(_ctx_rel_st), "books")
+                                except Exception:
+                                    _rel_books_root = None
+                                _rel_bundle = resolve_preferred_job_bundle_or_pages(
+                                    partial_bundle=_rel_part,
+                                    books_root=_rel_books_root,
+                                    book_context=str(latest.get("book_context") or ""),
+                                    doc_stem=Path(str(latest.get("original_filename") or "document.pdf")).stem,
+                                    target_lang=_rlg,
+                                    original_filename=str(latest.get("original_filename") or "document.pdf"),
+                                    job_id=str(latest.get("job_id") or ""),
+                                    draft_path=str(_rinfo.get("draft_path") or ""),
                                 )
                                 if isinstance(_rel_bundle, dict) and _rel_bundle.get("pages"):
                                     _rel_bundle["origin_route"] = "Translate & Convert (Step 2 — Released Edition)"
@@ -10411,6 +10427,137 @@ def _render_predownload_viewer_and_hitl(
     )
 
 
+def _pages_list_has_truncation(pages: Optional[Sequence[Dict[str, Any]]]) -> bool:
+    """Returns True if `pages` is empty or any page's translated text fails `looks_truncated`."""
+    if not pages:
+        return True
+    for p in pages:
+        if not isinstance(p, dict):
+            continue
+        tr_txt = str(p.get("translated_text") or p.get("edited_text") or p.get("text") or "")
+        sr_txt = str(p.get("original_text") or p.get("source_text") or "")
+        if looks_truncated(tr_txt, sr_txt or None):
+            return True
+    return False
+
+
+def resolve_preferred_job_bundle_or_pages(
+    *,
+    partial_bundle: Optional[Dict[str, Any]],
+    session_bundle: Optional[Dict[str, Any]] = None,
+    books_root: Optional[Path] = None,
+    book_context: str = "",
+    doc_stem: str = "",
+    target_lang: str = "hin",
+    original_filename: str = "document.pdf",
+    job_id: str = "",
+    draft_path: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Fix 4: Resolves the cleanest available page bundle for rebuilds & Studio/Library exports.
+    Whenever `partial_bundle` (or `session_bundle`) has `is_partial_live=True` or any page failing
+    `looks_truncated`, prefers the full saved `*_editable.json` on disk when it exists and passes
+    `not _pages_list_has_truncation(...)`. Preserves fallback behavior when no full file exists
+    on disk and logs a runtime incident warning that pages may be truncated.
+    """
+    import json as _json_pref
+
+    clean_lang = str(target_lang or "hin").strip().lower() or "hin"
+    clean_stem = Path(original_filename or doc_stem or "document").stem or "document"
+    clean_ctx = str(book_context or clean_stem).strip() or clean_stem
+
+    has_partial_pages = isinstance(partial_bundle, dict) and bool(partial_bundle.get("pages"))
+    partial_is_clean_full = (
+        has_partial_pages
+        and not bool(partial_bundle.get("is_partial_live"))
+        and not _pages_list_has_truncation(partial_bundle.get("pages"))
+    )
+    if partial_is_clean_full:
+        return partial_bundle
+
+    session_matches = (
+        isinstance(session_bundle, dict)
+        and bool(session_bundle.get("pages"))
+        and str(session_bundle.get("original_filename") or "").strip().lower() == str(original_filename or "").strip().lower()
+        and str(session_bundle.get("target_lang") or "").strip().lower() == clean_lang
+    )
+    if (
+        session_matches
+        and not bool(session_bundle.get("is_partial_live"))
+        and not _pages_list_has_truncation(session_bundle.get("pages"))
+    ):
+        return session_bundle
+
+    # Search disk for full `*_editable.json` (prefer explicit draft_path, then `<books_root>/<ctx>/<lang>/`, then rglob)
+    disk_candidates: List[Path] = []
+    if draft_path:
+        dp = Path(str(draft_path))
+        if dp.is_file():
+            disk_candidates.append(dp)
+    if books_root is not None and Path(books_root).is_dir():
+        broot = Path(books_root)
+        try:
+            exact_lg_dir = resolve_within(broot, sanitize_stem(clean_ctx, default="my_book"), clean_lang)
+            if exact_lg_dir.is_dir():
+                for p in sorted(exact_lg_dir.glob("*_editable.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                    if p not in disk_candidates:
+                        disk_candidates.append(p)
+        except Exception:
+            pass
+        try:
+            safe_st = sanitize_stem(doc_stem or clean_stem, default="doc")
+            for pat in (f"*{safe_st}*_{clean_lang}_editable.json", f"*{clean_stem}*_{clean_lang}_editable.json", f"*{clean_stem}*_editable.json"):
+                matches = sorted(broot.rglob(pat), key=lambda x: x.stat().st_mtime, reverse=True)
+                for p in matches[:3]:
+                    if p not in disk_candidates:
+                        disk_candidates.append(p)
+                if len(disk_candidates) >= 4:
+                    break
+        except Exception:
+            pass
+
+    fallback_disk_bundle: Optional[Dict[str, Any]] = None
+    for cp in disk_candidates[:5]:
+        try:
+            loaded = _json_pref.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("pages"):
+                loaded_lg = str(loaded.get("target_lang") or clean_lang).strip().lower()
+                if loaded_lg and loaded_lg != clean_lang and cp.name.endswith("_editable.json") and f"_{clean_lang}_editable.json" not in cp.name:
+                    continue
+                if fallback_disk_bundle is None:
+                    fallback_disk_bundle = loaded
+                if not _pages_list_has_truncation(loaded["pages"]):
+                    return loaded
+        except Exception:
+            continue
+
+    chosen_fallback: Optional[Dict[str, Any]] = None
+    if has_partial_pages:
+        chosen_fallback = partial_bundle
+    elif session_matches:
+        chosen_fallback = session_bundle
+    elif fallback_disk_bundle is not None:
+        chosen_fallback = fallback_disk_bundle
+
+    if chosen_fallback is not None and (
+        bool(chosen_fallback.get("is_partial_live"))
+        or _pages_list_has_truncation(chosen_fallback.get("pages"))
+    ):
+        from services.runtime_incident_store import record_runtime_incident
+
+        record_runtime_incident(
+            "web_app",
+            "partial_or_truncated_pages_fallback",
+            RuntimeError(
+                f"Falling back to partial/truncated bundle for job={job_id or clean_stem} ({clean_lang}); "
+                "no clean full *_editable.json found on disk."
+            ),
+            context=f"job_id={job_id},lang={clean_lang},file={original_filename}",
+            severity="warning",
+        )
+    return chosen_fallback
+
+
 def render_job_final_pdf_from_pages(
     job: Dict[str, Any],
     pages: List[Dict[str, Any]],
@@ -11703,55 +11850,45 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ).strip().lower()
             _rj_ctx = str(_rj_ckpt.get("book_context") or _rj_stem).strip() or _rj_stem
 
-            # 1. Live or partial bundle in bg_runner (includes PageQueueStore disk pages)
+            _pb_bg = None
             try:
                 _pb_bg = bg_runner.get_partial_editor_bundle(
                     current_user.tenant_id, _rj_id, target_lang=_rj_lang, user_id=current_user.user_id
                 )
-                if isinstance(_pb_bg, dict) and _pb_bg.get("pages"):
-                    return list(_pb_bg["pages"]), _rj_lang, _rj_ctx, _rj_fn
             except Exception:
-                pass
+                _pb_bg = None
 
-            # 2. Current session processed_bundle if matching filename AND language
             _pb_ss = st.session_state.get("processed_bundle")
-            if isinstance(_pb_ss, dict) and _pb_ss.get("pages"):
-                if (
-                    str(_pb_ss.get("original_filename") or "").strip().lower() == _rj_fn.strip().lower()
-                    and str(_pb_ss.get("target_lang") or "").strip().lower() == _rj_lang
-                ):
-                    return list(_pb_ss["pages"]), _rj_lang, str(_pb_ss.get("book_context") or _rj_ctx), _rj_fn
-
-            # 3. Saved `*_editable.json` draft on disk inside tenant's books/ directory (prefer exact `<book_ctx>/<lang>/` first)
+            _books_root = None
             if _ctx_hub is not None:
                 try:
-                    import json as _json_re
                     _books_root = resolve_within(storage_manager.get_tenant_root(_ctx_hub), "books")
-                    if _books_root.is_dir():
-                        _clean_rj_ctx = sanitize_stem(_rj_ctx, default="my_book")
-                        _exact_lg_dir = resolve_within(_books_root, _clean_rj_ctx, _rj_lang)
-                        _cands: List[Path] = []
-                        if _exact_lg_dir.is_dir():
-                            _cands.extend(sorted(_exact_lg_dir.glob("*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True))
-                        if not _cands:
-                            _cands.extend(
-                                sorted(
-                                    (p for p in _books_root.rglob(f"*{sanitize_stem(_rj_stem)}*_{_rj_lang}_editable.json")),
-                                    key=lambda p: p.stat().st_mtime,
-                                    reverse=True,
-                                )
-                            )
-                        for _cp in _cands[:3]:
-                            _d = _json_re.loads(_cp.read_text(encoding="utf-8"))
-                            if isinstance(_d, dict) and _d.get("pages"):
-                                return (
-                                    list(_d["pages"]),
-                                    str(_d.get("target_lang") or _rj_lang),
-                                    str(_d.get("book_context") or _rj_ctx),
-                                    str(_d.get("original_filename") or _rj_fn),
-                                )
                 except Exception:
-                    pass
+                    _books_root = None
+
+            _rel_draft_p = ""
+            _rel_m = _rj_ckpt.get("released_languages")
+            if isinstance(_rel_m, dict) and isinstance(_rel_m.get(_rj_lang), dict):
+                _rel_draft_p = str(_rel_m[_rj_lang].get("draft_path") or "")
+
+            _chosen_b = resolve_preferred_job_bundle_or_pages(
+                partial_bundle=_pb_bg if isinstance(_pb_bg, dict) else None,
+                session_bundle=_pb_ss if isinstance(_pb_ss, dict) else None,
+                books_root=_books_root,
+                book_context=_rj_ctx,
+                doc_stem=_rj_stem,
+                target_lang=_rj_lang,
+                original_filename=_rj_fn,
+                job_id=_rj_id,
+                draft_path=_rel_draft_p,
+            )
+            if isinstance(_chosen_b, dict) and _chosen_b.get("pages"):
+                return (
+                    list(_chosen_b["pages"]),
+                    str(_chosen_b.get("target_lang") or _rj_lang),
+                    str(_chosen_b.get("book_context") or _rj_ctx),
+                    str(_chosen_b.get("original_filename") or _rj_fn),
+                )
             return [], _rj_lang, _rj_ctx, _rj_fn
 
         def _hydrate_job_into_studio(jrec: Dict[str, Any], focus_lang: str = "") -> None:
@@ -14906,21 +15043,26 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             target_lang=_lg_try,
                                             user_id=current_user.user_id,
                                         )
-                                        if isinstance(_p_try, dict) and _p_try.get("pages"):
-                                            _rev_langs_map[_lg_try] = _p_try
-                                        else:
-                                            try:
-                                                import json as _json_hr
-                                                _ctx_hr2 = auth_db.mint_verified_context_for_session(session_token)
-                                                _bctx_hr = sanitize_stem(str(_ck_rev.get("book_context") or job.get("book_slug") or Path(str(job.get("original_filename") or "book")).stem))
-                                                _lg_dir_hr = resolve_within(storage_manager.get_tenant_root(_ctx_hr2), "books", _bctx_hr, _lg_try)
-                                                if _lg_dir_hr.is_dir():
-                                                    for _ej_hr in sorted(_lg_dir_hr.glob("*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:1]:
-                                                        _dj_hr = _json_hr.loads(_ej_hr.read_text(encoding="utf-8"))
-                                                        if isinstance(_dj_hr, dict) and _dj_hr.get("pages"):
-                                                            _rev_langs_map[_lg_try] = _dj_hr
-                                            except Exception:
-                                                pass
+                                        _broot_hr = None
+                                        try:
+                                            _ctx_hr2 = auth_db.mint_verified_context_for_session(session_token)
+                                            _broot_hr = resolve_within(storage_manager.get_tenant_root(_ctx_hr2), "books")
+                                        except Exception:
+                                            _broot_hr = None
+                                        _rel_hr_map = _ck_rev.get("released_languages") if isinstance(_ck_rev.get("released_languages"), dict) else {}
+                                        _rel_hr_dp = str((_rel_hr_map.get(_lg_try) or {}).get("draft_path") or "") if isinstance(_rel_hr_map.get(_lg_try), dict) else ""
+                                        _picked_hr = resolve_preferred_job_bundle_or_pages(
+                                            partial_bundle=_p_try if isinstance(_p_try, dict) else None,
+                                            books_root=_broot_hr,
+                                            book_context=str(_ck_rev.get("book_context") or job.get("book_slug") or Path(str(job.get("original_filename") or "book")).stem),
+                                            doc_stem=Path(str(job.get("original_filename") or "book")).stem,
+                                            target_lang=_lg_try,
+                                            original_filename=str(job.get("original_filename") or "document.pdf"),
+                                            job_id=_rev_jid,
+                                            draft_path=_rel_hr_dp,
+                                        )
+                                        if isinstance(_picked_hr, dict) and _picked_hr.get("pages"):
+                                            _rev_langs_map[_lg_try] = _picked_hr
                                     if _rev_langs_map:
                                         _pick_rev_lg = _rev_lg if _rev_lg in _rev_langs_map else next(iter(_rev_langs_map.keys()))
                                         _rev_books_root = None
@@ -15010,17 +15152,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 _pb_bl = bg_runner.get_partial_editor_bundle(
                                     current_user.tenant_id, jid, target_lang=_t_lg_bl, user_id=current_user.user_id
                                 )
-                                _pgs_bl = list((_pb_bl or {}).get("pages") or [])
-                                if not _pgs_bl:
-                                    import json as _json_bl
-                                    _stem_bl = Path(str(job.get("original_filename") or "doc")).stem
-                                    _broot_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books")
-                                    if _broot_bl.is_dir():
-                                        for _ej in sorted(_broot_bl.rglob(f"*{_stem_bl}*_editable.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]:
-                                            _dj = _json_bl.loads(_ej.read_text(encoding="utf-8"))
-                                            if isinstance(_dj, dict) and _dj.get("pages"):
-                                                _pgs_bl = list(_dj["pages"])
-                                                break
+                                _stem_bl = Path(str(job.get("original_filename") or "doc")).stem
+                                _broot_bl = resolve_within(storage_manager.get_tenant_root(_ctx_bl), "books")
+                                _dur_bl = job.get("durable_row") if isinstance(job.get("durable_row"), dict) else {}
+                                _ck_bl = _dur_bl.get("checkpoint_data") if isinstance(_dur_bl.get("checkpoint_data"), dict) else {}
+                                _bctx_bl = str(_ck_bl.get("book_context") or job.get("book_slug") or _stem_bl)
+                                _chosen_bl = resolve_preferred_job_bundle_or_pages(
+                                    partial_bundle=_pb_bl if isinstance(_pb_bl, dict) else None,
+                                    books_root=_broot_bl,
+                                    book_context=_bctx_bl,
+                                    doc_stem=_stem_bl,
+                                    target_lang=_t_lg_bl,
+                                    original_filename=str(job.get("original_filename") or "document.pdf"),
+                                    job_id=str(jid),
+                                )
+                                _pgs_bl = list((_chosen_bl or {}).get("pages") or [])
                                 if _pgs_bl:
                                     _stem_bl = Path(str(job.get("original_filename") or "document")).stem
                                     _rend_bl = render_job_final_pdf_from_pages(
