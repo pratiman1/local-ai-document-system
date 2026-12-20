@@ -54,6 +54,7 @@ from services.do_api_client import (
 )
 from services.do_cloud_controller import get_node_role
 from services.fleet_code_deployer import (
+    build_remote_python_exec_arg,
     build_ssh_base_argv,
     deploy_worker_release_over_ssh,
     resolve_local_git_sha,
@@ -787,15 +788,18 @@ with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
 log_f = open(jdir / "worker.log", "wb")
 proc = subprocess.Popen(
     ["/opt/klingua-worker/shared/venv/bin/python", "/opt/klingua-worker/current/scripts/run_gpu_worker.py", "--job-dir", str(jdir)],
+    stdin=subprocess.DEVNULL,
     stdout=log_f,
     stderr=subprocess.STDOUT,
     start_new_session=True,
+    close_fds=True,
 )
+log_f.close()
 (jdir / "worker.pid").write_text(str(proc.pid), encoding="utf-8")
 print(proc.pid)
 """
         start_proc = subprocess.run(
-            ssh_base + ["python3", "-c", stage_and_start_py],
+            ssh_base + [build_remote_python_exec_arg(stage_and_start_py)],
             input=stage_tar_buf.getvalue(),
             capture_output=True,
             timeout=120,

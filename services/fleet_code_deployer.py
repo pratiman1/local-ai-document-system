@@ -25,6 +25,7 @@ Security & Isolation Invariants:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -251,6 +252,16 @@ def build_ssh_base_argv(
     ]
 
 
+def build_remote_python_exec_arg(python_source: str, *, python_bin: str = "python3") -> str:
+    """
+    Encodes a multiline Python script as pure base64 so OpenSSH's remote login-shell
+    argument concatenation never splits on newlines, quotes, or shell metacharacters,
+    while preserving binary `sys.stdin.buffer` streaming untouched.
+    """
+    b64 = base64.b64encode(python_source.encode("utf-8")).decode("ascii")
+    return f"{python_bin} -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+
+
 def deploy_worker_release_over_ssh(
     *,
     repo_root: Path,
@@ -280,6 +291,7 @@ def deploy_worker_release_over_ssh(
     expected_sha256 = meta["sha256"]
 
     remote_py = f"""
+import base64
 import hashlib, io, json, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
@@ -354,7 +366,7 @@ print(json.dumps({{
         host=host,
         ssh_key_path=ssh_key_path,
         known_hosts_file=known_hosts_file,
-    ) + ["python3", "-c", remote_py]
+    ) + [build_remote_python_exec_arg(remote_py)]
 
     proc = subprocess.run(
         ssh_cmd,

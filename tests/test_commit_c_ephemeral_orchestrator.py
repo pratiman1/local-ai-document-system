@@ -32,7 +32,7 @@ import pytest
 
 from scripts.run_gpu_orphan_watchdog import evaluate_droplet_for_watchdog_sweep, run_watchdog_sweep
 from services.do_api_client import DEFAULT_H100_SNAPSHOT_NAME, EPHEMERAL_GPU_TAG, DigitalOceanAPIClient
-from services.fleet_code_deployer import build_release_tarball_bytes
+from services.fleet_code_deployer import build_release_tarball_bytes, build_remote_python_exec_arg
 from services.gpu_ephemeral_orchestrator import (
     GpuFleetRunLedger,
     pull_and_verify_worker_handoff,
@@ -76,6 +76,12 @@ print('ALL_HEADLESS_MODULES_CLEAN')
 
 
 def test_worker_release_tarball_exclusions_and_compact_size() -> None:
+    cmd_str = build_remote_python_exec_arg("import sys\ndata = sys.stdin.buffer.read()\nprint('LEN=' + str(len(data)))")
+    assert "\n" not in cmd_str
+    sh_proc = subprocess.run(["bash", "-c", cmd_str], input=b"hello_binary_stream", capture_output=True, timeout=10)
+    assert sh_proc.returncode == 0
+    assert b"LEN=19" in sh_proc.stdout
+
     raw, meta = build_release_tarball_bytes(repo_root=REPO_ROOT, role="ephemeral_gpu_worker", git_sha="cb238ef")
     assert len(raw) < 3 * 1024 * 1024, f"Worker bundle unexpectedly large: {len(raw)} bytes"
     assert meta["git_sha"] == "cb238ef"
