@@ -2281,7 +2281,13 @@ def run_multilang_processing_stages(
                             tm_inferred_pages += 1
                             tk = pnum_to_tm_key.get(pn_t)
                             tr_val = str(tp.get("translated_text") or "").strip()
-                            if tk and tr_val and _text_matches_target_script(tr_val, tgt_lang):
+                            src_val_t = str(tp.get("original_text") or tp.get("text") or "").strip()
+                            if (
+                                tk
+                                and tr_val
+                                and _text_matches_target_script(tr_val, tgt_lang)
+                                and not looks_truncated(tr_val, src_val_t or None)
+                            ):
                                 new_tm_pairs.append((tk, tr_val))
                         if new_tm_pairs:
                             active_tm_cache.put_many(lang_ctx.tenant_id, new_tm_pairs)
@@ -2735,6 +2741,8 @@ def run_multilang_processing_stages(
                                     return
                                 if not _text_matches_target_script(_t_clean, tgt_lang):
                                     return
+                                if looks_truncated(_t_clean, _s_clean):
+                                    return
                                 for _variant in (
                                     normalize_segment_text(_s_clean),
                                     normalize_segment_text(re.sub(r"\s+", " ", _s_clean)),
@@ -2751,6 +2759,9 @@ def run_multilang_processing_stages(
 
                             for _sp in aligned_pages:
                                 _pnum_sp = int(_sp.get("page_number", 0) or 0)
+                                _sp_orig_full = str(_sp.get("original_text") or "").strip()
+                                _sp_tran_full = str(_sp.get("translated_text") or "").strip()
+                                _sp_page_trunc = looks_truncated(_sp_tran_full, _sp_orig_full or None)
                                 _tp_orig = _tp_by_pnum.get(_pnum_sp) or {}
                                 _raw_units = _tp_orig.get("units") or _tp_orig.get("translated_blocks") or []
                                 _valid_units: List[Tuple[str, str]] = []
@@ -2759,27 +2770,28 @@ def run_multilang_processing_stages(
                                         continue
                                     _u_src = str(_u_item.get("english_text") or _u_item.get("text") or "").strip()
                                     _u_tgt = str(_u_item.get("translated_text") or _u_item.get("hindi_text") or "").strip()
-                                    if _u_src and _u_tgt:
+                                    if _u_src and _u_tgt and not looks_truncated(_u_tgt, _u_src):
                                         _valid_units.append((_u_src, _u_tgt))
 
                                 _aligned_paras = [
                                     x.strip()
-                                    for x in re.split(r"\n\s*\n", str(_sp.get("translated_text") or "").replace("\r\n", "\n"))
+                                    for x in re.split(r"\n\s*\n", _sp_tran_full.replace("\r\n", "\n"))
                                     if x.strip()
                                 ]
                                 if _valid_units:
-                                    if len(_aligned_paras) == len(_valid_units):
+                                    if not _sp_page_trunc and len(_aligned_paras) == len(_valid_units):
                                         for (_u_src, _u_tgt_s2), _u_tgt_s4 in zip(_valid_units, _aligned_paras):
                                             _add_seed_pair(_u_src, _u_tgt_s4 or _u_tgt_s2)
                                     else:
                                         for _u_src, _u_tgt_s2 in _valid_units:
                                             _add_seed_pair(_u_src, _u_tgt_s2)
 
-                                _s_paras = [x.strip() for x in str(_sp.get("original_text") or "").split("\n") if x.strip()]
-                                _t_paras = [x.strip() for x in str(_sp.get("translated_text") or "").split("\n") if x.strip()]
-                                if len(_s_paras) == len(_t_paras):
-                                    for _so, _to in zip(_s_paras, _t_paras):
-                                        _add_seed_pair(_so, _to)
+                                if not _sp_page_trunc:
+                                    _s_paras = [x.strip() for x in _sp_orig_full.split("\n") if x.strip()]
+                                    _t_paras = [x.strip() for x in _sp_tran_full.split("\n") if x.strip()]
+                                    if len(_s_paras) == len(_t_paras):
+                                        for _so, _to in zip(_s_paras, _t_paras):
+                                            _add_seed_pair(_so, _to)
 
                             if _seed_map:
                                 active_tm_cache.put_many(lang_ctx.tenant_id, list(_seed_map.items()))

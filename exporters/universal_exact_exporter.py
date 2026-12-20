@@ -492,7 +492,7 @@ def _translate_unique_texts(
                 except Exception:
                     batch_size = 4
 
-    newly_translated_pairs: List[Tuple[str, str]] = []
+    newly_translated_pairs: List[Tuple[str, str, str]] = []
     step = max(1, int(batch_size))
     total_unique = len(unique_to_translate)
     # Phase B: Sort unique regions by token length so batched inference minimizes <pad> waste
@@ -735,14 +735,16 @@ def _translate_unique_texts(
         if _is_hi_tgt and final_tr:
             final_tr = repair_glued_joins(final_tr)
         tk = it["tk"]
-        newly_translated_pairs.append((tk, final_tr))
+        newly_translated_pairs.append((tk, final_tr, it["src_norm"]))
         for orig_idx in key_to_indices[tk]:
             results[orig_idx] = final_tr
 
     if tm_cache is not None and newly_translated_pairs:
+        from translation.quality_checker import looks_truncated as _looks_trunc_ut
+
         clean_tm_pairs = [
-            (tk, val) for tk, val in newly_translated_pairs
-            if is_target_script_clean(val, target_lang)
+            (tk, val) for tk, val, src_n in newly_translated_pairs
+            if is_target_script_clean(val, target_lang) and not _looks_trunc_ut(val, src_n)
         ]
         if clean_tm_pairs:
             tm_cache.put_many(tenant_id, clean_tm_pairs)
@@ -873,6 +875,7 @@ def export_exact_pdf_copy(
 
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
+    from translation.quality_checker import looks_truncated as _looks_trunc_exp
     from translation.script_guard import is_target_script_clean as _is_tgt_clean_exp
 
     for idx, p in enumerate(translated_pages or []):
@@ -880,6 +883,8 @@ def export_exact_pdf_copy(
         page_tr_txt = str(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
+        page_sr_txt = str(p.get("original_text") or p.get("source_text") or "").strip()
+        page_is_trunc = _looks_trunc_exp(page_tr_txt, page_sr_txt or None)
         text_by_page[pn] = page_tr_txt
         raw_p_units = p.get("units") or p.get("translated_blocks") or []
         if isinstance(raw_p_units, list) and raw_p_units:
@@ -889,15 +894,18 @@ def export_exact_pdf_copy(
                     continue
                 u_s = str(u_it.get("english_text") or u_it.get("text") or "").strip()
                 u_t = str(u_it.get("translated_text") or u_it.get("hindi_text") or "").strip()
-                if u_s and u_t and _is_tgt_clean_exp(u_t, target_lang):
+                if u_s and u_t and _is_tgt_clean_exp(u_t, target_lang) and not _looks_trunc_exp(u_t, u_s):
                     valid_u.append((u_s, u_t))
             page_paras = [x.strip() for x in re.split(r"\n\s*\n", page_tr_txt.replace("\r\n", "\n")) if x.strip()]
             use_aligned = (
-                len(page_paras) == len(valid_u)
+                not page_is_trunc
+                and len(page_paras) == len(valid_u)
                 and all(_is_tgt_clean_exp(pp, target_lang) for pp in page_paras)
             )
             for u_i, (u_s, u_t) in enumerate(valid_u):
                 best_t = page_paras[u_i] if use_aligned else u_t
+                if _looks_trunc_exp(best_t, u_s):
+                    continue
                 for v_norm in _tm_lookup_variants(u_s):
                     preseeded_unit_map[v_norm] = best_t
 
