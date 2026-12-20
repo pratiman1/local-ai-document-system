@@ -32,6 +32,15 @@ import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from translation.token_masker import repair_spaced_urls
+
+_PROTECTED_URI_EMAIL_RE = re.compile(
+    r"(?:mailto:\s*)?[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
+    r"|https?://[^\s<>\"'\)\]]+[^\s<>\"'\)\].,;:!?।॥]"
+    r"|\bwww\.[^\s<>\"'\)\]]+[^\s<>\"'\)\].,;:!?।॥]",
+    re.IGNORECASE,
+)
+
 _DANDA_INDIC_LANGS = {"hin", "mar", "nep", "san", "mai", "kok", "doi", "brx", "ben", "asm", "ori", "pan"}
 _PERIOD_INDIC_LANGS = {"tam", "tel", "mal", "kan", "guj"}
 _RTL_ARABIC_LANGS = {"urd", "ara", "fas", "snd", "kas"}
@@ -176,6 +185,23 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
         applied.append("normalized_paragraph_breaks")
         out = blank_fixed
 
+    # Heal any pre-spaced URLs ("https: //www..." -> "https://www...") and mask all URLs/emails
+    # before language-family punctuation rules (prevents `. ` insertion inside Dravidian/Latin URLs).
+    url_healed = repair_spaced_urls(out)
+    if url_healed != out:
+        fixes += 1
+        applied.append("healed_spaced_urls")
+        out = url_healed
+
+    uri_vault: Dict[str, str] = {}
+
+    def _stash_uri(m: re.Match[str]) -> str:
+        tok = f"\x00URI{len(uri_vault):03d}\x00"
+        uri_vault[tok] = m.group(0).replace("mailto: ", "mailto:")
+        return tok
+
+    out = _PROTECTED_URI_EMAIL_RE.sub(_stash_uri, out)
+
     # 2. Language-family specific grammar & punctuation rules
     if lang in _DANDA_INDIC_LANGS:
         rule_family = f"indic_danda:{lang}"
@@ -285,6 +311,9 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
         applied.append("removed_duplicate_words")
         out = deduped
 
+    for tok, orig_uri in uri_vault.items():
+        out = out.replace(tok, orig_uri)
+
     return {
         "corrected_text": out.strip(),
         "target_lang": lang,
@@ -344,6 +373,7 @@ GRAMMAR_RULE_DESCRIPTIONS: Dict[str, str] = {
     "latin_punctuation_spacing": "Fixed Latin punctuation spacing",
     "latin_sentence_capitalization": "Capitalized sentence-initial letters",
     "removed_duplicate_words": "Removed accidental repeated adjacent words",
+    "healed_spaced_urls": "Healed stray whitespace inside URLs/domains",
 }
 
 

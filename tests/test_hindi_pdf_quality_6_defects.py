@@ -133,3 +133,38 @@ def test_layout_math_font_floor_never_shrinks_body_text_to_4pt():
         is_footnote=False,
     )
     assert float(fit["fitted_font_size"]) >= 7.0
+
+
+def test_offline_enhancer_and_grammar_checker_preserve_and_heal_urls_across_scripts():
+    from services.language_grammar_checker import check_and_fix_language_grammar
+    from services.offline_enhancer import OfflineEnhancer
+
+    enhancer = OfflineEnhancer()
+    sample_hi = (
+        "शोधकर्ता अभिलेखीय डेटा के लिए info@writerschoice.in या mailto:info@writerschoice.in से संपर्क कर सकते हैं "
+        "या https://www.mea.gov.in/central-asia पर 1,3-diaza देख सकते हैं।"
+    )
+    cleaned_hi = enhancer.apply_rule_based_cleanup(sample_hi, target_lang="hin")
+    assert "https://www.mea.gov.in/central-asia" in cleaned_hi
+    assert "https: //" not in cleaned_hi
+    assert "info@writerschoice.in" in cleaned_hi
+    assert "mailto:info@writerschoice.in" in cleaned_hi
+    assert "1,3-diaza" in cleaned_hi
+
+    # Pre-spaced URL from older drafts must also be healed automatically
+    broken_hi = "वेबसाइट https: //www.mea.gov.in/central-asia पर जाएँ।"
+    assert "https://www.mea.gov.in/central-asia" in enhancer.apply_rule_based_cleanup(broken_hi, target_lang="hin")
+    gram_hi = check_and_fix_language_grammar(broken_hi, target_lang="hin")
+    assert "https://www.mea.gov.in/central-asia" in gram_hi["corrected_text"]
+    assert "healed_spaced_urls" in gram_hi["applied_rules"]
+
+    # Dravidian / Gujarati period-based scripts must NEVER insert spaces after dots inside URLs or emails
+    for lang, sample in (
+        ("tam", "மேலும் தகவலுக்கு info@writerschoice.in அல்லது https://www.mea.gov.in/central-asia பார்க்கவும்."),
+        ("tel", "వివరాల కోసం info@writerschoice.in లేదా https://www.mea.gov.in/central-asia చూడండి."),
+        ("urd", "مزید معلومات کے لیے info@writerschoice.in یا https://www.mea.gov.in/central-asia دیکھیں۔"),
+    ):
+        res = check_and_fix_language_grammar(sample, target_lang=lang)
+        assert "https://www.mea.gov.in/central-asia" in res["corrected_text"]
+        assert "info@writerschoice.in" in res["corrected_text"]
+

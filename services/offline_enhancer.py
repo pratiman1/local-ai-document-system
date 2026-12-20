@@ -19,6 +19,15 @@ from pathlib import Path
 
 from translation.translator_factory import get_translator
 from translation.base_translator import LanguagePairNotSupportedError
+from translation.token_masker import repair_spaced_urls
+
+
+_PROTECTED_URI_EMAIL_RE = re.compile(
+    r"(?:mailto:\s*)?[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"
+    r"|https?://[^\s<>\"'\)\]]+[^\s<>\"'\)\].,;:!?।॥]"
+    r"|\bwww\.[^\s<>\"'\)\]]+[^\s<>\"'\)\].,;:!?।॥]",
+    re.IGNORECASE,
+)
 
 
 GLOSSARIES_DIR = Path(__file__).resolve().parent.parent / "glossaries"
@@ -258,7 +267,17 @@ class OfflineEnhancer:
         if not text or not text.strip():
             return ""
 
-        cleaned = text
+        # Pre-heal any OCR/NMT spaced URLs ("https: //www..." -> "https://www...") and shield
+        # all URLs & email addresses so glossary/punctuation/danda rules never mutate them.
+        cleaned = repair_spaced_urls(text)
+        uri_vault: Dict[str, str] = {}
+
+        def _stash_uri(m: re.Match) -> str:
+            tok = f"\x00URI{len(uri_vault):03d}\x00"
+            uri_vault[tok] = m.group(0).replace("mailto: ", "mailto:")
+            return tok
+
+        cleaned = _PROTECTED_URI_EMAIL_RE.sub(_stash_uri, cleaned)
 
         # 1. Glossary term enforcement
         glossary = self.get_glossary(target_lang)
@@ -286,8 +305,10 @@ class OfflineEnhancer:
         # 3. Spacing normalization around punctuation:
         # Fix space before punctuation: "word , " -> "word, "
         cleaned = re.sub(r"\s+([,;:!?।])", r"\1", cleaned)
-        # Fix missing space after comma/semicolon/colon if followed by a letter:
-        cleaned = re.sub(r"([,;:])([^\s\d])", r"\1 \2", cleaned)
+        # Fix missing space after comma (never splitting chemical/decimal numbers like 1,3-diaza)
+        # or semicolon/colon ONLY when followed by a letter (never '/' in https://):
+        cleaned = re.sub(r"(?<!\d),([A-Za-z\u0900-\u0D7F\u0600-\u06FF])", r", \1", cleaned)
+        cleaned = re.sub(r"([;:])([A-Za-z\u0900-\u0D7F\u0600-\u06FF])", r"\1 \2", cleaned)
 
         # 4. Devanagari punctuation normalization for Hindi / Marathi:
         if target_lang.lower() in ("hin", "hi", "mar"):
@@ -334,5 +355,9 @@ class OfflineEnhancer:
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         # Collapse multiple inline spaces
         cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+
+        for tok, orig_uri in uri_vault.items():
+            cleaned = cleaned.replace(tok, orig_uri)
+        cleaned = repair_spaced_urls(cleaned)
 
         return cleaned.strip()
