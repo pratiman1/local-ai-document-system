@@ -832,8 +832,7 @@ print(proc.pid)
                     else f"no_progress_stall_{stall_timeout_minutes}m"
                 )
                 rescue_dir = resolve_within(
-                    storage_manager.get_job_dir(ctx),
-                    "checkpoints",
+                    storage_manager.get_job_subdir("checkpoints", context=ctx),
                     f"rescued_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
                 )
                 rescue_res = rescue_worker_checkpoints_over_ssh(
@@ -913,7 +912,7 @@ print(proc.pid)
                 "message": "Pulling & verifying SHA-256 deliverables over encrypted SSH...",
             })
 
-        job_temp_dir = resolve_within(storage_manager.get_job_dir(ctx), "temporary")
+        job_temp_dir = storage_manager.get_job_subdir("temporary", context=ctx)
         handoff_res = pull_and_verify_worker_handoff(
             remote_job_dir=remote_job_dir,
             tenant_root=tenant_root,
