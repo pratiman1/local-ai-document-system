@@ -1202,6 +1202,59 @@ def export_exact_pdf_copy(
                 if len(paras) > len(regs) and last_id in missing_rids:
                     region_map[last_id] = "\n".join(paras[len(regs) - 1 :])
 
+    # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
+    # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
+    truncated_page_nums: set = set()
+    for idx_tp, p_tp in enumerate(translated_pages or []):
+        pn_tp = int(p_tp.get("page_number", idx_tp + 1))
+        tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p.get("text") or "").strip()
+        sr_tp = str(p_tp.get("original_text") or p_tp.get("source_text") or "").strip()
+        if _looks_trunc_exp(tr_tp, sr_tp or None):
+            truncated_page_nums.add(pn_tp)
+
+    for pl_chk in page_layouts:
+        pn_pl = int(pl_chk["page_number"])
+        regs_pl = pl_chk.get("text_regions") or []
+        if not regs_pl or pn_pl in already_translated_photo_pages:
+            continue
+        src_pl_parts: List[str] = []
+        fin_pl_parts: List[str] = []
+        for r_chk in regs_pl:
+            rid_chk = str(r_chk["region_id"])
+            r_src = str(r_chk.get("text") or "").strip()
+            r_fin = str(region_map.get(rid_chk) or "").strip()
+            if r_src:
+                src_pl_parts.append(r_src)
+            if r_fin:
+                fin_pl_parts.append(r_fin)
+            if r_fin.endswith((" …", "...", "…")) and _looks_trunc_exp(r_fin, r_src or None):
+                truncated_page_nums.add(pn_pl)
+        src_pl_joined = "\n\n".join(src_pl_parts)
+        fin_pl_joined = "\n\n".join(fin_pl_parts)
+        if src_pl_joined and _looks_trunc_exp(fin_pl_joined, src_pl_joined):
+            truncated_page_nums.add(pn_pl)
+
+    truncated_pages_sorted = sorted(truncated_page_nums)
+    truncation_warning = ""
+    if truncated_pages_sorted:
+        pg_csv = ", ".join(str(p) for p in truncated_pages_sorted)
+        truncation_warning = (
+            f"⚠️ Truncation warning on page(s) {pg_csv}: exported text appears cut off "
+            f"(ending in an unprompted ellipsis or under 30% of source length). "
+            f"Export completed without blocking; an error incident was recorded."
+        )
+        from services.runtime_incident_store import record_runtime_incident as _rec_trunc_inc
+
+        _rec_trunc_inc(
+            "exporters.universal_exact_exporter",
+            "exact_draft_truncated_pages",
+            RuntimeError(
+                f"EXACT-DRAFT PDF ({doc_stem}) contains suspected truncated text on page(s): [{pg_csv}]"
+            ),
+            context=f"tenant_id={tenant_id},doc_stem={doc_stem},target_lang={target_lang},pages={truncated_pages_sorted}",
+            severity="error",
+        )
+
     if callable(progress_cb):
         try:
             progress_cb(0.80, "Reconstructing layout-identical PDF pages...")
@@ -1275,6 +1328,8 @@ def export_exact_pdf_copy(
         "translated_images_count": translated_images_count,
         "translated_image_labels_count": translated_image_labels_count,
         "script_audit": script_audit,
+        "truncated_pages": truncated_pages_sorted,
+        "truncation_warning": truncation_warning,
     }
 
 

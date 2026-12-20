@@ -2910,6 +2910,8 @@ def run_multilang_processing_stages(
                         atomic_write_bytes(exact_out_path, exact_res["bytes"])
                         exact_saved_path = str(exact_out_path)
                         translated_regions_out = exact_res.get("translated_regions")
+                        _trunc_pgs_ex = list(exact_res.get("truncated_pages") or [])
+                        _trunc_warn_ex = str(exact_res.get("truncation_warning") or "")
                         exact_copy_artifact = {
                             "filename": exact_saved_name,
                             "path": exact_saved_path,
@@ -2921,6 +2923,8 @@ def run_multilang_processing_stages(
                             "preserved_original_format": bool(exact_res.get("preserved_original_format", True)),
                             "translated_images_count": int(exact_res.get("translated_images_count", 0)),
                             "translated_image_labels_count": int(exact_res.get("translated_image_labels_count", 0)),
+                            "truncated_pages": _trunc_pgs_ex,
+                            "truncation_warning": _trunc_warn_ex,
                         }
                         # Immediately release this completed language edition so the user can review/download
                         # it right away while remaining languages continue in the background!
@@ -2939,6 +2943,8 @@ def run_multilang_processing_stages(
                                     "size_bytes": len(exact_res["bytes"]),
                                     "page_count": len(aligned_pages),
                                     "released_at": _dt_rel.now(_tz_rel.utc).isoformat(),
+                                    "truncated_pages": _trunc_pgs_ex,
+                                    "truncation_warning": _trunc_warn_ex,
                                 },
                             )
                         except Exception:
@@ -4420,6 +4426,8 @@ def _render_bg_tracker_body(
                         _r_path = str(_rinfo.get("path") or "")
                         with _rel_cols[_ri]:
                             st.markdown(f"**✅ {_r_name}** (`{_r_mb:.1f} MB`)")
+                            if _rinfo.get("truncation_warning"):
+                                st.warning(str(_rinfo["truncation_warning"]))
                             if st.button(
                                 f"📝 Open {_r_name} in Studio",
                                 key=f"rel_open_studio_{latest['job_id']}_{_rlg}",
@@ -12028,8 +12036,26 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     )
                 except Exception:
                     pass
+            if _rendered.get("truncation_warning"):
+                st.session_state[f"_exact_trunc_warn_{jrec.get('id')}"] = str(_rendered["truncation_warning"])
             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
-            return {"final_output_path": str(_dest_path), "filename": _rendered["filename"]}
+            return {
+                "final_output_path": str(_dest_path),
+                "filename": _rendered["filename"],
+                "truncated_pages": list(_rendered.get("truncated_pages") or []),
+                "truncation_warning": str(_rendered.get("truncation_warning") or ""),
+            }
+
+        _hub_trunc_warn = str(st.session_state.get(f"_exact_trunc_warn_{_focus_job.get('id')}") or "")
+        if not _hub_trunc_warn:
+            _hub_rel_m = (_focus_job.get("checkpoint_data") or {}).get("released_languages")
+            if isinstance(_hub_rel_m, dict):
+                for _hr_v in _hub_rel_m.values():
+                    if isinstance(_hr_v, dict) and _hr_v.get("truncation_warning"):
+                        _hub_trunc_warn = str(_hr_v["truncation_warning"])
+                        break
+        if _hub_trunc_warn:
+            st.warning(_hub_trunc_warn)
 
         render_guided_outcome_workspace(
             st,
@@ -13277,6 +13303,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     lg for lg in avail_langs if multi_bundle["languages"][lg].get("exact_copy_artifact")
                 ]
                 if exact_ready_langs:
+                    for _tw_lg in exact_ready_langs:
+                        _tw_art = multi_bundle["languages"][_tw_lg].get("exact_copy_artifact") or {}
+                        if _tw_art.get("truncation_warning"):
+                            st.warning(f"**{SUPPORTED_LANGUAGES[_tw_lg].name}:** {_tw_art['truncation_warning']}")
                     st.success(
                         "✅ **Exact Same-Format Converted Copy Ready** — All original pictures, layout, and tables "
                         "preserved in your chosen target language (also saved to your Book Library)."
@@ -15205,11 +15235,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         except Exception:
                                             pass
                                     st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
+                                    _bl_trunc_warn = str(_rend_bl.get("truncation_warning") or "")
                                     request_tab_navigation(
                                         st.session_state,
                                         "books",
-                                        notice=f"📚 Published `{_rend_bl['filename']}` to **Book Library → Recently Converted Books**!",
-                                        notice_level="success",
+                                        notice=(
+                                            f"📚 Published `{_rend_bl['filename']}` to **Book Library** — {_bl_trunc_warn}"
+                                            if _bl_trunc_warn
+                                            else f"📚 Published `{_rend_bl['filename']}` to **Book Library → Recently Converted Books**!"
+                                        ),
+                                        notice_level="warning" if _bl_trunc_warn else "success",
                                     )
                                     st.rerun()
                                 else:
