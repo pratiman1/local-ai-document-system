@@ -185,6 +185,8 @@ class GpuFleetRunLedger:
                     total_pages           INTEGER NOT NULL DEFAULT 0,
                     peak_gpu_util_pct     REAL NOT NULL DEFAULT 0.0,
                     peak_gpu_mem_mb       REAL NOT NULL DEFAULT 0.0,
+                    avg_gpu_util_pct      REAL NOT NULL DEFAULT 0.0,
+                    stage_timings_json    TEXT NOT NULL DEFAULT '{}',
                     estimated_cost_usd    REAL NOT NULL DEFAULT 0.0,
                     destroyed_at_utc      TEXT NOT NULL DEFAULT '',
                     incident_note         TEXT NOT NULL DEFAULT ''
@@ -193,6 +195,14 @@ class GpuFleetRunLedger:
                 CREATE INDEX IF NOT EXISTS idx_gpu_fleet_status  ON gpu_fleet_runs(status);
                 """
             )
+            existing_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(gpu_fleet_runs)").fetchall()
+            }
+            if "avg_gpu_util_pct" not in existing_cols:
+                conn.execute("ALTER TABLE gpu_fleet_runs ADD COLUMN avg_gpu_util_pct REAL NOT NULL DEFAULT 0.0")
+            if "stage_timings_json" not in existing_cols:
+                conn.execute("ALTER TABLE gpu_fleet_runs ADD COLUMN stage_timings_json TEXT NOT NULL DEFAULT '{}'")
 
     def create_run(
         self,
@@ -245,6 +255,8 @@ class GpuFleetRunLedger:
             "total_pages",
             "peak_gpu_util_pct",
             "peak_gpu_mem_mb",
+            "avg_gpu_util_pct",
+            "stage_timings_json",
             "estimated_cost_usd",
             "destroyed_at_utc",
             "incident_note",
@@ -389,6 +401,7 @@ def pull_and_verify_worker_handoff(
     tenant_id: str,
     master_tm: Optional[TranslationMemoryCache],
     stream_reader_factory: Callable[[str], Any],
+    job_telemetry_dest: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Pulls `handoff_manifest.json` and all worker outputs into a quarantined staging folder,
@@ -496,9 +509,16 @@ def pull_and_verify_worker_handoff(
                 tm_merged_count = len(pairs)
 
         gpu_telemetry: Dict[str, Any] = {}
+        persisted_telemetry_path = ""
         if "gpu_stage_telemetry.json" in staged_by_name:
             t_sp, _ = staged_by_name["gpu_stage_telemetry.json"]
-            gpu_telemetry = json.loads(t_sp.read_text(encoding="utf-8"))
+            raw_telem_bytes = t_sp.read_bytes()
+            gpu_telemetry = json.loads(raw_telem_bytes.decode("utf-8"))
+            telem_dst = Path(job_telemetry_dest) if job_telemetry_dest is not None else (job_temp_dir.parent / "gpu_stage_telemetry.json")
+            with suppress(OSError):
+                telem_dst.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(telem_dst, raw_telem_bytes)
+                persisted_telemetry_path = str(telem_dst)
 
         return {
             "ok": True,
@@ -506,6 +526,7 @@ def pull_and_verify_worker_handoff(
             "promoted_languages": promoted_languages,
             "tm_merged_count": tm_merged_count,
             "gpu_stage_telemetry": gpu_telemetry,
+            "gpu_stage_telemetry_path": persisted_telemetry_path,
         }
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -928,6 +949,21 @@ print(proc.pid)
         handoff_res["ephemeral_public_ip"] = pub_ip
         handoff_res["peak_gpu_util_pct"] = peak_util
         handoff_res["peak_gpu_mem_mb"] = peak_mem
+        _telem_obj = handoff_res.get("gpu_stage_telemetry") if isinstance(handoff_res.get("gpu_stage_telemetry"), dict) else {}
+        _avg_gpu = float(
+            _telem_obj.get("avg_gpu_util_pct")
+            or (_telem_obj.get("summary") or {}).get("avg_gpu_util_pct")
+            or 0.0
+        )
+        _stage_secs = _telem_obj.get("stages") or _telem_obj.get("stage_seconds") or _telem_obj.get("counters") or {}
+        run_ledger.update_run(
+            run_id,
+            avg_gpu_util_pct=_avg_gpu,
+            stage_timings_json=json.dumps(_stage_secs, ensure_ascii=False)[:4000],
+            peak_gpu_util_pct=peak_util,
+            peak_gpu_mem_mb=peak_mem,
+            touch_heartbeat=True,
+        )
         return handoff_res
 
     finally:

@@ -58,7 +58,8 @@ from exporters.universal_exact_exporter import build_universal_exact_copy
 from extractors.universal_parser import parse_document_to_pages, synthesize_reference_pdf_from_pages
 from ocr.ocr_pipeline import run_ocr_job
 from services.book_enhance_worker import run_book_enhancement_job
-from services.gpu_stage_profiler import GpuStageProfiler
+from services.gpu_stage_profiler import GpuStageProfiler, record_profiler_counter
+from services.human_authenticity_gate import _split_audit_sentences, audit_page_sentence_parity
 from services.humanizer_engine import polish_editorial_blocks_batch
 from services.language_grammar_checker import inspect_and_fix_page_grammar
 from services.pipeline_controller import (
@@ -199,6 +200,127 @@ def _prepare_worker_input_pdf(
     return dst
 
 
+def _resolve_effective_worker_model_id(
+    selected_model_id: str,
+    *,
+    source_lang: str,
+    target_langs: Sequence[str],
+    models_root: Path,
+) -> str:
+    """
+    Auto-prefers `indictrans2_1b_ct2` (FP16 Tensor Cores on CUDA) when the user picked
+    `indictrans2_1b`/`indictrans2` and matching CT2 weights exist on disk.
+    Never overrides explicit non-IndicTrans2 model choices (e.g. `sarvam_translate`).
+    """
+    clean_sel = str(selected_model_id or "indictrans2_1b").strip().lower()
+    if clean_sel not in ("indictrans2_1b", "indictrans2"):
+        return clean_sel
+    if os.environ.get("LOCALAI_DISABLE_CT2_AUTO_PREFER", "0").strip() == "1":
+        return clean_sel
+    src_l = (source_lang or "eng").strip().lower()
+    tgt_list = [(t or "").strip().lower() for t in (target_langs or ())]
+    if src_l == "eng" and all(t != "eng" for t in tgt_list):
+        req_dir = "en-indic"
+    elif src_l != "eng" and tgt_list and all(t == "eng" for t in tgt_list):
+        req_dir = "indic-en"
+    else:
+        req_dir = "indic-indic"
+    ct2_bin = Path(models_root) / "indictrans2-ct2" / req_dir / "model.bin"
+    if ct2_bin.is_file():
+        return "indictrans2_1b_ct2"
+    return clean_sel
+
+
+def _repair_missing_lines_on_page(
+    page_dict: Dict[str, Any],
+    *,
+    translator: Any,
+    source_lang: str,
+    target_lang: str,
+) -> int:
+    """
+    Stage-2 Zero-Missing-Line Verifier & 1-by-1 Auto-Retry:
+      1. Retries any translatable unit whose translation is empty or truncated.
+      2. Runs Gale-Church DP `audit_page_sentence_parity` and retries any `1:0`
+         dropped source sentence individually (1 sentence = 1 call), splicing it
+         back into place. Marks `missing_line_warning=True` only if a drop persists.
+    Returns count of repaired units/sentences.
+    """
+    repaired = 0
+    orig_txt = str(page_dict.get("original_text") or page_dict.get("cleaned_text") or page_dict.get("text") or "").strip()
+    trans_txt = str(page_dict.get("translated_text") or "").strip()
+    if not orig_txt:
+        return 0
+
+    raw_units = page_dict.get("units")
+    if isinstance(raw_units, list) and raw_units:
+        unit_changed = False
+        rebuilt_parts: List[str] = []
+        for u in raw_units:
+            if not isinstance(u, dict):
+                continue
+            u_s = str(u.get("english_text") or u.get("text") or "").strip()
+            u_t = str(u.get("translated_text") or "").strip()
+            if u_s and len(u_s.split()) >= 2 and u.get("is_translatable", True):
+                if not u_t or looks_truncated(u_t, u_s):
+                    try:
+                        out_u = translator.translate(u_s, source_lang, target_lang)
+                        cand_u = str(getattr(out_u, "translated_text", out_u) or "").strip()
+                        if cand_u and not looks_truncated(cand_u, u_s):
+                            u["translated_text"] = cand_u
+                            u_t = cand_u
+                            unit_changed = True
+                            repaired += 1
+                    except Exception as _u_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("scripts.run_gpu_worker", "stage2_unit_retry", _u_exc, severity="warning")
+            if u_t:
+                rebuilt_parts.append(u_t)
+        if unit_changed and rebuilt_parts:
+            trans_txt = "\n\n".join(rebuilt_parts)
+            page_dict["translated_text"] = trans_txt
+
+    parity = audit_page_sentence_parity(orig_txt, trans_txt, target_lang=target_lang)
+    dropped = list(parity.get("dropped_source_indices") or [])
+    if dropped:
+        src_sents = _split_audit_sentences(orig_txt)
+        tgt_sents = _split_audit_sentences(trans_txt)
+        rescued_items: List[Tuple[int, str]] = []
+        for d_idx in dropped:
+            if 1 <= d_idx <= len(src_sents):
+                s_one = src_sents[d_idx - 1].strip()
+                if not s_one:
+                    continue
+                try:
+                    out_s = translator.translate(s_one, source_lang, target_lang)
+                    cand_s = str(getattr(out_s, "translated_text", out_s) or "").strip()
+                    if cand_s and cand_s not in trans_txt:
+                        rescued_items.append((d_idx, cand_s))
+                except Exception as _s_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("scripts.run_gpu_worker", "stage2_sentence_parity_retry", _s_exc, severity="warning")
+        if rescued_items:
+            merged_sents = list(tgt_sents)
+            offset = 0
+            for d_idx, cand_s in sorted(rescued_items, key=lambda kv: kv[0]):
+                ins_pos = min(len(merged_sents), max(0, (d_idx - 1) + offset))
+                merged_sents.insert(ins_pos, cand_s)
+                offset += 1
+                repaired += 1
+            trans_txt = " ".join(merged_sents).strip()
+            page_dict["translated_text"] = trans_txt
+            parity = audit_page_sentence_parity(orig_txt, trans_txt, target_lang=target_lang)
+
+    remaining_drops = list(parity.get("dropped_source_indices") or [])
+    if remaining_drops:
+        page_dict["missing_line_warning"] = True
+        page_dict["dropped_source_indices"] = remaining_drops
+    else:
+        page_dict.pop("missing_line_warning", None)
+        page_dict.pop("dropped_source_indices", None)
+    return repaired
+
+
 def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
     """Executes a full 5-stage multi-language book translation burst inside `job_dir`."""
     job_dir = Path(job_dir).resolve()
@@ -330,16 +452,23 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
     pdf_workers = max(2, int(os.environ.get("LOCALAI_PDF_WORKERS", "10")))
     safe_workers = compute_safe_worker_count(pdf_workers)
 
+    effective_model_id = _resolve_effective_worker_model_id(
+        selected_model_id,
+        source_lang=source_lang,
+        target_langs=target_langs,
+        models_root=WORKER_ROOT / "models",
+    )
     translator = None
     try:
         translator = build_translator_for_selection(
-            selected_model_id,
+            effective_model_id,
             models_root=WORKER_ROOT / "models",
         )
         if hasattr(translator, "configure_decoding"):
             translator.configure_decoding(num_beams=int(os.environ.get("LOCALAI_INDICTRANS_NUM_BEAMS", "4")))
     except Exception as _tr_init_exc:
-        print(f"WARN: build_translator_for_selection({selected_model_id!r}) fallback: {_tr_init_exc}", file=sys.stderr)
+        print(f"WARN: build_translator_for_selection({effective_model_id!r}) fallback: {_tr_init_exc}", file=sys.stderr)
+        effective_model_id = "indictrans2"
         translator = get_translator("indictrans2")
 
     ollama_ps_boot = _probe_ollama_ps()
@@ -526,6 +655,23 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         tp_final = {**tp_final, "original_book_page": int(_orig_bk_pg)}
                     translated_pages.append(tp_final)
 
+                # Stage-2 Zero-Missing-Line Verifier & 1-by-1 Auto-Retry + preserve units in-memory for Stage 5
+                units_by_page: Dict[int, List[Dict[str, Any]]] = {}
+                stage2_repairs_total = 0
+                for tp_chk in translated_pages:
+                    pn_chk = int(tp_chk.get("page_number", 0))
+                    stage2_repairs_total += _repair_missing_lines_on_page(
+                        tp_chk,
+                        translator=translator,
+                        source_lang=source_lang,
+                        target_lang=tgt_lang,
+                    )
+                    raw_u_list = tp_chk.get("units")
+                    if isinstance(raw_u_list, list) and raw_u_list:
+                        units_by_page[pn_chk] = list(raw_u_list)
+                if stage2_repairs_total > 0:
+                    record_profiler_counter("stage2_missing_line_repairs", stage2_repairs_total)
+
                 # ---- Stage 3: Grammar & Humanizer Polish ----
                 stage_profiler.switch_stage("polish")
                 _check_cancelled()
@@ -674,6 +820,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             page_entry["original_book_page"] = int(
                                 page_number_map.get(p_num, page_number_map.get(str(p_num), p_num))
                             )
+                        if p_a.get("missing_line_warning"):
+                            page_entry["missing_line_warning"] = True
+                            page_entry["dropped_source_indices"] = list(p_a.get("dropped_source_indices") or [])
                         aligned_pages.append(page_entry)
                 finally:
                     src_doc.close()
@@ -743,8 +892,29 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     "sha256": hashlib.sha256(draft_bytes).hexdigest(),
                 })
 
-                # Seed Stage 2/4 paragraphs into worker_tm so Exact Same-Format Copy gets instant hits
+                # Seed Stage 2/4 unit AND paragraph pairs into worker_tm so Exact Same-Format Copy gets ~95-99% hits
                 seed_pairs: Dict[str, str] = {}
+                for _pn_u, _ulist in units_by_page.items():
+                    for _u_it in _ulist:
+                        if not isinstance(_u_it, dict):
+                            continue
+                        _u_s = str(_u_it.get("english_text") or _u_it.get("text") or "").strip()
+                        _u_t = str(_u_it.get("translated_text") or _u_it.get("hindi_text") or "").strip()
+                        if (
+                            _u_s
+                            and _u_t
+                            and is_target_script_clean(_u_t, tgt_lang, max_foreign_ratio=0.15)
+                            and not looks_truncated(_u_t, _u_s)
+                        ):
+                            _k_u = compute_tm_key(
+                                tenant_id=tenant_id,
+                                source_lang=source_lang,
+                                target_lang=tgt_lang,
+                                domain=domain_profile,
+                                text=normalize_segment_text(_u_s),
+                            )
+                            seed_pairs[_k_u] = _u_t
+                            new_machine_tm_pairs.append({"tm_key": _k_u, "tenant_id": tenant_id, "translated_text": _u_t})
                 for sp in aligned_pages:
                     so_full = str(sp.get("original_text") or "").strip()
                     st_full = str(sp.get("translated_text") or "").strip()
@@ -812,13 +982,17 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         source_pdf_path=str(input_pdf_path),
                     )
                 else:
+                    exact_copy_pages = [
+                        {**p, "units": units_by_page.get(int(p["page_number"]), [])}
+                        for p in aligned_pages
+                    ]
                     exact_deadline = time.monotonic() + (180.0 + 4.0 * float(max(1, len(aligned_pages))))
                     exact_res = build_universal_exact_copy(
                         original_filename=original_filename,
                         original_file_bytes=file_bytes,
                         source_pdf_path=str(input_pdf_path),
                         translate_texts_fn=_batch_cb_exact,
-                        translated_pages=aligned_pages,
+                        translated_pages=exact_copy_pages,
                         source_lang=source_lang,
                         target_lang=tgt_lang,
                         doc_stem=doc_stem,
@@ -958,6 +1132,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
         "book_context": clean_book_ctx,
         "source_lang": source_lang,
         "target_langs": target_langs,
+        "selected_model_id": selected_model_id,
+        "effective_model_id": effective_model_id,
         "page_count": total_pages,
         "ocr_pages": ocr_pages_count,
         "direct_pages": direct_pages_count,

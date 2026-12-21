@@ -516,7 +516,11 @@ class IndicTrans2Translator(Translator):
                 tok_dir = dir_path / "hf_tokenizer" if (dir_path / "hf_tokenizer").is_dir() else dir_path
                 self._tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=True)
                 ct2_device = "cuda" if device == "cuda" else "cpu"
-                ct2_compute = "float16" if ct2_device == "cuda" else "int8"
+                ct2_compute = (
+                    (os.environ.get("LOCALAI_CT2_CUDA_COMPUTE_TYPE", "float16").strip() or "float16")
+                    if ct2_device == "cuda"
+                    else "int8"
+                )
                 phys_cores = max(1, int(os.cpu_count() or 2))
                 if ct2_device == "cpu":
                     if "LOCALAI_CT2_INTER_THREADS" in os.environ:
@@ -799,6 +803,7 @@ class IndicTrans2Translator(Translator):
             final_translations = []
 
             cur_bs = batch_size
+            cur_beams = num_beams
             idx_cur = 0
             while idx_cur < len(sentences):
                 if cancel_fn is not None and cancel_fn():
@@ -809,11 +814,13 @@ class IndicTrans2Translator(Translator):
                         chunk_slice,
                         src_flores,
                         tgt_flores,
-                        num_beams=num_beams,
+                        num_beams=cur_beams,
                         max_length=512,
                     )
                     final_translations.extend(translated_slice)
                     idx_cur += len(chunk_slice)
+                    cur_bs = batch_size
+                    cur_beams = num_beams
                     continue
                 try:
                     with self._get_infer_lock():
@@ -839,7 +846,7 @@ class IndicTrans2Translator(Translator):
                             "do_sample": False,
                             "min_length": 0,
                             "max_length": 512,
-                            "num_beams": num_beams,
+                            "num_beams": cur_beams,
                             "num_return_sequences": 1,
                         }
                         if cancel_fn is not None:
@@ -870,24 +877,25 @@ class IndicTrans2Translator(Translator):
                         final_translations.extend(translated_slice)
                         del inputs, outputs
                     idx_cur += len(chunk_slice)
+                    cur_bs = batch_size
+                    cur_beams = num_beams
                 except JobCancelledByUser:
                     raise
                 except Exception as _oom_exc:
-                    if _is_oom(_oom_exc) and (len(chunk_slice) > 1 or num_beams > 1):
+                    if _is_oom(_oom_exc) and (len(chunk_slice) > 1 or cur_beams > 1):
                         from services.hardware_accelerator import safe_empty_device_cache
                         from services.runtime_incident_store import record_runtime_incident as _rec_inc
                         safe_empty_device_cache()
                         gc.collect()
                         if len(chunk_slice) > 1:
                             cur_bs = max(1, len(chunk_slice) // 2)
-                            self._batch_size = min(max(1, int(getattr(self, "_batch_size", cur_bs))), cur_bs)
                         else:
-                            num_beams = 1
+                            cur_beams = 1
                         _rec_inc(
                             "translation.indictrans2_translator",
                             "cuda_oom_circuit_breaker_single",
                             _oom_exc,
-                            context=f"new_batch_size={cur_bs},num_beams={num_beams}",
+                            context=f"retry_slice_bs={cur_bs},retry_beams={cur_beams}",
                             severity="warning",
                         )
                         continue
@@ -1207,8 +1215,26 @@ class IndicTrans2Translator(Translator):
             cur_bs = batch_size
             cur_beams = num_beams
             cursor = 0
+            is_pytorch_cuda = (self._ct2_translator is None and getattr(self, "_device", None) == "cuda")
+            pytorch_tok_budget = 0
+            if is_pytorch_cuda:
+                try:
+                    pytorch_tok_budget = max(
+                        256,
+                        int(os.environ.get("LOCALAI_PYTORCH_MAX_BATCH_TOKENS", "12288")),
+                    )
+                except ValueError:
+                    pytorch_tok_budget = 12288
             while cursor < len(sorted_work_texts):
-                slice_texts = sorted_work_texts[cursor : cursor + cur_bs]
+                eff_len = min(cur_bs, len(sorted_work_texts) - cursor)
+                if is_pytorch_cuda and pytorch_tok_budget > 0 and eff_len > 1:
+                    # `sorted_work_texts` is sorted ascending by character length, so the last item
+                    # in the candidate slice sets the padded sequence length for the whole GPU batch.
+                    max_chars_in_slice = len((sorted_work_texts[cursor + eff_len - 1] or "").strip())
+                    max_est_toks = max(24, int(max_chars_in_slice / 3.2))
+                    budget_cap = max(1, pytorch_tok_budget // max(32, max_est_toks * max(1, cur_beams)))
+                    eff_len = min(eff_len, budget_cap)
+                slice_texts = sorted_work_texts[cursor : cursor + eff_len]
                 non_empty_indices = [idx for idx, txt in enumerate(slice_texts) if txt and txt.strip()]
                 clean_slice = [slice_texts[idx] for idx in non_empty_indices]
 
@@ -1216,6 +1242,8 @@ class IndicTrans2Translator(Translator):
                     for _ in slice_texts:
                         sorted_results.append(TranslationOutput("", source_language=source, target_language=target))
                     cursor += len(slice_texts)
+                    cur_bs = batch_size
+                    cur_beams = num_beams
                     continue
 
                 # Phase 23: Mid-token cooperative cancellation via transformers.StoppingCriteria (<200ms abort)
@@ -1251,6 +1279,8 @@ class IndicTrans2Translator(Translator):
                         else:
                             sorted_results.append(TranslationOutput("", source_language=source, target_language=target))
                     cursor += len(slice_texts)
+                    cur_bs = batch_size
+                    cur_beams = num_beams
                     continue
 
                 try:
@@ -1317,14 +1347,13 @@ class IndicTrans2Translator(Translator):
                         gc.collect()
                         if len(slice_texts) > 1:
                             cur_bs = max(1, len(slice_texts) // 2)
-                            self._batch_size = min(max(1, int(getattr(self, "_batch_size", cur_bs))), cur_bs)
                         else:
                             cur_beams = 1
                         _rec_inc(
                             "translation.indictrans2_translator",
                             "cuda_oom_circuit_breaker_batch",
                             _b_oom_exc,
-                            context=f"new_batch_size={cur_bs},num_beams={cur_beams}",
+                            context=f"retry_slice_bs={cur_bs},retry_beams={cur_beams}",
                             severity="warning",
                         )
                         continue
@@ -1349,6 +1378,9 @@ class IndicTrans2Translator(Translator):
                             target_language=target,
                         ))
                 cursor += len(slice_texts)
+                # Restore full batch size & beam width after the slice completes (no permanent OOM ratchet)
+                cur_bs = batch_size
+                cur_beams = num_beams
 
             results: List[TranslationOutput] = [None] * len(work_texts)  # type: ignore[list-item]
             for sorted_pos, orig_work_idx in enumerate(order_indices):
