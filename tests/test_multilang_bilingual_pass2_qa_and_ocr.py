@@ -276,3 +276,64 @@ def test_split_aligned_paragraphs_handles_single_newline_source() -> None:
     assert len(aligned) == 1
     assert aligned[0][0] == 1
     assert "Line one" in aligned[0][1] and "पंक्ति तीन" in aligned[0][2]
+
+
+def test_ai_model_critic_skips_blank_cover_pages() -> None:
+    from services.book_quality_benchmark import _run_ai_model_critic
+
+    en_prose = " ".join(["history"] * 45)
+    hi_prose = " ".join(["इतिहास"] * 35)
+    pages = [
+        {"page_number": 1, "original_text": "", "translated_text": ""},
+        {"page_number": 2, "original_text": "", "translated_text": ""},
+        {"page_number": 3, "original_text": en_prose, "translated_text": hi_prose},
+        {"page_number": 4, "original_text": en_prose, "translated_text": hi_prose},
+        {"page_number": 5, "original_text": en_prose, "translated_text": hi_prose},
+        {"page_number": 10, "original_text": "", "translated_text": ""},
+    ]
+    reports = [
+        {"page_number": 1, "page_score": 0},
+        {"page_number": 2, "page_score": 0},
+        {"page_number": 3, "page_score": 82},
+        {"page_number": 4, "page_score": 78},
+        {"page_number": 5, "page_score": 90},
+        {"page_number": 10, "page_score": 0},
+    ]
+    seen_prompts = []
+
+    def _fake_critic(payload):
+        seen_prompts.append(payload["messages"][1]["content"])
+        return json.dumps({
+            "model_overall_score": 91,
+            "human_likeness_score": 90,
+            "meaning_fidelity_score": 92,
+            "verdict": "Human-Grade Ready",
+            "editor_summary": "Clean formal prose.",
+            "flagged_notes": [],
+        })
+
+    res = _run_ai_model_critic(pages, reports, target_lang="hin", model_name="llama3.3-70b-instruct", transport_fn=_fake_critic)
+    assert res["used_ai"] is True
+    assert res["model_overall_score"] == 91
+    assert set(res["sampled_pages"]) == {3, 4, 5}
+    for blank_pg in (1, 2, 10):
+        assert blank_pg not in res["sampled_pages"]
+        assert f"--- PAGE {blank_pg} ---" not in seen_prompts[0]
+
+    # Only blank pages: must NOT call LLM and must return used_ai=False
+    blank_only_pages = [
+        {"page_number": 1, "original_text": "", "translated_text": ""},
+        {"page_number": 2, "original_text": "", "translated_text": ""},
+    ]
+    blank_only_reports = [{"page_number": 1, "page_score": 0}, {"page_number": 2, "page_score": 0}]
+    calls = []
+    res_blank = _run_ai_model_critic(
+        blank_only_pages,
+        blank_only_reports,
+        target_lang="hin",
+        model_name="llama3.3-70b-instruct",
+        transport_fn=lambda p: calls.append(p) or "{}",
+    )
+    assert res_blank["used_ai"] is False
+    assert res_blank["model_overall_score"] is None
+    assert calls == []

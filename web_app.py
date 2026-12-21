@@ -5890,7 +5890,12 @@ def _render_word_studio_tab(
         _scard = compute_book_quality_scorecard(active_bundle)
         _sd = _scard["steps_done"]
         _steps_done_n = sum(1 for v in _sd.values() if v)
-        _chosen_ai_m = st.session_state.get("studio_local_llm_model") or "qwen2.5:1.5b-instruct"
+        _default_studio_ai_m = (
+            str(_rts_top_sum.get("do_polish_model") or "llama3.3-70b-instruct")
+            if isinstance(_rts_top_sum, dict) and _rts_top_sum.get("do_inference_configured")
+            else "qwen2.5:1.5b-instruct"
+        )
+        _chosen_ai_m = st.session_state.get("studio_local_llm_model") or _default_studio_ai_m
 
         def _sync_bundle_state() -> None:
             for _apg in active_bundle.get("pages", []):

@@ -272,16 +272,61 @@ def _run_ai_model_critic(
             "fallback_reason": "No pages available.",
         }
 
-    # Pick up to max_sample_pages: prioritize lowest-scoring pages + first page for tone check
+    # Pick up to max_sample_pages from REAL non-empty prose pages only —
+    # never send blank/cover/image-only pages (which cause false 0/100 critic verdicts).
     by_pg = {int(p.get("page_number", idx + 1)): p for idx, p in enumerate(pages)}
     sorted_reps = sorted(page_reports, key=lambda r: int(r.get("page_score", 100)))
-    chosen_nums: List[int] = []
+
+    tier1_nums: List[int] = []
+    tier2_nums: List[int] = []
     for rep in sorted_reps:
         pn = int(rep["page_number"])
-        if pn in by_pg and pn not in chosen_nums:
+        pg = by_pg.get(pn)
+        if pg is None:
+            continue
+        src_wc = len(str(pg.get("original_text") or "").split())
+        tgt_wc = len(str(pg.get("translated_text") or "").split())
+        if src_wc >= 40 and tgt_wc >= 30:
+            if pn not in tier1_nums:
+                tier1_nums.append(pn)
+        elif src_wc >= 5 and tgt_wc >= 5:
+            if pn not in tier2_nums:
+                tier2_nums.append(pn)
+
+    chosen_nums: List[int] = []
+    for pn in tier1_nums + tier2_nums:
+        if pn not in chosen_nums:
             chosen_nums.append(pn)
         if len(chosen_nums) >= max_sample_pages:
             break
+
+    # Resolve actual effective model name for display/calls (DO Serverless Inference primary)
+    effective_model = (model_name or "").strip()
+    if transport_fn is None and (not effective_model or ":" in effective_model):
+        try:
+            from services.runtime_secrets import get_runtime_secrets_service
+            ai_sum = get_runtime_secrets_service().get_active_ai_subsystem_summary()
+            if ai_sum.get("do_inference_configured"):
+                effective_model = str(ai_sum.get("do_polish_model") or "llama3.3-70b-instruct")
+        except Exception as _ai_sum_exc:
+            from services.runtime_incident_store import record_runtime_incident
+            record_runtime_incident("services.book_quality_benchmark", "resolve_critic_model", _ai_sum_exc, severity="debug")
+    if not effective_model:
+        effective_model = model_name or "llama3.3-70b-instruct"
+
+    if not chosen_nums:
+        return {
+            "used_ai": False,
+            "model": effective_model,
+            "sampled_pages": [],
+            "model_overall_score": None,
+            "human_likeness_score": None,
+            "meaning_fidelity_score": None,
+            "verdict": "System Deep Audit Only",
+            "editor_summary": "No non-empty prose pages available for AI critic sampling; deterministic benchmark used.",
+            "flagged_notes": [],
+            "fallback_reason": "No non-empty prose pages available.",
+        }
 
     samples_block: List[str] = []
     for pn in chosen_nums:
@@ -309,7 +354,7 @@ def _run_ai_model_critic(
     raw_resp, fail_reason = _call_local_chat_completion_with_reason(
         system_prompt=sys_prompt,
         user_prompt="\n\n".join(samples_block),
-        model_name=model_name,
+        model_name=effective_model,
         transport_fn=transport_fn,
     )
 
@@ -326,7 +371,7 @@ def _run_ai_model_critic(
                 notes = [str(x).strip() for x in (data.get("flagged_notes") or []) if str(x).strip()][:8]
                 return {
                     "used_ai": True,
-                    "model": model_name,
+                    "model": effective_model,
                     "sampled_pages": chosen_nums,
                     "model_overall_score": m_ov,
                     "human_likeness_score": m_hl,
@@ -341,7 +386,7 @@ def _run_ai_model_critic(
 
     return {
         "used_ai": False,
-        "model": model_name,
+        "model": effective_model,
         "sampled_pages": chosen_nums,
         "model_overall_score": None,
         "human_likeness_score": None,
@@ -356,7 +401,7 @@ def _run_ai_model_critic(
 def run_book_deliverable_benchmark(
     bundle: Dict[str, Any],
     *,
-    model_name: str = "qwen2.5:1.5b-instruct",
+    model_name: str = "",
     use_ai_critic: bool = True,
     pass_threshold: int = BENCHMARK_PASS_SCORE,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -439,7 +484,7 @@ def run_book_deliverable_benchmark(
     # Optional AI Model Critic
     if use_ai_critic:
         if progress_cb is not None:
-            progress_cb(0.85, f"Running AI Model Critic ({model_name}) on Input vs Output...")
+            progress_cb(0.85, f"Running AI Model Critic ({model_name or 'auto'}) on Input vs Output...")
         ai_critic = _run_ai_model_critic(
             pages,
             page_reports,
