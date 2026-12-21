@@ -98,11 +98,21 @@ def split_aligned_paragraphs(source_text: str, target_text: str) -> List[Tuple[i
     """
     Aligns paragraphs 1..N between `source_text` and `target_text`.
     Preserves trailing unmatched paragraphs so missing or added content is always surfaced.
+    Handles mismatched newline styles (e.g. single-`\\n` PyMuPDF source vs `\\n\\n` translated text)
+    so editors are never flooded with false `Added Content` cards.
     """
-    src_raw = [p.strip() for p in re.split(r"\n\s*\n", (source_text or "").replace("\r\n", "\n")) if p.strip()]
-    tgt_raw = [p.strip() for p in re.split(r"\n\s*\n", (target_text or "").replace("\r\n", "\n")) if p.strip()]
+    src_norm = (source_text or "").replace("\r\n", "\n").strip()
+    tgt_norm = (target_text or "").replace("\r\n", "\n").strip()
+    src_raw = [p.strip() for p in re.split(r"\n\s*\n", src_norm) if p.strip()]
+    tgt_raw = [p.strip() for p in re.split(r"\n\s*\n", tgt_norm) if p.strip()]
     if not src_raw and not tgt_raw:
         return []
+    # When one side uses single `\n` (common on PyMuPDF raw pages) and the other uses `\n\n`,
+    # compare as a single aligned page block instead of creating N-1 bogus Added Content issues.
+    if (len(src_raw) == 1 and len(tgt_raw) > 1 and "\n" in src_raw[0]) or (
+        len(tgt_raw) == 1 and len(src_raw) > 1 and "\n" in tgt_raw[0]
+    ):
+        return [(1, src_norm, tgt_norm)]
     n = max(len(src_raw), len(tgt_raw))
     out: List[Tuple[int, str, str]] = []
     for idx in range(n):

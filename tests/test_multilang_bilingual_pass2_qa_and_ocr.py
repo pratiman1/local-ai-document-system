@@ -266,3 +266,13 @@ def test_adaptive_ocr_retry_picks_higher_confidence(tmp_path: Path) -> None:
     assert calls[1][:2] == (1, 6)
     assert txt == "clean accurate text"
     assert conf == 91.5
+
+
+def test_split_aligned_paragraphs_handles_single_newline_source() -> None:
+    from services.translation_qa_engine import split_aligned_paragraphs
+    src = "Line one\nLine two\nLine three"
+    tgt = "पंक्ति एक\n\nपंक्ति दो\n\nपंक्ति तीन"
+    aligned = split_aligned_paragraphs(src, tgt)
+    assert len(aligned) == 1
+    assert aligned[0][0] == 1
+    assert "Line one" in aligned[0][1] and "पंक्ति तीन" in aligned[0][2]
