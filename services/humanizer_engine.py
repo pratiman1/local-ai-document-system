@@ -66,6 +66,14 @@ TRANSLATION_QUALITY_MODES: Dict[str, Dict[str, Any]] = {
         "enable_fluency_retry": True,
         "description": "2-Pass human editorial workflow: faithful NMT + safety-checked bilingual LLM humanizer.",
     },
+    "publisher_human": {
+        "label": "🏆 Publisher Human-Translated (Pass-1 + Frontier Literary Transcreation)",
+        "preferred_models": ("indictrans2_1b_ct2", "indictrans2_1b", "indictrans2"),
+        "num_beams": 4,
+        "enable_humanizer": True,
+        "enable_fluency_retry": True,
+        "description": "Gate-0 verified formal publisher prose via qwen3.8-max (default) or anthropic-claude-4.6-sonnet on Node 1 after H100 finishes.",
+    },
 }
 
 HUMANIZER_TONE_PROFILES: Dict[str, Dict[str, str]] = {

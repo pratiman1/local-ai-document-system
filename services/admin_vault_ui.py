@@ -120,7 +120,12 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
     do_leg_rec = masked["do_legal_model"]
     do_models: List[str] = list((do_key_rec.get("metadata") or {}).get("available_models") or [])
     if not do_models:
-        do_models = ["llama3.3-70b-instruct", "openai-gpt-oss-120b", "deepseek-r1-distill-llama-70b", "qwen3-32b"]
+        do_models = ["qwen3.8-max", "anthropic-claude-4.6-sonnet", "openai-gpt-4.1", "deepseek-v4-pro-0813", "llama3.3-70b-instruct"]
+    # Always float Gate-0 validated frontier literary models to the top
+    for _prio_m in ("anthropic-claude-4.6-sonnet", "qwen3.8-max"):
+        if _prio_m in do_models:
+            do_models.remove(_prio_m)
+            do_models.insert(0, _prio_m)
 
     with st.container(border=True):
         h1, h2 = st.columns([3.2, 1.4])

@@ -1915,6 +1915,7 @@ def run_multilang_processing_stages(
     force_ephemeral_gpu: bool = False,
     gpu_tuning_overrides: Optional[Dict[str, Any]] = None,
     existing_gpu_lease: Optional[Any] = None,
+    frontier_literary_model: str = "",
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -2126,8 +2127,63 @@ def run_multilang_processing_stages(
                 _deliv_p = str(_lrec.get("deliverable_path") or "")
                 _deliv_fn = str(_lrec.get("deliverable_filename") or "")
                 _deliv_meta = _lrec.get("deliverable_meta") or {}
-                _deliv_bytes = Path(_deliv_p).read_bytes() if _deliv_p and Path(_deliv_p).is_file() else b""
                 _draft_p = str(_lrec.get("editable_draft_path") or "")
+                # Zero-H100-Waste Post-Handoff Literary Transcreation (runs on Node 1 CPU after H100 destroys at $0/hr)
+                _want_pub_trans = (
+                    str(literary_polish_mode or "").strip().lower() == "publisher_transcreation"
+                    or str(quality_mode or "").strip().lower() == "publisher_human"
+                )
+                if _want_pub_trans and _pgs_b:
+                    try:
+                        from services.publishing_pipeline import (
+                            DEFAULT_FRONTIER_LITERARY_MODEL as _DEF_FR_M,
+                            run_literary_copy_editor_pass as _run_pub_trans,
+                        )
+                        from services.terminology_store import get_terminology_store as _get_ts_b
+                        _fr_model = str(frontier_literary_model or "").strip() or _DEF_FR_M
+                        _ts_b = _get_ts_b(storage_manager.base_dir / "book_terminology.db")
+                        _gloss_b = _ts_b.export_approved_glossary(
+                            tenant_id=ctx.tenant_id,
+                            book_context=clean_book_ctx,
+                            source_lang=source_lang,
+                            target_lang=_tl_b,
+                        )
+                        _pt_res = _run_pub_trans(
+                            _pgs_b,
+                            source_lang=source_lang,
+                            target_lang=_tl_b,
+                            mode="publisher_transcreation",
+                            model_name=_fr_model,
+                            domain_profile=domain_profile,
+                            glossary=_gloss_b,
+                            max_workers=10,
+                        )
+                        _pgs_b = list(_pt_res.get("pages") or _pgs_b)
+                        _ed_pl["pages"] = _pgs_b
+                        if _draft_p and Path(_draft_p).is_file():
+                            atomic_write_bytes(
+                                Path(_draft_p),
+                                json.dumps(_ed_pl, ensure_ascii=False, indent=2).encode("utf-8"),
+                            )
+                        if _deliv_p and _pgs_b:
+                            _rb_art = render_job_final_pdf_from_pages(
+                                {
+                                    "original_filename": original_filename or "document.pdf",
+                                    "source_lang": source_lang,
+                                    "input_payload_path": str(_local_ref_pdf) if _local_ref_pdf else "",
+                                },
+                                _pgs_b,
+                                target_lang=_tl_b,
+                                tenant_id=ctx.tenant_id,
+                                book_title=clean_book_ctx.replace("_", " "),
+                                translate_images=bool(translate_images),
+                            )
+                            if _rb_art and _rb_art.get("bytes"):
+                                atomic_write_bytes(Path(_deliv_p), bytes(_rb_art["bytes"]))
+                    except Exception as _pt_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_pt
+                        _rec_pt("web_app", "post_handoff_publisher_transcreation", _pt_exc, context=f"{ctx.job_id}:{_tl_b}", severity="warning")
+                _deliv_bytes = Path(_deliv_p).read_bytes() if _deliv_p and Path(_deliv_p).is_file() else b""
                 _trunc_b = list(_deliv_meta.get("truncated_pages") or _lrec.get("truncated_pages") or [])
                 _trunc_w_b = str(_deliv_meta.get("truncation_warning") or "")
 
@@ -5891,7 +5947,7 @@ def _render_word_studio_tab(
         _sd = _scard["steps_done"]
         _steps_done_n = sum(1 for v in _sd.values() if v)
         _default_studio_ai_m = (
-            str(_rts_top_sum.get("do_polish_model") or "llama3.3-70b-instruct")
+            str(st.session_state.get("sidebar_frontier_literary_model") or _rts_top_sum.get("do_polish_model") or "qwen3.8-max")
             if isinstance(_rts_top_sum, dict) and _rts_top_sum.get("do_inference_configured")
             else "qwen2.5:1.5b-instruct"
         )
@@ -11604,16 +11660,39 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
         literary_polish_mode = st.selectbox(
             "🏆 Human-Grade Publishing Quality",
-            options=["smart_flagged", "all_pages", "off"],
+            options=["publisher_transcreation", "smart_flagged", "all_pages", "off"],
             index=0,
             key="literary_polish_mode",
             format_func=lambda m: {
-                "smart_flagged": "🏆 Smart Literary Polish (Auto-Rewrite Flagged Pages <80 — VPS Recommended)",
-                "all_pages": "✨ Full Book Literary Rewrite (Ollama Copy-Editor Every Page)",
+                "publisher_transcreation": "🏆 Publisher Human-Translated (100% Frontier Literary — Best for ChatGPT/Client)",
+                "smart_flagged": "🏆 Smart Literary Polish (Auto-Rewrite Flagged Pages <88 — Fast)",
+                "all_pages": "✨ Full Book Literary Rewrite (Every Page)",
                 "off": "⚡ Fast Draft (OCR Cleanup + Book Bible + Quality Score Only)",
             }[m],
-            help="Eliminates literal machine-translation feel using pre-translation OCR cleanup, Pass 0 Book Bible terminology lock, and Local Ollama literary rewriting.",
+            help="Publisher Human-Translated runs H100 Pass-1 first, auto-destroys the H100 ($0/hr), then runs Gate-0 verified formal literary transcreation on Node 1 CPU.",
         )
+        if literary_polish_mode in ("publisher_transcreation", "all_pages", "smart_flagged"):
+            _frontier_opts = [
+                "qwen3.8-max",
+                "anthropic-claude-4.6-sonnet",
+                "openai-gpt-4.1",
+                "deepseek-v4-pro-0813",
+                "llama3.3-70b-instruct",
+            ]
+            st.selectbox(
+                "✍️ Frontier Literary Model",
+                options=_frontier_opts,
+                index=0,
+                key="sidebar_frontier_literary_model",
+                format_func=lambda mid: {
+                    "qwen3.8-max": "qwen3.8-max (Recommended · Fast Formal Publisher)",
+                    "anthropic-claude-4.6-sonnet": "anthropic-claude-4.6-sonnet (VIP Literary Prose)",
+                    "openai-gpt-4.1": "openai-gpt-4.1 (Fast General)",
+                    "deepseek-v4-pro-0813": "deepseek-v4-pro-0813 (Budget)",
+                    "llama3.3-70b-instruct": "llama3.3-70b-instruct (Legacy Fallback)",
+                }.get(mid, mid),
+                help="Select the literary writer model used for Publisher Human-Translated transcreation and Studio AI rework.",
+            )
 
         translate_images = st.toggle(
             "🖼️ Translate Text Inside Diagrams & Pictures",
@@ -13489,6 +13568,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "max_workers": int(selected_max_workers),
                                 "preferred_output_format": preferred_output_format,
                                 "literary_polish_mode": literary_polish_mode,
+                                "frontier_literary_model": str(st.session_state.get("sidebar_frontier_literary_model") or "qwen3.8-max"),
                                 "translate_images": bool(translate_images),
                                 "quality_mode": _bg_q_mode,
                                 "tone_profile": _bg_tone,

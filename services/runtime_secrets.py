@@ -184,7 +184,7 @@ class RuntimeSecretsService:
         legal_model, _ = self.resolve("do_legal_model", require_enabled=False)
         rec = self._vault.get_internal_record("do_model_access_key")
         models_cached = list((rec or {}).get("metadata", {}).get("available_models") or [])
-        best_default = self._pick_best_do_model(models_cached) or "llama3.3-70b-instruct"
+        best_default = self._pick_best_do_model(models_cached) or "qwen3.8-max"
         eff_polish = polish_model if (polish_model and not self._is_non_chat_do_model(polish_model)) else best_default
         eff_legal = legal_model if (legal_model and not self._is_non_chat_do_model(legal_model)) else eff_polish
         return {
@@ -428,8 +428,23 @@ class RuntimeSecretsService:
             return ""
         chat_models = [m for m in models if not cls._is_non_chat_do_model(m)]
         pool = chat_models or list(models)
-        # Prefer strong multilingual instruction/chat models if present
-        preferred_subs = ("llama3.3", "llama-3.3", "qwen", "deepseek", "gpt", "claude", "mistral", "llama3", "llama")
+        # Prefer Gate-0 validated frontier literary models for Indian languages
+        preferred_subs = (
+            "qwen3.8-max",
+            "anthropic-claude-4.6-sonnet",
+            "anthropic-claude-sonnet-5",
+            "openai-gpt-4.1",
+            "deepseek-v4-pro",
+            "llama3.3",
+            "llama-3.3",
+            "qwen",
+            "claude",
+            "deepseek",
+            "gpt",
+            "mistral",
+            "llama3",
+            "llama",
+        )
         for sub in preferred_subs:
             for m in pool:
                 if sub in m.lower():
