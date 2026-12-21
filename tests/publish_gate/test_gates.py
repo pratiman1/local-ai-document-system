@@ -42,6 +42,59 @@ def test_g10_allow_list_and_leftovers():
     assert g10_leftover_latin("यह culture है")["status"] == "FAIL"
 
 
+def test_g10_roman_folio_allowed_only_at_line_edge():
+    assert latin_leftovers("xi \u25cf \u0938\u093e\u092e\u093e\u091c\u093f\u0915 \u0915\u093e\u0930\u094d\u092f") == []
+    assert latin_leftovers("\u0938\u093e\u092e\u093e\u091c\u093f\u0915 \u0915\u093e\u0930\u094d\u092f \u25cf VIII") == []
+    assert latin_leftovers("\u092f\u0939 mix \u0915\u093e\u0930\u094d\u092f \u0939\u0948") == ["mix"]
+
+
+def test_g5_overlap_is_baseline_based_not_bbox_based(tmp_path):
+    def tight_but_ok(pg):
+        pg.insert_text((50, 300), "line one text", fontsize=12.0)
+        pg.insert_text((50, 314), "line two text", fontsize=12.0)
+
+    def colliding(pg):
+        pg.insert_text((50, 300), "line one text", fontsize=12.0)
+        pg.insert_text((50, 304), "line two text", fontsize=12.0)
+
+    ok = _pdf(tmp_path, tight_but_ok, "ok5.pdf")
+    bad = _pdf(tmp_path, colliding, "bad5.pdf")
+    assert g5_collisions(load_spans(ok), page_sizes(ok), page_rules(ok))["status"] == "PASS"
+    res = g5_collisions(load_spans(bad), page_sizes(bad), page_rules(bad))
+    assert res["status"] == "FAIL" and res["details"]["text_overlap"] >= 1
+
+
+def test_g5_adjacent_words_on_same_baseline_are_not_collisions(tmp_path):
+    def draw(pg):
+        pg.insert_text((50, 300), "alpha", fontsize=12.0)
+        pg.insert_text((50 + pymupdf.get_text_length("alpha", fontsize=12.0) - 1.0, 300), "beta", fontsize=12.0)
+
+    p = _pdf(tmp_path, draw, "adj5.pdf")
+    assert g5_collisions(load_spans(p), page_sizes(p), page_rules(p))["status"] == "PASS"
+
+
+def test_g5_double_drawn_text_on_same_baseline_is_a_collision(tmp_path):
+    def draw(pg):
+        pg.insert_text((50, 300), "duplicate words", fontsize=12.0)
+        pg.insert_text((55, 300), "overprinted more", fontsize=12.0)
+
+    p = _pdf(tmp_path, draw, "dup5.pdf")
+    assert g5_collisions(load_spans(p), page_sizes(p), page_rules(p))["status"] == "FAIL"
+
+
+def test_g8_source_folios_excluded_but_toc_refs_kept(tmp_path):
+    from tools.publish_gate.gates import source_numbers_text
+
+    def draw(pg):
+        pg.insert_text((60, 20), "12", fontsize=10.0)                 # running folio in header zone
+        pg.insert_text((60, 300), "Preface ........ 455", fontsize=10.0)  # TOC ref in body
+        pg.insert_text((60, 330), "In 1909 she moved.", fontsize=10.0)
+
+    p = _pdf(tmp_path, draw, "src8.pdf")
+    nums = normalise_numbers(source_numbers_text(p))
+    assert "12" not in nums and "455" in nums and "1909" in nums
+
+
 def test_g8_numbers_normalise_devanagari_digits_and_commas():
     assert normalise_numbers("१९०९ और 50,000") == ["1909", "50000"]
     assert g8_numbers("In 1909 she got 50,000", "१९०९ में 50,000")["status"] == "PASS"

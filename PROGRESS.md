@@ -6,7 +6,17 @@ Branch `feat/publishing-grade`. Gate values are fixed in `tools/publish_gate/con
 
 | Iter | Target | Before → After (all gates) | Commit | Notes |
 |---|---|---|---|---|
-| 0 | Harness scaffold + first measurement on golden raw export | G1 9 FAIL · G4 21,114 chars below floor (92.4%) FAIL · G5 957 FAIL · G8 82.6% FAIL · G10 5 FAIL · G2,G3,G6,G7,G9,G11 PENDING | (this commit) | Baseline measurement, no fix yet |
+| 0 | Harness scaffold + first measurement on golden raw export | G1 9 FAIL · G4 21,114 chars below floor (92.4%) FAIL · G5 957 FAIL · G8 82.6% FAIL · G10 5 FAIL · G2,G3,G6,G7,G9,G11 PENDING | 27f2c84 | Baseline measurement, no fix yet |
+| 1 | Harness calibration per owner decisions (not a fix to the product) | G1 9 · G4 21,114 · G5 957 → 12 (+ Devanagari bbox overlaps unverified) · G8 82.6% → 81.6% · G10 5 → 3 | (this commit) | See decisions below. No gate threshold changed. |
+
+## Owner decisions (2026-12-21, recorded verbatim in effect)
+
+1. **Body floor stays 10 pt** (config unchanged). Publisher-grade output means the final product must come from the typeset path (WP4, Hindi body ~11–12 pt, leading ~1.5×). The exact-copy path becomes preview-only; until then WP1 routes overflow to continuation boxes/pages so nothing shrinks below the floor.
+2. **Roman-numeral folios allowed** in G10, only when a strict Roman numeral is the first or last token of a line (a folio), not mid-sentence (`mix` mid-line is still flagged; tested).
+3. **Running folios excluded from G8 source numbers** (header/footer-zone lines and a bare number as first/last line of a page). **TOC page references stay required**, and are cross-checked by G9.
+4. **G5 refined.** Text-over-text now uses baseline distance (`< 0.55 × size`), and same-baseline neighbours count only when they overlap by >30% of the narrower span. Finding: extracted bboxes of HarfBuzz-shaped Devanagari over-report overlaps (golden p.4 renders cleanly but extraction reports word boxes overlapping; this is the same extraction fragility the audit describes for the text layer). Devanagari-involved bbox overlaps are therefore reported as `devanagari_bbox_overlaps_unverified` and G5 can only PASS when none remain; it stays PENDING until a raster ink check is built. Threshold remains 0.
+5. Installs approved: LaBSE (via `setu4993/LaBSE` through the already-installed `transformers`, no new pip dependency) and poppler (`brew install poppler`).
+6. Original `baseline_HI_p1-20.pdf` (iLovePDF copy): owner agreed to supply it; not received yet. Stand-in still the raw export.
 
 ## WP0 facts so far
 

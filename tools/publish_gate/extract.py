@@ -17,6 +17,7 @@ class Span:
     bbox: tuple
     block: int
     line: int
+    origin_y: float = 0.0
 
 
 def load_spans(pdf_path: str) -> List[Span]:
@@ -29,7 +30,7 @@ def load_spans(pdf_path: str) -> List[Span]:
                 for li, ln in enumerate(b.get("lines", [])):
                     for sp in ln.get("spans", []):
                         if sp.get("text", "").strip():
-                            out.append(Span(pn, sp["text"], float(sp["size"]), tuple(sp["bbox"]), bi, li))
+                            out.append(Span(pn, sp["text"], float(sp["size"]), tuple(sp["bbox"]), bi, li, float(sp.get("origin", (0, 0))[1])))
     finally:
         doc.close()
     return out

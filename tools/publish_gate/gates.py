@@ -15,6 +15,7 @@ from .extract import Span, full_text, load_spans, page_rules, page_sizes
 
 _LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z.'\-@:/_]*")
 _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_DEVA = re.compile(r"[\u0900-\u097F]")
 _DEVA_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
@@ -53,16 +54,26 @@ def g1_script_purity(text: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- G10
+_ROMAN = re.compile(r"^(?=[MDCLXVImdclxvi])(?:M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})|m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))$")
+
+
 def latin_leftovers(text: str, extra_allow: Optional[set] = None) -> List[str]:
+    """Latin tokens outside the allow-list. A strict Roman numeral that is the first or last
+    token of its line is treated as a running folio (owner decision, iteration 1)."""
     allow = extra_allow or set()
     out: List[str] = []
-    for tok in _LATIN_TOKEN.findall(text):
-        t = tok.strip(".'-:/_")
-        if not t or t in allow:
-            continue
-        if any(p.match(t) for p in config.LATIN_ALLOW_PATTERNS):
-            continue
-        out.append(t)
+    for line in text.splitlines():
+        words = line.split()
+        edge = {words[0].strip(".,:;()●•"), words[-1].strip(".,:;()●•")} if words else set()
+        for tok in _LATIN_TOKEN.findall(line):
+            t = tok.strip(".'-:/_")
+            if not t or t in allow:
+                continue
+            if any(p.match(t) for p in config.LATIN_ALLOW_PATTERNS):
+                continue
+            if t in edge and _ROMAN.match(t):
+                continue
+            out.append(t)
     return out
 
 
@@ -141,18 +152,26 @@ def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, L
                 if min(x1, rx1) - max(x0, rx0) > 2 and (y0 + 0.25 * hh) < ry < (y1 - 0.25 * hh):
                     strikes.append({"page": pn, "text": s.text[:30], "rule_y": round(ry, 1)})
                     break
-        for i in range(len(sp_list)):
-            a = sp_list[i]
-            for j in range(i + 1, min(i + 40, len(sp_list))):
-                b = sp_list[j]
+        sp_sorted = sorted(sp_list, key=lambda s: (s.origin_y, s.bbox[0]))
+        for i in range(len(sp_sorted)):
+            a = sp_sorted[i]
+            for j in range(i + 1, len(sp_sorted)):
+                b = sp_sorted[j]
+                dy = b.origin_y - a.origin_y
+                if dy >= 0.55 * min(a.size, b.size):
+                    break
                 if a.block == b.block and a.line == b.line:
                     continue
                 ix = min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0])
-                iy = min(a.bbox[3], b.bbox[3]) - max(a.bbox[1], b.bbox[1])
-                if ix > 1 and iy > 1:
-                    amin = min((a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]), (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]))
-                    if amin > 0 and (ix * iy) / amin > 0.3:
-                        overlaps.append({"page": pn, "a": a.text[:20], "b": b.text[:20]})
+                if ix <= 1:
+                    continue
+                if dy < 0.2 * min(a.size, b.size):
+                    # same baseline: adjacent words may touch; only real superimposition counts
+                    wmin = min(a.bbox[2] - a.bbox[0], b.bbox[2] - b.bbox[0])
+                    if wmin <= 0 or ix / wmin <= 0.3:
+                        continue
+                overlaps.append({"page": pn, "a": a.text[:20], "b": b.text[:20], "baseline_gap": round(dy, 2),
+                                 "devanagari": bool(_DEVA.search(a.text) or _DEVA.search(b.text))})
         blocks: Dict[int, List[Span]] = {}
         for s in sp_list:
             blocks.setdefault(s.block, []).append(s)
@@ -164,13 +183,24 @@ def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, L
                     intrusions.append({"page": pn, "block": bid, "lines": len(lines), "chars": chars})
 
     n = len(strikes) + len(overlaps) + len(intrusions)
+    unverified = [o for o in overlaps if o.get("devanagari")]
+    reliable = [o for o in overlaps if not o.get("devanagari")]
+    n = len(strikes) + len(reliable) + len(intrusions)
+    if n > 0:
+        status = "FAIL"
+    elif unverified:
+        status = "PENDING"  # extracted bboxes of shaped Devanagari are unreliable; needs raster ink check
+    else:
+        status = "PASS"
     return _result(
-        "G5", "Collisions", "PASS" if n == 0 else "FAIL", n,
+        "G5", "Collisions", status, n,
         {
             "rule_strike_through": len(strikes),
-            "text_overlap": len(overlaps),
+            "text_overlap": len(reliable),
+            "devanagari_bbox_overlaps_unverified": len(unverified),
             "body_in_header_footer": len(intrusions),
-            "examples": {"strikes": strikes[:10], "overlaps": overlaps[:10], "intrusions": intrusions[:10]},
+            "note": "bbox overlaps involving Devanagari are not counted: extraction bboxes of HarfBuzz-shaped text over-report (verified visually on golden p.4). Raster ink check is the next harness task.",
+            "examples": {"strikes": strikes[:10], "overlaps": reliable[:10], "intrusions": intrusions[:10]},
         },
     )
 
@@ -212,12 +242,36 @@ def fragment_heuristic(pdf_path: str) -> int:
     return n
 
 
+def source_numbers_text(pdf_path: str) -> str:
+    """Source text for G8: drops header/footer-zone lines and bare first/last-line folios
+    (owner decision, iteration 1). TOC page references stay in."""
+    spans = load_spans(pdf_path)
+    sizes = page_sizes(pdf_path)
+    lines: Dict[tuple, List[Span]] = {}
+    for s in spans:
+        lines.setdefault((s.page, s.block, s.line), []).append(s)
+    per_page: Dict[int, List[tuple]] = {}
+    for (pn, b, l), sp in lines.items():
+        per_page.setdefault(pn, []).append((sp[0].bbox[1], " ".join(x.text for x in sp), _zone(sp[0], sizes[pn][1])))
+    kept: List[str] = []
+    bare = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$")
+    for pn in sorted(per_page):
+        rows = sorted(per_page[pn])
+        for idx, (_y, txt, zone) in enumerate(rows):
+            if zone != "body":
+                continue
+            if bare.match(txt) and idx in (0, len(rows) - 1):
+                continue
+            kept.append(txt)
+    return "\n".join(kept)
+
+
 def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None) -> Dict[str, Any]:
     spans = load_spans(output_pdf)
     sizes = page_sizes(output_pdf)
     rules = page_rules(output_pdf)
     out_text = full_text(output_pdf)
-    src_text = full_text(source_pdf)
+    src_text = source_numbers_text(source_pdf)
     gates = {
         "G1": g1_script_purity(out_text),
         "G2": pending("G2", "Completeness", "needs LaBSE sentence alignment (dependency not installed yet)"),
