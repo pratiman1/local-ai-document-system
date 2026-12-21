@@ -294,8 +294,9 @@ def _check_paragraph_deterministic(
         ))
 
     # Stray Arabic comma/semicolon in NON-RTL Indic languages
-    if not profile.is_rtl and re.search(r"[،؛؟]", tgt_p):
-        fixed_punct = tgt_p.replace("،", ",").replace("؛", ";").replace("؟", "?")
+    _punct_running = tgt_p
+    if not profile.is_rtl and re.search(r"[،؛؟]", _punct_running):
+        _punct_running = _punct_running.replace("،", ",").replace("؛", ";").replace("؟", "?")
         issues.append(_make_issue(
             page_number=page_number,
             paragraph_number=paragraph_number,
@@ -306,13 +307,14 @@ def _check_paragraph_deterministic(
             problem_description=f"Stray Perso-Arabic punctuation found in {profile.name} text.",
             error_category="Spelling",
             severity="medium",
-            suggested_correction=fixed_punct,
+            suggested_correction=_punct_running,
             confidence_score=0.97,
         ))
 
     # Stray Devanagari danda `।` inside Dravidian / Gujarati / Urdu / English text
-    if profile.sentence_terminator != "।" and "।" in tgt_p:
+    if profile.sentence_terminator != "।" and "।" in _punct_running:
         repl_t = "۔" if tgt_code == "urd" else "."
+        _punct_running = _punct_running.replace("।", repl_t)
         issues.append(_make_issue(
             page_number=page_number,
             paragraph_number=paragraph_number,
@@ -323,7 +325,7 @@ def _check_paragraph_deterministic(
             problem_description=f"Stray Devanagari danda '।' found in {profile.name} text (expected '{repl_t}').",
             error_category="Spelling",
             severity="medium",
-            suggested_correction=tgt_p.replace("।", repl_t),
+            suggested_correction=_punct_running,
             confidence_score=0.96,
         ))
 
