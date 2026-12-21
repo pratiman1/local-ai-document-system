@@ -23,7 +23,13 @@ from typing import Dict, Any, List, Tuple, Optional, Callable
 
 from PIL import Image, ImageOps, ImageStat, ImageFilter, ImageEnhance
 import pymupdf as fitz
+_SKIP_QT_HEADLESS = (
+    os.environ.get("APP_EXECUTION_MODE", "").strip().lower() == "server"
+    or os.environ.get("LOCALAI_NODE_ROLE", "").strip().lower() == "ephemeral_gpu_worker"
+)
 try:
+    if _SKIP_QT_HEADLESS:
+        raise ImportError("Headless server/worker mode skips PySide6")
     from PySide6.QtCore import QThread, Signal
     _HAS_PYSIDE6 = True
 except ImportError:  # Headless server / worker environments without PySide6

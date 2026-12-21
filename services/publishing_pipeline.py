@@ -676,11 +676,13 @@ def run_literary_copy_editor_pass(
         candidate_polish_items = sorted(candidate_polish_items[: int(max_polish_pages)], key=lambda it: it[1])
     polish_jobs: List[Tuple[int, str, str, str]] = [(i, orig, trans, tail) for _ps, i, orig, trans, tail in candidate_polish_items]
 
-    # Fan out multi-paragraph/long pages into aligned <=650-char `(src_chunk, tgt_chunk)` pairs
+    # Fan out multi-paragraph/long pages into aligned `(src_chunk, tgt_chunk)` pairs;
+    # keep full front-matter/TOC/prose pages intact in publisher_transcreation mode.
+    eff_chunk_chars = 2400 if is_pub_trans else 650
     chunk_tasks: List[Tuple[int, int, str, str, str]] = []
     page_raw_chunks: Dict[int, Tuple[List[Tuple[str, str]], str]] = {}
     for i, orig_i, trans_i, page_prev_tail in polish_jobs:
-        paired_chunks, p_sep = _align_source_target_chunks(orig_i, trans_i, max_chunk_chars=650)
+        paired_chunks, p_sep = _align_source_target_chunks(orig_i, trans_i, max_chunk_chars=eff_chunk_chars)
         if not paired_chunks:
             continue
         page_raw_chunks[i] = (paired_chunks, p_sep)
@@ -712,10 +714,13 @@ def run_literary_copy_editor_pass(
             if cand:
                 break
             low_r = (last_reason or "").lower()
-            transient = any(tok in low_r for tok in ("timeout", "timed out", "429", "502", "503", "504", "rate"))
+            transient_tokens = ("timeout", "timed out", "429", "502", "503", "504", "rate")
+            if is_pub_trans:
+                transient_tokens = transient_tokens + ("offline", "empty", "connection", "reset", "eof")
+            transient = any(tok in low_r for tok in transient_tokens)
             if not transient or attempt >= 2 or transport_fn is not None:
                 break
-            time.sleep(0.5 * (2 ** attempt))
+            time.sleep((0.8 if is_pub_trans else 0.5) * (2 ** attempt))
 
         if not cand:
             logger.warning("Pass-2 chunk failed on page_idx=%d chunk=%d: %s", p_idx, c_idx, last_reason or "empty")
@@ -731,24 +736,31 @@ def run_literary_copy_editor_pass(
         if not cleaned_cand:
             return p_idx, c_idx, None, "empty_after_cleanup"
 
+        safety_ref = src_chunk if (is_pub_trans and src_chunk.strip()) else tgt_chunk
         c_safety = EnhanceSafetyChecker.check_safety(
             source_text=src_chunk or tgt_chunk,
-            current_text=tgt_chunk,
+            current_text=safety_ref,
             enhanced_text=cleaned_cand,
             target_lang=target_lang,
         )
-        c_num_bad = any("Number mismatch" in f for f in c_safety.get("flags", []))
         if is_pub_trans:
-            # In publisher_transcreation mode allow natural human sentence merging/splitting;
-            # guard factual numbers, safety, and word-count coverage ratio [0.60, 1.75].
-            base_wc = max(1, len((tgt_chunk or src_chunk).split()))
+            # In publisher_transcreation mode allow natural human sentence merging/splitting
+            # and restoring numbers from precleaned English `<source_text>`; reject dropped or
+            # >2 hallucinated numbers, safety failures, and word-count ratio outside [0.55, 2.0].
+            c_num_bad = any(
+                ("Number mismatch" in f or "Unmatched new numbers" in f)
+                for f in c_safety.get("flags", [])
+            )
+            base_wc = max(1, len((src_chunk or tgt_chunk).split()))
             cand_wc = len(cleaned_cand.split())
             cov_ratio = cand_wc / float(base_wc)
-            c_cov_bad = (base_wc >= 15) and (cov_ratio < 0.60 or cov_ratio > 1.75)
+            c_cov_bad = (base_wc >= 15) and (cov_ratio < 0.55 or cov_ratio > 2.0)
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, ""
             rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
             return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
+
+        c_num_bad = any("Number mismatch" in f for f in c_safety.get("flags", []))
 
         parity_ref = src_chunk if src_chunk.strip() else tgt_chunk
         c_parity_bad = bool(
@@ -777,7 +789,7 @@ def run_literary_copy_editor_pass(
                     pi, ci, c_out, c_rsn = fut.result()
                     chunk_outcomes[(pi, ci)] = (c_out, c_rsn)
 
-        for i, _orig_i, trans_i, _ in polish_jobs:
+        for i, orig_i, trans_i, _ in polish_jobs:
             raw_cs, join_sep = page_raw_chunks.get(i) or ([], "\n\n")
             if not raw_cs:
                 continue
@@ -802,13 +814,18 @@ def run_literary_copy_editor_pass(
                 polish_results[i] = (None, any_rejected_c, reason_summary)
                 continue
             merged_cand = join_sep.join(rebuilt_cs).strip()
+            page_safety_ref = orig_i if (is_pub_trans and orig_i.strip()) else trans_i
             safety = EnhanceSafetyChecker.check_safety(
-                source_text=trans_i,
-                current_text=trans_i,
+                source_text=page_safety_ref,
+                current_text=page_safety_ref,
                 enhanced_text=merged_cand,
                 target_lang=target_lang,
             )
-            num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
+            num_corrupted = (
+                any(("Number mismatch" in f or "Unmatched new numbers" in f) for f in safety.get("flags", []))
+                if is_pub_trans
+                else any("Number mismatch" in f for f in safety.get("flags", []))
+            )
             if safety.get("is_valid") and not num_corrupted and merged_cand:
                 polish_results[i] = (merged_cand, any_rejected_c, reason_summary)
             else:
@@ -839,6 +856,17 @@ def run_literary_copy_editor_pass(
             q_after = score_human_readability(orig, trans, target_lang=target_lang)
         else:
             q_after = pre_scores[i]
+        if norm_mode != "off" and not p_copy.get("is_human_locked") and trans.strip():
+            cleaned_final = postclean_front_matter_translation(
+                orig,
+                trans,
+                target_lang=target_lang,
+                page_number=int(p_copy.get("page_number") or (i + 1)),
+            )
+            if cleaned_final != trans:
+                trans = cleaned_final
+                p_copy["translated_text"] = trans
+                q_after = score_human_readability(orig, trans, target_lang=target_lang)
         p_copy["readability_score"] = q_after["score"]
         p_copy["readability_grade"] = q_after["grade"]
         p_copy["readability_flags"] = q_after["flags"]

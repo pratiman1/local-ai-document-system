@@ -183,3 +183,91 @@ def test_model_priority_and_web_app_ui_wiring() -> None:
     assert '"qwen3.8-max"' in web_src
     # Anti-regression: single final-PDF rebuild door invariant
     assert web_src.count("build_universal_exact_copy(") == 2
+
+
+def test_publisher_transcreation_accepts_restored_source_numbers_and_rejects_hallucinated() -> None:
+    src_p4 = (
+        "Published by Ishika Publishing House, 125 Mansarovar, Jaipur - 302020. "
+        "Phone: 0141. First published in India, 20 5 2."
+    )
+    broken_draft = (
+        "इशिका पब्लिशिंग हाउस द्वारा प्रकाशित, मानसरोवर, जयपुर। "
+        "भारत में प्रथम प्रकाशन, 20 5 2।"
+    )
+    restored_hi = (
+        "इशिका पब्लिशिंग हाउस, 125 मानसरोवर, जयपुर - 302020 द्वारा प्रकाशित। "
+        "फोन: 0141। भारत में प्रथम प्रकाशन, 2025।"
+    )
+    res_ok = run_literary_copy_editor_pass(
+        [{"page_number": 4, "original_text": src_p4, "translated_text": broken_draft}],
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: restored_hi,
+    )
+    assert res_ok["polished_pages"] == 1
+    assert res_ok["safety_rejected"] == 0
+    for num in ("125", "302020", "0141", "2025"):
+        assert num in res_ok["pages"][0]["translated_text"]
+
+    # Dropped source number (missing 2025) must still be rejected
+    res_drop = run_literary_copy_editor_pass(
+        [{"page_number": 4, "original_text": src_p4, "translated_text": broken_draft}],
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: (
+            "इशिका पब्लिशिंग हाउस, 125 मानसरोवर, जयपुर - 302020 द्वारा प्रकाशित। फोन: 0141।"
+        ),
+    )
+    assert res_drop["safety_rejected"] == 1
+
+    # >2 hallucinated numbers must still be rejected
+    res_hall = run_literary_copy_editor_pass(
+        [{"page_number": 4, "original_text": src_p4, "translated_text": broken_draft}],
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: restored_hi + " कोड 1999, 2099, 8888।",
+    )
+    assert res_hall["safety_rejected"] == 1
+
+
+def test_publisher_transcreation_postcleans_fallback_front_matter() -> None:
+    pages = [
+        {
+            "page_number": 7,
+            "original_text": (
+                "9. I .......... 384\n"
+                "ISBN: 978-93-91973-21-6 (3 Vol. Set)"
+            ),
+            "translated_text": (
+                "9. मैं\n"
+                "ISBN: 978-93-91973-21-6 (3 वोल। सेट)"
+            ),
+        },
+        {
+            "page_number": 8,
+            "original_text": "9. I .......... 384",
+            "translated_text": "9. मैं",
+            "is_human_locked": True,
+        },
+    ]
+    res = run_literary_copy_editor_pass(
+        pages,
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: "",
+    )
+    assert res["polished_pages"] == 0
+    assert "9. I" in res["pages"][0]["translated_text"]
+    assert "9. मैं" not in res["pages"][0]["translated_text"]
+    assert "(3 खंडों का सेट)" in res["pages"][0]["translated_text"]
+    assert "(3 वोल। सेट)" not in res["pages"][0]["translated_text"]
+    # Human-locked page must remain untouched
+    assert res["pages"][1]["translated_text"] == "9. मैं"
