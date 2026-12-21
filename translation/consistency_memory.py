@@ -287,12 +287,13 @@ class ConsistencyMemory:
                         if len(ep) >= 4 and re.search(rf"\b{re.escape(ep)}\b", result_txt):
                             result_txt = re.sub(rf"\b{re.escape(ep)}\b", tp, result_txt)
 
-                # 1c. Heal close target-script transliteration variants sharing the canonical surname/final token
-                if canon_tgt not in result_txt and len(tgt_parts) >= 2:
+                # 1c. Heal close target-script transliteration variants sharing EITHER the canonical
+                # surname/final token OR the canonical first/leading tokens (fixes intra-page drift like
+                # `सीज़र चावेज़` vs `सीज़र शावेज़` and `लॉस एंजिल्स` vs `लॉस एंजेल्स` even when both appear on one page!).
+                if len(tgt_parts) >= 2:
                     canon_last = tgt_parts[-1]
                     canon_given = " ".join(tgt_parts[:-1])
                     n_given = len(tgt_parts) - 1
-                    # Match `n_given` non-whitespace, non-punctuation words immediately preceding `canon_last`
                     span_pat = re.compile(
                         r"((?:[^\s,.;:!?।॥()\[\]\"']+\s+){"
                         + str(n_given)
@@ -303,8 +304,7 @@ class ConsistencyMemory:
 
                     def _heal_variant(m: re.Match[str], _cg: str = canon_given, _ct: str = canon_tgt) -> str:
                         cand_given = m.group(1).strip()
-                        # Strip leading honorific inside match if n_given == 1 captured `डॉ.`
-                        if cand_given in ("डॉ.", "प्रो.", "श्री", "श्रीमती"):
+                        if cand_given == _cg or cand_given in ("डॉ.", "प्रो.", "श्री", "श्रीमती"):
                             return m.group(0)
                         sim = SequenceMatcher(None, _cg, cand_given).ratio()
                         if sim >= 0.56 and (_cg[0] == cand_given[0] or sim >= 0.68):
@@ -312,6 +312,27 @@ class ConsistencyMemory:
                         return m.group(0)
 
                     result_txt = span_pat.sub(_heal_variant, result_txt)
+
+                    # Symmetric second-word / surname drift healing anchored on canonical given name(s)
+                    tail_pat = re.compile(
+                        r"(?<![^\s,.;:!?।॥()\[\]\"'])"
+                        + re.escape(canon_given)
+                        + r"\s+([^\s,.;:!?।॥()\[\]\"']+)"
+                        + r"(?=$|[\s,.;:!?।॥()\[\]\"'])"
+                    )
+
+                    def _heal_tail_variant(m: re.Match[str], _cl: str = canon_last, _ct: str = canon_tgt) -> str:
+                        cand_last = m.group(1).strip()
+                        if cand_last == _cl or len(cand_last) < 3 or len(_cl) < 3:
+                            return m.group(0)
+                        if abs(len(cand_last) - len(_cl)) > max(2, int(len(_cl) * 0.4)):
+                            return m.group(0)
+                        sim = SequenceMatcher(None, _cl, cand_last).ratio()
+                        if sim >= 0.65:
+                            return _ct
+                        return m.group(0)
+
+                    result_txt = tail_pat.sub(_heal_tail_variant, result_txt)
 
         if self.target_lang != "hin" or self.domain_profile != HOSPITALITY_DOMAIN_PROFILE:
             return result_txt

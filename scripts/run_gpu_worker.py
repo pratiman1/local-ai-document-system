@@ -86,6 +86,7 @@ from translation.batch_optimizer import (
     compute_tm_key,
     normalize_segment_text,
 )
+from translation.consistency_memory import ConsistencyMemory, build_two_track_book_glossary_lock
 from translation.quality_checker import looks_truncated
 from translation.script_guard import is_target_script_clean
 from translation.translation_pipeline import run_translation_job
@@ -778,6 +779,27 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     total=total_pages,
                 )
 
+                # Build Pass-0 Two-Track canonical target-script entity lock (fixes intra-page spelling drift)
+                def _glossary_translate_fn(terms_in: List[str], _tr=translator, _src=source_lang, _tgt=tgt_lang) -> List[str]:
+                    if hasattr(_tr, "translate_batch"):
+                        outs_g = _tr.translate_batch(terms_in, source=_src, target=_tgt, max_length=128)
+                        return [str(getattr(o, "translated_text", o)) for o in outs_g]
+                    return [str(_tr.translate(t, _src, _tgt).translated_text) for t in terms_in]
+
+                _lang_glossary_lock = build_two_track_book_glossary_lock(
+                    extracted_pages,
+                    source_lang=source_lang,
+                    target_lang=tgt_lang,
+                    translate_terms_fn=_glossary_translate_fn,
+                    max_entities=40,
+                )
+                _lang_entity_mem = ConsistencyMemory(
+                    source_lang=source_lang,
+                    target_lang=tgt_lang,
+                    domain_profile=domain_profile,
+                    entity_locks=_lang_glossary_lock.get("track2_entities") or {},
+                )
+
                 # ---- Stage 4: Formatting & Geometry Alignment ----
                 aligned_pages: List[Dict[str, Any]] = []
                 src_doc = pymupdf.open(str(input_pdf_path))
@@ -795,7 +817,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         gram_res = grammar_by_page.get(p_num) or inspect_and_fix_page_grammar(
                             final_raw, target_lang=tgt_lang, source_text=orig_text
                         )
-                        final_text = gram_res["corrected_text"]
+                        final_text = _lang_entity_mem.enforce_consistency(orig_text, gram_res["corrected_text"], page_number=p_num)
+                        if re.search(r"\b(?:contd|continued)\s*(?:\.\.\.|…)", orig_text, re.IGNORECASE) and tgt_lang == "tel":
+                            final_text = re.sub(r"అయినప్పటికీ\s*(?:\.\.\.|…)", "కొనసాగింపు...", final_text)
                         w_pt, h_pt = 595.0, 842.0
                         if 1 <= p_num <= src_cnt:
                             rect = src_doc[p_num - 1].rect

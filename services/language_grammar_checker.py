@@ -205,6 +205,12 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
     # 2. Language-family specific grammar & punctuation rules
     if lang in _DANDA_INDIC_LANGS:
         rule_family = f"indic_danda:{lang}"
+        # Replace stray Perso-Arabic punctuation (`،`, `؛`, `؟`) leaked into non-RTL Indic scripts
+        _rtl_p_clean = out.translate(str.maketrans({"،": ",", "؛": ";", "؟": "?"}))
+        if _rtl_p_clean != out:
+            fixes += 1
+            applied.append("normalized_stray_rtl_punctuation")
+            out = _rtl_p_clean
         # Remove erroneous spaces before Indic/standard punctuation first (e.g. `है .` -> `है.`)
         sp_punct = re.sub(r"\s+([.।॥,?!;:])", r"\1", out)
         if sp_punct != out:
@@ -228,6 +234,12 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
 
     elif lang in _PERIOD_INDIC_LANGS:
         rule_family = f"indic_period:{lang}"
+        # Replace stray Perso-Arabic punctuation (`،`, `؛`, `؟`) leaked into Dravidian/Gujarati scripts
+        _rtl_p_clean = out.translate(str.maketrans({"،": ",", "؛": ";", "؟": "?"}))
+        if _rtl_p_clean != out:
+            fixes += 1
+            applied.append("normalized_stray_rtl_punctuation")
+            out = _rtl_p_clean
         # South Indian & Gujarati use `.` — replace any stray Devanagari `।`
         no_danda = out.replace("।", ".").replace("॥", ".")
         if no_danda != out:
@@ -374,6 +386,7 @@ GRAMMAR_RULE_DESCRIPTIONS: Dict[str, str] = {
     "latin_sentence_capitalization": "Capitalized sentence-initial letters",
     "removed_duplicate_words": "Removed accidental repeated adjacent words",
     "healed_spaced_urls": "Healed stray whitespace inside URLs/domains",
+    "normalized_stray_rtl_punctuation": "Replaced stray Perso-Arabic punctuation in non-RTL script",
 }
 
 

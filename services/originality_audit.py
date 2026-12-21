@@ -68,12 +68,15 @@ def detect_mt_patterns(segments: Sequence[Dict[str, Any]]) -> List[Dict[str, Any
                     "hint": "Rewrite naturally in the author's voice.",
                 })
 
-        # Flag 3+ consecutive sentences starting with the exact same word
+        # Flag 3+ consecutive sentences starting with the exact same word (skip bullet glyphs & bare list indices)
         sents = [s.strip() for s in _SENT_SPLIT_RE.split(txt) if s.strip()]
         starters = []
+        _SKIP_STARTERS = frozenset({"•", "●", "▪", "◦", "■", "◆", "-", "–", "—", "*"})
         for st_s in sents:
+            if st_s[:1] in _SKIP_STARTERS:
+                continue
             ws = _tokenize_words(st_s)
-            if ws:
+            if ws and ws[0] not in _SKIP_STARTERS and not ws[0].isdigit():
                 starters.append(ws[0])
         streak = 1
         for i in range(1, len(starters)):

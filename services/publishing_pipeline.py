@@ -59,6 +59,53 @@ _HINDI_CALQUE_PATTERNS: Tuple[re.Pattern, ...] = (
 _OCR_GARBAGE_RE = re.compile(r"[¦§¤¶¬~^]{2,}|(?:\|\s*){2,}|[\uFFFD]")
 _BROKEN_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})-\s*\n\s*([a-z]{2,})")
 _PROPER_NOUN_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,3})\b")
+_SPACED_PUB_YEAR_RE = re.compile(
+    r"(?i)((?:published|copyright|edition|first|reprint|©)[^\n]{0,36}?)\b(19|20)\s+(\d)\s+(\d)\b"
+)
+_PUB_SUFFIX_WORDS = frozenset({"LLP", "LTD", "LTD.", "PRESS", "PUBLISHERS", "COMPANY", "PVT", "PVT.", "INC", "INC."})
+
+
+def _rejoin_front_matter_dropcaps(lines: List[str]) -> Tuple[List[str], int]:
+    """
+    Rejoins stacked single-letter vertical drop-cap lines directly above partial ALL-CAPS
+    corporate/publisher lines (e.g. `K\\nI\\nP\\nEYA NTERNATIONAL RESS LLP` ->
+    `KEYA INTERNATIONAL PRESS LLP`).
+    """
+    out: List[str] = []
+    repairs = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        if len(s) == 1 and "A" <= s <= "Z":
+            j = i
+            letters: List[str] = []
+            while j < n:
+                sj = lines[j].strip()
+                if len(sj) == 1 and "A" <= sj <= "Z":
+                    letters.append(sj)
+                    j += 1
+                else:
+                    break
+            if len(letters) >= 2 and j < n:
+                target_ln = lines[j].strip()
+                words = target_ln.split()
+                has_pub_suffix = any(w.upper() in _PUB_SUFFIX_WORDS for w in words)
+                # Ensure enough leading ALL-CAPS words to receive the stacked initials
+                if has_pub_suffix and len(words) >= len(letters):
+                    lead_caps = words[: len(letters)]
+                    if all(w.isupper() and w.isalpha() and len(w) >= 2 for w in lead_caps):
+                        rejoined_lead = [ch + w for ch, w in zip(letters, lead_caps)]
+                        out.append(" ".join(rejoined_lead + words[len(letters) :]))
+                        repairs += 1
+                        i = j + 1
+                        continue
+            out.extend(lines[i:j])
+            i = j
+            continue
+        out.append(lines[i])
+        i += 1
+    return out, repairs
 
 
 # ------------------------------------------------------------------
@@ -106,7 +153,8 @@ def clean_ocr_and_deduplicate_pages(pages: Sequence[Dict[str, Any]]) -> Dict[str
     ocr_repairs = 0
 
     cleaned_pages: List[Dict[str, Any]] = []
-    for pg in page_list:
+    for pg_idx, pg in enumerate(page_list, start=1):
+        pnum_pg = int(pg.get("page_number", pg_idx) or pg_idx)
         raw = str(pg.get("cleaned_text") or pg.get("text") or "")
         # Repair broken OCR hyphenation across line breaks
         repaired, hyp_cnt = _BROKEN_HYPHEN_RE.subn(r"\1\2", raw)
@@ -114,8 +162,14 @@ def clean_ocr_and_deduplicate_pages(pages: Sequence[Dict[str, Any]]) -> Dict[str
         # Strip stray OCR symbol garbage
         repaired, garb_cnt = _OCR_GARBAGE_RE.subn(" ", repaired)
         ocr_repairs += garb_cnt
+        # Repair spaced 4-digit publication years (`Published in India, 20 2 5` -> `Published in India, 2025`)
+        repaired, yr_cnt = _SPACED_PUB_YEAR_RE.subn(r"\1\2\3\4", repaired)
+        ocr_repairs += yr_cnt
 
         raw_lines = repaired.replace("\r\n", "\n").splitlines()
+        if pnum_pg <= 6:
+            raw_lines, dc_cnt = _rejoin_front_matter_dropcaps(raw_lines)
+            ocr_repairs += dc_cnt
         out_lines: List[str] = []
         prev_norm = ""
         non_empty_indices = [i for i, ln in enumerate(raw_lines) if ln.strip()]
@@ -129,11 +183,16 @@ def clean_ocr_and_deduplicate_pages(pages: Sequence[Dict[str, Any]]) -> Dict[str
                     out_lines.append("")
                 continue
             norm_k = _normalize_line_key(stripped)
-            # Drop detected running header/footer
-            if idx == first_ne and norm_k in running_headers:
+            _protected_body_line = (
+                stripped.startswith(("•", "●", "▪", "-", "–", "*"))
+                or bool(re.match(r"^\d+[.)]\s", stripped))
+                or ("|" in stripped)
+            )
+            # Drop detected running header/footer (never drop bullets, numbered body lines, or table rows)
+            if not _protected_body_line and idx == first_ne and norm_k in running_headers:
                 headers_removed += 1
                 continue
-            if idx == last_ne and norm_k in running_footers:
+            if not _protected_body_line and idx == last_ne and norm_k in running_footers:
                 headers_removed += 1
                 continue
             # Drop consecutive duplicate line / repeated heading
@@ -340,6 +399,7 @@ def run_literary_copy_editor_pass(
     domain_profile: str = "general",
     book_bible_block: str = "",
     quality_threshold: int = 80,
+    max_polish_pages: int = 80,
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     max_workers: Optional[int] = None,
@@ -397,24 +457,31 @@ def run_literary_copy_editor_pass(
         for i in range(total_pgs)
     ]
 
-    polish_jobs: List[Tuple[int, str, str, str]] = []
+    from services.human_authenticity_gate import audit_page_sentence_parity
+    from services.originality_audit import detect_mt_patterns
+
+    candidate_polish_items: List[Tuple[int, int, str, str, str]] = []
     pre_scores: List[Dict[str, Any]] = []
     for i, p_copy in enumerate(page_copies):
         orig = str(p_copy.get("original_text") or "")
         trans = str(p_copy.get("translated_text") or "")
         q_before = score_human_readability(orig, trans, target_lang=target_lang)
         pre_scores.append(q_before)
-        should_polish = (
-            llm_ready
-            and not bool(p_copy.get("is_human_locked"))
-            and bool(trans.strip())
-            and (
-                norm_mode == "all_pages"
-                or (norm_mode == "smart_flagged" and q_before["score"] < int(quality_threshold))
-            )
-        )
-        if should_polish:
-            polish_jobs.append((i, orig, trans, draft_tails[i]))
+        if not llm_ready or bool(p_copy.get("is_human_locked")) or not trans.strip():
+            continue
+        if norm_mode == "all_pages":
+            candidate_polish_items.append((q_before["score"], i, orig, trans, draft_tails[i]))
+        elif norm_mode == "smart_flagged":
+            calque_cnt = len(detect_mt_patterns([{"id": str(i + 1), "source": orig, "target": trans}]))
+            dropped_cnt = len(audit_page_sentence_parity(orig, trans, target_lang=target_lang)["dropped_source_indices"])
+            if q_before["score"] < int(quality_threshold) or calque_cnt > 0 or dropped_cnt > 0:
+                priority_score = q_before["score"] - (calque_cnt * 6) - (dropped_cnt * 15)
+                candidate_polish_items.append((priority_score, i, orig, trans, draft_tails[i]))
+
+    if norm_mode == "smart_flagged" and max_polish_pages > 0 and len(candidate_polish_items) > int(max_polish_pages):
+        candidate_polish_items.sort(key=lambda it: (it[0], it[1]))
+        candidate_polish_items = sorted(candidate_polish_items[: int(max_polish_pages)], key=lambda it: it[1])
+    polish_jobs: List[Tuple[int, str, str, str]] = [(i, orig, trans, tail) for _ps, i, orig, trans, tail in candidate_polish_items]
 
     def _split_into_polish_chunks(page_text: str, max_chunk_chars: int = 600) -> Tuple[List[str], str]:
         clean_pt = (page_text or "").strip()
@@ -484,7 +551,10 @@ def run_literary_copy_editor_pass(
             target_lang=target_lang,
         )
         c_num_bad = any("Number mismatch" in f for f in c_safety.get("flags", []))
-        if c_safety.get("is_valid") and not c_num_bad:
+        c_parity_bad = bool(
+            audit_page_sentence_parity(chunk_txt, cleaned_cand, target_lang=target_lang)["dropped_source_indices"]
+        )
+        if c_safety.get("is_valid") and not c_num_bad and not c_parity_bad:
             return p_idx, c_idx, cleaned_cand
         return p_idx, c_idx, "__SAFETY_REJECTED__"
 

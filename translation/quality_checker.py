@@ -862,7 +862,9 @@ def looks_truncated(text: Optional[str], source: Optional[str] = None) -> bool:
     if _matches_1200_preview_cut_signature(t) and _matches_1200_preview_cut_signature(s):
         return True
 
-    s_ends_ellipsis = bool(_SOURCE_TRAILING_ELLIPSIS_RE.search(s))
+    s_ends_ellipsis = bool(_SOURCE_TRAILING_ELLIPSIS_RE.search(s)) or bool(
+        re.search(r"\b(?:contd|continued)\s*(?:\.\.\.|…)", s, re.IGNORECASE)
+    )
     t_ends_ellipsis = t.endswith(" …") or t.endswith("...") or t.endswith("…")
     if t_ends_ellipsis and not s_ends_ellipsis:
         return True

@@ -653,10 +653,14 @@ def run_blind_human_authenticity_certification(
 
             surv = verify_mask_survival(candidate_text, token_map)
             chk = safety.check_safety(src, cur_tr, candidate_text, target_lang=target_lang)
+            parity_before = audit_page_sentence_parity(src, cur_tr, target_lang=target_lang)
+            parity_after = audit_page_sentence_parity(src, candidate_text, target_lang=target_lang)
+            no_new_drops = len(parity_after["dropped_source_indices"]) <= len(parity_before["dropped_source_indices"])
             if (
                 surv["all_survived"]
                 and chk.get("is_valid", True)
                 and not chk.get("is_flagged", False)
+                and no_new_drops
                 and candidate_text.strip()
             ):
                 rep_after = audit_page_human_authenticity(

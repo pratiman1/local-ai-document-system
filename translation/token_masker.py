@@ -194,6 +194,19 @@ def mask_non_translatable_tokens(
     token_map: Dict[str, str] = {}
     masked = str(text)
     counter = 0
+    # Protect standalone single-letter uppercase IUPAC/code-column lines (e.g. Amino Acid / Nucleic Acid
+    # tables: `D\nAspartic acid\nE\nGlutamic acid\nF\nPhenylalanine`) ONLY when >= 3 single-letter lines exist
+    # on the same page so ordinary prose letters ("A", "I") are never masked.
+    _single_code_lines = re.findall(r"^[ \t]*([A-Z])[ \t]*$", masked, flags=re.MULTILINE)
+    if len(_single_code_lines) >= 3:
+        def _repl_code_line(m: re.Match[str]) -> str:
+            nonlocal counter
+            key = f"⟦#{counter:03d}#⟧"
+            counter += 1
+            token_map[key] = m.group(2)
+            return f"{m.group(1)}{key}{m.group(3)}"
+        masked = re.sub(r"^([ \t]*)([A-Z])([ \t]*)$", _repl_code_line, masked, flags=re.MULTILINE)
+
     # Detect ALL-CAPS prose heading lines (>= 3 common uppercase English words) so we never mask headings!
     _raw_words = re.findall(r"\b[A-Za-z]{2,}\b", masked)
     _is_allcaps_heading = (
@@ -245,9 +258,9 @@ def _insert_with_boundary_spaces(text: str, start: int, end: int, replacement: s
     before = text[:start]
     after = text[end:]
     rep = replacement
-    if before and re.search(r"[\u0900-\u097FA-Za-z0-9\)]$", before) and rep and re.match(r"^[\u0900-\u097FA-Za-z0-9(]", rep):
+    if before and re.search(r"[\u0900-\u097FA-Za-z0-9\)]\Z", before) and rep and re.match(r"^[\u0900-\u097FA-Za-z0-9(]", rep):
         rep = " " + rep
-    if after and re.match(r"^[\u0900-\u097FA-Za-z0-9(]", after) and rep and re.search(r"[\u0900-\u097FA-Za-z0-9\)]$", rep):
+    if after and re.match(r"^[\u0900-\u097FA-Za-z0-9(]", after) and rep and re.search(r"[\u0900-\u097FA-Za-z0-9\)]\Z", rep):
         rep = rep + " "
     return before + rep + after
 
