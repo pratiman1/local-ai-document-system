@@ -1913,6 +1913,7 @@ def run_multilang_processing_stages(
     selected_model_id: str = "indictrans2_1b",
     force_ephemeral_gpu: bool = False,
     gpu_tuning_overrides: Optional[Dict[str, Any]] = None,
+    existing_gpu_lease: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -2106,6 +2107,7 @@ def run_multilang_processing_stages(
                 tuning_overrides=gpu_tuning_overrides,
                 progress_cb=_on_gpu_burst_progress,
                 cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                existing_lease=existing_gpu_lease,
             )
 
             _mf_b = _burst_handoff["manifest"]
@@ -13359,19 +13361,70 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         ]
 
                         def _run_sequential_batch_books(**kw):
-                            first_res = run_multilang_processing_stages(**kw)
                             if not _extra_books_payload:
+                                return run_multilang_processing_stages(**kw)
+                            # Commit 3: Lease ONE warm ephemeral H100 across the entire multi-book batch
+                            # whenever offline mode + DO PAT + >2-page book are detected, saving (N-1)*~2.5 min boots.
+                            from contextlib import nullcontext as _nullctx
+                            from services.gpu_ephemeral_orchestrator import EphemeralGpuLease, should_bypass_ephemeral_gpu
+
+                            _batch_pat = ""
+                            _node1_id_b = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
+                            _needs_shared_gpu = False
+                            if str(kw.get("mode") or "offline").strip().lower() == "offline" and _node1_id_b.isdigit():
+                                try:
+                                    from services.runtime_secrets import get_runtime_secrets_service as _get_rts_b
+                                    _pat_val = str((_get_rts_b().vault.get_internal_record("do_personal_access_token") or {}).get("value") or "").strip()
+                                    if _pat_val.startswith("dop_v1_"):
+                                        _batch_pat = _pat_val
+                                except Exception as _pat_exc:
+                                    from services.runtime_incident_store import record_runtime_incident as _rec_b
+                                    _rec_b("web_app", "batch_gpu_lease_pat", _pat_exc, severity="warning")
+                                if _batch_pat:
+                                    for _bf_name, _bf_bytes in [(kw["original_filename"], kw["file_bytes"])] + [(n, b) for n, b, _ in _extra_books_payload]:
+                                        _pg_est = 3
+                                        if Path(_bf_name).suffix.lower() == ".pdf" and _bf_bytes[:8].startswith(b"%PDF-"):
+                                            try:
+                                                with pymupdf.open(stream=_bf_bytes, filetype="pdf") as _qd:
+                                                    _pg_est = len(_qd)
+                                            except Exception as _qd_exc:
+                                                from services.runtime_incident_store import record_runtime_incident as _rec_b2
+                                                _rec_b2("web_app", "batch_gpu_lease_page_probe", _qd_exc, severity="debug")
+                                        _byp, _ = should_bypass_ephemeral_gpu(total_pages=_pg_est)
+                                        if not _byp:
+                                            _needs_shared_gpu = True
+                                            break
+
+                            _lease_cm = (
+                                EphemeralGpuLease(
+                                    ctx=kw["ctx"],
+                                    storage_manager=kw["storage_manager"],
+                                    repo_root=PROJECT_ROOT,
+                                    api_token=_batch_pat,
+                                    node1_droplet_id=_node1_id_b,
+                                    cancel_check=(kw["controller"].is_cancelled_fn if kw.get("controller") is not None else None),
+                                )
+                                if (_needs_shared_gpu and _batch_pat)
+                                else _nullctx(None)
+                            )
+                            with _lease_cm as _shared_lease:
+                                _kw_first = dict(kw)
+                                _kw_first["existing_gpu_lease"] = _shared_lease
+                                first_res = run_multilang_processing_stages(**_kw_first)
+                                all_results = [first_res]
+                                for _b_idx, (ex_name, ex_bytes, ex_ctx) in enumerate(_extra_books_payload, start=2):
+                                    ex_kw = dict(kw)
+                                    ex_kw["file_bytes"] = ex_bytes
+                                    ex_kw["original_filename"] = ex_name
+                                    ex_kw["book_context"] = ex_ctx
+                                    ex_kw["ctx"] = kw["ctx"].with_job(f"{kw['ctx'].job_id[:44]}_b{_b_idx}")
+                                    ex_kw["existing_gpu_lease"] = _shared_lease
+                                    all_results.append(run_multilang_processing_stages(**ex_kw))
+                                if isinstance(first_res, dict):
+                                    first_res["batch_books_completed"] = len(all_results)
+                                    if _shared_lease is not None:
+                                        first_res["shared_gpu_droplet_id"] = _shared_lease.run_id
                                 return first_res
-                            all_results = [first_res]
-                            for ex_name, ex_bytes, ex_ctx in _extra_books_payload:
-                                ex_kw = dict(kw)
-                                ex_kw["file_bytes"] = ex_bytes
-                                ex_kw["original_filename"] = ex_name
-                                ex_kw["book_context"] = ex_ctx
-                                all_results.append(run_multilang_processing_stages(**ex_kw))
-                            if isinstance(first_res, dict):
-                                first_res["batch_books_completed"] = len(all_results)
-                            return first_res
 
                         _job_display_name = (
                             f"{uploaded_file.name} (+{len(_extra_books_payload)} more book(s))"

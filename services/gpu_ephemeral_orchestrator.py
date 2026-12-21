@@ -582,6 +582,235 @@ def rescue_worker_checkpoints_over_ssh(
         return {"ok": False, "rescued_files": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
+class EphemeralGpuLease:
+    """
+    Commit 3: Shared Multi-Book H100 Session Lease.
+    Provisions ONE ephemeral H100 droplet from Golden Snapshot, deploys the latest headless
+    worker release ONCE, allows sequential multi-book runs to execute & hand off back-to-back
+    on the warm H100 (saving `(N-1) * ~2.5 min` of redundant droplet boots), and guarantees
+    4-check `destroy_droplet_verified()` teardown in `__exit__`.
+    """
+
+    def __init__(
+        self,
+        *,
+        ctx: TenantJobContext,
+        storage_manager: StorageManager,
+        repo_root: Path,
+        api_token: str,
+        node1_droplet_id: Any,
+        fleet_ssh_key_path: str = "/root/.ssh/id_ed25519_klingua_fleet",
+        fleet_ssh_key_ids: Sequence[Any] = (61736052, 61313410),
+        snapshot_name: str = DEFAULT_H100_SNAPSHOT_NAME,
+        node1_ip: str = DEFAULT_NODE1_PUBLIC_IP,
+        nyayaflow_droplet_id: Any = "",
+        nyayaflow_server_host: str = "",
+        total_pages_hint: int = 0,
+        max_runtime_minutes: int = 180,
+        stall_timeout_minutes: int = 18,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        ledger: Optional[GpuFleetRunLedger] = None,
+        do_client: Optional[DigitalOceanAPIClient] = None,
+    ) -> None:
+        self.ctx = ctx
+        self.storage_manager = storage_manager
+        self.repo_root = Path(repo_root)
+        self.api_token = api_token
+        self.node1_droplet_id = node1_droplet_id
+        self.fleet_ssh_key_path = fleet_ssh_key_path
+        self.fleet_ssh_key_ids = list(fleet_ssh_key_ids)
+        self.snapshot_name = snapshot_name
+        self.node1_ip = node1_ip
+        self.nyayaflow_droplet_id = nyayaflow_droplet_id
+        self.nyayaflow_server_host = nyayaflow_server_host
+        self.total_pages_hint = int(total_pages_hint or 0)
+        self.max_runtime_minutes = int(max_runtime_minutes)
+        self.stall_timeout_minutes = int(stall_timeout_minutes)
+        self.progress_cb = progress_cb
+        self.cancel_check = cancel_check
+
+        self.admin_actor = type(
+            "FleetAdmin",
+            (),
+            {"user_id": ctx.user_id or "system", "username": "fleet", "role": "admin", "tenant_id": ctx.tenant_id},
+        )()
+        self.client = do_client or DigitalOceanAPIClient(api_token=api_token)
+        self.run_ledger = ledger or GpuFleetRunLedger(db_path=storage_manager.base_dir / "gpu_fleet_runs.db")
+        self.git_sha = resolve_local_git_sha(self.repo_root)
+        self.run_id = f"grun_{uuid.uuid4().hex[:12]}"
+        self.droplet_id = 0
+        self.droplet_name = ""
+        self.pub_ip = ""
+        self.kh_file: Optional[Path] = None
+        self.ssh_base: List[str] = []
+        self.deploy_res: Dict[str, Any] = {}
+        self.boot_ready_s = 0.0
+        self.t_burst0 = 0.0
+        self.max_wall_s = max(300.0, float(self.max_runtime_minutes) * 60.0)
+        self.peak_util = 0.0
+        self.peak_mem = 0.0
+        self.final_ledger_status = "destroyed"
+        self.incident_note = ""
+        self.books_completed = 0
+
+    def __enter__(self) -> "EphemeralGpuLease":
+        clean_job_short = re.sub(r"[^a-zA-Z0-9]", "", self.ctx.job_id)[-12:] or uuid.uuid4().hex[:8]
+        self.droplet_name = f"klingua-ephemeral-gpu-{clean_job_short.lower()}"
+
+        snap = self.client.resolve_snapshot_by_name(current_user=self.admin_actor, exact_name=self.snapshot_name)
+        snap_id = str(snap["id"])
+        snap_regions = list(snap.get("regions") or ["nyc2"])
+        target_region = "nyc2" if "nyc2" in snap_regions else str(snap_regions[0])
+
+        self.run_ledger.create_run(
+            run_id=self.run_id,
+            job_id=self.ctx.job_id,
+            tenant_id=self.ctx.tenant_id,
+            droplet_name=self.droplet_name,
+            snapshot_id=snap_id,
+            git_sha=self.git_sha,
+            total_pages=self.total_pages_hint,
+            max_runtime_minutes=self.max_runtime_minutes,
+            stall_timeout_minutes=self.stall_timeout_minutes,
+        )
+
+        self.t_burst0 = time.monotonic()
+        if self.progress_cb:
+            self.progress_cb({
+                "fraction": 0.02,
+                "stage_num": 1,
+                "completed_pages": 0,
+                "total_pages": self.total_pages_hint,
+                "message": f"Provisioning ephemeral H100 80GB worker from snapshot {snap_id} ({target_region})...",
+            })
+
+        create_res = self.client.create_ephemeral_gpu_droplet(
+            current_user=self.admin_actor,
+            name=self.droplet_name,
+            snapshot_id=snap_id,
+            ssh_keys=list(self.fleet_ssh_key_ids),
+            region=target_region,
+            size_slug=DEFAULT_H100_SIZE_SLUG,
+        )
+        if not create_res.get("ok"):
+            self.run_ledger.update_run(self.run_id, status="failed_create", incident_note=str(create_res.get("error") or ""))
+            raise RuntimeError(f"Failed to provision ephemeral H100 droplet: {create_res}")
+
+        self.droplet_id = int(((create_res.get("data") or {}).get("droplet") or {}).get("id") or 0)
+        if not self.droplet_id:
+            self.run_ledger.update_run(self.run_id, status="failed_create", incident_note="missing_droplet_id")
+            raise RuntimeError(f"DigitalOcean create response lacked droplet.id: {create_res}")
+
+        self.run_ledger.update_run(self.run_id, droplet_id=str(self.droplet_id), touch_heartbeat=True)
+        self.kh_file = Path(f"/tmp/klingua_kh_{self.droplet_id}")
+
+        try:
+            boot_deadline = time.monotonic() + 420.0
+            while time.monotonic() < boot_deadline:
+                if self.cancel_check and self.cancel_check():
+                    self.final_ledger_status = "cancelled_destroyed"
+                    raise RuntimeError("Job cancelled by user while H100 droplet was booting.")
+                g_res = self.client.get_droplet(current_user=self.admin_actor, droplet_id=self.droplet_id)
+                if g_res.get("ok"):
+                    d_obj = (g_res.get("data") or {}).get("droplet") or {}
+                    if d_obj.get("status") == "active":
+                        self.pub_ip = extract_droplet_public_ipv4(d_obj)
+                        if self.pub_ip:
+                            break
+                time.sleep(5.0)
+
+            if not self.pub_ip:
+                self.final_ledger_status = "failed_destroyed"
+                raise RuntimeError(f"Timed out waiting for H100 droplet {self.droplet_id} active IP.")
+
+            self.run_ledger.update_run(self.run_id, public_ip=self.pub_ip, status="booting_ssh", touch_heartbeat=True)
+            self.ssh_base = build_ssh_base_argv(
+                host=self.pub_ip,
+                ssh_key_path=self.fleet_ssh_key_path,
+                known_hosts_file=self.kh_file,
+            )
+
+            ssh_ready = False
+            ssh_deadline = time.monotonic() + 240.0
+            while time.monotonic() < ssh_deadline:
+                if self.cancel_check and self.cancel_check():
+                    self.final_ledger_status = "cancelled_destroyed"
+                    raise RuntimeError("Job cancelled by user during SSH handshake.")
+                pr = subprocess.run(self.ssh_base + ["echo READY"], capture_output=True, text=True, timeout=15, shell=False)
+                if pr.returncode == 0 and "READY" in pr.stdout:
+                    ssh_ready = True
+                    break
+                time.sleep(4.0)
+            if not ssh_ready:
+                self.final_ledger_status = "failed_destroyed"
+                raise RuntimeError(f"SSH handshake timed out on ephemeral H100 {self.pub_ip}.")
+
+            self.boot_ready_s = round(time.monotonic() - self.t_burst0, 2)
+            if self.progress_cb:
+                self.progress_cb({
+                    "fraction": 0.04,
+                    "stage_num": 1,
+                    "completed_pages": 0,
+                    "total_pages": self.total_pages_hint,
+                    "message": f"H100 online ({self.boot_ready_s}s) — deploying headless release {self.git_sha}...",
+                })
+
+            self.deploy_res = deploy_worker_release_over_ssh(
+                repo_root=self.repo_root,
+                host=self.pub_ip,
+                ssh_key_path=self.fleet_ssh_key_path,
+                known_hosts_file=self.kh_file,
+                role="ephemeral_gpu_worker",
+                git_sha=self.git_sha,
+            )
+            return self
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self.droplet_id == 0:
+            return
+        d_id = self.droplet_id
+        self.droplet_id = 0  # idempotent guard
+        if self.kh_file is not None:
+            self.kh_file.unlink(missing_ok=True)
+        wall_hours = max(0.0, (time.monotonic() - self.t_burst0) / 3600.0)
+        est_usd = round(wall_hours * H100_HOURLY_USD_ESTIMATE, 4)
+        try:
+            del_out = self.client.destroy_droplet_verified(
+                current_user=self.admin_actor,
+                droplet_id=d_id,
+                node1_droplet_id=self.node1_droplet_id,
+                node1_ip=self.node1_ip,
+                nyayaflow_droplet_id=self.nyayaflow_droplet_id,
+                nyayaflow_server_host=self.nyayaflow_server_host,
+            )
+            self.run_ledger.update_run(
+                self.run_id,
+                status=self.final_ledger_status,
+                peak_gpu_util_pct=self.peak_util,
+                peak_gpu_mem_mb=self.peak_mem,
+                estimated_cost_usd=est_usd,
+                destroyed_at_utc=_utc_now_iso(),
+                incident_note=self.incident_note or f"HTTP {del_out.get('status')}",
+            )
+        except Exception as del_exc:
+            record_runtime_incident(
+                "gpu_ephemeral_orchestrator",
+                "destroy_droplet_verified_finally",
+                del_exc,
+                severity="critical",
+            )
+            self.run_ledger.update_run(
+                self.run_id,
+                status="destroy_error_pending_watchdog",
+                estimated_cost_usd=est_usd,
+                incident_note=f"destroy_failed: {type(del_exc).__name__}: {del_exc}"[:300],
+            )
+
+
 def run_ephemeral_gpu_translation_job(
     *,
     file_bytes: bytes,
@@ -618,140 +847,25 @@ def run_ephemeral_gpu_translation_job(
     cancel_check: Optional[Callable[[], bool]] = None,
     ledger: Optional[GpuFleetRunLedger] = None,
     do_client: Optional[DigitalOceanAPIClient] = None,
+    existing_lease: Optional[EphemeralGpuLease] = None,
 ) -> Dict[str, Any]:
     """
-    Full unattended Ephemeral H100 Burst:
-      1. Exact-match snapshot resolution -> `POST /v2/droplets` tagged `klingua-ephemeral-gpu`
-      2. Encrypted SSH atomic code deploy to `/opt/klingua-worker/releases/<sha>/current`
-      3. Seed `is_human_locked = 1` TM entries -> run `scripts/run_gpu_worker.py`
-      4. Poll `progress.json` with hard wall-clock & 18m stall ceilings (+ 90s SCP rescue)
-      5. Stream-pull & verify `handoff_manifest.json` + deliverables + `*_editable.json` + TM
-      6. `finally:` guaranteed 4-check `destroy_droplet_verified()` -> `$0.00/hr` GPU spend
+    Full unattended Ephemeral H100 Burst (single-book or warm multi-book shared lease):
+      1. When `existing_lease` is None, creates & destroys one H100 via `EphemeralGpuLease`.
+      2. When `existing_lease` is provided, reuses the warm H100 + deployed release, cleans
+         up `/tmp/klingua_job_<id>` after verified handoff, and leaves teardown to the caller.
     """
-    admin_actor = type("FleetAdmin", (), {"user_id": ctx.user_id or "system", "username": "fleet", "role": "admin", "tenant_id": ctx.tenant_id})()
-    client = do_client or DigitalOceanAPIClient(api_token=api_token)
-    run_ledger = ledger or GpuFleetRunLedger(db_path=storage_manager.base_dir / "gpu_fleet_runs.db")
-    git_sha = resolve_local_git_sha(repo_root)
-    run_id = f"grun_{uuid.uuid4().hex[:12]}"
-    clean_job_short = re.sub(r"[^a-zA-Z0-9]", "", ctx.job_id)[-12:] or uuid.uuid4().hex[:8]
-    droplet_name = f"klingua-ephemeral-gpu-{clean_job_short.lower()}"
-
-    snap = client.resolve_snapshot_by_name(current_user=admin_actor, exact_name=snapshot_name)
-    snap_id = str(snap["id"])
-    snap_regions = list(snap.get("regions") or ["nyc2"])
-    target_region = "nyc2" if "nyc2" in snap_regions else str(snap_regions[0])
-
-    run_ledger.create_run(
-        run_id=run_id,
-        job_id=ctx.job_id,
-        tenant_id=ctx.tenant_id,
-        droplet_name=droplet_name,
-        snapshot_id=snap_id,
-        git_sha=git_sha,
-        total_pages=total_pages_hint,
-        max_runtime_minutes=max_runtime_minutes,
-        stall_timeout_minutes=stall_timeout_minutes,
-    )
-
-    t_burst0 = time.monotonic()
-    if progress_cb:
-        progress_cb({
-            "fraction": 0.02,
-            "stage_num": 1,
-            "completed_pages": 0,
-            "total_pages": total_pages_hint,
-            "message": f"Provisioning ephemeral H100 80GB worker from snapshot {snap_id} ({target_region})...",
-        })
-
-    create_res = client.create_ephemeral_gpu_droplet(
-        current_user=admin_actor,
-        name=droplet_name,
-        snapshot_id=snap_id,
-        ssh_keys=list(fleet_ssh_key_ids),
-        region=target_region,
-        size_slug=DEFAULT_H100_SIZE_SLUG,
-    )
-    if not create_res.get("ok"):
-        run_ledger.update_run(run_id, status="failed_create", incident_note=str(create_res.get("error") or ""))
-        raise RuntimeError(f"Failed to provision ephemeral H100 droplet: {create_res}")
-
-    droplet_id = int(((create_res.get("data") or {}).get("droplet") or {}).get("id") or 0)
-    if not droplet_id:
-        run_ledger.update_run(run_id, status="failed_create", incident_note="missing_droplet_id")
-        raise RuntimeError(f"DigitalOcean create response lacked droplet.id: {create_res}")
-
-    run_ledger.update_run(run_id, droplet_id=str(droplet_id), touch_heartbeat=True)
-    kh_file = Path(f"/tmp/klingua_kh_{droplet_id}")
-    remote_job_dir = f"/tmp/klingua_job_{re.sub(r'[^A-Za-z0-9_-]', '_', ctx.job_id)[:48]}"
-    pub_ip = ""
-    ssh_base: List[str] = []
-    final_ledger_status = "destroyed"
-    incident_note = ""
-    peak_util = 0.0
-    peak_mem = 0.0
-
-    try:
-        # 1. Wait for DigitalOcean active + public IPv4
-        boot_deadline = time.monotonic() + 420.0
-        while time.monotonic() < boot_deadline:
-            if cancel_check and cancel_check():
-                final_ledger_status = "cancelled_destroyed"
-                raise RuntimeError("Job cancelled by user while H100 droplet was booting.")
-            g_res = client.get_droplet(current_user=admin_actor, droplet_id=droplet_id)
-            if g_res.get("ok"):
-                d_obj = (g_res.get("data") or {}).get("droplet") or {}
-                if d_obj.get("status") == "active":
-                    pub_ip = extract_droplet_public_ipv4(d_obj)
-                    if pub_ip:
-                        break
-            time.sleep(5.0)
-
-        if not pub_ip:
-            final_ledger_status = "failed_destroyed"
-            raise RuntimeError(f"Timed out waiting for H100 droplet {droplet_id} active IP.")
-
-        run_ledger.update_run(run_id, public_ip=pub_ip, status="booting_ssh", touch_heartbeat=True)
-        ssh_base = build_ssh_base_argv(
-            host=pub_ip,
-            ssh_key_path=fleet_ssh_key_path,
-            known_hosts_file=kh_file,
-        )
-
-        # 2. Wait for SSH port 22 readiness
-        ssh_ready = False
-        ssh_deadline = time.monotonic() + 240.0
-        while time.monotonic() < ssh_deadline:
-            if cancel_check and cancel_check():
-                final_ledger_status = "cancelled_destroyed"
-                raise RuntimeError("Job cancelled by user during SSH handshake.")
-            pr = subprocess.run(ssh_base + ["echo READY"], capture_output=True, text=True, timeout=15, shell=False)
-            if pr.returncode == 0 and "READY" in pr.stdout:
-                ssh_ready = True
-                break
-            time.sleep(4.0)
-        if not ssh_ready:
-            final_ledger_status = "failed_destroyed"
-            raise RuntimeError(f"SSH handshake timed out on ephemeral H100 {pub_ip}.")
-
-        boot_ready_s = round(time.monotonic() - t_burst0, 2)
-        if progress_cb:
-            progress_cb({
-                "fraction": 0.04,
-                "stage_num": 1,
-                "completed_pages": 0,
-                "total_pages": total_pages_hint,
-                "message": f"H100 online ({boot_ready_s}s) — deploying headless release {git_sha}...",
-            })
-
-        # 3. Deploy atomic worker release to `/opt/klingua-worker/releases/<sha>/current`
-        deploy_res = deploy_worker_release_over_ssh(
-            repo_root=repo_root,
-            host=pub_ip,
-            ssh_key_path=fleet_ssh_key_path,
-            known_hosts_file=kh_file,
-            role="ephemeral_gpu_worker",
-            git_sha=git_sha,
-        )
+    def _execute_on_lease(lease: EphemeralGpuLease) -> Dict[str, Any]:
+        run_id = lease.run_id
+        run_ledger = lease.run_ledger
+        ssh_base = lease.ssh_base
+        droplet_id = lease.droplet_id
+        pub_ip = lease.pub_ip
+        deploy_res = lease.deploy_res
+        boot_ready_s = lease.boot_ready_s
+        t_burst0 = lease.t_burst0
+        max_wall_s = lease.max_wall_s
+        remote_job_dir = f"/tmp/klingua_job_{re.sub(r'[^A-Za-z0-9_-]', '_', ctx.job_id)[:48]}"
 
         # 4. Stage input document, job_spec.json, and human-locked TM seed into `/tmp/klingua_job_<id>/in/`
         tenant_root = storage_manager.get_tenant_root(ctx)
@@ -827,14 +941,13 @@ print(proc.pid)
             shell=False,
         )
         if start_proc.returncode != 0:
-            final_ledger_status = "failed_destroyed"
+            lease.final_ledger_status = "failed_destroyed"
             err_s = (start_proc.stderr or start_proc.stdout or b"").decode("utf-8", errors="replace")
             raise RuntimeError(f"Failed to start remote GPU worker: {err_s[-400:]}")
 
         run_ledger.update_run(run_id, status="running", touch_heartbeat=True)
 
-        # 5. Poll remote `progress.json` with hard wall-clock & 18m stall ceilings
-        max_wall_s = max(300.0, float(max_runtime_minutes) * 60.0)
+        # 5. Poll remote `progress.json` with shared wall-clock & per-book 18m stall ceilings
         max_stall_s = max(120.0, float(stall_timeout_minutes) * 60.0)
         last_sig: Tuple[Any, ...] = (-1, -1, -1.0, -1.0)
         last_advance_mono = time.monotonic()
@@ -843,7 +956,7 @@ print(proc.pid)
             now_m = time.monotonic()
             if cancel_check and cancel_check():
                 subprocess.run(ssh_base + [f"touch {remote_job_dir}/CANCEL"], capture_output=True, timeout=10, shell=False)
-                final_ledger_status = "cancelled_destroyed"
+                lease.final_ledger_status = "cancelled_destroyed"
                 raise RuntimeError("Job cancelled by user; stopping H100 worker and destroying droplet.")
 
             if (now_m - t_burst0) > max_wall_s or (now_m - last_advance_mono) > max_stall_s:
@@ -862,8 +975,8 @@ print(proc.pid)
                     rescue_dest_dir=rescue_dir,
                     timeout_seconds=90.0,
                 )
-                incident_note = f"{reason_kind} (rescued={rescue_res.get('rescued_files')})"
-                final_ledger_status = "rescued_destroyed"
+                lease.incident_note = f"{reason_kind} (rescued={rescue_res.get('rescued_files')})"
+                lease.final_ledger_status = "rescued_destroyed"
                 err_obj = EphemeralGpuStallOrTimeoutError(
                     f"Ephemeral H100 force-destroy triggered due to {reason_kind}; "
                     f"checkpoint rescue={rescue_res.get('ok')}"
@@ -895,8 +1008,8 @@ print(proc.pid)
                     frac_p = float(prog.get("fraction") or 0.0)
                     stg_p = int(prog.get("stage_num") or 1)
                     hb_m = float(prog.get("heartbeat_monotonic") or 0.0)
-                    peak_util = max(peak_util, float(prog.get("peak_gpu_util_pct") or prog.get("gpu_util_pct") or 0.0))
-                    peak_mem = max(peak_mem, float(prog.get("peak_gpu_mem_mb") or prog.get("gpu_mem_used_mb") or 0.0))
+                    lease.peak_util = max(lease.peak_util, float(prog.get("peak_gpu_util_pct") or prog.get("gpu_util_pct") or 0.0))
+                    lease.peak_mem = max(lease.peak_mem, float(prog.get("peak_gpu_mem_mb") or prog.get("gpu_mem_used_mb") or 0.0))
 
                     sig = (stg_p, comp_p, round(frac_p, 3), round(hb_m, 1))
                     if sig != last_sig:
@@ -906,8 +1019,8 @@ print(proc.pid)
                             run_id,
                             completed_pages=comp_p,
                             total_pages=tot_p,
-                            peak_gpu_util_pct=peak_util,
-                            peak_gpu_mem_mb=peak_mem,
+                            peak_gpu_util_pct=lease.peak_util,
+                            peak_gpu_mem_mb=lease.peak_mem,
                             touch_heartbeat=True,
                         )
                     if progress_cb:
@@ -916,9 +1029,9 @@ print(proc.pid)
                     if st_val == "completed":
                         break
                     if st_val == "failed":
-                        final_ledger_status = "failed_destroyed"
-                        incident_note = str(prog.get("error") or prog.get("message") or "worker_failed")[:300]
-                        raise RuntimeError(f"H100 worker reported failure: {incident_note}")
+                        lease.final_ledger_status = "failed_destroyed"
+                        lease.incident_note = str(prog.get("error") or prog.get("message") or "worker_failed")[:300]
+                        raise RuntimeError(f"H100 worker reported failure: {lease.incident_note}")
 
             time.sleep(max(1.5, float(poll_interval_seconds)))
 
@@ -943,12 +1056,18 @@ print(proc.pid)
             master_tm=master_tm,
             stream_reader_factory=lambda rpath: _SshCatStream(ssh_base, rpath),
         )
+        # Clean up finished job dir on shared warm H100 so `/tmp` stays small across 20-book batches
+        if existing_lease is not None:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(ssh_base + [f"rm -rf {remote_job_dir}"], capture_output=True, timeout=15, shell=False)
+
+        lease.books_completed += 1
         handoff_res["deploy_telemetry"] = deploy_res
         handoff_res["boot_ready_seconds"] = boot_ready_s
         handoff_res["ephemeral_droplet_id"] = droplet_id
         handoff_res["ephemeral_public_ip"] = pub_ip
-        handoff_res["peak_gpu_util_pct"] = peak_util
-        handoff_res["peak_gpu_mem_mb"] = peak_mem
+        handoff_res["peak_gpu_util_pct"] = lease.peak_util
+        handoff_res["peak_gpu_mem_mb"] = lease.peak_mem
         _telem_obj = handoff_res.get("gpu_stage_telemetry") if isinstance(handoff_res.get("gpu_stage_telemetry"), dict) else {}
         _avg_gpu = float(
             _telem_obj.get("avg_gpu_util_pct")
@@ -960,44 +1079,33 @@ print(proc.pid)
             run_id,
             avg_gpu_util_pct=_avg_gpu,
             stage_timings_json=json.dumps(_stage_secs, ensure_ascii=False)[:4000],
-            peak_gpu_util_pct=peak_util,
-            peak_gpu_mem_mb=peak_mem,
+            peak_gpu_util_pct=lease.peak_util,
+            peak_gpu_mem_mb=lease.peak_mem,
             touch_heartbeat=True,
         )
         return handoff_res
 
-    finally:
-        kh_file.unlink(missing_ok=True)
-        wall_hours = max(0.0, (time.monotonic() - t_burst0) / 3600.0)
-        est_usd = round(wall_hours * H100_HOURLY_USD_ESTIMATE, 4)
-        try:
-            del_out = client.destroy_droplet_verified(
-                current_user=admin_actor,
-                droplet_id=droplet_id,
-                node1_droplet_id=node1_droplet_id,
-                node1_ip=node1_ip,
-                nyayaflow_droplet_id=nyayaflow_droplet_id,
-                nyayaflow_server_host=nyayaflow_server_host,
-            )
-            run_ledger.update_run(
-                run_id,
-                status=final_ledger_status,
-                peak_gpu_util_pct=peak_util,
-                peak_gpu_mem_mb=peak_mem,
-                estimated_cost_usd=est_usd,
-                destroyed_at_utc=_utc_now_iso(),
-                incident_note=incident_note or f"HTTP {del_out.get('status')}",
-            )
-        except Exception as del_exc:
-            record_runtime_incident(
-                "gpu_ephemeral_orchestrator",
-                "destroy_droplet_verified_finally",
-                del_exc,
-                severity="critical",
-            )
-            run_ledger.update_run(
-                run_id,
-                status="destroy_error_pending_watchdog",
-                estimated_cost_usd=est_usd,
-                incident_note=f"destroy_failed: {type(del_exc).__name__}: {del_exc}"[:300],
-            )
+    if existing_lease is not None:
+        return _execute_on_lease(existing_lease)
+
+    with EphemeralGpuLease(
+        ctx=ctx,
+        storage_manager=storage_manager,
+        repo_root=repo_root,
+        api_token=api_token,
+        node1_droplet_id=node1_droplet_id,
+        fleet_ssh_key_path=fleet_ssh_key_path,
+        fleet_ssh_key_ids=fleet_ssh_key_ids,
+        snapshot_name=snapshot_name,
+        node1_ip=node1_ip,
+        nyayaflow_droplet_id=nyayaflow_droplet_id,
+        nyayaflow_server_host=nyayaflow_server_host,
+        total_pages_hint=total_pages_hint,
+        max_runtime_minutes=max_runtime_minutes,
+        stall_timeout_minutes=stall_timeout_minutes,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+        ledger=ledger,
+        do_client=do_client,
+    ) as lease:
+        return _execute_on_lease(lease)
