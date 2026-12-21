@@ -11426,12 +11426,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.session_state.pop("_preflight_selected_primary_model", None)
             st.session_state.pop("pf_dialog_primary_model", None)
 
-        from services.smart_model_selector import select_optimal_model_for_book_and_infra as _smart_sel_model
+        from services.smart_model_selector import (
+            is_ephemeral_h100_configured as _is_ephem_h100_cfg,
+            select_optimal_model_for_book_and_infra as _smart_sel_model,
+        )
         _smart_pick = _smart_sel_model(
             source_lang=source_lang,
             target_lang=primary_tgt_preview,
             model_catalog=model_catalog,
             doc_profile=st.session_state.get("doc_profile"),
+            ephemeral_h100_enabled=_is_ephem_h100_cfg(),
         )
         _auto_sel_on = st.toggle(
             "🤖 Auto-Select Model (Book + Server Capacity)",

@@ -330,6 +330,7 @@ def g11_engineering(repo_root: Optional[Path] = None) -> Dict[str, Any]:
 
     suite = [
         "tests/publish_gate",
+        "tests/test_wp0_virtual_gpu_autoselect.py",
         "tests/test_code_self_audit.py",
         "tests/test_no_undefined_names_ast.py",
         "tests/test_single_final_pdf_rebuild_door.py",
