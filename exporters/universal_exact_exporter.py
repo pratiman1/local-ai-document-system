@@ -904,9 +904,148 @@ def _extract_ocr_block_regions(
     return regions
 
 
-# ------------------------------------------------------------------
-# 2. Digital & Scanned PDF Exact Copy Exporter
-# ------------------------------------------------------------------
+_WP1_BARE_FOLIO_RE = re.compile(
+    r"^\s*(?:\d{1,4}|(?=[MDCLXVImdclxvi])(?:M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})|m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})))\s*$"
+)
+_WP1_TOC_SEC_HEAD_RE = re.compile(
+    r"^\s*(\d{1,2}\.\s*(?:[A-Z](?:\s*\([ivx]+\))?|[^\n.]{2,72}?))\s*(?:\.{2,}\s*)?(\d{1,4})\s*$"
+)
+
+
+def _extract_page_rule_ys(doc: pymupdf.Document, page_index: int) -> Tuple[List[float], List[float]]:
+    """Returns `(top_rule_ys, bottom_rule_ys)` for thin horizontal furniture rules on `page_index`."""
+    if page_index < 0 or page_index >= len(doc):
+        return [], []
+    pg = doc[page_index]
+    h = float(pg.rect.height)
+    top_ys: List[float] = []
+    bot_ys: List[float] = []
+    try:
+        for dr in pg.get_drawings():
+            r = dr.get("rect")
+            if r is not None and float(r.width) >= 120.0 and float(r.height) <= 3.0:
+                ymid = 0.5 * (float(r.y0) + float(r.y1))
+                if ymid <= h * 0.22:
+                    top_ys.append(float(r.y1))
+                elif ymid >= h * 0.88:
+                    bot_ys.append(float(r.y0))
+    except Exception:
+        pass
+    return top_ys, bot_ys
+
+
+def _is_furniture_region(reg: Dict[str, Any], page_h: float, top_rule_ys: Sequence[float], bot_rule_ys: Sequence[float]) -> bool:
+    """True when `reg` sits inside the running-header or running-footer furniture zone."""
+    bb = reg.get("bbox")
+    if not bb or len(bb) < 4:
+        return False
+    y0, y1 = float(bb[1]), float(bb[3])
+    cy = 0.5 * (y0 + y1)
+    hdr_cut = max(page_h * 0.08, (max(top_rule_ys) + 1.0) if top_rule_ys else 0.0)
+    ftr_cut = min(page_h * 0.92, (min(bot_rule_ys) - 1.0) if bot_rule_ys else page_h)
+    txt = str(reg.get("text") or "").strip()
+    n_lines = len([ln for ln in txt.splitlines() if ln.strip()])
+    if cy < hdr_cut and (n_lines <= 2 or len(txt) <= 110):
+        return True
+    if cy > ftr_cut and (n_lines <= 2 or len(txt) <= 110):
+        return True
+    return False
+
+
+def _prepare_wp1_flow_paragraphs(raw_page_txt: str, *, is_toc_page: bool, has_running_header: bool) -> Tuple[List[str], str]:
+    """
+    Cleans page-level translated text into deterministic logical paragraphs for WP1 column-union flow:
+      - Strips stray leading/trailing bare folios and duplicated running-head labels (returning `folio_label`).
+      - On TOC pages: normalizes short `....` dot leaders to clean `........` leaders so section number,
+        dots, and page reference stay intact on one line, and merges wrapped bullet name lists (`•`)
+        under each TOC section so every bullet name renders cleanly without fragmenting into 40 tiny lines.
+    """
+    txt = (raw_page_txt or "").replace("\r\n", "\n").strip()
+    if not txt:
+        return [], ""
+
+    folio_label = ""
+    raw_blocks = [b.strip() for b in re.split(r"\n\s*\n", txt) if b.strip()]
+    if len(raw_blocks) == 1 and "\n" in raw_blocks[0]:
+        raw_blocks = [ln.strip() for ln in raw_blocks[0].splitlines() if ln.strip()]
+
+    # Strip leading/trailing bare folio numbers or Roman numerals
+    if raw_blocks and _WP1_BARE_FOLIO_RE.match(raw_blocks[0]):
+        folio_label = raw_blocks.pop(0).strip()
+    if raw_blocks and _WP1_BARE_FOLIO_RE.match(raw_blocks[-1]):
+        if not folio_label:
+            folio_label = raw_blocks[-1].strip()
+        raw_blocks.pop()
+
+    if is_toc_page:
+        # Strip repeated running-header "विषय-सूची" on continuation TOC pages (when another TOC entry follows
+        # and the source page had a running header rather than a display title)
+        if has_running_header and raw_blocks and re.fullmatch(r"(?:विषय[\s\-]*सूची|अनुक्रमणिका|contents)", raw_blocks[0], re.I):
+            raw_blocks.pop(0)
+        if raw_blocks and len(raw_blocks) >= 2 and re.fullmatch(r"(?:विषय[\s\-]*सूची|अनुक्रमणिका|contents)", raw_blocks[-1], re.I):
+            raw_blocks.pop()
+
+        toc_paras: List[str] = []
+        idx_b = 0
+        while idx_b < len(raw_blocks):
+            blk = raw_blocks[idx_b]
+            sub_lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+            # Re-attach standalone page ref on next line (e.g. "प्रस्तावना\nxi" or "ग्रंथ-सूची\n913")
+            if (
+                len(sub_lines) == 1
+                and idx_b + 1 < len(raw_blocks)
+                and _WP1_BARE_FOLIO_RE.match(raw_blocks[idx_b + 1])
+                and not _WP1_TOC_SEC_HEAD_RE.match(sub_lines[0])
+            ):
+                toc_paras.append(f"{sub_lines[0]} ........ {raw_blocks[idx_b + 1].strip()}")
+                idx_b += 2
+                continue
+
+            for sl in sub_lines:
+                m_sec = _WP1_TOC_SEC_HEAD_RE.match(sl)
+                if m_sec:
+                    sec_head = m_sec.group(1).strip()
+                    sec_pg = m_sec.group(2).strip()
+                    # Compact dot leader prevents mid-leader line wraps while satisfying G9 dot-leader detection!
+                    toc_paras.append(f"{sec_head} .................... {sec_pg}")
+                elif (
+                    toc_paras
+                    and not re.match(r"^(?:\d{1,2}\.\s|खंड\s+\d+|भाग\s+\d+|volume\s+\d+|ग्रंथ[\s\-]*सूची|अनुक्रमणिका|प्रस्तावना)", sl, re.I)
+                    and ("•" in sl or "•" in toc_paras[-1] or _WP1_TOC_SEC_HEAD_RE.match(toc_paras[-1]))
+                ):
+                    if _WP1_TOC_SEC_HEAD_RE.match(toc_paras[-1]):
+                        toc_paras.append(sl)
+                    else:
+                        prev_t = toc_paras[-1].rstrip()
+                        joiner = " " if (prev_t.endswith("•") or sl.startswith("•")) else " "
+                        toc_paras[-1] = f"{prev_t}{joiner}{sl.lstrip()}".strip()
+                else:
+                    toc_paras.append(sl)
+            idx_b += 1
+        return toc_paras, folio_label
+
+    out_paras: List[str] = []
+    for blk in raw_blocks:
+        # Clean stray embedded source running-header bleed at end of paragraph if present
+        cleaned = " ".join(ln.strip() for ln in blk.splitlines() if ln.strip())
+        if cleaned:
+            out_paras.append(cleaned)
+    return out_paras, folio_label
+
+
+def _is_single_column_regions(body_regs: Sequence[Dict[str, Any]], page_w: float) -> bool:
+    """True when `body_regs` form a single vertical reading column (no side-by-side multi-column gutter)."""
+    if len(body_regs) <= 1:
+        return True
+    for i in range(len(body_regs)):
+        a = body_regs[i]["bbox"]
+        for j in range(i + 1, len(body_regs)):
+            b = body_regs[j]["bbox"]
+            y_overlap = min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1]))
+            x_gap = max(float(a[0]), float(b[0])) - min(float(a[2]), float(b[2]))
+            if y_overlap > 10.0 and x_gap >= max(14.0, page_w * 0.03):
+                return False
+    return True
 
 def export_exact_pdf_copy(
     source_pdf_bytes_or_path: bytes | str | Path,
@@ -1227,46 +1366,148 @@ def export_exact_pdf_copy(
 
     # Fallback mapping from pre-translated page text for any region not yet translated
     # (either no live translator callback was supplied, or Step B hit its time budget).
-    # CRITICAL: NEVER overwrite regions already translated into `region_map`!
-    if text_by_page:
+    # WP1 Stage-8 Publisher-Floor Fix:
+    #   - Classify & separate header/footer furniture regions (above top rule or in top/bottom 8%)
+    #     so body paragraphs NEVER pour into 1-line running-header boxes!
+    #   - On single-column book/TOC pages without colliding mid-body figures, enable
+    #     `wp1_column_flow=True` so paragraphs flow cleanly inside the column-union frame at
+    #     >= 10.0 pt body / >= 8.0 pt TOC/imprint floor and route overflow to continuation pages!
+    _rule_inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
+    try:
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
-            if not regs:
+            if not regs or p_num in already_translated_photo_pages:
                 continue
+            page_h = float(pl.get("height", 842.0))
+            page_w = float(pl.get("width", 595.0))
+            top_rules, bot_rules = _extract_page_rule_ys(_rule_inspect_doc, p_num - 1)
+            furn_regs = [r for r in regs if _is_furniture_region(r, page_h, top_rules, bot_rules)]
+            body_regs = [r for r in regs if not _is_furniture_region(r, page_h, top_rules, bot_rules)]
+            if not body_regs:
+                body_regs = list(regs)
+                furn_regs = []
+
+            page_txt = text_by_page.get(p_num, "") if text_by_page else ""
             missing_rids = {str(r["region_id"]) for r in regs if str(r["region_id"]) not in region_map}
-            if not missing_rids:
+
+            # Extract source folio digits/roman from stripped running header/footer if needed
+            src_folio = ""
+            for fr in furn_regs:
+                ft = str(fr.get("text") or "").strip()
+                m_f = re.search(r"(?:^|\s)(\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$", ft)
+                if m_f:
+                    src_folio = m_f.group(1)
+                    break
+
+            src_concat = "\n".join(str(r.get("text") or "") for r in body_regs)
+            is_toc_pg = (
+                len(re.findall(r"\.{4,}", src_concat)) >= 2
+                or len(re.findall(r"\.{4,}", page_txt)) >= 2
+                or bool(re.search(r"(?:^|\n)\s*(?:contents|विषय[\s\-]*सूची)\s*(?:\n|$)", src_concat + "\n" + page_txt, re.I))
+                and ("•" in page_txt or len(re.findall(r"(?:^|\n)\s*\d{1,2}\.\s+", page_txt)) >= 2)
+            )
+            is_imprint_pg = bool(re.search(r"\bISBN\b|all\s+rights\s+reserved|सर्वाधिकार\s+सुरक्षित", src_concat + "\n" + page_txt, re.I))
+            avg_body_fs = sum(float(r.get("font_size", 10.8)) for r in body_regs) / max(1, len(body_regs))
+            is_display_title_pg = len(body_regs) <= 3 and avg_body_fs >= 14.0 and len(page_txt) < 160
+            real_gfx = [
+                g for g in (pl.get("graphics") or [])
+                if g.get("bbox")
+                and ((float(g["bbox"][2]) - float(g["bbox"][0])) * (float(g["bbox"][3]) - float(g["bbox"][1])))
+                < 0.70 * max(1.0, page_w * page_h)
+                and not (
+                    g.get("kind") == "vector_graphic"
+                    and (
+                        0.5 * (float(g["bbox"][1]) + float(g["bbox"][3])) <= page_h * 0.22
+                        or 0.5 * (float(g["bbox"][1]) + float(g["bbox"][3])) >= page_h * 0.88
+                    )
+                )
+            ]
+            can_wp1_flow = (
+                not is_display_title_pg
+                and not real_gfx
+                and _is_single_column_regions(body_regs, page_w)
+                and bool(page_txt.strip() or any(str(r["region_id"]) in region_map for r in body_regs))
+            )
+
+            if can_wp1_flow and (bool(page_txt.strip()) or not missing_rids):
+                raw_flow_source = (
+                    page_txt.strip()
+                    if (missing_rids and page_txt.strip())
+                    else "\n\n".join(
+                        str(region_map.get(str(r["region_id"]), "")).strip()
+                        for r in body_regs
+                        if str(region_map.get(str(r["region_id"]), "")).strip()
+                    )
+                )
+                flow_paras, extracted_folio = _prepare_wp1_flow_paragraphs(
+                    raw_flow_source,
+                    is_toc_page=is_toc_pg,
+                    has_running_header=bool(furn_regs),
+                )
+                if flow_paras:
+                    col_x0 = min(float(r["bbox"][0]) for r in body_regs)
+                    col_x1 = max(float(r["bbox"][2]) for r in body_regs)
+                    # Ensure comfortable readable measure (>= 62% of page width on imprint/TOC/body pages)
+                    if is_toc_pg or is_imprint_pg:
+                        col_x1 = max(col_x1, min(page_w - 54.0, page_w * 0.82))
+                    top_y = max(
+                        min(float(r["bbox"][1]) for r in body_regs),
+                        (max(top_rules) + 6.0) if top_rules else page_h * 0.085,
+                    )
+                    pl["wp1_column_flow"] = True
+                    pl["wp1_redact_bboxes"] = [r["bbox"] for r in regs]
+                    pl["wp1_flow_paragraphs"] = flow_paras
+                    pl["wp1_is_small_role"] = bool(is_toc_pg)
+                    pl["wp1_strip_midpage_rules"] = bool(is_imprint_pg or is_toc_pg)
+                    pl["wp1_font_size"] = 9.2 if is_toc_pg else (10.2 if is_imprint_pg else max(10.5, min(11.2, avg_body_fs)))
+                    pl["wp1_col_x0"] = round(col_x0, 2)
+                    pl["wp1_col_x1"] = round(col_x1, 2)
+                    pl["wp1_top_y"] = round(top_y, 2)
+                    pl["wp1_alignment"] = "left" if (is_toc_pg or is_imprint_pg) else "justify"
+                    pl["wp1_folio_label"] = extracted_folio or src_folio
+                    for fr in furn_regs:
+                        region_map[str(fr["region_id"])] = ""
+                    for idx_br, br in enumerate(body_regs):
+                        brid = str(br["region_id"])
+                        if brid in missing_rids:
+                            region_map[brid] = "\n\n".join(flow_paras) if idx_br == 0 else ""
+                    continue
+
+            if not missing_rids or not text_by_page:
                 continue
-            page_txt = text_by_page.get(p_num, "")
-            if len(regs) == 1:
-                rid = str(regs[0]["region_id"])
-                region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
+            for fr in furn_regs:
+                frid = str(fr["region_id"])
+                if frid in missing_rids:
+                    region_map[frid] = ""
+            body_missing = [r for r in body_regs if str(r["region_id"]) in missing_rids]
+            if not body_missing:
+                continue
+            if len(body_missing) == 1:
+                rid = str(body_missing[0]["region_id"])
+                region_map.setdefault(rid, page_txt or str(body_missing[0].get("text", "")))
             else:
                 paras = [pr.strip() for pr in page_txt.split("\n\n") if pr.strip()]
-                if len(paras) < len(regs):
+                if len(paras) < len(body_missing):
                     lines_alt = [pr.strip() for pr in page_txt.splitlines() if pr.strip()]
                     if len(lines_alt) > len(paras):
                         paras = lines_alt
-                if len(paras) < len(regs) and page_txt.strip():
-                    # Distribute sentences proportionally so trailing regions NEVER stay empty/English
+                if len(paras) < len(body_missing) and page_txt.strip():
                     sents = [s.strip() for s in re.split(r"(?<=[.!?।॥])\s+", page_txt.strip()) if s.strip()]
-                    if len(sents) >= len(regs):
-                        chunk = max(1, len(sents) // len(regs))
+                    if len(sents) >= len(body_missing):
+                        chunk = max(1, len(sents) // len(body_missing))
                         paras = [
-                            " ".join(sents[i * chunk : (i + 1) * chunk if i < len(regs) - 1 else len(sents)])
-                            for i in range(len(regs))
+                            " ".join(sents[i * chunk : (i + 1) * chunk if i < len(body_missing) - 1 else len(sents)])
+                            for i in range(len(body_missing))
                         ]
-                for r_idx, reg in enumerate(regs):
+                for r_idx, reg in enumerate(body_missing):
                     rid = str(reg["region_id"])
-                    if rid not in missing_rids:
-                        continue
-                    if r_idx < len(paras):
-                        region_map[rid] = paras[r_idx]
-                    else:
-                        region_map[rid] = ""
-                last_id = str(regs[-1]["region_id"])
-                if len(paras) > len(regs) and last_id in missing_rids:
-                    region_map[last_id] = "\n".join(paras[len(regs) - 1 :])
+                    region_map[rid] = paras[r_idx] if r_idx < len(paras) else ""
+                last_id = str(body_missing[-1]["region_id"])
+                if len(paras) > len(body_missing):
+                    region_map[last_id] = "\n".join(paras[len(body_missing) - 1 :])
+    finally:
+        _rule_inspect_doc.close()
 
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
@@ -1327,11 +1568,14 @@ def export_exact_pdf_copy(
         except Exception as _sup_exc:
             from services.runtime_incident_store import record_runtime_incident as _rec_inc
             _rec_inc("exporters.universal_exact_exporter", "line_792", _sup_exc, severity="debug")
+    any_wp1_flow = any(bool(pl.get("wp1_column_flow")) for pl in page_layouts)
     rec = reconstruct_pdf_deterministic(
         working_pdf_bytes,
         page_layouts,
         region_map,
         target_lang=target_lang,
+        s_min=10.0 if any_wp1_flow else 6.0,
+        allow_continuation_pages=any_wp1_flow,
     )
     final_pdf_bytes = rec["pdf_bytes"]
     # Step C: Translate embedded raster & vector diagrams on remaining digital pages

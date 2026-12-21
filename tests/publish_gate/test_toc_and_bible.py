@@ -66,6 +66,10 @@ def test_g9_toc_detects_missing_sections_order_and_split_dot_leaders(tmp_path):
             "2. B ...... 94",
             "Janie • George",
             "3. C ...... 131",
+            "6. F (i) ...... 286",
+            "Frank • Felix",
+            "6. F (ii) ...... 305",
+            "Ferdinand • Franz • Francis",
         ]],
     )
     bad = _make_toc_pdf(
@@ -81,6 +85,8 @@ def test_g9_toc_detects_missing_sections_order_and_split_dot_leaders(tmp_path):
     res_bad = g9_toc(src, bad)
     assert res_bad["status"] == "FAIL"
     assert "2:B" in res_bad["details"]["missing_sections"]
+    assert "6:F(i)" in res_bad["details"]["missing_sections"]
+    assert "6:F(ii)" in res_bad["details"]["missing_sections"]
     assert len(res_bad["details"]["order_violations"]) == 1
     assert res_bad["details"]["split_dot_leaders"] == 1
     assert len(res_bad["details"]["truncated_sections"]) == 1
@@ -94,6 +100,10 @@ def test_g9_toc_detects_missing_sections_order_and_split_dot_leaders(tmp_path):
             "2. B ...... 94",
             "जेनी • जॉर्ज",
             "3. C ...... 131",
+            "6. F (i) ...... 286",
+            "फ्रैंक • फेलिक्स",
+            "6. F (ii) ...... 305",
+            "फर्डिनेंड • फ्रांज़ • फ्रांसिस",
         ]],
     )
     res_good = g9_toc(src, good)

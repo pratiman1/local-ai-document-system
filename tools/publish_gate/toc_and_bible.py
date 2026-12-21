@@ -198,7 +198,7 @@ def _extract_toc_structure(pdf_path: str) -> Dict[str, Any]:
                 if m:
                     sec_num = int(m.group(1))
                     rest = m.group(2).strip()
-                    sub_m = re.match(r"^([A-Z]\s*\([ivx]+\)|[A-Z])\b", rest)
+                    sub_m = re.match(r"^([A-Z]\s*\([ivx]+\)|[A-Z])(?![A-Za-z])", rest)
                     key = f"{sec_num}:{sub_m.group(1).replace(' ', '')}" if sub_m else str(sec_num)
                     pnum_m = re.search(r"(\d{1,4})\s*$", rest)
                     pnum = pnum_m.group(1) if pnum_m else None
@@ -331,6 +331,7 @@ def g11_engineering(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     suite = [
         "tests/publish_gate",
         "tests/test_wp0_virtual_gpu_autoselect.py",
+        "tests/test_wp1_stage8_floors_and_overflow.py",
         "tests/test_code_self_audit.py",
         "tests/test_no_undefined_names_ast.py",
         "tests/test_single_final_pdf_rebuild_door.py",
