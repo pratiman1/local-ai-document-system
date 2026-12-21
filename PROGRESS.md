@@ -7,7 +7,8 @@ Branch `feat/publishing-grade`. Gate values are fixed in `tools/publish_gate/con
 | Iter | Target | Before → After (all gates) | Commit | Notes |
 |---|---|---|---|---|
 | 0 | Harness scaffold + first measurement on golden raw export | G1 9 FAIL · G4 21,114 chars below floor (92.4%) FAIL · G5 957 FAIL · G8 82.6% FAIL · G10 5 FAIL · G2,G3,G6,G7,G9,G11 PENDING | 27f2c84 | Baseline measurement, no fix yet |
-| 1 | Harness calibration per owner decisions (not a fix to the product) | G1 9 · G4 21,114 · G5 957 → 12 (+ Devanagari bbox overlaps unverified) · G8 82.6% → 81.6% · G10 5 → 3 | (this commit) | See decisions below. No gate threshold changed. |
+| 1 | Harness calibration per owner decisions (not a fix to the product) | G1 9 · G4 21,114 · G5 957 → 12 (+ Devanagari bbox overlaps unverified) · G8 82.6% → 81.6% · G10 5 → 3 | 648c151 | See decisions below. No gate threshold changed. |
+| 2 | Add G6, G2, G3 (poppler + LaBSE installed) | G6 FAIL: 472 glued wraps (431 on pp.11–20), CER 7.9% between extractors, words 4,875 vs 4,633 · G2 FAIL: 52 unaligned of 214 source sentences (47 are TOC / name-list lines, **5 are prose silently omitted**) · G3 FAIL: 1 | (this commit) | Measurement only, no product fix yet. |
 
 ## Owner decisions (2026-12-21, recorded verbatim in effect)
 
@@ -31,6 +32,32 @@ Branch `feat/publishing-grade`. Gate values are fixed in `tools/publish_gate/con
    - Not yet reproduced: 10 orphans (needs G2/G3), 383 glued wraps (needs G6), Abbott ×2 (needs G7), TOC gaps (needs G9).
 3. **Pass-1 model per job (from live job rows):** `job_a988b1ffff834959` = `sarvam_translate` (loaded on CPU FP32 until commit `5c43dfb`); `job_81c34229a61e4c60` = `indictrans2_1b`.
 4. Pass-2 exact API model ID: not yet recorded.
+
+## G2/G3/G6 findings on the golden raw export (iteration 2)
+
+- **Silent content loss now measured against the English source** (the audit could not do this): 5 prose sentences have no counterpart in the Hindi:
+  1. `Abbott is a member of the Nebraska Hall of Fame.`
+  2. `Edith Abbott … (September 26, 1876 – July 28, 1957) was an American economist, social worker, educator, and author.` (matches audit #1: Edith's heading/opening lost, so her bio reads as Grace's)
+  3. `In her teens, Addams had big dreams—to do something useful in the world.`
+  4. `Addams and another friend travelled to London without Starr, who was tied up.`
+  5. `But gifts from individuals supported the House from its first year and over…`
+- The other 47 unaligned lines are TOC / name-list entries (dot leaders, bullet lists): the TOC loss from audit #3.
+- Aligner quality: 140 aligned pairs, mean cosine 0.855, 0 weak pairs below the provisional 0.55 cut-off. `ALIGN_MIN_COSINE` stays provisional until the editor approves pages for calibration.
+- G3 found 1 fragment (`संगठन यह जीर्ण-शीर्ण हवेली…`, spliced across the p.19/20 break). The audit reported 10 orphans; the sentence-level G3 filters sentences of ≤6 words, so short orphans such as `उन्हें क्रमशः` are not yet counted. **Not reproduced within ±10%; G3 needs a block-level pass (next harness task).**
+- G6 glued wraps: 431 on pp.11–20 vs audit 383 (+12.5%), 472 on all pages. The audit gave no counting rule and used the iLovePDF copy; definition used here = Devanagari-to-Devanagari wrap inside one block with no U+0020. **Not reproduced within ±10%.**
+
+## Harness acceptance status
+
+| Audit baseline | Harness | Within ±10%? |
+|---|---|---|
+| 26.5% glyphs <7 pt (pp.11–20) | 26.1% (all pages) | yes |
+| 9 foreign-script chars | 9 | yes |
+| 10 orphan fragments | 1 | **no** (G3 short-orphan rule pending) |
+| 383 glued line-wraps | 431 (pp.11–20) | **no** (+12.5%) |
+| Abbott rendered 2 ways | G7 not built | pending |
+| TOC sections missing | G9 not built (47 TOC lines unaligned in G2) | pending |
+
+Harness is therefore **not yet accepted**.
 
 ## Open questions for the owner (no change made until answered)
 
