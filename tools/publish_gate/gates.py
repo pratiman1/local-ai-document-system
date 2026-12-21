@@ -6,6 +6,8 @@ PENDING means not implemented yet; it NEVER counts as a pass.
 from __future__ import annotations
 
 import re
+
+import numpy as np
 import unicodedata
 from collections import Counter
 from typing import Any, Dict, List, Optional
@@ -266,26 +268,108 @@ def source_numbers_text(pdf_path: str) -> str:
     return "\n".join(kept)
 
 
-def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None) -> Dict[str, Any]:
+# ---------------------------------------------------------------- G6
+def _pdftotext_pages(pdf_path: str) -> Optional[List[str]]:
+    import shutil
+    import subprocess
+
+    exe = shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
+    try:
+        proc = subprocess.run([exe, "-enc", "UTF-8", pdf_path, "-"], capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [unicodedata.normalize("NFC", p) for p in proc.stdout.decode("utf-8", "replace").split("\f")]
+
+
+def _is_deva_letter(ch: str) -> bool:
+    return 0x0900 <= ord(ch) <= 0x097F and ch not in "\u0964\u0965"
+
+
+def count_glued_wraps(pdf_path: str) -> int:
+    """Consecutive lines of the same block where Devanagari ends one line and starts the next
+    with no real U+0020 between them (audit examples: जिन्होंनेविशेष)."""
+    import pymupdf
+
+    n = 0
+    doc = pymupdf.open(pdf_path)
+    try:
+        for page in doc:
+            for b in page.get_text("rawdict").get("blocks", []):
+                lines = b.get("lines", [])
+                for i in range(len(lines) - 1):
+                    chars = [c["c"] for sp in lines[i]["spans"] for c in sp["chars"]]
+                    if not chars:
+                        continue
+                    last = chars[-1]
+                    if last.isspace() or last in "-\u2010\u2011\u00ad":
+                        continue
+                    nxt = [c["c"] for sp in lines[i + 1]["spans"] for c in sp["chars"]]
+                    if nxt and not nxt[0].isspace() and _is_deva_letter(last) and _is_deva_letter(nxt[0]):
+                        n += 1
+    finally:
+        doc.close()
+    return n
+
+
+def g6_text_layer(pdf_path: str) -> Dict[str, Any]:
+    from difflib import SequenceMatcher
+
+    from .extract import page_texts
+
+    pt = _pdftotext_pages(pdf_path)
+    if pt is None:
+        return pending("G6", "Text layer", "pdftotext not available")
+    mu = page_texts(pdf_path)
+    ws = re.compile(r"\s+")
+    tot = err = 0
+    words_pt = words_mu = 0
+    for a, b in zip(pt, mu):
+        a_c, b_c = ws.sub("", a), ws.sub("", b)
+        tot += max(len(a_c), len(b_c))
+        if a_c != b_c:
+            err += int(round((1.0 - SequenceMatcher(None, a_c, b_c, autojunk=False).ratio()) * max(len(a_c), len(b_c))))
+        words_pt += len(a.split())
+        words_mu += len(b.split())
+    cer = err / tot if tot else 0.0
+    glued = count_glued_wraps(pdf_path)
+    ok = cer <= 0.001 and words_pt == words_mu and glued == 0
+    return _result(
+        "G6", "Text layer", "PASS" if ok else "FAIL", glued,
+        {
+            "cer_pdftotext_vs_pymupdf": round(cer, 5),
+            "word_count_pdftotext": words_pt,
+            "word_count_pymupdf": words_mu,
+            "word_parity": words_pt == words_mu,
+            "glued_line_wraps": glued,
+            "limits": {"cer": 0.001, "word_parity": True, "glued": 0},
+            "note": "compares two extractors; comparison with the document model is added with WP4",
+        },
+    )
+
+
+def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None, embed_fn=None) -> Dict[str, Any]:
     spans = load_spans(output_pdf)
     sizes = page_sizes(output_pdf)
     rules = page_rules(output_pdf)
     out_text = full_text(output_pdf)
     src_text = source_numbers_text(source_pdf)
+    g2, g3 = g2_g3_alignment(source_pdf, output_pdf, embed_fn)
     gates = {
         "G1": g1_script_purity(out_text),
-        "G2": pending("G2", "Completeness", "needs LaBSE sentence alignment (dependency not installed yet)"),
-        "G3": pending("G3", "Fragments", "needs G2 alignment; heuristic count in details"),
+        "G2": g2,
+        "G3": g3,
         "G4": g4_type_size(spans, sizes),
         "G5": g5_collisions(spans, sizes, rules),
-        "G6": pending("G6", "Text layer", "needs pdftotext (poppler) + document model"),
+        "G6": g6_text_layer(output_pdf),
         "G7": pending("G7", "Consistency", "needs locked bible"),
         "G8": g8_numbers(src_text, out_text),
         "G9": pending("G9", "TOC", "TOC structure check not implemented yet"),
         "G10": g10_leftover_latin(out_text, extra_allow),
         "G11": pending("G11", "Engineering", "run pytest suite separately"),
     }
-    gates["G3"]["details"]["heuristic_unterminated_paragraphs"] = fragment_heuristic(output_pdf)
+    gates["G3"].setdefault("details", {})["heuristic_unterminated_blocks"] = fragment_heuristic(output_pdf)
     implemented = [g for g in gates.values() if g["status"] != "PENDING"]
     return {
         "source": source_pdf,
@@ -298,3 +382,35 @@ def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None)
             "all_gates_passed": all(g["status"] == "PASS" for g in gates.values()),
         },
     }
+
+
+def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None):
+    """Returns (G2, G3). PENDING (never PASS) when the embedder cannot load."""
+    from . import align as al
+    from .extract import body_text
+
+    try:
+        src = al.split_sentences_en(body_text(source_pdf))
+        tgt = al.split_sentences_hi(body_text(output_pdf))
+        res = al.align(src, tgt, embed_fn or al.labse_embed)
+    except Exception as exc:  # model missing / offline: report, never pass silently
+        why = f"alignment unavailable: {type(exc).__name__}: {exc}"
+        return pending("G2", "Completeness", why), pending("G3", "Fragments", why)
+    unal = res["unaligned_src"]
+    cos = [p["cos"] for p in res["pairs"]]
+    d2 = {
+        "source_sentences": len(src),
+        "target_sentences": len(tgt),
+        "aligned_pairs": len(res["pairs"]),
+        "weak_pairs_below_min_cosine": len(res.get("weak_pairs", [])),
+        "min_cosine_used": al.ALIGN_MIN_COSINE,
+        "cosine_mean": round(float(np.mean(cos)), 4) if cos else None,
+        "unaligned_source_examples": [src[k][:90] for k in unal[:12]],
+        "length_band": "not calibrated: needs approved pages from the editor",
+    }
+    g2 = _result("G2", "Completeness", "FAIL" if unal else "PENDING", len(unal), d2)
+    if not unal:
+        g2["details"]["reason"] = "0 unaligned, but the paragraph length band is not calibrated yet"
+    frs = al.fragments(src, tgt, res)
+    g3 = _result("G3", "Fragments", "PASS" if not frs else "FAIL", len(frs), {"examples": frs[:15]})
+    return g2, g3

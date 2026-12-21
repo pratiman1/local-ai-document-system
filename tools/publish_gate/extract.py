@@ -73,3 +73,22 @@ def page_texts(pdf_path: str) -> List[str]:
         return [unicodedata.normalize("NFC", p.get_text()) for p in doc]
     finally:
         doc.close()
+
+
+def body_text(pdf_path: str, header_frac: float = 0.08, footer_frac: float = 0.08) -> str:
+    """Body-zone text only (running heads/folios dropped), blocks joined with a space, NFC."""
+    parts: list = []
+    doc = pymupdf.open(pdf_path)
+    try:
+        for page in doc:
+            h = page.rect.height
+            for b in page.get_text("blocks"):
+                cy = (b[1] + b[3]) / 2.0
+                if cy < h * header_frac or cy > h * (1.0 - footer_frac):
+                    continue
+                t = " ".join(str(b[4]).split())
+                if t:
+                    parts.append(t)
+    finally:
+        doc.close()
+    return unicodedata.normalize("NFC", " ".join(parts))
