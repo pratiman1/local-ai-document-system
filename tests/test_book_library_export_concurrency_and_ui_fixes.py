@@ -182,3 +182,21 @@ def test_multibook_display_suffix_filename_handling(tmp_path: Path) -> None:
     call_block = web_src[start_idx : start_idx + 400]
     assert "original_filename=uploaded_file.name" in call_block
     assert "original_filename=_job_display_name" not in call_block
+
+
+def test_start_new_translation_callback_wired_to_clear_studio_state() -> None:
+    web_src = Path("web_app.py").read_text(encoding="utf-8")
+    assert "def _reset_active_translation_workspace() -> None:" in web_src
+    fn_idx = web_src.index("def _reset_active_translation_workspace() -> None:")
+    fn_block = web_src[fn_idx : fn_idx + 650]
+    for key in (
+        "_hide_journey_card_jid",
+        "active_journey_job_id",
+        "processed_bundle",
+        "multi_bundle",
+        "studio_local_bundle",
+    ):
+        assert key in fn_block
+    ws_idx = web_src.index("render_guided_outcome_workspace(")
+    ws_block = web_src[ws_idx : ws_idx + 900]
+    assert "on_start_new_translation=_reset_active_translation_workspace" in ws_block

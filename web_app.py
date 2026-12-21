@@ -12445,6 +12445,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if _hub_trunc_warn:
             st.warning(_hub_trunc_warn)
 
+        def _reset_active_translation_workspace() -> None:
+            _prev_jid = str(_focus_job.get("id") or "") if isinstance(_focus_job, dict) else ""
+            if _prev_jid:
+                st.session_state["_hide_journey_card_jid"] = _prev_jid
+            for _rk in (
+                "active_journey_job_id",
+                "active_bg_job_id",
+                "active_studio_bg_job_id",
+                "processed_bundle",
+                "multi_bundle",
+                "studio_local_bundle",
+                "studio_book_ai_result",
+                "word_active_page",
+            ):
+                st.session_state.pop(_rk, None)
+
         render_guided_outcome_workspace(
             st,
             job_record=_focus_job,
@@ -12461,6 +12477,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             original_image_bytes=_fresh_hub.get("original_image_bytes"),
             on_generate_final_artifacts=_generate_and_save_final_outcome,
             on_open_in_studio=_hydrate_job_into_studio,
+            on_start_new_translation=_reset_active_translation_workspace,
             on_resume_worker=_dock_resume_worker,
             on_resume_paused_job=_dock_resume_paused,
             on_pause_job=_dock_pause_job,
