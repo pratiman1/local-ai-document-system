@@ -6702,6 +6702,17 @@ def _render_word_studio_tab(
     def _jump_to_page(target_pn: int) -> None:
         st.session_state["word_active_page"] = int(target_pn)
 
+    # All-Languages 9-Category Translation QA Review Dashboard & Terminology Manager
+    from services.qa_review_ui import render_studio_qa_and_terminology_panel as _render_qa_panel
+    _render_qa_panel(
+        st,
+        active_bundle=active_bundle,
+        current_user=current_user,
+        sync_bundle_fn=_persist_manual_bundle,
+        storage_base_dir=storage_manager.base_dir,
+        key_suffix=f"{lang_key}",
+    )
+
     def _page_status_label(pn: int) -> str:
         pg = next((x for x in pages if int(x["page_number"]) == pn), None)
         if not pg:
