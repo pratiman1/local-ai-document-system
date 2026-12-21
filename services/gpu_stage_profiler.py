@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -74,6 +75,21 @@ def parse_nvidia_smi_csv_line(line: str) -> Optional[Dict[str, float]]:
         "vram_used_mib": vram_mib,
         "power_w": power_w,
     }
+
+
+def _sample_host_cpu_pct() -> float:
+    """Samples host CPU utilization percentage (stdlib fallback when psutil is absent)."""
+    try:
+        import psutil
+        return round(float(psutil.cpu_percent(interval=None)), 1)
+    except Exception as _ps_exc:
+        logger.debug("psutil unavailable for CPU sampling (%s); using loadavg.", _ps_exc)
+    try:
+        load1 = float(os.getloadavg()[0])
+        cpus = max(1, int(os.cpu_count() or 1))
+        return round(min(100.0, (load1 / float(cpus)) * 100.0), 1)
+    except (OSError, AttributeError):
+        return 0.0
 
 
 def _default_query_nvidia_smi() -> Optional[Dict[str, float]]:
@@ -247,13 +263,19 @@ class GpuStageProfiler:
 
     def _collect_one_sample(self) -> None:
         reading = self._smi_sampler_fn()
+        cpu_pct = _sample_host_cpu_pct()
         if reading is None:
-            return
+            reading = {
+                "gpu_util_pct": 0.0,
+                "mem_util_pct": 0.0,
+                "vram_used_mib": 0.0,
+                "power_w": 0.0,
+            }
         with self._lock:
             t0 = self._started_at if self._started_at is not None else self._clock()
             rel_t = round(max(0.0, self._clock() - t0), 3)
             st_name = str(self._stage_stack[-1][0]) if self._stage_stack else "other"
-            self._samples.append({"t_s": rel_t, "stage": st_name, **reading})
+            self._samples.append({"t_s": rel_t, "stage": st_name, "cpu_util_pct": cpu_pct, **reading})
 
     def _sampler_loop(self) -> None:
         while not self._stop_ev.wait(self.sample_interval_s):
@@ -272,11 +294,15 @@ class GpuStageProfiler:
                 "vram_peak_mib": 0.0,
                 "power_avg_w": 0.0,
                 "power_peak_w": 0.0,
+                "cpu_util_avg_pct": 0.0,
+                "cpu_util_peak_pct": 0.0,
+                "cpu_count": int(os.cpu_count() or 1),
             }
         gu = [float(s.get("gpu_util_pct", 0.0)) for s in samples]
         mu = [float(s.get("mem_util_pct", 0.0)) for s in samples]
         vr = [float(s.get("vram_used_mib", 0.0)) for s in samples]
         pw = [float(s.get("power_w", 0.0)) for s in samples]
+        cp = [float(s.get("cpu_util_pct", 0.0)) for s in samples]
         return {
             "sample_count": n,
             "gpu_util_avg_pct": round(sum(gu) / n, 1),
@@ -286,6 +312,9 @@ class GpuStageProfiler:
             "vram_peak_mib": round(max(vr), 1),
             "power_avg_w": round(sum(pw) / n, 1),
             "power_peak_w": round(max(pw), 1),
+            "cpu_util_avg_pct": round(sum(cp) / n, 1),
+            "cpu_util_peak_pct": round(max(cp), 1),
+            "cpu_count": int(os.cpu_count() or 1),
         }
 
     def summary(self) -> Dict[str, Any]:

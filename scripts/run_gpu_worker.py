@@ -528,10 +528,43 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
 
         ocr_clean_res = clean_ocr_and_deduplicate_pages(extracted_pages)
         extracted_pages = ocr_clean_res["pages"]
+        from services.front_matter_guard import (
+            postclean_front_matter_translation,
+            preclean_front_matter_source,
+        )
+        for _idx_fm, _pg_fm in enumerate(extracted_pages, start=1):
+            _pn_fm = int(_pg_fm.get("page_number", _idx_fm))
+            _raw_fm = str(_pg_fm.get("cleaned_text") or _pg_fm.get("text") or "")
+            _cln_fm = preclean_front_matter_source(_raw_fm, page_number=_pn_fm)
+            if _cln_fm != _raw_fm:
+                if "cleaned_text" in _pg_fm:
+                    _pg_fm["cleaned_text"] = _cln_fm
+                else:
+                    _pg_fm["text"] = _cln_fm
         book_bible_entities = extract_book_bible_entities(extracted_pages, min_freq=2, max_terms=40)
         book_bible_block = format_book_bible_prompt_block(book_bible_entities)
         total_pages = len(extracted_pages)
         lang_span = 0.84 / max(1, total_langs)
+        _manifest_lock = threading.Lock()
+        _stage5_futures: List[Any] = []
+        from concurrent.futures import ThreadPoolExecutor
+        _cpu_overlap_pool = ThreadPoolExecutor(
+            max_workers=2 if total_langs >= 2 else 1,
+            thread_name_prefix="h100-cpu-overlap",
+        )
+        _eff_worker_polish_mode = (
+            "off"
+            if str(literary_polish_mode or "").strip().lower() == "publisher_transcreation"
+            else literary_polish_mode
+        )
+        stage_profiler.set_counter(
+            "cpu_render_overlap_enabled",
+            1 if total_langs >= 2 else 0,
+        )
+        stage_profiler.set_counter(
+            "host_cpu_count",
+            int(os.cpu_count() or 1),
+        )
 
         for lang_idx, tgt_lang in enumerate(target_langs, start=1):
             _check_cancelled()
@@ -818,6 +851,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             final_raw, target_lang=tgt_lang, source_text=orig_text
                         )
                         final_text = _lang_entity_mem.enforce_consistency(orig_text, gram_res["corrected_text"], page_number=p_num)
+                        final_text = postclean_front_matter_translation(
+                            orig_text, final_text, target_lang=tgt_lang, page_number=p_num
+                        )
                         if re.search(r"\b(?:contd|continued)\s*(?:\.\.\.|…)", orig_text, re.IGNORECASE) and tgt_lang == "tel":
                             final_text = re.sub(r"అయినప్పటికీ\s*(?:\.\.\.|…)", "కొనసాగింపు...", final_text)
                         w_pt, h_pt = 595.0, 842.0
@@ -860,8 +896,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
 
                 pub_qual = run_literary_copy_editor_pass(
                     aligned_pages,
+                    source_lang=source_lang,
                     target_lang=tgt_lang,
-                    mode=literary_polish_mode,
+                    mode=_eff_worker_polish_mode,
                     domain_profile=domain_profile,
                     book_bible_block=book_bible_block,
                 )
@@ -962,107 +999,130 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     worker_tm.put_many(tenant_id, list(seed_pairs.items()), is_human_locked=False)
 
                 # ---- Stage 5: Exact-Layout Deliverable Reconstruction ----
-                stage_profiler.switch_stage("pdf_build")
-                _check_cancelled()
-                _update_progress(
-                    lang_base + lang_span * 0.90,
-                    f"H100 Worker — {lang_name} Stage 5/5: Building exact-layout deliverable...",
-                    stage_num=5,
-                    completed=total_pages,
-                    total=total_pages,
-                )
-
-                def _batch_cb_exact(texts_in: List[str], _tr=translator, _src=source_lang, _tgt=tgt_lang) -> List[str]:
+                # For multi-language runs, overlap Language k's CPU Stage-5 render on the 20-vCPU pool
+                # while the H100 immediately begins GPU Stage-2 neural translation for Language k+1.
+                def _run_stage5_build(
+                    _tgt_lang: str = tgt_lang,
+                    _lang_name: str = lang_name,
+                    _lang_base: float = lang_base,
+                    _lang_span: float = lang_span,
+                    _aligned_pages: List[Dict[str, Any]] = aligned_pages,
+                    _units_by_page: Dict[int, List[Dict[str, Any]]] = dict(units_by_page),
+                    _draft_json_name: str = draft_json_name,
+                    _ocr_cnt: int = ocr_pages_count,
+                    _dir_cnt: int = direct_pages_count,
+                ) -> None:
+                    stage_profiler.switch_stage("pdf_build")
                     _check_cancelled()
-                    if hasattr(_tr, "translate_batch"):
-                        outs = _tr.translate_batch(texts_in, source=_src, target=_tgt, max_length=512)
-                        return [str(getattr(o, "translated_text", o)) for o in outs]
-                    return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
-
-                setattr(
-                    _batch_cb_exact,
-                    "_is_ct2_cuda",
-                    bool(
-                        getattr(translator, "_ct2_translator", None) is not None
-                        and getattr(translator, "_device", None) == "cuda"
-                    ),
-                )
-
-                pref_fmt = preferred_output_format.strip().lower()
-                in_ext_norm = ext.lstrip(".").lower()
-                want_alt = (
-                    pref_fmt in SUPPORTED_OUTPUT_FORMATS
-                    and pref_fmt != "same_as_input"
-                    and pref_fmt != in_ext_norm
-                    and not (in_ext_norm in ("jpg", "jpeg", "png") and pref_fmt == "pdf")
-                )
-                if want_alt:
-                    exact_res = render_structured_document(
-                        aligned_pages,
-                        output_format=pref_fmt,
-                        target_lang=tgt_lang,
-                        doc_stem=doc_stem,
-                        book_title=clean_book_ctx.replace("_", " "),
-                        source_pdf_path=str(input_pdf_path),
+                    _update_progress(
+                        _lang_base + _lang_span * 0.90,
+                        f"H100 Worker — {_lang_name} Stage 5/5: Building exact-layout deliverable...",
+                        stage_num=5,
+                        completed=total_pages,
+                        total=total_pages,
                     )
-                else:
-                    exact_copy_pages = [
-                        {**p, "units": units_by_page.get(int(p["page_number"]), [])}
-                        for p in aligned_pages
-                    ]
-                    exact_deadline = time.monotonic() + (180.0 + 4.0 * float(max(1, len(aligned_pages))))
-                    exact_res = build_universal_exact_copy(
-                        original_filename=original_filename,
-                        original_file_bytes=file_bytes,
-                        source_pdf_path=str(input_pdf_path),
-                        translate_texts_fn=_batch_cb_exact,
-                        translated_pages=exact_copy_pages,
-                        source_lang=source_lang,
-                        target_lang=tgt_lang,
-                        doc_stem=doc_stem,
-                        domain=domain_profile,
-                        tenant_id=tenant_id,
-                        tm_cache=worker_tm,
-                        translate_images=translate_images,
-                        progress_cb=lambda sf, sm: _update_progress(
-                            min(0.99, lang_base + lang_span * (0.90 + 0.09 * max(0.0, min(1.0, float(sf))))),
-                            f"H100 Worker — {lang_name}: {sm}",
-                            stage_num=5,
-                            completed=total_pages,
-                            total=total_pages,
+
+                    def _batch_cb_exact(texts_in: List[str], _tr=translator, _src=source_lang, _tgt=_tgt_lang) -> List[str]:
+                        _check_cancelled()
+                        if hasattr(_tr, "translate_batch"):
+                            outs = _tr.translate_batch(texts_in, source=_src, target=_tgt, max_length=512)
+                            return [str(getattr(o, "translated_text", o)) for o in outs]
+                        return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
+
+                    setattr(
+                        _batch_cb_exact,
+                        "_is_ct2_cuda",
+                        bool(
+                            getattr(translator, "_ct2_translator", None) is not None
+                            and getattr(translator, "_device", None) == "cuda"
                         ),
-                        cancel_check=lambda: cancel_flag.exists(),
-                        deadline_monotonic=exact_deadline,
                     )
 
-                deliv_name = sanitize_stem(Path(exact_res["filename"]).stem) + Path(exact_res["filename"]).suffix.lower()
-                deliv_path = out_dir / deliv_name
-                deliv_bytes = bytes(exact_res["bytes"])
-                atomic_write_bytes(deliv_path, deliv_bytes)
+                    pref_fmt = preferred_output_format.strip().lower()
+                    in_ext_norm = ext.lstrip(".").lower()
+                    want_alt = (
+                        pref_fmt in SUPPORTED_OUTPUT_FORMATS
+                        and pref_fmt != "same_as_input"
+                        and pref_fmt != in_ext_norm
+                        and not (in_ext_norm in ("jpg", "jpeg", "png") and pref_fmt == "pdf")
+                    )
+                    if want_alt:
+                        exact_res = render_structured_document(
+                            _aligned_pages,
+                            output_format=pref_fmt,
+                            target_lang=_tgt_lang,
+                            doc_stem=doc_stem,
+                            book_title=clean_book_ctx.replace("_", " "),
+                            source_pdf_path=str(input_pdf_path),
+                        )
+                    else:
+                        exact_copy_pages = [
+                            {**p, "units": _units_by_page.get(int(p["page_number"]), [])}
+                            for p in _aligned_pages
+                        ]
+                        exact_deadline = time.monotonic() + (180.0 + 4.0 * float(max(1, len(_aligned_pages))))
+                        exact_res = build_universal_exact_copy(
+                            original_filename=original_filename,
+                            original_file_bytes=file_bytes,
+                            source_pdf_path=str(input_pdf_path),
+                            translate_texts_fn=_batch_cb_exact,
+                            translated_pages=exact_copy_pages,
+                            source_lang=source_lang,
+                            target_lang=_tgt_lang,
+                            doc_stem=doc_stem,
+                            domain=domain_profile,
+                            tenant_id=tenant_id,
+                            tm_cache=worker_tm,
+                            translate_images=translate_images,
+                            progress_cb=lambda sf, sm: _update_progress(
+                                min(0.99, _lang_base + _lang_span * (0.90 + 0.09 * max(0.0, min(1.0, float(sf))))),
+                                f"H100 Worker — {_lang_name}: {sm}",
+                                stage_num=5,
+                                completed=total_pages,
+                                total=total_pages,
+                            ),
+                            cancel_check=lambda: cancel_flag.exists(),
+                            deadline_monotonic=exact_deadline,
+                        )
 
-                manifest_files.append({
-                    "kind": "deliverable",
-                    "target_lang": tgt_lang,
-                    "filename": deliv_name,
-                    "mime": exact_res.get("mime", "application/pdf"),
-                    "format_ext": exact_res.get("format_ext", ".pdf"),
-                    "size_bytes": len(deliv_bytes),
-                    "sha256": hashlib.sha256(deliv_bytes).hexdigest(),
-                    "preserved_images": int(exact_res.get("preserved_images", 0)),
-                    "translated_images_count": int(exact_res.get("translated_images_count", 0)),
-                    "translated_image_labels_count": int(exact_res.get("translated_image_labels_count", 0)),
-                    "truncated_pages": list(exact_res.get("truncated_pages") or []),
-                    "truncation_warning": str(exact_res.get("truncation_warning") or ""),
-                })
-                languages_summary[tgt_lang] = {
-                    "target_lang": tgt_lang,
-                    "deliverable_filename": deliv_name,
-                    "editable_json_filename": draft_json_name,
-                    "page_count": len(aligned_pages),
-                    "ocr_pages": ocr_pages_count,
-                    "direct_pages": direct_pages_count,
-                    "truncated_pages": list(exact_res.get("truncated_pages") or []),
-                }
+                    deliv_name = sanitize_stem(Path(exact_res["filename"]).stem) + Path(exact_res["filename"]).suffix.lower()
+                    deliv_path = out_dir / deliv_name
+                    deliv_bytes = bytes(exact_res["bytes"])
+                    atomic_write_bytes(deliv_path, deliv_bytes)
+
+                    with _manifest_lock:
+                        manifest_files.append({
+                            "kind": "deliverable",
+                            "target_lang": _tgt_lang,
+                            "filename": deliv_name,
+                            "mime": exact_res.get("mime", "application/pdf"),
+                            "format_ext": exact_res.get("format_ext", ".pdf"),
+                            "size_bytes": len(deliv_bytes),
+                            "sha256": hashlib.sha256(deliv_bytes).hexdigest(),
+                            "preserved_images": int(exact_res.get("preserved_images", 0)),
+                            "translated_images_count": int(exact_res.get("translated_images_count", 0)),
+                            "translated_image_labels_count": int(exact_res.get("translated_image_labels_count", 0)),
+                            "truncated_pages": list(exact_res.get("truncated_pages") or []),
+                            "truncation_warning": str(exact_res.get("truncation_warning") or ""),
+                        })
+                        languages_summary[_tgt_lang] = {
+                            "target_lang": _tgt_lang,
+                            "deliverable_filename": deliv_name,
+                            "editable_json_filename": _draft_json_name,
+                            "page_count": len(_aligned_pages),
+                            "ocr_pages": _ocr_cnt,
+                            "direct_pages": _dir_cnt,
+                            "truncated_pages": list(exact_res.get("truncated_pages") or []),
+                        }
+
+                if total_langs >= 2:
+                    _stage5_futures.append(_cpu_overlap_pool.submit(_run_stage5_build))
+                else:
+                    _run_stage5_build()
+
+        for _s5_fut in _stage5_futures:
+            _s5_fut.result()
+        _cpu_overlap_pool.shutdown(wait=True)
 
         gpu_stage_telemetry = stage_profiler.stop()
 
