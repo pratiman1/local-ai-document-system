@@ -323,3 +323,150 @@ def test_meta_note_stripping_website_vol1_and_folio_safety_guard() -> None:
         transport_fn=lambda _p: "वह 1934 से एक लॉबिस्ट के रूप में सक्रिय रहीं।",
     )
     assert res_bad["safety_rejected"] == 1
+
+
+def test_local_hf_translator_reads_dict_hardware_profile_cuda_and_bf16(monkeypatch, tmp_path: Path) -> None:
+    import contextlib
+    import sys
+    import types
+    from services.translation_models import LocalHFTranslator
+
+    model_dir = tmp_path / "sarvam-translate"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    recorded = {}
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def is_bf16_supported() -> bool:
+            return True
+
+    fake_torch = types.SimpleNamespace(
+        float32="fp32",
+        float16="fp16",
+        bfloat16="bf16",
+        cuda=_FakeCuda(),
+        inference_mode=contextlib.nullcontext,
+    )
+
+    class _FakeTok:
+        padding_side = "right"
+        pad_token_id = None
+        eos_token_id = 2
+        eos_token = "</s>"
+        pad_token = None
+
+    class _FakeCausalModel:
+        def to(self, dev):
+            recorded["device"] = dev
+            return self
+
+        def eval(self):
+            recorded["eval"] = True
+            return self
+
+    class _FakeAutoTok:
+        @staticmethod
+        def from_pretrained(path, local_files_only=True):
+            return _FakeTok()
+
+    class _FakeSeq2Seq:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            raise RuntimeError("not seq2seq")
+
+    class _FakeCausal:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            recorded["torch_dtype"] = kwargs.get("torch_dtype")
+            return _FakeCausalModel()
+
+    fake_tf = types.SimpleNamespace(
+        AutoTokenizer=_FakeAutoTok,
+        AutoModelForSeq2SeqLM=_FakeSeq2Seq,
+        AutoModelForCausalLM=_FakeCausal,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setattr(
+        "services.hardware_accelerator.detect_hardware_profile",
+        lambda: {"device": "cuda", "bf16_supported": True},
+    )
+
+    tr = LocalHFTranslator(
+        model_id="sarvam_translate",
+        display_name="Sarvam-Translate",
+        model_dir=model_dir,
+    )
+    tr._ensure_loaded()
+    assert tr._device == "cuda"
+    assert recorded["device"] == "cuda"
+    assert recorded["torch_dtype"] == "bf16"
+    assert tr._is_causal_lm is True
+    assert tr._tokenizer.padding_side == "left"
+    assert tr._tokenizer.pad_token == "</s>"
+
+
+def test_local_hf_translator_cuda_translate_batch_uses_single_batched_generate(monkeypatch, tmp_path: Path) -> None:
+    import contextlib
+    import sys
+    import types
+    from services.translation_models import LocalHFTranslator
+
+    model_dir = tmp_path / "sarvam-translate"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    fake_torch = types.SimpleNamespace(inference_mode=contextlib.nullcontext)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    calls = {"generate": 0}
+
+    class _FakeTensor:
+        def __init__(self, rows):
+            self.rows = rows
+            self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+        def to(self, dev):
+            return self
+
+    class _FakeBatchTok:
+        pad_token_id = 0
+
+        def __call__(self, prompts, return_tensors="pt", padding=True, truncation=True, max_length=1024):
+            return {"input_ids": _FakeTensor([[1, 2, 3] for _ in prompts])}
+
+        def batch_decode(self, rows, skip_special_tokens=True):
+            assert all(len(r) == 2 for r in rows)
+            return [f"HI_{r[0]}_{r[1]}" for r in rows]
+
+    class _FakeBatchModel:
+        def generate(self, **kwargs):
+            calls["generate"] += 1
+            n = kwargs["input_ids"].shape[0]
+            return [[1, 2, 3, 10 + i, 20 + i] for i in range(n)]
+
+    tr = LocalHFTranslator(
+        model_id="sarvam_translate",
+        display_name="Sarvam-Translate",
+        model_dir=model_dir,
+    )
+    tr._tokenizer = _FakeBatchTok()
+    tr._model = _FakeBatchModel()
+    tr._device = "cuda"
+    tr._is_causal_lm = True
+
+    outs = tr.translate_batch(["One", "", "Two", "Three", "Four"], source="eng", target="hin", batch_size=4)
+    assert calls["generate"] == 1
+    assert outs[1].translated_text == ""
+    assert [o.translated_text for o in (outs[0], outs[2], outs[3], outs[4])] == [
+        "HI_10_20",
+        "HI_11_21",
+        "HI_12_22",
+        "HI_13_23",
+    ]

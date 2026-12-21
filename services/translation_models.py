@@ -21,6 +21,7 @@ from __future__ import annotations
 import gc
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,6 +40,7 @@ from translation.script_guard import verify_target_script
 from translation.translator_factory import get_translator
 
 _DEFAULT_MODELS_ROOT = Path(__file__).resolve().parents[1] / "models"
+logger = logging.getLogger(__name__)
 
 DEFAULT_OLLAMA_MODELS: tuple[str, ...] = (
     "tiny-aya:3.35b",
@@ -426,14 +428,28 @@ class LocalHFTranslator(Translator):
             try:
                 from services.hardware_accelerator import detect_hardware_profile
                 hw = detect_hardware_profile()
-                if hw.device_type == "cuda":
+                hw_dev = (
+                    str(hw.get("device") or "").strip().lower()
+                    if isinstance(hw, dict)
+                    else str(getattr(hw, "device_type", "cpu")).strip().lower()
+                )
+                if hw_dev == "cuda":
                     device = "cuda"
-                    torch_dtype = torch.bfloat16 if getattr(torch.cuda, "is_bf16_supported", lambda: False)() else torch.float16
-                elif hw.device_type == "mps":
+                    bf16_ok = (
+                        bool(hw.get("bf16_supported"))
+                        if isinstance(hw, dict)
+                        else bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+                    )
+                    torch_dtype = torch.bfloat16 if bf16_ok else torch.float16
+                elif hw_dev == "mps":
                     device = "mps"
                     torch_dtype = torch.float16
-            except Exception:
-                pass
+            except Exception as hw_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident("services.translation_models", "hf_local_hw_detect", hw_exc, severity="warning")
+                if getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
+                    device = "cuda"
+                    torch_dtype = torch.bfloat16 if getattr(torch.cuda, "is_bf16_supported", lambda: False)() else torch.float16
 
             load_kwargs: Dict[str, Any] = {"local_files_only": True, "torch_dtype": torch_dtype}
             if importlib.util.find_spec("accelerate") is not None:
@@ -447,14 +463,29 @@ class LocalHFTranslator(Translator):
                 self._model = AutoModelForCausalLM.from_pretrained(str(self.model_dir), **load_kwargs)
                 self._is_causal_lm = True
 
+            if self._is_causal_lm and self._tokenizer is not None:
+                self._tokenizer.padding_side = "left"
+                if (
+                    getattr(self._tokenizer, "pad_token_id", None) is None
+                    and getattr(self._tokenizer, "eos_token_id", None) is not None
+                ):
+                    self._tokenizer.pad_token = self._tokenizer.eos_token
+
             if hasattr(self._model, "to"):
                 try:
                     self._model = self._model.to(device)
-                except Exception:
+                except Exception as move_exc:
+                    from services.runtime_incident_store import record_runtime_incident
+                    record_runtime_incident("services.translation_models", f"hf_local_move_{device}", move_exc, severity="error")
+                    if device == "cuda" and os.environ.get("LOCALAI_NODE_ROLE", "").strip().lower() == "ephemeral_gpu_worker":
+                        raise TranslationError(
+                            f"Refusing silent CPU fallback on ephemeral GPU worker for {self.display_name}: {move_exc}"
+                        ) from move_exc
                     device = "cpu"
             if hasattr(self._model, "eval"):
                 self._model.eval()
             self._device = device
+            logger.info("Loaded %s on device=%s dtype=%s causal=%s", self.display_name, self._device, torch_dtype, self._is_causal_lm)
         except Exception as exc:
             raise TranslationError(f"Failed to load {self.display_name} from `{self.model_dir}`: {exc}") from exc
 
@@ -499,12 +530,18 @@ class LocalHFTranslator(Translator):
             input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else getattr(inputs, "input_ids", None)
             input_len = int(input_ids.shape[1]) if (input_ids is not None and hasattr(input_ids, "shape") and len(input_ids.shape) >= 2) else 0
 
+            import torch
+
             gen_kwargs: Dict[str, Any] = {
                 "max_new_tokens": max(64, min(1024, int(kwargs.get("max_new_tokens", 512)))),
                 "do_sample": False,
                 "repetition_penalty": 1.08,
             }
-            out_ids = self._model.generate(**inputs, **gen_kwargs)
+            pad_id = getattr(self._tokenizer, "pad_token_id", None)
+            if pad_id is not None:
+                gen_kwargs["pad_token_id"] = pad_id
+            with torch.inference_mode():
+                out_ids = self._model.generate(**inputs, **gen_kwargs)
             first_seq = out_ids[0]
             # CRITICAL (Phase 24): For CausalLM (Sarvam-Translate / Vāķ), slice off prompt tokens so source is never echoed!
             if self._is_causal_lm and input_len > 0 and len(first_seq) > input_len:
@@ -525,7 +562,76 @@ class LocalHFTranslator(Translator):
         target: str,
         **kwargs: Any,
     ) -> List[TranslationOutput]:
-        return [self.translate(t, source=source, target=target, **kwargs) for t in texts]
+        raw_texts = list(texts)
+        results: List[Optional[TranslationOutput]] = [None] * len(raw_texts)
+        non_empty: List[tuple[int, str]] = []
+        for idx, t in enumerate(raw_texts):
+            clean = (t or "").strip()
+            if not clean:
+                results[idx] = TranslationOutput(translated_text="", source_language=source, target_language=target)
+            else:
+                non_empty.append((idx, clean))
+        if not non_empty:
+            return [r for r in results if r is not None]
+
+        self._ensure_loaded()
+        if len(non_empty) <= 1 or self._device != "cuda":
+            for idx, clean in non_empty:
+                results[idx] = self.translate(clean, source=source, target=target, **kwargs)
+            return [r if r is not None else TranslationOutput(translated_text="", source_language=source, target_language=target) for r in results]
+
+        import torch
+
+        batch_size = max(1, min(32, int(kwargs.get("batch_size") or 16)))
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": max(64, min(1024, int(kwargs.get("max_new_tokens", 512)))),
+            "do_sample": False,
+            "repetition_penalty": 1.08,
+        }
+        pad_id = getattr(self._tokenizer, "pad_token_id", None)
+        if pad_id is not None:
+            gen_kwargs["pad_token_id"] = pad_id
+
+        for start in range(0, len(non_empty), batch_size):
+            chunk = non_empty[start:start + batch_size]
+            prompts = [self._build_prompt(txt, source, target) for _i, txt in chunk]
+            try:
+                inputs = self._tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=1024)
+                if isinstance(inputs, dict):
+                    inputs = {k: (v.to(self._device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+                input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else getattr(inputs, "input_ids", None)
+                padded_input_len = (
+                    int(input_ids.shape[1])
+                    if (input_ids is not None and hasattr(input_ids, "shape") and len(input_ids.shape) >= 2)
+                    else 0
+                )
+                with torch.inference_mode():
+                    out_ids = self._model.generate(**inputs, **gen_kwargs)
+                if self._is_causal_lm and padded_input_len > 0:
+                    gen_rows = [seq[padded_input_len:] if len(seq) > padded_input_len else seq for seq in out_ids]
+                else:
+                    gen_rows = list(out_ids)
+                decoded_rows = self._tokenizer.batch_decode(gen_rows, skip_special_tokens=True)
+                for (orig_idx, orig_txt), dec in zip(chunk, decoded_rows):
+                    clean_dec = str(dec or "").strip()
+                    if not clean_dec:
+                        results[orig_idx] = self.translate(orig_txt, source=source, target=target, **kwargs)
+                    else:
+                        results[orig_idx] = TranslationOutput(
+                            translated_text=clean_dec,
+                            source_language=source,
+                            target_language=target,
+                        )
+            except Exception as batch_exc:
+                from services.runtime_incident_store import record_runtime_incident
+                record_runtime_incident("services.translation_models", "hf_local_translate_batch", batch_exc, severity="warning")
+                for orig_idx, orig_txt in chunk:
+                    results[orig_idx] = self.translate(orig_txt, source=source, target=target, **kwargs)
+
+        return [
+            r if r is not None else TranslationOutput(translated_text="", source_language=source, target_language=target)
+            for r in results
+        ]
 
     def unload(self) -> None:
         self._model = None
