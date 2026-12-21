@@ -24,10 +24,15 @@ Human-Grade Publishing Pipeline addressing machine-translation & OCR artifacts:
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+logger = logging.getLogger(__name__)
+
+from config.language_profiles import get_language_profile
 from config.languages import SUPPORTED_LANGUAGES
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.local_ai_formatter import (
@@ -360,27 +365,132 @@ def score_human_readability(
 def build_literary_rewrite_prompt(
     target_lang: str,
     *,
+    source_lang: str = "eng",
     domain_profile: str = "general",
     book_bible_block: str = "",
+    glossary_block: str = "",
 ) -> str:
-    """Builds a publishing-house Literary Copy-Editor prompt for natural human-grade prose."""
-    lang_name = _resolve_language_name(target_lang)
-    sov_hint = (
-        f"Restructure any literal English Subject-Verb-Object phrasing into idiomatic, natural {lang_name} "
-        "Subject-Object-Verb prose. Fix gender, number, tense, and postposition agreement."
-        if (target_lang or "").strip().lower() != "eng"
-        else "Polish awkward phrasing into crisp, publication-grade literary English."
-    )
+    """Builds a bilingual, language-profile-driven Literary Copy-Editor prompt."""
+    profile = get_language_profile(target_lang)
+    src_name = _resolve_language_name(source_lang) if source_lang else "source language"
+    lang_name = profile.name or _resolve_language_name(target_lang)
     parts = [
-        f"You are a senior {lang_name} book copy-editor preparing a {domain_profile} manuscript for commercial publication.",
-        sov_hint,
-        "Eliminate mechanical machine-translation stiffness and remove duplicate/corrupted OCR fragments.",
-        "STRICTLY preserve all historical dates, numbers, statistics, proper nouns, and factual meaning.",
-        "Do NOT add new facts or commentary. Return ONLY the polished book page text.",
+        (
+            f"You are a senior bilingual {src_name}-to-{lang_name} book editor preparing a "
+            f"{domain_profile} manuscript for commercial publication."
+        ),
+        (
+            "Compare <source_text> and <draft_translation> side-by-side: "
+            "correct mistranslations, wrong word choices, omitted clauses, and added claims "
+            "so the meaning strictly matches <source_text>."
+        ),
+        profile.grammar_checklist,
+        (
+            "Translate idioms and expressions by meaning rather than word-for-word. "
+            "Eliminate mechanical machine-translation stiffness and keep paragraph flow natural and readable. "
+            "Keep transliteration of personal names, universities, and institutions consistent — "
+            "never translate proper names as ordinary words."
+        ),
+        (
+            "STRICTLY preserve all historical dates, numbers, statistics, citations, headings, list markers, "
+            "and factual meaning. Do NOT invent information, simplify, summarize, or add commentary. "
+            f"Return ONLY the polished {lang_name} translation with zero XML tags or notes."
+        ),
     ]
     if book_bible_block.strip():
         parts.append(book_bible_block.strip())
+    if glossary_block.strip():
+        parts.append(glossary_block.strip())
     return " ".join(parts)
+
+
+def _format_glossary_block(glossary: Optional[Dict[str, str]], max_terms: int = 40) -> str:
+    if not glossary:
+        return ""
+    pairs = []
+    for k, v in list(glossary.items())[:max_terms]:
+        sk = str(k or "").strip()
+        sv = str(v or "").strip()
+        if sk and sv:
+            pairs.append(f"{sk} => {sv}")
+    if not pairs:
+        return ""
+    return "Approved Terminology (use EXACTLY): " + "; ".join(pairs) + "."
+
+
+def _split_into_chunks(text: str, max_chunk_chars: int = 650) -> Tuple[List[str], str]:
+    clean_pt = (text or "").strip()
+    if not clean_pt:
+        return [], "\n\n"
+    if len(clean_pt) <= max_chunk_chars:
+        return [clean_pt], "\n\n"
+    for sep_pat, join_sep in ((r"\n\s*\n", "\n\n"), (r"\n", "\n"), (r"(?<=[।॥.!?۔])\s+", " ")):
+        parts = [p.strip() for p in re.split(sep_pat, clean_pt) if p.strip()]
+        if len(parts) > 1:
+            chunks: List[str] = []
+            cur = ""
+            for pr in parts:
+                if not cur:
+                    cur = pr
+                elif len(cur) + len(join_sep) + len(pr) <= max_chunk_chars:
+                    cur = f"{cur}{join_sep}{pr}"
+                else:
+                    chunks.append(cur)
+                    cur = pr
+            if cur:
+                chunks.append(cur)
+            if len(chunks) > 1:
+                return chunks, join_sep
+    return [clean_pt], "\n\n"
+
+
+def _align_source_target_chunks(
+    orig_text: str,
+    trans_text: str,
+    max_chunk_chars: int = 650,
+) -> Tuple[List[Tuple[str, str]], str]:
+    """
+    Aligns source and target paragraphs into `(src_chunk, tgt_chunk)` pairs so Pass-2
+    always sees the corresponding original text alongside the draft translation.
+    """
+    tgt_chunks, join_sep = _split_into_chunks(trans_text, max_chunk_chars=max_chunk_chars)
+    if not tgt_chunks:
+        return [], "\n\n"
+    clean_src = (orig_text or "").strip()
+    if not clean_src:
+        return [("", tc) for tc in tgt_chunks], join_sep
+
+    src_paras = [p.strip() for p in re.split(r"\n\s*\n", clean_src) if p.strip()]
+    if len(src_paras) <= 1:
+        src_paras = [p.strip() for p in clean_src.splitlines() if p.strip()]
+    if len(tgt_chunks) == 1:
+        return [(clean_src, tgt_chunks[0])], join_sep
+
+    # Proportional grouping preserves paragraph order even when line counts differ slightly
+    if len(src_paras) >= len(tgt_chunks):
+        n_src = len(src_paras)
+        n_tgt = len(tgt_chunks)
+        paired: List[Tuple[str, str]] = []
+        for idx, tc in enumerate(tgt_chunks):
+            lo = int(idx * n_src / n_tgt)
+            hi = int((idx + 1) * n_src / n_tgt)
+            hi = max(lo + 1, hi)
+            paired.append(("\n\n".join(src_paras[lo:hi]), tc))
+        return paired, join_sep
+
+    # Fewer source paragraphs than target chunks: fall back to sentence split proportionally
+    src_sents = [s.strip() for s in re.split(r"(?<=[.!?।॥۔])\s+", clean_src) if s.strip()]
+    if len(src_sents) >= len(tgt_chunks):
+        n_src = len(src_sents)
+        n_tgt = len(tgt_chunks)
+        paired_s: List[Tuple[str, str]] = []
+        for idx, tc in enumerate(tgt_chunks):
+            lo = int(idx * n_src / n_tgt)
+            hi = max(lo + 1, int((idx + 1) * n_src / n_tgt))
+            paired_s.append((" ".join(src_sents[lo:hi]), tc))
+        return paired_s, join_sep
+
+    return [(clean_src if idx == 0 else "", tc) for idx, tc in enumerate(tgt_chunks)], join_sep
 
 
 def _tail_context(text: str, max_chars: int = 240) -> str:
@@ -394,23 +504,26 @@ def run_literary_copy_editor_pass(
     pages: Sequence[Dict[str, Any]],
     *,
     target_lang: str = "hin",
+    source_lang: str = "eng",
     mode: str = "smart_flagged",
-    model_name: str = "qwen2.5:1.5b-instruct",
+    model_name: str = "",
     domain_profile: str = "general",
     book_bible_block: str = "",
-    quality_threshold: int = 80,
+    glossary: Optional[Dict[str, str]] = None,
+    quality_threshold: int = 88,
     max_polish_pages: int = 80,
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Scores every page for human readability and optionally runs the Pass 2 Literary Copy-Editor:
+    Scores every page for human readability and optionally runs the bilingual Pass 2
+    Literary Copy-Editor comparing `<source_text>` + `<draft_translation>` side-by-side:
       - `mode="off"`           : Scores pages only (0 LLM calls, instant).
-      - `mode="smart_flagged"` : Polishes ONLY pages scoring < `quality_threshold` (fast on CPU VPS).
-      - `mode="all_pages"`     : Polishes every page concurrently across `OLLAMA_NUM_PARALLEL` workers
-                                 using immutable Pass-1 2-sentence sliding context tails.
-    Every LLM rewrite is verified via `EnhanceSafetyChecker` so numbers/dates are never corrupted.
+      - `mode="smart_flagged"` : Polishes ONLY pages scoring < `quality_threshold` or with calques/drops.
+      - `mode="all_pages"`     : Polishes every page concurrently using sliding context tails.
+    Every LLM rewrite is verified via `EnhanceSafetyChecker` + sentence parity; any failed
+    or safety-rejected chunk is flagged `needs_manual_review = True` (never silently dropped).
     """
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
@@ -441,13 +554,15 @@ def run_literary_copy_editor_pass(
             if llm_ready:
                 active_provider = "ollama"
             pulled = health.get("models") or []
-            if llm_ready and pulled and model_name not in pulled:
+            if llm_ready and pulled and (not model_name or model_name not in pulled):
                 model_name = pulled[0]
 
     sys_prompt = build_literary_rewrite_prompt(
         target_lang,
+        source_lang=source_lang,
         domain_profile=domain_profile,
         book_bible_block=book_bible_block,
+        glossary_block=_format_glossary_block(glossary),
     )
 
     page_copies: List[Dict[str, Any]] = [dict(pg) for pg in pages]
@@ -483,98 +598,87 @@ def run_literary_copy_editor_pass(
         candidate_polish_items = sorted(candidate_polish_items[: int(max_polish_pages)], key=lambda it: it[1])
     polish_jobs: List[Tuple[int, str, str, str]] = [(i, orig, trans, tail) for _ps, i, orig, trans, tail in candidate_polish_items]
 
-    def _split_into_polish_chunks(page_text: str, max_chunk_chars: int = 600) -> Tuple[List[str], str]:
-        clean_pt = (page_text or "").strip()
-        if not clean_pt:
-            return [], "\n\n"
-        if len(clean_pt) <= max_chunk_chars:
-            return [clean_pt], "\n\n"
-        for sep_pat, join_sep in ((r"\n\s*\n", "\n\n"), (r"\n", "\n"), (r"(?<=[।॥.!?])\s+", " ")):
-            parts = [p.strip() for p in re.split(sep_pat, clean_pt) if p.strip()]
-            if len(parts) > 1:
-                chunks: List[str] = []
-                cur = ""
-                for pr in parts:
-                    if not cur:
-                        cur = pr
-                    elif len(cur) + len(join_sep) + len(pr) <= max_chunk_chars:
-                        cur = f"{cur}{join_sep}{pr}"
-                    else:
-                        chunks.append(cur)
-                        cur = pr
-                if cur:
-                    chunks.append(cur)
-                if len(chunks) > 1:
-                    return chunks, join_sep
-        return [clean_pt], "\n\n"
-
-    # Fan out multi-paragraph/long pages into uniform <=600-char chunks so no single 1600-token
-    # page stalls 1 Ollama slot for 35s while the other 15 parallel slots sit idle.
-    chunk_tasks: List[Tuple[int, int, str, str]] = []
-    page_raw_chunks: Dict[int, Tuple[List[str], str]] = {}
-    for i, _orig_i, trans_i, page_prev_tail in polish_jobs:
-        p_chunks, p_sep = _split_into_polish_chunks(trans_i, max_chunk_chars=600)
-        if not p_chunks:
+    # Fan out multi-paragraph/long pages into aligned <=650-char `(src_chunk, tgt_chunk)` pairs
+    chunk_tasks: List[Tuple[int, int, str, str, str]] = []
+    page_raw_chunks: Dict[int, Tuple[List[Tuple[str, str]], str]] = {}
+    for i, orig_i, trans_i, page_prev_tail in polish_jobs:
+        paired_chunks, p_sep = _align_source_target_chunks(orig_i, trans_i, max_chunk_chars=650)
+        if not paired_chunks:
             continue
-        page_raw_chunks[i] = (p_chunks, p_sep)
-        for c_idx, c_txt in enumerate(p_chunks):
-            c_prev = page_prev_tail if c_idx == 0 else _tail_context(p_chunks[c_idx - 1])
-            chunk_tasks.append((i, c_idx, c_txt, c_prev))
+        page_raw_chunks[i] = (paired_chunks, p_sep)
+        for c_idx, (src_c, tgt_c) in enumerate(paired_chunks):
+            c_prev = page_prev_tail if c_idx == 0 else _tail_context(paired_chunks[c_idx - 1][1])
+            chunk_tasks.append((i, c_idx, src_c, tgt_c, c_prev))
 
-    def _polish_one_chunk(task_item: Tuple[int, int, str, str]) -> Tuple[int, int, Optional[str]]:
-        p_idx, c_idx, chunk_txt, prev_tail_c = task_item
-        user_prompt = (
-            f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>\n\n"
-            f"<page_to_polish>\n{chunk_txt}\n</page_to_polish>"
-            if prev_tail_c
-            else chunk_txt
-        )
-        cand, _reason = _call_local_chat_completion_with_reason(
-            system_prompt=sys_prompt,
-            user_prompt=user_prompt,
-            model_name=model_name,
-            base_url=base_url,
-            transport_fn=transport_fn,
-        )
+    def _polish_one_chunk(task_item: Tuple[int, int, str, str, str]) -> Tuple[int, int, Optional[str], str]:
+        p_idx, c_idx, src_chunk, tgt_chunk, prev_tail_c = task_item
+        prompt_parts: List[str] = []
+        if prev_tail_c:
+            prompt_parts.append(f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>")
+        if src_chunk.strip():
+            prompt_parts.append(f"<source_text>\n{src_chunk}\n</source_text>")
+        prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
+        user_prompt = "\n\n".join(prompt_parts)
+
+        cand: Optional[str] = None
+        last_reason = ""
+        for attempt in range(3):
+            cand, last_reason = _call_local_chat_completion_with_reason(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                model_name=model_name,
+                base_url=base_url,
+                transport_fn=transport_fn,
+            )
+            if cand:
+                break
+            low_r = (last_reason or "").lower()
+            transient = any(tok in low_r for tok in ("timeout", "timed out", "429", "502", "503", "504", "rate"))
+            if not transient or attempt >= 2 or transport_fn is not None:
+                break
+            time.sleep(0.5 * (2 ** attempt))
+
         if not cand:
-            return p_idx, c_idx, None
-        cleaned_cand = re.sub(
-            r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand
-        )
-        cleaned_cand = re.sub(r"</?page_to_polish>", "", cleaned_cand).strip()
+            logger.warning("Pass-2 chunk failed on page_idx=%d chunk=%d: %s", p_idx, c_idx, last_reason or "empty")
+            return p_idx, c_idx, None, (last_reason or "llm_empty_response")
+
+        cleaned_cand = re.sub(r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand)
+        cleaned_cand = re.sub(r"<source_text>[\s\S]*?</source_text>", "", cleaned_cand)
+        cleaned_cand = re.sub(r"</?(?:page_to_polish|draft_translation)>", "", cleaned_cand).strip()
         if not cleaned_cand:
-            return p_idx, c_idx, None
+            return p_idx, c_idx, None, "empty_after_cleanup"
+
         c_safety = EnhanceSafetyChecker.check_safety(
-            source_text=chunk_txt,
-            current_text=chunk_txt,
+            source_text=src_chunk or tgt_chunk,
+            current_text=tgt_chunk,
             enhanced_text=cleaned_cand,
             target_lang=target_lang,
         )
         c_num_bad = any("Number mismatch" in f for f in c_safety.get("flags", []))
+        parity_ref = src_chunk if src_chunk.strip() else tgt_chunk
         c_parity_bad = bool(
-            audit_page_sentence_parity(chunk_txt, cleaned_cand, target_lang=target_lang)["dropped_source_indices"]
+            audit_page_sentence_parity(parity_ref, cleaned_cand, target_lang=target_lang)["dropped_source_indices"]
         )
         if c_safety.get("is_valid") and not c_num_bad and not c_parity_bad:
-            return p_idx, c_idx, cleaned_cand
-        return p_idx, c_idx, "__SAFETY_REJECTED__"
+            return p_idx, c_idx, cleaned_cand, ""
+        rej_reason = "sentence_parity_drop" if c_parity_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
+        return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
 
-    polish_results: Dict[int, Tuple[Optional[str], bool]] = {}
+    polish_results: Dict[int, Tuple[Optional[str], bool, str]] = {}
     if chunk_tasks:
-        # Longest-Chunk-First (LPT) scheduling across OLLAMA_NUM_PARALLEL slots eliminates tail stragglers
-        # while `(p_idx, c_idx)` keys reassemble every page and paragraph in 100% original order.
-        scheduled_chunks = sorted(chunk_tasks, key=lambda tk: -len(tk[2]))
+        scheduled_chunks = sorted(chunk_tasks, key=lambda tk: -len(tk[3]))
         workers = min(len(scheduled_chunks), resolve_ollama_parallel_workers(max_workers))
-        chunk_outcomes: Dict[Tuple[int, int], Optional[str]] = {}
+        chunk_outcomes: Dict[Tuple[int, int], Tuple[Optional[str], str]] = {}
         if workers <= 1:
             for tk in scheduled_chunks:
-                pi, ci, c_out = _polish_one_chunk(tk)
-                chunk_outcomes[(pi, ci)] = c_out
+                pi, ci, c_out, c_rsn = _polish_one_chunk(tk)
+                chunk_outcomes[(pi, ci)] = (c_out, c_rsn)
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="phase6-polish") as pool:
                 futs = [pool.submit(contextvars.copy_context().run, _polish_one_chunk, tk) for tk in scheduled_chunks]
                 for fut in futs:
-                    pi, ci, c_out = fut.result()
-                    chunk_outcomes[(pi, ci)] = c_out
+                    pi, ci, c_out, c_rsn = fut.result()
+                    chunk_outcomes[(pi, ci)] = (c_out, c_rsn)
 
         for i, _orig_i, trans_i, _ in polish_jobs:
             raw_cs, join_sep = page_raw_chunks.get(i) or ([], "\n\n")
@@ -583,18 +687,22 @@ def run_literary_copy_editor_pass(
             rebuilt_cs: List[str] = []
             any_polished_c = False
             any_rejected_c = False
-            for c_idx, orig_c in enumerate(raw_cs):
-                out_c = chunk_outcomes.get((i, c_idx))
+            fail_reasons: List[str] = []
+            for c_idx, (_orig_src_c, orig_tgt_c) in enumerate(raw_cs):
+                out_c, rsn_c = chunk_outcomes.get((i, c_idx), (None, "missing_outcome"))
                 if out_c == "__SAFETY_REJECTED__":
                     any_rejected_c = True
-                    rebuilt_cs.append(orig_c)
+                    fail_reasons.append(rsn_c or "safety_rejected")
+                    rebuilt_cs.append(orig_tgt_c)
                 elif out_c:
                     any_polished_c = True
                     rebuilt_cs.append(out_c)
                 else:
-                    rebuilt_cs.append(orig_c)
+                    fail_reasons.append(rsn_c or "llm_failed")
+                    rebuilt_cs.append(orig_tgt_c)
+            reason_summary = ", ".join(dict.fromkeys(r for r in fail_reasons if r))
             if not any_polished_c:
-                polish_results[i] = (None, any_rejected_c)
+                polish_results[i] = (None, any_rejected_c, reason_summary)
                 continue
             merged_cand = join_sep.join(rebuilt_cs).strip()
             safety = EnhanceSafetyChecker.check_safety(
@@ -605,20 +713,21 @@ def run_literary_copy_editor_pass(
             )
             num_corrupted = any("Number mismatch" in f for f in safety.get("flags", []))
             if safety.get("is_valid") and not num_corrupted and merged_cand:
-                polish_results[i] = (merged_cand, False)
+                polish_results[i] = (merged_cand, any_rejected_c, reason_summary)
             else:
-                polish_results[i] = (None, True)
+                polish_results[i] = (None, True, "page_safety_or_number_mismatch")
 
     out_pages: List[Dict[str, Any]] = []
     polished_count = 0
     flagged_count = 0
     safety_rejected_count = 0
+    manual_review_needed_pages: List[int] = []
 
     for i, p_copy in enumerate(page_copies):
         orig = str(p_copy.get("original_text") or "")
         trans = str(p_copy.get("translated_text") or "")
         if i in polish_results:
-            acc_txt, was_rej = polish_results[i]
+            acc_txt, was_rej, rsn_txt = polish_results[i]
             if acc_txt:
                 trans = acc_txt
                 p_copy["translated_text"] = trans
@@ -626,6 +735,10 @@ def run_literary_copy_editor_pass(
                 polished_count += 1
             elif was_rej:
                 safety_rejected_count += 1
+            if rsn_txt and not p_copy.get("is_human_locked"):
+                p_copy["needs_manual_review"] = True
+                p_copy["manual_review_reason"] = rsn_txt
+                manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             q_after = score_human_readability(orig, trans, target_lang=target_lang)
         else:
             q_after = pre_scores[i]
@@ -640,11 +753,14 @@ def run_literary_copy_editor_pass(
         sum(int(p.get("readability_score", 0)) for p in out_pages) / max(1, len(out_pages)),
         1,
     )
-    human_review_pages = [
-        int(p.get("page_number", idx + 1))
-        for idx, p in enumerate(out_pages)
-        if int(p.get("readability_score", 100)) < int(quality_threshold)
-    ]
+    human_review_pages = sorted(
+        set(
+            int(p.get("page_number", idx + 1))
+            for idx, p in enumerate(out_pages)
+            if int(p.get("readability_score", 100)) < int(quality_threshold)
+        )
+        | set(manual_review_needed_pages)
+    )
     return {
         "pages": out_pages,
         "average_readability_score": avg_score,
@@ -656,4 +772,5 @@ def run_literary_copy_editor_pass(
         "active_provider": active_provider,
         "human_review_recommended": bool(human_review_pages or (norm_mode != "off" and not llm_ready)),
         "human_review_pages": human_review_pages,
+        "manual_review_needed_pages": sorted(set(manual_review_needed_pages)),
     }

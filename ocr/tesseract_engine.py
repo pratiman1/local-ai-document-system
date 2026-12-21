@@ -11,6 +11,7 @@ and generates actionable installation guides for missing binaries or language pa
 """
 
 import io
+import logging
 import os
 import platform
 import shutil
@@ -19,7 +20,50 @@ import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
+
+logger = logging.getLogger(__name__)
+
+_LOW_CONF_RETRY_THRESHOLD = 78.0
+
+
+def _resolve_preferred_tessdata_dir() -> Optional[str]:
+    """Returns a tessdata_best directory when installed and populated, else None."""
+    candidates = [
+        os.environ.get("LOCALAI_TESSDATA_DIR", "").strip(),
+        "/usr/share/tesseract-ocr/5/tessdata_best",
+    ]
+    for c in candidates:
+        if not c:
+            continue
+        p = Path(c)
+        if p.is_dir() and any(p.glob("*.traineddata")):
+            return str(p)
+    return None
+
+
+def _enhance_image_for_ocr_retry(image: Image.Image) -> Image.Image:
+    """Adaptive contrast + denoise + upscale for low-confidence scanned pages."""
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.array(image.convert("L"))
+        h, w = arr.shape[:2]
+        if w < 1800 and w > 0:
+            scale = min(2.0, 1800.0 / float(w))
+            arr = cv2.resize(arr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        arr = clahe.apply(arr)
+        arr = cv2.medianBlur(arr, 3)
+        return Image.fromarray(arr)
+    except Exception as _cv_exc:
+        logger.debug("OpenCV OCR retry enhancement unavailable (%s); using PIL fallback.", _cv_exc)
+        gray = ImageOps.grayscale(image)
+        if gray.width < 1800 and gray.width > 0:
+            scale = min(2.0, 1800.0 / float(gray.width))
+            gray = gray.resize((int(gray.width * scale), int(gray.height * scale)), Image.Resampling.BICUBIC)
+        return ImageOps.autocontrast(gray).filter(ImageFilter.SHARPEN)
 
 from config.settings import is_server_mode
 from ocr.base_engine import (
@@ -318,6 +362,45 @@ class TesseractEngine(OCREngine):
                 pass
 
         # 2. Direct CLI Subprocess Execution with TSV Confidence Extraction
+        #    + Automatic Adaptive Retry on low-confidence (<78) or empty pages.
+        best_text, best_conf = self._run_cli_tsv(
+            image,
+            tess_lang,
+            oem=self.oem,
+            psm=self.psm,
+            effective_temp_dir=effective_temp_dir,
+            tessdata_dir=None,
+        )
+        if (not best_text.strip()) or best_conf < _LOW_CONF_RETRY_THRESHOLD:
+            try:
+                enhanced = _enhance_image_for_ocr_retry(image)
+                pref_dir = _resolve_preferred_tessdata_dir()
+                retry_text, retry_conf = self._run_cli_tsv(
+                    enhanced,
+                    tess_lang,
+                    oem=1,
+                    psm=6,
+                    effective_temp_dir=effective_temp_dir,
+                    tessdata_dir=pref_dir,
+                )
+                if retry_text.strip() and (not best_text.strip() or retry_conf > best_conf):
+                    best_text, best_conf = retry_text, retry_conf
+            except TenantIsolationError:
+                raise
+            except Exception as _retry_exc:
+                logger.warning("Adaptive OCR retry skipped for lang=%s: %s", tess_lang, _retry_exc)
+        return best_text, best_conf
+
+    def _run_cli_tsv(
+        self,
+        image: Image.Image,
+        tess_lang: str,
+        *,
+        oem: int,
+        psm: int,
+        effective_temp_dir: Optional[Path],
+        tessdata_dir: Optional[str],
+    ) -> Tuple[str, float]:
         temp_img_path = None
         try:
             temp_img_path = self._write_temp_png(image, effective_temp_dir)
@@ -328,12 +411,16 @@ class TesseractEngine(OCREngine):
                 "stdout",
                 "-l",
                 tess_lang,
-                "--oem",
-                str(self.oem),
-                "--psm",
-                str(self.psm),
-                "tsv",
             ]
+            if tessdata_dir:
+                cmd.extend(["--tessdata-dir", tessdata_dir])
+            cmd.extend([
+                "--oem",
+                str(oem),
+                "--psm",
+                str(psm),
+                "tsv",
+            ])
 
             run_env = None
             if effective_temp_dir is not None:
@@ -369,7 +456,7 @@ class TesseractEngine(OCREngine):
                         words.append(word_str)
 
             text_result = " ".join(words)
-            avg_conf = sum(confs) / max(1, len(confs)) if confs else 85.0
+            avg_conf = sum(confs) / max(1, len(confs)) if confs else 0.0
             return text_result, round(avg_conf, 1)
 
         except TenantIsolationError:
@@ -382,8 +469,8 @@ class TesseractEngine(OCREngine):
             if temp_img_path and os.path.isfile(temp_img_path):
                 try:
                     os.remove(temp_img_path)
-                except OSError:
-                    pass
+                except OSError as _rm_exc:
+                    logger.debug("Temp OCR file cleanup skipped for %s: %s", temp_img_path, _rm_exc)
 
     def recognize(
         self,

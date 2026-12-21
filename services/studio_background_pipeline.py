@@ -54,7 +54,7 @@ def launch_studio_ai_background_job(
     user_id: str,
     active_bundle: Dict[str, Any],
     action: str,
-    model_name: str = "qwen2.5:1.5b-instruct",
+    model_name: str = "",
     book_title: str = "",
     target_lang: str = "hin",
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
