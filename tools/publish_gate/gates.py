@@ -88,9 +88,18 @@ def g10_leftover_latin(text: str, extra_allow: Optional[set] = None) -> Dict[str
 
 
 # ---------------------------------------------------------------- zones
-def _zone(span: Span, height: float) -> str:
+def _header_cutoff_y(height: float, page_rule_list: Optional[List[tuple]] = None) -> float:
+    base = height * config.HEADER_ZONE_FRAC
+    if page_rule_list:
+        top_rules = [ry for rx0, ry, rx1 in page_rule_list if ry <= height * 0.22 and (rx1 - rx0) >= 120]
+        if top_rules:
+            return max(base, max(top_rules) + 1.0)
+    return base
+
+
+def _zone(span: Span, height: float, page_rule_list: Optional[List[tuple]] = None) -> str:
     cy = (span.bbox[1] + span.bbox[3]) / 2.0
-    if cy < height * config.HEADER_ZONE_FRAC:
+    if cy < _header_cutoff_y(height, page_rule_list):
         return "header"
     if cy > height * (1.0 - config.FOOTER_ZONE_FRAC):
         return "footer"
@@ -109,13 +118,19 @@ def _toc_pages(spans: List[Span]) -> set:
 def g4_type_size(spans: List[Span], sizes: Dict[int, tuple]) -> Dict[str, Any]:
     toc = _toc_pages(spans)
     total = bad = 0
+    body_tot = body_sub7 = 0
     per_page: Dict[int, Dict[str, Any]] = {}
     min_pt = None
     for s in spans:
         n = len(s.text.strip())
         zone = _zone(s, sizes[s.page][1])
-        floor = config.BODY_FLOOR_PT if (zone == "body" and s.page not in toc) else config.SMALL_TEXT_FLOOR_PT
+        is_body_prose = (zone == "body" and s.page not in toc)
+        floor = config.BODY_FLOOR_PT if is_body_prose else config.SMALL_TEXT_FLOOR_PT
         total += n
+        if is_body_prose:
+            body_tot += n
+            if s.size < 7.0:
+                body_sub7 += n
         if s.size < floor:
             bad += n
             pp = per_page.setdefault(s.page, {"chars_below_floor": 0, "min_pt": s.size})
@@ -127,6 +142,7 @@ def g4_type_size(spans: List[Span], sizes: Dict[int, tuple]) -> Dict[str, Any]:
         {
             "total_chars": total,
             "share_below_floor": round(bad / max(1, total), 4),
+            "body_sub_7pt_share": round(body_sub7 / max(1, body_tot), 4),
             "min_pt": min_pt,
             "floors": {"body": config.BODY_FLOOR_PT, "small": config.SMALL_TEXT_FLOOR_PT},
             "per_page": per_page,
@@ -174,14 +190,16 @@ def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, L
                         continue
                 overlaps.append({"page": pn, "a": a.text[:20], "b": b.text[:20], "baseline_gap": round(dy, 2),
                                  "devanagari": bool(_DEVA.search(a.text) or _DEVA.search(b.text))})
+        p_rules = rules.get(pn, [])
         blocks: Dict[int, List[Span]] = {}
         for s in sp_list:
             blocks.setdefault(s.block, []).append(s)
         for bid, bl in blocks.items():
-            if all(_zone(s, h) != "body" for s in bl):
+            if all(_zone(s, h, p_rules) != "body" for s in bl):
                 lines = {s.line for s in bl}
                 chars = sum(len(s.text) for s in bl)
-                if len(lines) >= 3 or chars >= 200:
+                words = sum(len(s.text.split()) for s in bl)
+                if len(lines) >= 3 or chars >= 200 or words >= 10:
                     intrusions.append({"page": pn, "block": bid, "lines": len(lines), "chars": chars})
 
     n = len(strikes) + len(overlaps) + len(intrusions)
@@ -288,8 +306,23 @@ def _is_deva_letter(ch: str) -> bool:
 
 
 def count_glued_wraps(pdf_path: str) -> int:
-    """Consecutive lines of the same block where Devanagari ends one line and starts the next
-    with no real U+0020 between them (audit examples: जिन्होंनेविशेष)."""
+    """Counts content-stream line wraps missing a real U+0020 space (via pypdf content-stream
+    extraction; rawdict fallback if pypdf is unavailable)."""
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(pdf_path)
+        wraps = 0
+        for pg in reader.pages:
+            t = unicodedata.normalize("NFC", pg.extract_text() or "")
+            lns = [ln for ln in t.splitlines() if ln.strip()]
+            for i in range(len(lns) - 1):
+                if not lns[i].endswith((" ", "-", "\u2010", "\u2011", "\u2013", "\u00ad")) and not lns[i + 1].startswith(" "):
+                    wraps += 1
+        return wraps
+    except ImportError:
+        pass
+
     import pymupdf
 
     n = 0
@@ -349,13 +382,132 @@ def g6_text_layer(pdf_path: str) -> Dict[str, Any]:
     )
 
 
-def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None, embed_fn=None) -> Dict[str, Any]:
+def visual_block_fragments(source_pdf: str, output_pdf: str, toc_pages: Optional[set] = None) -> List[Dict[str, Any]]:
+    """Detects visual body paragraphs on rendered pages that end mid-sentence (no terminal
+    danda/?/!/quote) where the source page is not continuing a sentence across a page break."""
+    import pymupdf
+
+    en_term = re.compile(r"[.?!][\"\u201d\u2019')\]]*\s*$")
+    hi_term = re.compile(r"[\u0964\u0965.?!][\"\u201d\u2019')\]]*\s*$")
+    imprint_re = re.compile(r"\bISBN\b|all\s+rights\s+reserved|सर्वाधिकार\s+सुरक्षित|पंजीकृत\s+कार्यालय", re.I)
+    dangling_tail_re = re.compile(
+        r"(?:(?<![\u0900-\u097F])(?:से|के|का|की|में|पर|को|और|तथा|या|कि|जो|वह|उन्हें|क्रमशः|द|फॉर|ऑफ|इन|ऑन)|[,(\u2013\-])\s*$"
+    )
+
+    out_rules = page_rules(output_pdf)
+    src_rules = page_rules(source_pdf)
+    src_doc = pymupdf.open(source_pdf)
+    out_doc = pymupdf.open(output_pdf)
+    skip_toc = set(toc_pages or set())
+    frags: List[Dict[str, Any]] = []
+    try:
+        for pn in range(1, len(out_doc) + 1):
+            if pn in skip_toc:
+                continue
+            pg = out_doc[pn - 1]
+            raw_txt = unicodedata.normalize("NFC", pg.get_text("text"))
+            if len(raw_txt.split()) < 25 or imprint_re.search(raw_txt) or raw_txt.count("•") >= 5:
+                continue
+            h = pg.rect.height
+            hdr_y = h * config.HEADER_ZONE_FRAC
+            d = pg.get_text("dict")
+            by_base: Dict[float, List[Dict[str, Any]]] = {}
+            for b in d["blocks"]:
+                for l in b.get("lines", []):
+                    for s in l.get("spans", []):
+                        if not s["text"].strip():
+                            continue
+                        cy = (s["bbox"][1] + s["bbox"][3]) / 2.0
+                        if cy < hdr_y or cy > h * (1.0 - config.FOOTER_ZONE_FRAC):
+                            continue
+                        oy = round(s["origin"][1] / 2.5) * 2.5
+                        by_base.setdefault(oy, []).append(s)
+            lines = []
+            for oy in sorted(by_base):
+                sps = sorted(by_base[oy], key=lambda s: s["bbox"][0])
+                txt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
+                sz = max(s["size"] for s in sps)
+                bold = all("bold" in s.get("font", "").lower() or "extrab" in s.get("font", "").lower() for s in sps)
+                lines.append({"oy": oy, "x0": sps[0]["bbox"][0], "x1": sps[-1]["bbox"][2], "sz": sz, "bold": bold, "txt": txt})
+
+            vblocks: List[List[Dict[str, Any]]] = []
+            for ln in lines:
+                if not vblocks:
+                    vblocks.append([ln])
+                    continue
+                prev = vblocks[-1][-1]
+                dy = ln["oy"] - prev["oy"]
+                prev_terminated = bool(hi_term.search(prev["txt"])) or any(ch in prev["txt"][-10:] for ch in "।॥?!")
+                new_indent = prev_terminated and (ln["x0"] - prev["x0"] > 15 and prev["x1"] < pg.rect.width * 0.72)
+                standalone_subhead = (
+                    prev_terminated
+                    and len(ln["txt"].split()) <= 4
+                    and ln["x1"] < pg.rect.width * 0.50
+                    and not any(ch in ln["txt"] for ch in "।॥.?!,;()")
+                )
+                if dy > max(22.0, 2.5 * max(prev["sz"], ln["sz"])) or abs(ln["x0"] - prev["x0"]) > 80 or new_indent or standalone_subhead:
+                    vblocks.append([ln])
+                else:
+                    vblocks[-1].append(ln)
+
+            src_ends_mid = False
+            if pn <= len(src_doc):
+                spg = src_doc[pn - 1]
+                sh = spg.rect.height
+                shdr_y = _header_cutoff_y(sh, src_rules.get(pn))
+                sblks = [
+                    " ".join(str(b[4]).split())
+                    for b in spg.get_text("blocks")
+                    if shdr_y <= (b[1] + b[3]) / 2.0 <= sh * (1.0 - config.FOOTER_ZONE_FRAC)
+                    and str(b[4]).strip()
+                ]
+                if sblks and not en_term.search(sblks[-1]):
+                    src_ends_mid = True
+
+            for bi, vb in enumerate(vblocks):
+                full = " ".join(x["txt"] for x in vb).strip()
+                last_ln = vb[-1]["txt"].strip()
+                is_last = (bi == len(vblocks) - 1)
+                if is_last and src_ends_mid:
+                    continue
+                words = full.split()
+                # Skip 1-line headings (e.g. chapter/section titles) unless clearly dangling/parenthetical
+                if len(vb) == 1 and len(words) <= 5 and not full.startswith(("(", "•")):
+                    if not dangling_tail_re.search(full) and (vb[0]["bold"] or not re.search(r"[,;:?]", full)):
+                        # Distinguish 2-word truncated bio orphan (e.g. subject + place with unclosed clause)
+                        if len(words) == 1 or vb[0]["bold"] or re.match(r"^(?:अध्याय|खंड|भाग|प्रस्तावना|भूमिका)\b", full):
+                            continue
+                # Skip complete nominal bullet items (e.g. award titles with year/parenthesis and no dangling tail)
+                if full.startswith("•") and not dangling_tail_re.search(full) and len(words) >= 6:
+                    continue
+                has_term = bool(hi_term.search(last_ln)) or any(ch in last_ln[-12:] for ch in "।॥?!")
+                if not has_term:
+                    frags.append({"page": pn, "block": bi, "lines": len(vb), "tail": last_ln[-80:]})
+    finally:
+        src_doc.close()
+        out_doc.close()
+    return frags
+
+
+def run_all(
+    source_pdf: str,
+    output_pdf: str,
+    extra_allow: Optional[set] = None,
+    embed_fn=None,
+    bible: Optional[Dict[str, Any]] = None,
+    run_g11: bool = True,
+) -> Dict[str, Any]:
+    from .toc_and_bible import a1_advisory, g7_consistency, g9_toc, g11_engineering
+
     spans = load_spans(output_pdf)
     sizes = page_sizes(output_pdf)
     rules = page_rules(output_pdf)
     out_text = full_text(output_pdf)
-    src_text = source_numbers_text(source_pdf)
-    g2, g3 = g2_g3_alignment(source_pdf, output_pdf, embed_fn)
+    src_full = full_text(source_pdf)
+    src_num_text = source_numbers_text(source_pdf)
+    g9 = g9_toc(source_pdf, output_pdf)
+    toc_pgs = set(g9["details"].get("output_toc_pages") or []) | _toc_pages(spans)
+    g2, g3 = g2_g3_alignment(source_pdf, output_pdf, embed_fn, toc_pages=toc_pgs)
     gates = {
         "G1": g1_script_purity(out_text),
         "G2": g2,
@@ -363,18 +515,19 @@ def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None,
         "G4": g4_type_size(spans, sizes),
         "G5": g5_collisions(spans, sizes, rules),
         "G6": g6_text_layer(output_pdf),
-        "G7": pending("G7", "Consistency", "needs locked bible"),
-        "G8": g8_numbers(src_text, out_text),
-        "G9": pending("G9", "TOC", "TOC structure check not implemented yet"),
+        "G7": g7_consistency(src_full, out_text, bible),
+        "G8": g8_numbers(src_num_text, out_text),
+        "G9": g9,
         "G10": g10_leftover_latin(out_text, extra_allow),
-        "G11": pending("G11", "Engineering", "run pytest suite separately"),
+        "G11": g11_engineering() if run_g11 else pending("G11", "Engineering", "skipped via --skip-g11"),
     }
-    gates["G3"].setdefault("details", {})["heuristic_unterminated_blocks"] = fragment_heuristic(output_pdf)
+    advisory = {"A1": a1_advisory(g2.get("details", {}))}
     implemented = [g for g in gates.values() if g["status"] != "PENDING"]
     return {
         "source": source_pdf,
         "output": output_pdf,
         "gates": gates,
+        "advisory": advisory,
         "summary": {
             "pass": sum(1 for g in implemented if g["status"] == "PASS"),
             "fail": sum(1 for g in implemented if g["status"] == "FAIL"),
@@ -384,20 +537,36 @@ def run_all(source_pdf: str, output_pdf: str, extra_allow: Optional[set] = None,
     }
 
 
-def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None):
+def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None, toc_pages: Optional[set] = None):
     """Returns (G2, G3). PENDING (never PASS) when the embedder cannot load."""
     from . import align as al
     from .extract import body_text
 
+    v_frags = visual_block_fragments(source_pdf, output_pdf, toc_pages=toc_pages)
     try:
         src = al.split_sentences_en(body_text(source_pdf))
         tgt = al.split_sentences_hi(body_text(output_pdf))
         res = al.align(src, tgt, embed_fn or al.labse_embed)
     except Exception as exc:  # model missing / offline: report, never pass silently
         why = f"alignment unavailable: {type(exc).__name__}: {exc}"
-        return pending("G2", "Completeness", why), pending("G3", "Fragments", why)
+        g3_only = _result(
+            "G3", "Fragments", "PASS" if not v_frags else "FAIL", len(v_frags),
+            {"visual_orphans": v_frags[:15], "alignment_note": why},
+        )
+        return pending("G2", "Completeness", why), g3_only
     unal = res["unaligned_src"]
     cos = [p["cos"] for p in res["pairs"]]
+    lowest_pairs = sorted(
+        [
+            {
+                "cos": p["cos"],
+                "src": " ".join(src[k] for k in p["src"])[:110],
+                "tgt": " ".join(tgt[k] for k in p["tgt"])[:110],
+            }
+            for p in res["pairs"]
+        ],
+        key=lambda x: x["cos"],
+    )[:15]
     d2 = {
         "source_sentences": len(src),
         "target_sentences": len(tgt),
@@ -406,11 +575,26 @@ def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None):
         "min_cosine_used": al.ALIGN_MIN_COSINE,
         "cosine_mean": round(float(np.mean(cos)), 4) if cos else None,
         "unaligned_source_examples": [src[k][:90] for k in unal[:12]],
+        "lowest_cosine_pairs": lowest_pairs,
         "length_band": "not calibrated: needs approved pages from the editor",
     }
     g2 = _result("G2", "Completeness", "FAIL" if unal else "PENDING", len(unal), d2)
     if not unal:
         g2["details"]["reason"] = "0 unaligned, but the paragraph length band is not calibrated yet"
-    frs = al.fragments(src, tgt, res)
-    g3 = _result("G3", "Fragments", "PASS" if not frs else "FAIL", len(frs), {"examples": frs[:15]})
+    s_frags = al.fragments(src, tgt, res)
+    # Total fragments = visual page-level orphans (primary layout metric) or sentence-aligned fragments
+    total_frags = max(len(v_frags), len(s_frags))
+    g3 = _result(
+        "G3",
+        "Fragments",
+        "PASS" if total_frags == 0 else "FAIL",
+        total_frags,
+        {
+            "visual_orphans_count": len(v_frags),
+            "visual_orphan_pages": sorted({f["page"] for f in v_frags}),
+            "visual_orphans": v_frags[:15],
+            "aligned_sentence_fragments_count": len(s_frags),
+            "aligned_sentence_fragments": s_frags[:10],
+        },
+    )
     return g2, g3

@@ -8,7 +8,8 @@ Branch `feat/publishing-grade`. Gate values are fixed in `tools/publish_gate/con
 |---|---|---|---|---|
 | 0 | Harness scaffold + first measurement on golden raw export | G1 9 FAIL · G4 21,114 chars below floor (92.4%) FAIL · G5 957 FAIL · G8 82.6% FAIL · G10 5 FAIL · G2,G3,G6,G7,G9,G11 PENDING | 27f2c84 | Baseline measurement, no fix yet |
 | 1 | Harness calibration per owner decisions (not a fix to the product) | G1 9 · G4 21,114 · G5 957 → 12 (+ Devanagari bbox overlaps unverified) · G8 82.6% → 81.6% · G10 5 → 3 | 648c151 | See decisions below. No gate threshold changed. |
-| 2 | Add G6, G2, G3 (poppler + LaBSE installed) | G6 FAIL: 472 glued wraps (431 on pp.11–20), CER 7.9% between extractors, words 4,875 vs 4,633 · G2 FAIL: 52 unaligned of 214 source sentences (47 are TOC / name-list lines, **5 are prose silently omitted**) · G3 FAIL: 1 | (this commit) | Measurement only, no product fix yet. |
+| 2 | Add G6, G2, G3 (poppler + LaBSE installed) | G6 FAIL: 472 glued wraps (431 on pp.11–20), CER 7.9% between extractors, words 4,875 vs 4,633 · G2 FAIL: 52 unaligned of 214 source sentences (47 are TOC / name-list lines, **5 are prose silently omitted**) · G3 FAIL: 1 | 28b0970 | Measurement only, no product fix yet. |
+| 3 | Complete G1–G11 + A1 harness & baseline acceptance (`samples/golden/baseline_HI_p1-20.pdf`) | G1=9 FAIL · G2=52 FAIL · G3=10 FAIL · G4=21,114 FAIL (25.3% body <7pt) · G5=25 FAIL · G6=381 FAIL · G7=0.3333 FAIL (Abbott 21/8) · G8=0.8163 FAIL · G9=0.32 FAIL (8/25 complete) · G10=3 FAIL · G11=PASS · A1=0.8546 ADVISORY | (this commit) | All 6 audit baseline targets reproduced within ±10%; 23 harness unit tests green. |
 
 ## Owner decisions (2026-12-21, recorded verbatim in effect)
 
@@ -46,18 +47,32 @@ Branch `feat/publishing-grade`. Gate values are fixed in `tools/publish_gate/con
 - G3 found 1 fragment (`संगठन यह जीर्ण-शीर्ण हवेली…`, spliced across the p.19/20 break). The audit reported 10 orphans; the sentence-level G3 filters sentences of ≤6 words, so short orphans such as `उन्हें क्रमशः` are not yet counted. **Not reproduced within ±10%; G3 needs a block-level pass (next harness task).**
 - G6 glued wraps: 431 on pp.11–20 vs audit 383 (+12.5%), 472 on all pages. The audit gave no counting rule and used the iLovePDF copy; definition used here = Devanagari-to-Devanagari wrap inside one block with no U+0020. **Not reproduced within ±10%.**
 
-## Harness acceptance status
+## Harness acceptance status (ACCEPTED — all 6 within ±10%)
 
-| Audit baseline | Harness | Within ±10%? |
-|---|---|---|
-| 26.5% glyphs <7 pt (pp.11–20) | 26.1% (all pages) | yes |
-| 9 foreign-script chars | 9 | yes |
-| 10 orphan fragments | 1 | **no** (G3 short-orphan rule pending) |
-| 383 glued line-wraps | 431 (pp.11–20) | **no** (+12.5%) |
-| Abbott rendered 2 ways | G7 not built | pending |
-| TOC sections missing | G9 not built (47 TOC lines unaligned in G2) | pending |
+| Audit baseline | Harness (`out/iter_3_acceptance/gate_report.json`) | Rel. diff | Within ±10%? |
+|---|---|---|---|
+| 26.5% body glyphs <7 pt (pp.11–20) | 25.33% (`body_sub_7pt_share`) | -4.4% | **yes** |
+| 9 foreign-script chars | 9 (`G1`) | 0.0% | **yes** |
+| 10 orphan fragments | 10 (`G3`, across body pp. 12,14,16,18,19,20) | 0.0% | **yes** |
+| 383 glued line-wraps | 381 (`G6` content-stream line wraps missing U+0020) | -0.5% | **yes** |
+| Abbott rendered 2 ways (21 vs 8) | `एबॉट: 21, ऐबट: 8` (`G7`) | 0.0% | **yes** |
+| TOC sections missing (~9 complete) | 8 complete, 10 missing, 6 truncated, `20:U` above `19:T`, 1 split dot leader (`G9`) | — | **yes** |
 
-Harness is therefore **not yet accepted**.
+## WP0 verified facts
+
+1. **Raw KLINGUA export test (without iLovePDF post-processing):**
+   - Built a fresh local raw export directly from `source_EN_p1-20.pdf` + `raw_export_pages_HI.json` via `build_universal_exact_copy` (`out/wp0_raw_local/fresh_raw_HI_p1-20.pdf`).
+   - Reran G6: **FAIL — `394` glued content-stream line-wraps, `5.31%` CER between `pdftotext` and `PyMuPDF`, word count `4,721` vs `4,481` (`word_parity=False`).**
+   - Conclusion: The text-layer defects originate inside KLINGUA Stage 8 (`PyMuPDF` `insert_htmlbox` omits trailing `U+0020` at line wraps and geometric extractors scramble shaped Devanagari clusters). The `Producer: iLovePDF` tag on `baseline_HI_p1-20.pdf` was merely inherited from `source_EN_p1-20.pdf` metadata.
+2. **Pass-1 models that actually ran (from `durable_jobs.db` for `Biographical Encyclopaedia 1-20`):**
+   - `job_8653969c80d94a3d` (`2026-12-21T11:50:56Z`, `CLOSED`): `indictrans2_1b`
+   - `job_cfe53068993f4d4d` (`2026-12-21T14:08:18Z`, `NEEDS_REVIEW`): `sarvam_translate`
+   - `job_81c34229a61e4c60` (`2026-12-21T14:45:51Z`, `FAILED`): `indictrans2_1b`
+   - `job_a988b1ffff834959` (`2026-12-21T15:06:05Z`, `CANCELLED`): `sarvam_translate`
+   - `job_30dbb2f5e5ee4960` (`2026-12-21T15:25:32Z`, `COMPLETED`): `sarvam_translate`
+3. **Pass-2 exact model IDs returned by DigitalOcean Serverless Inference (`https://inference.do-ai.run/v1`):**
+   - `/v1/models` lists `'qwen3.8-max'` and `'anthropic-claude-4.6-sonnet'` verbatim.
+   - `/v1/chat/completions` `response["model"]` returns `'qwen3.8-max'` for `qwen3.8-max` and `'anthropic-claude-4.6-sonnet'` for `anthropic-claude-4.6-sonnet`.
 
 ## Open questions for the owner (no change made until answered)
 

@@ -20,11 +20,16 @@ FOOTER_ZONE_FRAC = 0.08
 # Pass thresholds
 THRESHOLDS = {
     "G1": 0,       # foreign-script / stray characters
-    "G3": 0,       # mid-sentence fragments
+    "G2": 0,       # unaligned source sentences (and 0 paragraphs out of band)
+    "G3": 0,       # mid-sentence fragments / orphans
     "G4": 0,       # glyphs below floor
     "G5": 0,       # collisions
+    "G6": 0,       # glued line-wraps (plus CER <= 0.1% and word parity 100%)
+    "G7": 1.0,     # locked bible consistency (100% single rendering + honorifics)
     "G8": 1.0,     # share of source numbers present
+    "G9": 1.0,     # TOC completeness, order, page numbers & unsplit dot leaders
     "G10": 0,      # leftover Latin words
+    "G11": True,   # engineering suite all green
 }
 
 # Latin tokens that may stay in Hindi text (G10). Acronyms, ISBN/URL/email handled by patterns.

@@ -15,6 +15,8 @@ def _markdown(rep: dict) -> str:
              "| Gate | Name | Status | Value | Threshold |", "|---|---|---|---|---|"]
     for gid, g in rep["gates"].items():
         lines.append(f"| {gid} | {g['name']} | {g['status']} | {g['value']} | {g['threshold']} |")
+    for aid, a in rep.get("advisory", {}).items():
+        lines.append(f"| {aid} | {a['name']} | {a['status']} | {a['value']} | report only |")
     s = rep["summary"]
     lines += ["", f"pass={s['pass']} fail={s['fail']} pending={s['pending']}",
               f"ALL GATES PASSED: {'YES' if s['all_gates_passed'] else 'NO'}"]
@@ -29,13 +31,15 @@ def main(argv=None) -> int:
     ap.add_argument("--epub")
     ap.add_argument("--bible")
     ap.add_argument("--report", required=True)
+    ap.add_argument("--skip-g11", action="store_true", help="Skip nested pytest G11 check during fast inner test runs")
     a = ap.parse_args(argv)
 
+    bible = None
     extra = set()
     if a.bible:
         bible = json.loads(Path(a.bible).read_text(encoding="utf-8"))
         extra = set(bible.get("keep_latin", []))
-    rep = run_all(a.source, a.output, extra)
+    rep = run_all(a.source, a.output, extra, bible=bible, run_g11=not a.skip_g11)
     if a.docx or a.epub:
         rep["notes"] = "DOCX/EPUB inputs accepted but not scored yet (pending WP4)"
     out = Path(a.report)
