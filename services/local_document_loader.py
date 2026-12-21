@@ -19,10 +19,13 @@ Fail-closed security:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+logger = logging.getLogger(__name__)
 
 import pymupdf
 
@@ -545,17 +548,67 @@ def convert_saved_book_file(
 
         if ext == ".pdf":
             source_pdf_path = str(verified)
-            raw_pdf_pages = extract_pdf_pages_structured(verified)
-            for rp in raw_pdf_pages:
-                pages.append({
-                    "page_number": rp["page_number"],
-                    "original_text": rp["text"],
-                    "translated_text": rp["text"],
-                    "indent_em": rp.get("indent_em", 0.0),
-                    "justify": rp.get("justify", False),
-                    "width_pt": rp.get("width_pt", 595.0),
-                    "height_pt": rp.get("height_pt", 842.0),
-                })
+            loaded_from_sibling = False
+            sibling_candidates: List[Path] = []
+            if verified.stem.endswith("_seamless"):
+                sibling_candidates.append(
+                    verified.parent / f"{verified.stem[:-len('_seamless')]}_editable.json"
+                )
+            sibling_candidates.append(verified.parent / f"{verified.stem}_editable.json")
+            for cand in sibling_candidates:
+                if not cand.is_file():
+                    continue
+                try:
+                    verified_cand = storage_manager.verify_path_ownership(
+                        str(cand), context=ctx, require_job=False
+                    )
+                    if not verified_cand.is_file():
+                        continue
+                    payload = json.loads(verified_cand.read_text(encoding="utf-8"))
+                    raw_sib_pages = payload.get("pages") if isinstance(payload, dict) else None
+                    if isinstance(raw_sib_pages, list) and raw_sib_pages:
+                        parsed_sib: List[Dict[str, Any]] = []
+                        for idx_s, sp in enumerate(raw_sib_pages, start=1):
+                            if not isinstance(sp, dict):
+                                continue
+                            tr_txt = str(sp.get("translated_text") or "").strip()
+                            or_txt = str(sp.get("original_text") or "").strip()
+                            if not tr_txt and not or_txt:
+                                continue
+                            parsed_sib.append({
+                                "page_number": int(sp.get("page_number") or idx_s),
+                                "original_text": or_txt or tr_txt,
+                                "translated_text": tr_txt or or_txt,
+                                "indent_em": float(sp.get("indent_em", 0.0) or 0.0),
+                                "justify": bool(sp.get("justify", False)),
+                                "width_pt": float(sp.get("width_pt", 595.0) or 595.0),
+                                "height_pt": float(sp.get("height_pt", 842.0) or 842.0),
+                            })
+                        if parsed_sib:
+                            pages = parsed_sib
+                            sib_lang = str(payload.get("target_lang") or "").strip().lower()
+                            if sib_lang in SUPPORTED_LANGUAGES:
+                                target_lang = sib_lang
+                            loaded_from_sibling = True
+                            break
+                except Exception as _sib_exc:
+                    logger.warning(
+                        "Sibling editable JSON fast path failed for %s: %s",
+                        cand,
+                        _sib_exc,
+                    )
+            if not loaded_from_sibling:
+                raw_pdf_pages = extract_pdf_pages_structured(verified)
+                for rp in raw_pdf_pages:
+                    pages.append({
+                        "page_number": rp["page_number"],
+                        "original_text": rp["text"],
+                        "translated_text": rp["text"],
+                        "indent_em": rp.get("indent_em", 0.0),
+                        "justify": rp.get("justify", False),
+                        "width_pt": rp.get("width_pt", 595.0),
+                        "height_pt": rp.get("height_pt", 842.0),
+                    })
         elif ext in EDITABLE_LOCAL_EXTENSIONS:
             bundle = load_local_file_into_editor_bundle(verified, ctx=ctx, storage_manager=storage_manager)
             pages = bundle["pages"]

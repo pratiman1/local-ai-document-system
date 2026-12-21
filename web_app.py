@@ -183,6 +183,7 @@ from services.library_history_orchestrator import (
     delete_book_artifact_atomically,
     resolve_fresh_download_artifact,
     resolve_job_download_bytes,
+    start_or_poll_prepared_export,
 )
 from web.guided_outcome_workspace import (
     render_cross_tab_job_dock,
@@ -6700,7 +6701,6 @@ def _render_word_studio_tab(
 
     def _jump_to_page(target_pn: int) -> None:
         st.session_state["word_active_page"] = int(target_pn)
-        st.session_state[f"word_page_select_{lang_key}"] = int(target_pn)
 
     def _page_status_label(pn: int) -> str:
         pg = next((x for x in pages if int(x["page_number"]) == pn), None)
@@ -13426,16 +13426,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         first_res["shared_gpu_droplet_id"] = _shared_lease.run_id
                                 return first_res
 
-                        _job_display_name = (
-                            f"{uploaded_file.name} (+{len(_extra_books_payload)} more book(s))"
-                            if _extra_books_payload
-                            else uploaded_file.name
-                        )
                         bg_job_id = bg_runner.start_job(
                             tenant_id=current_user.tenant_id,
                             user_id=current_user.user_id,
                             job_id=ctx_bg.job_id,
-                            original_filename=_job_display_name,
+                            original_filename=uploaded_file.name,
                             source_lang=source_lang,
                             target_langs=target_langs,
                             book_context=book_context_input or default_book_name,
@@ -15030,9 +15025,35 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 and _prep_cache_file.is_file()
                                 and _prep_cache_file.stat().st_mtime >= fpath.stat().st_mtime
                             )
-                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 60 * 1024 * 1024)
+                            _instant_orig = (dl_fmt == "original" and _f_size_b <= 10 * 1024 * 1024)
                             prep_token = f"{fpath_str}|{dl_fmt}"
-                            if _instant_orig or _has_disk_prep or st.session_state.get("prepared_book_dl_token") == prep_token:
+                            _exp_st: Dict[str, Any] = {"state": "idle"}
+                            if dl_fmt != "original" and not _has_disk_prep:
+                                _exp_st = start_or_poll_prepared_export(
+                                    fpath,
+                                    dl_fmt,
+                                    ctx=ctx_books,
+                                    storage_manager=storage_manager,
+                                    trigger=False,
+                                )
+                                if _exp_st.get("state") == "ready":
+                                    _has_disk_prep = True
+                                elif (
+                                    _exp_st.get("state") == "idle"
+                                    and st.session_state.get("prepared_book_dl_token") == prep_token
+                                ):
+                                    _exp_st = start_or_poll_prepared_export(
+                                        fpath,
+                                        dl_fmt,
+                                        ctx=ctx_books,
+                                        storage_manager=storage_manager,
+                                        trigger=True,
+                                    )
+
+                            if _instant_orig or _has_disk_prep or (
+                                dl_fmt == "original"
+                                and st.session_state.get("prepared_book_dl_token") == prep_token
+                            ):
                                 _dl_res = resolve_fresh_download_artifact(
                                     fpath,
                                     dl_fmt,
@@ -15053,8 +15074,31 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     )
                                 else:
                                     st.error(str(_dl_res.get("error_message") or "Download failed."))
+                            elif dl_fmt != "original" and _exp_st.get("state") == "running":
+                                if st.button(
+                                    f"⏳ Preparing {dl_fmt.upper()}… ({int(_exp_st.get('elapsed_s', 0))}s) · Refresh",
+                                    width="stretch",
+                                    key=f"prep_run_{_row_key_base}_{dl_fmt}",
+                                ):
+                                    st.rerun()
+                            elif dl_fmt != "original" and _exp_st.get("state") == "error":
+                                st.error(str(_exp_st.get("error_message") or "Export failed."))
+                                if st.button(
+                                    f"📦 Retry {dl_fmt.upper()}",
+                                    width="stretch",
+                                    key=f"prep_retry_{_row_key_base}_{dl_fmt}",
+                                ):
+                                    start_or_poll_prepared_export(
+                                        fpath,
+                                        dl_fmt,
+                                        ctx=ctx_books,
+                                        storage_manager=storage_manager,
+                                        trigger=True,
+                                    )
+                                    st.session_state["prepared_book_dl_token"] = prep_token
+                                    st.rerun()
                             else:
-                                # Large legacy PDF (>60 MB): offer 1-click Compress (shrinks 270 MB -> ~10 MB) or Prepare
+                                # Large legacy PDF (>10 MB) or uncached cross-format export: offer 1-click Compress or non-blocking Prepare
                                 if dl_fmt == "original" and fpath.suffix.lower() == ".pdf" and _f_size_mb > 25.0:
                                     if st.button(
                                         f"🗜️ Shrink & Download ({_f_size_mb:.0f} MB)",
@@ -15080,6 +15124,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     width="stretch",
                                     key=f"prep_{_row_key_base}_{dl_fmt}",
                                 ):
+                                    if dl_fmt != "original":
+                                        start_or_poll_prepared_export(
+                                            fpath,
+                                            dl_fmt,
+                                            ctx=ctx_books,
+                                            storage_manager=storage_manager,
+                                            trigger=True,
+                                        )
                                     st.session_state["prepared_book_dl_token"] = prep_token
                                     st.rerun()
                         elif caps.get("primary_action") in ("open_live", "open_recovery"):

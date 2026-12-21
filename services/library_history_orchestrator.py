@@ -21,9 +21,29 @@ Design invariants:
 
 from __future__ import annotations
 
+import logging
 import mimetypes
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, MutableMapping, Optional, Sequence
+
+logger = logging.getLogger(__name__)
+
+_EXPORT_LOCKS_GUARD = threading.Lock()
+_EXPORT_LOCKS: Dict[str, threading.Lock] = {}
+_EXPORT_CONVERT_SEM = threading.Semaphore(1)
+_EXPORT_JOBS_LOCK = threading.Lock()
+_EXPORT_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _get_export_lock(key: str) -> threading.Lock:
+    with _EXPORT_LOCKS_GUARD:
+        lock = _EXPORT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _EXPORT_LOCKS[key] = lock
+        return lock
 
 from services.job_recovery import soft_delete_book_file
 from services.local_document_loader import (
@@ -540,28 +560,44 @@ def resolve_fresh_download_artifact(
                     "mime": _mime_for_path(prep_file),
                     "source": "prepared_cache",
                 }
-        except Exception:
-            pass
+        except Exception as _cache_read_exc:
+            logger.warning("Prepared export cache read skipped for %s: %s", prep_file, _cache_read_exc)
 
-        try:
-            conv = convert_saved_book_file(p, fmt, ctx=ctx, storage_manager=storage_manager)
-            dl_bytes = conv["bytes"]
-            dl_name = conv["filename"]
-            dl_mime = conv["mime"]
+        export_key = f"{p.resolve()}|{fmt}"
+        with _get_export_lock(export_key):
+            # Double-check after acquiring single-flight lock so concurrent requests never duplicate conversion
             try:
-                prep_dir.mkdir(parents=True, exist_ok=True)
-                atomic_write_bytes(prep_file, dl_bytes)
-            except Exception:
-                pass
-            return {
-                "ok": True,
-                "bytes": dl_bytes,
-                "filename": dl_name,
-                "mime": dl_mime,
-                "source": "converted_on_demand",
-            }
-        except Exception as exc:
-            return {"ok": False, "error_message": f"Could not convert `{p.name}` to {fmt.upper()}: {exc}"}
+                if prep_file.is_file() and prep_file.stat().st_mtime >= p.stat().st_mtime:
+                    return {
+                        "ok": True,
+                        "bytes": prep_file.read_bytes(),
+                        "filename": prep_file.name,
+                        "mime": _mime_for_path(prep_file),
+                        "source": "prepared_cache",
+                    }
+            except Exception as _cache_recheck_exc:
+                logger.warning("Prepared export cache recheck skipped for %s: %s", prep_file, _cache_recheck_exc)
+
+            with _EXPORT_CONVERT_SEM:
+                try:
+                    conv = convert_saved_book_file(p, fmt, ctx=ctx, storage_manager=storage_manager)
+                    dl_bytes = conv["bytes"]
+                    dl_name = conv["filename"]
+                    dl_mime = conv["mime"]
+                    try:
+                        prep_dir.mkdir(parents=True, exist_ok=True)
+                        atomic_write_bytes(prep_file, dl_bytes)
+                    except Exception as _cache_write_exc:
+                        logger.warning("Prepared export cache write skipped for %s: %s", prep_file, _cache_write_exc)
+                    return {
+                        "ok": True,
+                        "bytes": dl_bytes,
+                        "filename": dl_name,
+                        "mime": dl_mime,
+                        "source": "converted_on_demand",
+                    }
+                except Exception as exc:
+                    return {"ok": False, "error_message": f"Could not convert `{p.name}` to {fmt.upper()}: {exc}"}
 
     # Local disk missing — try DigitalOcean Spaces fallback on demand
     if spaces_client is not None and ctx is not None:
@@ -590,6 +626,95 @@ def resolve_fresh_download_artifact(
         "ok": False,
         "error_message": f"File `{p.name}` is not present on local disk or cloud storage. Re-export from Page Editing Studio or restore from Trash.",
     }
+
+
+def start_or_poll_prepared_export(
+    fpath: Path,
+    dl_fmt: str,
+    *,
+    ctx: Optional[TenantJobContext] = None,
+    storage_manager: Optional[StorageManager] = None,
+    trigger: bool = False,
+) -> Dict[str, Any]:
+    """
+    Non-blocking single-flight background launcher & status poller for Book Library
+    cross-format exports (`.prepared_exports/<stem>.<fmt>`).
+    100% pure-Python — zero Streamlit imports.
+    """
+    p = Path(fpath)
+    fmt = (dl_fmt or "original").strip().lower()
+    if fmt == "original":
+        return {"state": "ready", "path": str(p), "filename": p.name}
+
+    prep_dir = p.parent / ".prepared_exports"
+    prep_file = prep_dir / f"{p.stem}.{fmt}"
+    try:
+        resolved_key = str(p.resolve())
+    except OSError:
+        resolved_key = str(p)
+    job_key = f"{resolved_key}|{fmt}"
+
+    try:
+        if p.is_file() and prep_file.is_file() and prep_file.stat().st_mtime >= p.stat().st_mtime:
+            with _EXPORT_JOBS_LOCK:
+                _EXPORT_JOBS.pop(job_key, None)
+            return {"state": "ready", "path": str(prep_file), "filename": prep_file.name}
+    except OSError as _stat_exc:
+        logger.warning("Prepared export status check failed for %s: %s", prep_file, _stat_exc)
+
+    with _EXPORT_JOBS_LOCK:
+        entry = _EXPORT_JOBS.get(job_key)
+        if entry and entry.get("state") == "running":
+            return {
+                "state": "running",
+                "elapsed_s": round(max(0.0, time.monotonic() - float(entry.get("started_at") or time.monotonic())), 1),
+            }
+        if entry and entry.get("state") == "error" and not trigger:
+            return {
+                "state": "error",
+                "error_message": str(entry.get("error_message") or "Export failed."),
+            }
+        if not trigger:
+            return {"state": "idle"}
+
+        _EXPORT_JOBS[job_key] = {
+            "state": "running",
+            "started_at": time.monotonic(),
+            "error_message": "",
+        }
+
+    def _worker() -> None:
+        try:
+            res = resolve_fresh_download_artifact(
+                p,
+                fmt,
+                ctx=ctx,
+                storage_manager=storage_manager,
+            )
+            with _EXPORT_JOBS_LOCK:
+                if res.get("ok"):
+                    _EXPORT_JOBS[job_key] = {
+                        "state": "ready",
+                        "path": str(prep_file),
+                        "filename": str(res.get("filename") or prep_file.name),
+                        "error_message": "",
+                    }
+                else:
+                    _EXPORT_JOBS[job_key] = {
+                        "state": "error",
+                        "error_message": str(res.get("error_message") or "Export failed."),
+                    }
+        except Exception as _wrk_exc:
+            logger.warning("Background prepared export failed for %s: %s", job_key, _wrk_exc)
+            with _EXPORT_JOBS_LOCK:
+                _EXPORT_JOBS[job_key] = {
+                    "state": "error",
+                    "error_message": f"Export failed: {_wrk_exc}",
+                }
+
+    t = threading.Thread(target=_worker, name=f"prep-export-{fmt}", daemon=True)
+    t.start()
+    return {"state": "running", "elapsed_s": 0.0}
 
 
 def resolve_job_download_bytes(

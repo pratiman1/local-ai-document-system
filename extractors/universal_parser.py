@@ -432,7 +432,15 @@ def _parse_image_pillow(file_bytes: bytes) -> Dict[str, Any]:
 def _parse_any_bytes(file_bytes: bytes, filename: str, *, prefer_docling: bool = True) -> Tuple[str, Dict[str, Any]]:
     if not file_bytes:
         raise ValueError("Uploaded file is empty.")
-    ext = Path(filename or "document.pdf").suffix.lower()
+    clean_filename = re.sub(
+        r"\s*\(\+\d+\s+more book\(s\)\)\s*$",
+        "",
+        str(filename or "document.pdf"),
+        flags=re.IGNORECASE,
+    ).strip() or "document.pdf"
+    ext = Path(clean_filename).suffix.lower()
+    if not ext and file_bytes[:5] == b"%PDF-":
+        ext = ".pdf"
     if ext not in UNIVERSAL_SUPPORTED_EXTENSIONS:
         raise ValueError(
             f"Unsupported file type '{ext}'. Allowed: {', '.join(UNIVERSAL_UPLOAD_TYPES)}."
