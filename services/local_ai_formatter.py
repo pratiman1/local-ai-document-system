@@ -410,6 +410,7 @@ def _call_local_chat_completion_with_reason(
     model_name: str,
     base_url: Optional[str] = None,
     timeout: Optional[float] = None,
+    temperature: float = 0.1,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Tuple[Optional[str], str]:
     """
@@ -417,10 +418,10 @@ def _call_local_chat_completion_with_reason(
     (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
     """
     _core_body = (user_prompt or "").split("<page_to_polish>")[-1]
-    max_tok_cap = min(2048, max(320, int(len(_core_body) * 1.35) + 128))
+    max_tok_cap = min(2400, max(320, int(len(_core_body) * 1.35) + 128))
     payload = {
         "model": model_name,
-        "temperature": 0.1,
+        "temperature": max(0.0, min(1.0, float(temperature))),
         "max_tokens": max_tok_cap,
         "messages": [
             {"role": "system", "content": system_prompt},

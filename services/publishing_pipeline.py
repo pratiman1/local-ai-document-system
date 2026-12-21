@@ -34,6 +34,69 @@ logger = logging.getLogger(__name__)
 
 from config.language_profiles import get_language_profile
 from config.languages import SUPPORTED_LANGUAGES
+from services.front_matter_guard import (
+    postclean_front_matter_translation,
+    preclean_front_matter_source,
+)
+
+FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
+    "qwen3.8-max",
+    "anthropic-claude-4.6-sonnet",
+    "anthropic-claude-sonnet-5.5",
+    "openai-gpt-4.1",
+    "deepseek-v4-pro-0813",
+    "llama3.3-70b-instruct",
+)
+DEFAULT_FRONTIER_LITERARY_MODEL = "qwen3.8-max"
+
+
+def build_publisher_transcreation_prompt(
+    target_lang: str,
+    *,
+    source_lang: str = "eng",
+    domain_profile: str = "general",
+    book_bible_block: str = "",
+    glossary_block: str = "",
+) -> str:
+    """
+    Gate-0 validated Formal Publisher Register prompt (ChatGPT: 'A person's translation
+    of an English textbook — Grammar: Clean, Faithful: High') across all 13 languages.
+    """
+    profile = get_language_profile(target_lang)
+    src_name = _resolve_language_name(source_lang) if source_lang else "source language"
+    lang_name = profile.name or _resolve_language_name(target_lang)
+    parts = [
+        (
+            f"You are a senior {src_name}-to-{lang_name} literary book translator for a premier academic publishing house, "
+            f"producing final publication-ready {domain_profile} prose."
+        ),
+        (
+            "Compare <source_text> and <draft_translation> side-by-side and render the paragraph in crisp, formal, "
+            f"authoritative published-book {lang_name} — as written by a seasoned human translator working to a publisher's style guide."
+        ),
+        profile.grammar_checklist,
+        (
+            "Keep sentences crisp with proper terminators (no comma-splice run-ons). "
+            "Avoid stacking English introductory transitions (such as literal 'As a result, for example') "
+            "and avoid mechanically repeating comparative fillers (such as 'अधिक' more than twice per paragraph). "
+            "Restructure stiff word-for-word syntax naturally while keeping all scholarly terminology accurate."
+        ),
+        (
+            "For front-matter, imprint, and TOC pages: keep standalone alphabet index headings (`A`..`Z`, `I`, `J`, `K`) "
+            "as Latin letters (NEVER translate `I` as a pronoun!), use proper publishing terms for volume sets and websites, "
+            "preserve broken drop-cap publisher names as clean complete names, and keep every phone number, pincode, ISBN, URL, and email verbatim."
+        ),
+        (
+            "STRICTLY preserve 100% of facts, dates, numbers, citations, headings, and meaning. "
+            "Do NOT omit, summarize, invent facts, or complete unfinished opening clauses from the previous page. "
+            f"Return ONLY the final {lang_name} text — zero intro preambles, zero markdown dividers (`---`), zero XML tags."
+        ),
+    ]
+    if book_bible_block.strip():
+        parts.append(book_bible_block.strip())
+    if glossary_block.strip():
+        parts.append(glossary_block.strip())
+    return " ".join(parts)
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.local_ai_formatter import (
     _call_local_chat_completion_with_reason,
@@ -530,8 +593,9 @@ def run_literary_copy_editor_pass(
     from services.local_ai_formatter import resolve_ollama_parallel_workers
 
     norm_mode = (mode or "off").strip().lower()
-    if norm_mode not in ("off", "smart_flagged", "all_pages"):
+    if norm_mode not in ("off", "smart_flagged", "all_pages", "publisher_transcreation"):
         norm_mode = "off"
+    is_pub_trans = (norm_mode == "publisher_transcreation")
 
     # Skip LLM probing if mode is off; otherwise check Admin Vault (DO Inference/External) + Ollama
     llm_ready = transport_fn is not None
@@ -545,6 +609,10 @@ def run_literary_copy_editor_pass(
                 if ai_sum.get("active_provider") != "human_only":
                     llm_ready = True
                     active_provider = str(ai_sum["active_provider"])
+                if is_pub_trans and ai_sum.get("do_inference_configured"):
+                    active_provider = "do_inference"
+                    if not model_name:
+                        model_name = DEFAULT_FRONTIER_LITERARY_MODEL
             except Exception as _rts_exc:
                 from services.runtime_incident_store import record_runtime_incident
                 record_runtime_incident("services.publishing_pipeline", "probe_runtime_secrets", _rts_exc, severity="debug")
@@ -557,13 +625,22 @@ def run_literary_copy_editor_pass(
             if llm_ready and pulled and (not model_name or model_name not in pulled):
                 model_name = pulled[0]
 
-    sys_prompt = build_literary_rewrite_prompt(
-        target_lang,
-        source_lang=source_lang,
-        domain_profile=domain_profile,
-        book_bible_block=book_bible_block,
-        glossary_block=_format_glossary_block(glossary),
-    )
+    if is_pub_trans:
+        sys_prompt = build_publisher_transcreation_prompt(
+            target_lang,
+            source_lang=source_lang,
+            domain_profile=domain_profile,
+            book_bible_block=book_bible_block,
+            glossary_block=_format_glossary_block(glossary),
+        )
+    else:
+        sys_prompt = build_literary_rewrite_prompt(
+            target_lang,
+            source_lang=source_lang,
+            domain_profile=domain_profile,
+            book_bible_block=book_bible_block,
+            glossary_block=_format_glossary_block(glossary),
+        )
 
     page_copies: List[Dict[str, Any]] = [dict(pg) for pg in pages]
     total_pgs = len(page_copies)
@@ -578,13 +655,14 @@ def run_literary_copy_editor_pass(
     candidate_polish_items: List[Tuple[int, int, str, str, str]] = []
     pre_scores: List[Dict[str, Any]] = []
     for i, p_copy in enumerate(page_copies):
-        orig = str(p_copy.get("original_text") or "")
+        pn_i = int(p_copy.get("page_number") or (i + 1))
+        orig = preclean_front_matter_source(str(p_copy.get("original_text") or ""), page_number=pn_i)
         trans = str(p_copy.get("translated_text") or "")
         q_before = score_human_readability(orig, trans, target_lang=target_lang)
         pre_scores.append(q_before)
-        if not llm_ready or bool(p_copy.get("is_human_locked")) or not trans.strip():
+        if not llm_ready or bool(p_copy.get("is_human_locked")) or not (trans.strip() or (is_pub_trans and orig.strip())):
             continue
-        if norm_mode == "all_pages":
+        if norm_mode in ("all_pages", "publisher_transcreation"):
             candidate_polish_items.append((q_before["score"], i, orig, trans, draft_tails[i]))
         elif norm_mode == "smart_flagged":
             calque_cnt = len(detect_mt_patterns([{"id": str(i + 1), "source": orig, "target": trans}]))
@@ -628,6 +706,7 @@ def run_literary_copy_editor_pass(
                 user_prompt=user_prompt,
                 model_name=model_name,
                 base_url=base_url,
+                temperature=0.2 if is_pub_trans else 0.1,
                 transport_fn=transport_fn,
             )
             if cand:
@@ -645,6 +724,10 @@ def run_literary_copy_editor_pass(
         cleaned_cand = re.sub(r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand)
         cleaned_cand = re.sub(r"<source_text>[\s\S]*?</source_text>", "", cleaned_cand)
         cleaned_cand = re.sub(r"</?(?:page_to_polish|draft_translation)>", "", cleaned_cand).strip()
+        pn_eff = int(page_copies[p_idx].get("page_number") or (p_idx + 1))
+        cleaned_cand = postclean_front_matter_translation(
+            src_chunk, cleaned_cand, target_lang=target_lang, page_number=pn_eff
+        )
         if not cleaned_cand:
             return p_idx, c_idx, None, "empty_after_cleanup"
 
@@ -655,6 +738,18 @@ def run_literary_copy_editor_pass(
             target_lang=target_lang,
         )
         c_num_bad = any("Number mismatch" in f for f in c_safety.get("flags", []))
+        if is_pub_trans:
+            # In publisher_transcreation mode allow natural human sentence merging/splitting;
+            # guard factual numbers, safety, and word-count coverage ratio [0.60, 1.75].
+            base_wc = max(1, len((tgt_chunk or src_chunk).split()))
+            cand_wc = len(cleaned_cand.split())
+            cov_ratio = cand_wc / float(base_wc)
+            c_cov_bad = (base_wc >= 15) and (cov_ratio < 0.60 or cov_ratio > 1.75)
+            if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
+                return p_idx, c_idx, cleaned_cand, ""
+            rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
+            return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
+
         parity_ref = src_chunk if src_chunk.strip() else tgt_chunk
         c_parity_bad = bool(
             audit_page_sentence_parity(parity_ref, cleaned_cand, target_lang=target_lang)["dropped_source_indices"]
@@ -667,7 +762,9 @@ def run_literary_copy_editor_pass(
     polish_results: Dict[int, Tuple[Optional[str], bool, str]] = {}
     if chunk_tasks:
         scheduled_chunks = sorted(chunk_tasks, key=lambda tk: -len(tk[3]))
-        workers = min(len(scheduled_chunks), resolve_ollama_parallel_workers(max_workers))
+        default_w = 10 if is_pub_trans else resolve_ollama_parallel_workers(max_workers)
+        eff_max_w = int(max_workers) if (max_workers is not None and max_workers > 0) else default_w
+        workers = min(len(scheduled_chunks), max(1, eff_max_w))
         chunk_outcomes: Dict[Tuple[int, int], Tuple[Optional[str], str]] = {}
         if workers <= 1:
             for tk in scheduled_chunks:
