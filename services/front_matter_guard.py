@@ -58,12 +58,27 @@ _BENGALI_VOL_SET_RE = re.compile(r"\(\s*(\d+)\s*(?:Vols?\.?\s*Set)\s*\)", re.IGN
 
 
 def strip_llm_preamble(text: str) -> str:
-    """Strips accidental conversational intro preambles and markdown horizontal rules."""
+    """Strips accidental conversational intro preambles, `=>` meta-notes, and markdown rules."""
     out = (text or "").strip()
     if not out:
         return ""
     for pat in _LLM_PREAMBLE_PATTERNS:
         out = pat.sub("", out, count=1).strip()
+    meta_tokens = ("transliterat", "kept as latin", "bullet separator", "glossary", "terminology")
+    lines = out.splitlines()
+    while lines:
+        first = lines[0].strip()
+        if not first:
+            lines.pop(0)
+            continue
+        low_first = first.lower()
+        if first.count("=>") >= 2 or ("=>" in first and any(tok in low_first for tok in meta_tokens)):
+            lines.pop(0)
+            while lines and (not lines[0].strip() or re.match(r"^-{3,}$", lines[0].strip())):
+                lines.pop(0)
+            continue
+        break
+    out = "\n".join(lines).strip()
     out = re.sub(r"^\s*-{3,}\s*\n+", "", out).strip()
     return out
 
@@ -151,7 +166,8 @@ def postclean_front_matter_translation(
     if norm_lang == "hin":
         out = _DROP_CAP_INLINE_KEYA_RE.sub("वितरक: KEYA INTERNATIONAL PRESS LLP", out)
         out = _DEVANAGARI_VOL_SET_RE.sub(r"(\1 खंडों का सेट)", out)
-        out = re.sub(r"\bहमसे\s+मिलें\s*:", "वेबसाइट:", out)
+        out = re.sub(r"\b(?:हमसे\s+मिलें|हमें\s+देखें)\s*:", "वेबसाइट:", out)
+        out = re.sub(r"(?<!\w)वोल\s*[।.]\s*(\d+)", r"खंड \1", out)
         if re.search(r"खंड|\bvol(?:ume|s)?\b", source_text or "", re.IGNORECASE):
             out = re.sub(r"(?<!\w)VOLUME\s+(?=\d)", "खंड ", out)
             out = re.sub(r"(?<!\w)VOLUME(?!\w)", "", out)

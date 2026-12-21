@@ -275,3 +275,51 @@ def test_publisher_transcreation_postcleans_fallback_front_matter() -> None:
     assert "(3 वोल। सेट)" not in res["pages"][0]["translated_text"]
     # Human-locked page must remain untouched
     assert res["pages"][1]["translated_text"] == "9. मैं"
+
+
+def test_meta_note_stripping_website_vol1_and_folio_safety_guard() -> None:
+    # 1. `=>` meta-commentary preamble line must be stripped
+    noisy = (
+        "Contents => विषय-सूची; Preface => प्रस्तावना; index letters A/B/C kept as Latin\n"
+        "---\n"
+        "विषय-सूची"
+    )
+    assert strip_llm_preamble(noisy) == "विषय-सूची"
+
+    # 2. `हमें देखें:` -> `वेबसाइट:`, `वोल. 1` -> `खंड 1`
+    fixed_fm = postclean_front_matter_translation(
+        "Visit us: www.example.com\nVolume 1",
+        "हमें देखें: www.example.com\nवोल. 1",
+        target_lang="hin",
+        page_number=4,
+    )
+    assert "वेबसाइट: www.example.com" in fixed_fm
+    assert "हमें देखें:" not in fixed_fm
+    assert "खंड 1" in fixed_fm
+    assert "वोल. 1" not in fixed_fm
+
+    # 3. Bare leading folio line (`2\n`) must not cause false rejection when real years match
+    src_folio = "2\nShe worked as a lobbyist from 1934 until her death in 1939."
+    draft_folio = "3\nवह 1934 से 1939 में अपनी मृत्यु तक लॉबिस्ट के रूप में कार्यरत रहीं।"
+    ok_hi = "वह 1934 से लेकर 1939 में अपने निधन तक एक लॉबिस्ट के रूप में सक्रिय रहीं।"
+    res_ok = run_literary_copy_editor_pass(
+        [{"page_number": 14, "original_text": src_folio, "translated_text": draft_folio}],
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: ok_hi,
+    )
+    assert res_ok["polished_pages"] == 1
+    assert res_ok["safety_rejected"] == 0
+
+    # Still rejects if a real year (1939) is dropped
+    res_bad = run_literary_copy_editor_pass(
+        [{"page_number": 14, "original_text": src_folio, "translated_text": draft_folio}],
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: "वह 1934 से एक लॉबिस्ट के रूप में सक्रिय रहीं।",
+    )
+    assert res_bad["safety_rejected"] == 1

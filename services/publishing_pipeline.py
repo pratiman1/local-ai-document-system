@@ -89,7 +89,9 @@ def build_publisher_transcreation_prompt(
         (
             "STRICTLY preserve 100% of facts, dates, numbers, citations, headings, and meaning. "
             "Do NOT omit, summarize, invent facts, or complete unfinished opening clauses from the previous page. "
-            f"Return ONLY the final {lang_name} text — zero intro preambles, zero markdown dividers (`---`), zero XML tags."
+            f"Return ONLY the final {lang_name} text — zero intro preambles, zero markdown dividers (`---`), zero XML tags. "
+            "NEVER output terminology mapping notes (`X => Y`), editorial checklists, or commentary. "
+            "If <draft_translation> contains stray text from another page, translate strictly from <source_text>."
         ),
     ]
     if book_bible_block.strip():
@@ -563,6 +565,14 @@ def _tail_context(text: str, max_chars: int = 240) -> str:
     return clean[-max_chars:].lstrip()
 
 
+def _strip_standalone_folio_lines(text: str) -> str:
+    """Strips only bare leading/trailing 1-4 digit running page-number lines for safety checks."""
+    t = (text or "").strip()
+    t = re.sub(r"^\s*\d{1,4}\s*\n+", "", t)
+    t = re.sub(r"\n+\s*\d{1,4}\s*$", "", t)
+    return t.strip()
+
+
 def run_literary_copy_editor_pass(
     pages: Sequence[Dict[str, Any]],
     *,
@@ -678,7 +688,7 @@ def run_literary_copy_editor_pass(
 
     # Fan out multi-paragraph/long pages into aligned `(src_chunk, tgt_chunk)` pairs;
     # keep full front-matter/TOC/prose pages intact in publisher_transcreation mode.
-    eff_chunk_chars = 2400 if is_pub_trans else 650
+    eff_chunk_chars = 3800 if is_pub_trans else 650
     chunk_tasks: List[Tuple[int, int, str, str, str]] = []
     page_raw_chunks: Dict[int, Tuple[List[Tuple[str, str]], str]] = {}
     for i, orig_i, trans_i, page_prev_tail in polish_jobs:
@@ -736,11 +746,16 @@ def run_literary_copy_editor_pass(
         if not cleaned_cand:
             return p_idx, c_idx, None, "empty_after_cleanup"
 
-        safety_ref = src_chunk if (is_pub_trans and src_chunk.strip()) else tgt_chunk
+        if is_pub_trans and src_chunk.strip():
+            safety_ref = _strip_standalone_folio_lines(src_chunk)
+            safety_enh = _strip_standalone_folio_lines(cleaned_cand)
+        else:
+            safety_ref = tgt_chunk
+            safety_enh = cleaned_cand
         c_safety = EnhanceSafetyChecker.check_safety(
             source_text=src_chunk or tgt_chunk,
             current_text=safety_ref,
-            enhanced_text=cleaned_cand,
+            enhanced_text=safety_enh,
             target_lang=target_lang,
         )
         if is_pub_trans:
@@ -814,11 +829,16 @@ def run_literary_copy_editor_pass(
                 polish_results[i] = (None, any_rejected_c, reason_summary)
                 continue
             merged_cand = join_sep.join(rebuilt_cs).strip()
-            page_safety_ref = orig_i if (is_pub_trans and orig_i.strip()) else trans_i
+            if is_pub_trans and orig_i.strip():
+                page_safety_ref = _strip_standalone_folio_lines(orig_i)
+                page_safety_enh = _strip_standalone_folio_lines(merged_cand)
+            else:
+                page_safety_ref = trans_i
+                page_safety_enh = merged_cand
             safety = EnhanceSafetyChecker.check_safety(
                 source_text=page_safety_ref,
                 current_text=page_safety_ref,
-                enhanced_text=merged_cand,
+                enhanced_text=page_safety_enh,
                 target_lang=target_lang,
             )
             num_corrupted = (
