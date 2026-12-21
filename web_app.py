@@ -2161,9 +2161,10 @@ def run_multilang_processing_stages(
                         _pgs_b = list(_pt_res.get("pages") or _pgs_b)
                         _ed_pl["pages"] = _pgs_b
                         if _draft_p and Path(_draft_p).is_file():
+                            import json as _json_pt
                             atomic_write_bytes(
                                 Path(_draft_p),
-                                json.dumps(_ed_pl, ensure_ascii=False, indent=2).encode("utf-8"),
+                                _json_pt.dumps(_ed_pl, ensure_ascii=False, indent=2).encode("utf-8"),
                             )
                         if _deliv_p and _pgs_b:
                             _rb_art = render_job_final_pdf_from_pages(

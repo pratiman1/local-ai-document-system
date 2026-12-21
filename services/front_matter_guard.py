@@ -152,7 +152,7 @@ def postclean_front_matter_translation(
         out = _DROP_CAP_INLINE_KEYA_RE.sub("वितरक: KEYA INTERNATIONAL PRESS LLP", out)
         out = _DEVANAGARI_VOL_SET_RE.sub(r"(\1 खंडों का सेट)", out)
         out = re.sub(r"\bहमसे\s+मिलें\s*:", "वेबसाइट:", out)
-        if re.search(r"खंड|Volume", source_text or "", re.IGNORECASE):
+        if re.search(r"खंड|\bvol(?:ume|s)?\b", source_text or "", re.IGNORECASE):
             out = re.sub(r"(?<!\w)VOLUME\s+(?=\d)", "खंड ", out)
             out = re.sub(r"(?<!\w)VOLUME(?!\w)", "", out)
     elif norm_lang == "tel":

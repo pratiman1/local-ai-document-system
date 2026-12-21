@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from services.front_matter_guard import (
+    postclean_front_matter_translation,
+    preclean_front_matter_source,
+    strip_llm_preamble,
+)
+from services.gpu_stage_profiler import GpuStageProfiler
+from services.humanizer_engine import TRANSLATION_QUALITY_MODES
+from services.publishing_pipeline import (
+    DEFAULT_FRONTIER_LITERARY_MODEL,
+    FRONTIER_LITERARY_MODELS,
+    build_publisher_transcreation_prompt,
+    run_literary_copy_editor_pass,
+)
+from services.runtime_secrets import RuntimeSecretsService
+
+
+def test_front_matter_guard_repairs_dropcaps_toc_imprint_and_preambles() -> None:
+    src_p4 = (
+        "Mansarovar\n20\n, Jaipur - 3020\n"
+        "Distributor By\nK\nI\nP\nEYA NTERNATIONAL\nRESS LLP\n"
+        "First published in India, 20 5 2\n"
+        "ISBN: 978-93-91973-21-6 (3 Vol. Set)"
+    )
+    cleaned_src = preclean_front_matter_source(src_p4, page_number=4)
+    assert "KEYA INTERNATIONAL PRESS LLP" in cleaned_src
+    assert "2025" in cleaned_src
+    assert "Jaipur - 302020" in cleaned_src
+
+    bad_hi = (
+        "यहाँ अंतिम प्रकाशन-स्तरीय हिंदी अनुवाद प्रस्तुत है:\n---\n"
+        "हमसे मिलें: www.ishikapublishinghouse.com\n"
+        "वितरक के आई पी द्वारा EYA NTERNATIONAL RESS LLP\n"
+        "ISBN: 978-93-91973-21-6 (3 वोल। सेट)\n"
+        "भारत में प्रथम प्रकाशन, 20 5 2\nVOLUME"
+    )
+    fixed_hi = postclean_front_matter_translation(src_p4, bad_hi, target_lang="hin", page_number=4)
+    assert "यहाँ अंतिम" not in fixed_hi
+    assert "वेबसाइट: www.ishikapublishinghouse.com" in fixed_hi
+    assert "KEYA INTERNATIONAL PRESS LLP" in fixed_hi
+    assert "(3 खंडों का सेट)" in fixed_hi
+    assert "2025" in fixed_hi
+    assert "VOLUME" not in fixed_hi
+
+    # TOC single-letter heading repair: `9. मैं` -> `9. I`, `10. जे।` -> `10. J`
+    src_toc = (
+        "9. I ................................................................ 384\n"
+        "10. J ................................................................ 396"
+    )
+    bad_toc = "9. मैं\n10. जे।\n"
+    fixed_toc = postclean_front_matter_translation(src_toc, bad_toc, target_lang="hin", page_number=7)
+    assert "9. I" in fixed_toc and "9. मैं" not in fixed_toc
+    assert "10. J" in fixed_toc and "10. जे।" not in fixed_toc
+
+    # Telugu volume set & drop-cap
+    fixed_te = postclean_front_matter_translation(
+        "ISBN (2 Vols. Set)\nK\nI\nP\nEYA NTERNATIONAL\nRESS LLP",
+        "ISBN (2 వాల్యూమ్స్ సెట్)\nK\nI\nP\nEYA NTERNATIONAL\nRESS LLP",
+        target_lang="tel",
+        page_number=4,
+    )
+    assert "(2 సంపుటాల సెట్)" in fixed_te
+    assert "KEYA INTERNATIONAL PRESS LLP" in fixed_te
+
+    # Urdu RTL punctuation untouched
+    ur_txt = "یہ ایک مستند کتاب ہے، جسے 2025 میں شائع کیا گیا۔"
+    assert postclean_front_matter_translation(ur_txt, ur_txt, target_lang="urd", page_number=4) == ur_txt
+
+    # Preamble strip helper
+    assert strip_llm_preamble("Here is the Hindi translation:\n---\nनमस्ते दुनिया।") == "नमस्ते दुनिया।"
+
+
+def test_publisher_transcreation_polishes_all_unlocked_and_allows_sentence_merge() -> None:
+    assert DEFAULT_FRONTIER_LITERARY_MODEL == "qwen3.8-max"
+    assert "anthropic-claude-4.6-sonnet" in FRONTIER_LITERARY_MODELS
+
+    prompt = build_publisher_transcreation_prompt("hin", source_lang="eng")
+    assert "A`..`Z" in prompt or "`A`..`Z`" in prompt
+    assert "अधिक" in prompt
+
+    # 2 English sentences merged cleanly into 1 fluent Hindi sentence (must NOT falsely revert!)
+    seen_temps = []
+
+    def _fake_frontier(payload):
+        seen_temps.append(payload.get("temperature"))
+        if "Human locked" in payload["messages"][1]["content"]:
+            raise AssertionError("Must never polish human-locked page")
+        if "1995" in payload["messages"][1]["content"]:
+            return (
+                "यहाँ अंतिम अनुवाद है:\n---\n"
+                "साल 1995 में आधुनिक सामाजिक कार्यकर्ताओं ने कई क्षेत्रों में सक्रिय भूमिका निभाई और "
+                "समस्याओं को समझने का एक गहरा नज़रिया अपनाया।"
+            )
+        return "यह 2001 में प्रकाशित पुस्तक की संक्षिप्त व्याख्या है।"
+
+    pages = [
+        {
+            "page_number": 12,
+            "original_text": (
+                "In 1995, modern social workers helped across many fields. "
+                "They also adopted a holistic approach to understanding social problems."
+            ),
+            "translated_text": (
+                "1995 में आधुनिक सामाजिक कार्यकर्ताओं ने कई क्षेत्रों में मदद की। "
+                "उन्होंने सामाजिक समस्याओं को समझने के लिए एक समग्र दृष्टिकोण भी अपनाया।"
+            ),
+        },
+        {
+            "page_number": 13,
+            "original_text": "Human locked source.",
+            "translated_text": "मानव संपादित लॉक पाठ।",
+            "is_human_locked": True,
+        },
+    ]
+    res = run_literary_copy_editor_pass(
+        pages,
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=_fake_frontier,
+    )
+    assert res["polished_pages"] == 1
+    assert res["safety_rejected"] == 0
+    assert seen_temps == [0.2]
+    assert "यहाँ अंतिम अनुवाद" not in res["pages"][0]["translated_text"]
+    assert "1995" in res["pages"][0]["translated_text"]
+    assert res["pages"][1]["translated_text"] == "मानव संपादित लॉक पाठ।"
+
+    # Still rejects number corruption (`1995` -> `1999`)
+    res_bad = run_literary_copy_editor_pass(
+        [pages[0]],
+        source_lang="eng",
+        target_lang="hin",
+        mode="publisher_transcreation",
+        model_name="qwen3.8-max",
+        transport_fn=lambda _p: "साल 1999 में सामाजिक कार्यकर्ताओं ने कई क्षेत्रों में मदद की और समग्र दृष्टिकोण अपनाया।",
+    )
+    assert res_bad["safety_rejected"] == 1
+    assert res_bad["pages"][0]["needs_manual_review"] is True
+    assert "1995" in res_bad["pages"][0]["translated_text"]
+
+
+def test_gpu_stage_profiler_records_cpu_and_gpu_telemetry() -> None:
+    prof = GpuStageProfiler(
+        job_id="test_cpu_gpu",
+        sample_interval_s=0.05,
+        smi_sampler_fn=lambda: {
+            "gpu_util_pct": 92.0,
+            "mem_util_pct": 70.0,
+            "vram_used_mib": 64000.0,
+            "power_w": 520.0,
+        },
+    )
+    prof.start()
+    with prof.stage("translate"):
+        pass
+    rep = prof.stop()
+    ov = rep["overall_gpu"]
+    assert ov["sample_count"] >= 1
+    assert ov["gpu_util_peak_pct"] == 92.0
+    assert "cpu_util_avg_pct" in ov
+    assert "cpu_util_peak_pct" in ov
+    assert ov["cpu_count"] >= 1
+
+
+def test_model_priority_and_web_app_ui_wiring() -> None:
+    assert "publisher_human" in TRANSLATION_QUALITY_MODES
+    picked = RuntimeSecretsService._pick_best_do_model([
+        "llama3.3-70b-instruct",
+        "anthropic-claude-4.6-sonnet",
+        "qwen3.8-max",
+    ])
+    assert picked == "qwen3.8-max"
+
+    web_src = Path("web_app.py").read_text(encoding="utf-8")
+    assert '"publisher_transcreation"' in web_src
+    assert '"sidebar_frontier_literary_model"' in web_src
+    assert '"anthropic-claude-4.6-sonnet"' in web_src
+    assert '"qwen3.8-max"' in web_src
+    # Anti-regression: single final-PDF rebuild door invariant
+    assert web_src.count("build_universal_exact_copy(") == 2
