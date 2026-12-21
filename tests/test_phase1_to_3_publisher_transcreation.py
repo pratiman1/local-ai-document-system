@@ -156,10 +156,14 @@ def test_gpu_stage_profiler_records_cpu_and_gpu_telemetry() -> None:
         },
     )
     prof.start()
+    prof.set_counter("cpu_render_overlap_enabled", 1)
+    prof.set_counter("host_cpu_count", 20)
     with prof.stage("translate"):
         pass
     rep = prof.stop()
     ov = rep["overall_gpu"]
+    assert rep["counters"]["cpu_render_overlap_enabled"] == 1
+    assert rep["counters"]["host_cpu_count"] == 20
     assert ov["sample_count"] >= 1
     assert ov["gpu_util_peak_pct"] == 92.0
     assert "cpu_util_avg_pct" in ov

@@ -22,6 +22,7 @@ Hard Architectural & Isolation Invariants:
 from __future__ import annotations
 
 import argparse
+import contextvars
 import hashlib
 import io
 import json
@@ -1012,7 +1013,10 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     _ocr_cnt: int = ocr_pages_count,
                     _dir_cnt: int = direct_pages_count,
                 ) -> None:
-                    stage_profiler.switch_stage("pdf_build")
+                    if total_langs < 2:
+                        stage_profiler.switch_stage("pdf_build")
+                    else:
+                        stage_profiler.increment_counter("stage5_overlapped_langs", 1)
                     _check_cancelled()
                     _update_progress(
                         _lang_base + _lang_span * 0.90,
@@ -1116,13 +1120,17 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         }
 
                 if total_langs >= 2:
-                    _stage5_futures.append(_cpu_overlap_pool.submit(_run_stage5_build))
+                    _stage5_futures.append(
+                        _cpu_overlap_pool.submit(contextvars.copy_context().run, _run_stage5_build)
+                    )
                 else:
                     _run_stage5_build()
 
-        for _s5_fut in _stage5_futures:
-            _s5_fut.result()
-        _cpu_overlap_pool.shutdown(wait=True)
+        try:
+            for _s5_fut in _stage5_futures:
+                _s5_fut.result()
+        finally:
+            _cpu_overlap_pool.shutdown(wait=True)
 
         gpu_stage_telemetry = stage_profiler.stop()
 

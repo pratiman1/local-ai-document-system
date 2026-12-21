@@ -213,6 +213,13 @@ class GpuStageProfiler:
         with self._lock:
             self._counters[key] = int(self._counters.get(key, 0)) + int(delta)
 
+    def set_counter(self, name: str, value: int) -> None:
+        key = str(name or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._counters[key] = int(value)
+
     def switch_stage(self, stage_name: Optional[str]) -> None:
         """
         Transitions the top-level active stage without requiring block re-indentation,
