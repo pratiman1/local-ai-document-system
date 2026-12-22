@@ -1,65 +1,51 @@
 name: CD — Deploy Web App to Linux Server
 
-# Production deploys happen ONLY after the CI workflow succeeded for the exact commit:
-#   * automatic: CI finished successfully on `main`
-#   * manual:    workflow_dispatch for a branch whose tip commit already has a green CI run
+# Reusable workflow, called by the `deploy` job in ci.yml AFTER the test job of the same run passed.
+# (It is deliberately not triggered by `workflow_run`/`workflow_dispatch`: GitHub only honours those for
+# workflow files on the default branch, and this project deploys from pdf-export-fix_2.)
 on:
-  workflow_run:
-    workflows: ["CI — Lint, Headless Imports & Tests"]
-    types: [completed]
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       branch:
-        description: "Branch to deploy on the target server (its tip must have a green CI run)"
-        required: false
-        default: "pdf-export-fix_2"
+        description: "Branch to deploy on the target server"
+        required: true
+        type: string
+      sha:
+        description: "Exact commit to deploy (the commit CI just verified)"
+        required: true
+        type: string
 
 permissions:
   contents: read
-  actions: read
-
-concurrency:
-  group: cd-production
-  cancel-in-progress: false
 
 jobs:
   deploy:
     name: Deploy Streamlit Web App over SSH (CI-gated, health-checked, auto-rollback)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    # Add required reviewers to the `production` environment in repo Settings to get a manual approval click.
+    environment: production
+    concurrency:
+      group: cd-production
+      cancel-in-progress: false
 
     steps:
       - name: Resolve target branch and commit
         id: target
         env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          INPUT_BRANCH: ${{ github.event.inputs.branch }}
+          BRANCH: ${{ inputs.branch }}
+          SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "workflow_run" ]; then
-            BRANCH="$RUN_BRANCH"
-            SHA="$RUN_SHA"
-          else
-            BRANCH="${INPUT_BRANCH:-pdf-export-fix_2}"
-            SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${BRANCH}" --jq .sha)"
-            # Manual deploys must also be CI-green for this exact commit.
-            GREEN="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$SHA" \
-                       --json conclusion --jq '[.[] | select(.conclusion=="success")] | length')"
-            if [ "${GREEN:-0}" -lt 1 ]; then
-              echo "::error::Refusing to deploy ${BRANCH}@${SHA}: no successful CI run for this commit."
-              exit 1
-            fi
-          fi
+          case "$SHA" in
+            *[!0-9a-f]*|"") echo "::error::sha must be a full hex commit id"; exit 1 ;;
+          esac
+          case "$BRANCH" in
+            *[!A-Za-z0-9._/-]*|"") echo "::error::unexpected characters in branch name"; exit 1 ;;
+          esac
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "Deploying ${BRANCH}@${SHA}"
+          echo "Deploying ${BRANCH}@${SHA} (CI for this exact commit already passed in this run)"
 
       - name: Checkout deploy script
         uses: actions/checkout@v4

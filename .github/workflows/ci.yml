@@ -10,13 +10,20 @@ on:
       - main
       - pdf-export-fix_2
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Also deploy this branch to the production server after the tests pass"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Only superseded PR runs are cancelled. A push run may contain a production deploy, which must
+  # never be killed half-way by a newer push.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-headless-tests:
@@ -117,6 +124,7 @@ jobs:
             tests/test_vault_crypto_hardening.py \
             tests/test_no_hardcoded_server_ips.py \
             tests/test_job_store_ownership.py \
+            tests/test_cicd_workflows.py \
             tests/test_ephemeral_fleet_safety.py \
             tests/test_commit_c_ephemeral_orchestrator.py \
             tests/test_commit_d_nyayaflow_node3.py \
@@ -155,6 +163,7 @@ jobs:
             tests/test_vault_crypto_hardening.py \
             tests/test_no_hardcoded_server_ips.py \
             tests/test_job_store_ownership.py \
+            tests/test_cicd_workflows.py \
             tests/test_guided_outcome_journey_and_recovery.py \
             tests/test_photo_exact_outcome_and_journey.py \
             tests/test_admin_vault_and_ai_polish.py \
@@ -165,3 +174,19 @@ jobs:
             tests/test_master_phase1_vault_do_runtime.py \
             tests/test_master_phase2_durable_jobs_and_health_api.py \
             tests/test_master_phase4_nyayaflow_isolation_and_rag.py
+
+  deploy:
+    name: Deploy to production server
+    needs: lint-and-headless-tests
+    # Never on pull requests. Automatic only when the repository variable AUTO_DEPLOY_BRANCH names this
+    # branch (opt-in); otherwise use Actions -> CI -> Run workflow -> tick "deploy".
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.deploy) ||
+      (github.event_name == 'push' && vars.AUTO_DEPLOY_BRANCH != '' && github.ref_name == vars.AUTO_DEPLOY_BRANCH)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/cd.yml
+    with:
+      branch: ${{ github.ref_name }}
+      sha: ${{ github.sha }}
+    secrets: inherit
