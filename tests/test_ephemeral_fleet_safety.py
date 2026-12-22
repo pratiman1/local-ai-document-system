@@ -45,7 +45,7 @@ def _make_droplet_payload(
     droplet_id: int = 999111222,
     name: str = "klingua-ephemeral-gpu-job123",
     tags: Tuple[str, ...] = (EPHEMERAL_GPU_TAG,),
-    public_ip: str = "143.198.10.55",
+    public_ip: str = "203.0.113.55",
     private_ip: str = "10.108.0.5",
 ) -> Dict[str, Any]:
     return {
@@ -139,14 +139,14 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
         client.destroy_droplet_verified(current_user=ADMIN_USER, droplet_id=625526865, node1_droplet_id=625526865)
     assert delete_issued == []
 
-    # 3. Block when live droplet IPv4 set contains Node 1 IP (`168.144.24.182`)
-    live_payload = _make_droplet_payload(public_ip="168.144.24.182")
+    # 3. Block when live droplet IPv4 set contains Node 1 IP (`203.0.113.10`)
+    live_payload = _make_droplet_payload(public_ip="203.0.113.10")
     with pytest.raises(PermissionError, match="protected Node 1 controller"):
         client.destroy_droplet_verified(
             current_user=ADMIN_USER,
             droplet_id=999111222,
             node1_droplet_id=625526865,
-            node1_ip="168.144.24.182",
+            node1_ip="203.0.113.10",
         )
     assert delete_issued == []
 
@@ -188,7 +188,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
         current_user=ADMIN_USER,
         droplet_id=999111222,
         node1_droplet_id=625526865,
-        node1_ip="168.144.24.182",
+        node1_ip="203.0.113.10",
         nyayaflow_droplet_id="777888999",
         nyayaflow_server_host="10.122.0.99",
     )
@@ -214,9 +214,9 @@ def test_destroy_droplet_verified_treats_404_as_idempotent_success() -> None:
 
 
 def test_ipv4_extraction_node_roles_and_dop_doo_secret_scrubbing(tmp_path: Path) -> None:
-    d = _make_droplet_payload(public_ip="143.198.10.55", private_ip="10.108.0.5")["droplet"]
-    assert extract_droplet_ipv4_set(d) == {"143.198.10.55", "10.108.0.5"}
-    assert extract_droplet_public_ipv4(d) == "143.198.10.55"
+    d = _make_droplet_payload(public_ip="203.0.113.55", private_ip="10.108.0.5")["droplet"]
+    assert extract_droplet_ipv4_set(d) == {"203.0.113.55", "10.108.0.5"}
+    assert extract_droplet_public_ipv4(d) == "203.0.113.55"
     assert "nyc2" in DO_ALLOWED_REGIONS
     assert get_node_role("controller_studio_hub") == "controller_studio_hub"
     assert get_node_role("ephemeral_gpu_worker") == "ephemeral_gpu_worker"
@@ -233,3 +233,36 @@ def test_ipv4_extraction_node_roles_and_dop_doo_secret_scrubbing(tmp_path: Path)
     vault = AdminCredentialVault(db_path=tmp_path / "vault.db", master_key_path=tmp_path / "master.key")
     assert fake_dop not in vault.redact_secrets(f"log line {fake_dop}")
     assert fake_doo not in vault.redact_secrets(f"log line {fake_doo}")
+
+
+
+def test_node1_ip_comes_from_environment_not_source(tmp_path) -> None:
+    """This repo is public: no Node 1 IP may be baked into the module default."""
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parent.parent
+    code = "from services.do_api_client import DEFAULT_NODE1_PUBLIC_IP as v; print(repr(v))"
+    base_env = {k: v for k, v in os.environ.items() if k != "LOCALAI_NODE1_PUBLIC_IP"}
+    unset = subprocess.run([sys.executable, "-c", code], cwd=root, env=base_env, capture_output=True, text=True, timeout=60)
+    assert unset.stdout.strip() == "''", unset.stderr
+    with_env = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, env={**base_env, "LOCALAI_NODE1_PUBLIC_IP": " 203.0.113.77 "},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert with_env.stdout.strip() == "'203.0.113.77'", with_env.stderr
+
+
+def test_unset_node1_ip_is_loud_but_other_guards_still_block(monkeypatch, caplog) -> None:
+    import logging
+
+    client = DigitalOceanAPIClient(api_token="dop_v1_" + "a" * 40)
+    live_payload = _make_droplet_payload(tags=("something-else",))
+    monkeypatch.setattr(client, "_request", lambda method, path, **kw: {"ok": True, "status": 200, "data": live_payload})
+    with caplog.at_level(logging.WARNING, logger="services.do_api_client"):
+        with pytest.raises(PermissionError, match="missing required tag"):
+            client.destroy_droplet_verified(
+                current_user=ADMIN_USER, droplet_id=999111222, node1_droplet_id=625526865, node1_ip="",
+            )
+    assert any("Node 1 IP check is OFF" in r.getMessage() for r in caplog.records)

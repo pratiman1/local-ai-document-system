@@ -262,7 +262,7 @@ def test_watchdog_10m_boot_grace_orphan_stall_and_wallclock_sweeps(tmp_path: Pat
         "name": "klingua-ephemeral-gpu-booting",
         "tags": [EPHEMERAL_GPU_TAG],
         "created_at": (now - timedelta(minutes=4)).isoformat(),
-        "networks": {"v4": [{"ip_address": "107.170.1.1", "type": "public"}]},
+        "networks": {"v4": [{"ip_address": "203.0.113.1", "type": "public"}]},
     }
     dec1 = evaluate_droplet_for_watchdog_sweep(d_booting, ledger_row=None, now_utc=now)
     assert dec1["should_destroy"] is False
@@ -274,7 +274,7 @@ def test_watchdog_10m_boot_grace_orphan_stall_and_wallclock_sweeps(tmp_path: Pat
         "name": "klingua-ephemeral-gpu-orphan",
         "tags": [EPHEMERAL_GPU_TAG],
         "created_at": (now - timedelta(minutes=15)).isoformat(),
-        "networks": {"v4": [{"ip_address": "107.170.1.2", "type": "public"}]},
+        "networks": {"v4": [{"ip_address": "203.0.113.2", "type": "public"}]},
     }
     dec2 = evaluate_droplet_for_watchdog_sweep(d_orphan, ledger_row=None, now_utc=now)
     assert dec2["should_destroy"] is True
@@ -286,7 +286,7 @@ def test_watchdog_10m_boot_grace_orphan_stall_and_wallclock_sweeps(tmp_path: Pat
         "name": "klingua-ephemeral-gpu-healthy",
         "tags": [EPHEMERAL_GPU_TAG],
         "created_at": (now - timedelta(minutes=25)).isoformat(),
-        "networks": {"v4": [{"ip_address": "107.170.1.3", "type": "public"}]},
+        "networks": {"v4": [{"ip_address": "203.0.113.3", "type": "public"}]},
     }
     row_healthy = {
         "run_id": "grun_healthy",
@@ -304,7 +304,7 @@ def test_watchdog_10m_boot_grace_orphan_stall_and_wallclock_sweeps(tmp_path: Pat
         "name": "klingua-ephemeral-gpu-stalled",
         "tags": [EPHEMERAL_GPU_TAG],
         "created_at": (now - timedelta(minutes=30)).isoformat(),
-        "networks": {"v4": [{"ip_address": "107.170.1.4", "type": "public"}]},
+        "networks": {"v4": [{"ip_address": "203.0.113.4", "type": "public"}]},
     }
     ledger.create_run(
         run_id="grun_stalled",

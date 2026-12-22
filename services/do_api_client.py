@@ -20,6 +20,8 @@ Harnesses DigitalOcean v2 APIs (`https://api.digitalocean.com/v2/`):
 from __future__ import annotations
 
 import json
+import logging
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -31,13 +33,17 @@ from services.do_cloud_controller import (
     scrub_cloud_secrets,
 )
 
+logger = logging.getLogger(__name__)
+
 DO_API_BASE = "https://api.digitalocean.com/v2"
 
 EPHEMERAL_GPU_TAG = "klingua-ephemeral-gpu"
 EPHEMERAL_GPU_NAME_PREFIX = "klingua-ephemeral-gpu-"
 DEFAULT_H100_SNAPSHOT_NAME = "snapshots-gpu-h100x1-80gb-nyc2-1797755598147"
 DEFAULT_H100_SIZE_SLUG = "gpu-h100x1-80gb"
-DEFAULT_NODE1_PUBLIC_IP = "168.144.24.182"
+# Public IPv4 of the protected controller droplet. Deliberately NOT hardcoded (this repo is public):
+# set LOCALAI_NODE1_PUBLIC_IP in the service environment (see scripts/fleet.env.example).
+DEFAULT_NODE1_PUBLIC_IP = os.environ.get("LOCALAI_NODE1_PUBLIC_IP", "").strip()
 
 NYAYAFLOW_NODE3_TAG = "NAYAY"
 NYAYAFLOW_NODE3_NAME = "ubuntu-s-2vcpu-2gb-amd-blr1"
@@ -844,6 +850,11 @@ class DigitalOceanAPIClient:
             )
 
         clean_node1_ip = (node1_ip or "").strip()
+        if not clean_node1_ip:
+            logger.warning(
+                "DELETE safety gate: LOCALAI_NODE1_PUBLIC_IP is not set, so the Node 1 IP check is OFF "
+                "(droplet-id, tag, name and NyayaFlow guards still apply). Set it in the service environment."
+            )
         clean_nyaya_id = str(nyayaflow_droplet_id or "").strip()
         clean_nyaya_host = (nyayaflow_server_host or "").strip()
 
