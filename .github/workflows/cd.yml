@@ -1,18 +1,23 @@
 name: CD — Deploy Web App to Linux Server
 
+# Production deploys happen ONLY after the CI workflow succeeded for the exact commit:
+#   * automatic: CI finished successfully on `main`
+#   * manual:    workflow_dispatch for a branch whose tip commit already has a green CI run
 on:
-  push:
-    branches:
-      - main
+  workflow_run:
+    workflows: ["CI — Lint, Headless Imports & Tests"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       branch:
-        description: "Branch to deploy on the target server"
+        description: "Branch to deploy on the target server (its tip must have a green CI run)"
         required: false
         default: "pdf-export-fix_2"
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: cd-production
@@ -20,65 +25,93 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy Streamlit Web App over SSH
+    name: Deploy Streamlit Web App over SSH (CI-gated, health-checked, auto-rollback)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
 
     steps:
+      - name: Resolve target branch and commit
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_BRANCH: ${{ github.event.inputs.branch }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_run" ]; then
+            BRANCH="$RUN_BRANCH"
+            SHA="$RUN_SHA"
+          else
+            BRANCH="${INPUT_BRANCH:-pdf-export-fix_2}"
+            SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${BRANCH}" --jq .sha)"
+            # Manual deploys must also be CI-green for this exact commit.
+            GREEN="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$SHA" \
+                       --json conclusion --jq '[.[] | select(.conclusion=="success")] | length')"
+            if [ "${GREEN:-0}" -lt 1 ]; then
+              echo "::error::Refusing to deploy ${BRANCH}@${SHA}: no successful CI run for this commit."
+              exit 1
+            fi
+          fi
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Deploying ${BRANCH}@${SHA}"
+
+      - name: Checkout deploy script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+
       - name: Check deployment secrets configuration
         id: check_secrets
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
         run: |
-          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+          missing=""
+          for v in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_SERVICE DEPLOY_PATH; do
+            if [ -z "${!v}" ]; then missing="$missing $v"; fi
+          done
+          if [ -n "$missing" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping CD deployment because DEPLOY_HOST, DEPLOY_USER, or DEPLOY_SSH_KEY secrets are not yet configured in GitHub repository settings."
+            echo "::warning::CD skipped: missing GitHub secrets:$missing (no silent defaults are used for service name or path)."
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy over SSH and verify health endpoint
+      - name: Deploy over SSH (exact commit, auto-rollback on failed health check)
         if: steps.check_secrets.outputs.configured == 'true'
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/local-ai-document-system' }}
-          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE || 'localai-web' }}
-          TARGET_BRANCH: ${{ github.event.inputs.branch || github.ref_name }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
+          TARGET_BRANCH: ${{ steps.target.outputs.branch }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
-
-          ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" <<'REMOTE_EOF'
-            set -euo pipefail
-            APP_DIR="$1"
-            BRANCH="$2"
-            SERVICE_NAME="$3"
-
-            cd "$APP_DIR"
-            git fetch origin "$BRANCH"
-            git checkout "$BRANCH"
-            git pull --ff-only origin "$BRANCH"
-
-            if [ -x "./venv/bin/pip" ]; then
-              ./venv/bin/pip install --disable-pip-version-check -q streamlit pymupdf Pillow pypdf reportlab psutil certifi
-            fi
-
-            if systemctl list-unit-files | grep -q "^${SERVICE_NAME}\.service"; then
-              sudo systemctl restart "$SERVICE_NAME"
-              sleep 3
-              curl -fsS http://127.0.0.1:8501/_stcore/health
-              echo ""
-              echo "Deployment healthy for service $SERVICE_NAME."
-            else
-              echo "Code updated at $APP_DIR (systemd unit ${SERVICE_NAME}.service not installed yet)."
-            fi
-          REMOTE_EOF
-          rm -f ~/.ssh/deploy_key
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+          if [ -n "$DEPLOY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS secret not set; trusting the host key seen now (first-use trust)."
+            ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+          fi
+          ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" "$TARGET_SHA" \
+            < scripts/deploy_remote.sh
