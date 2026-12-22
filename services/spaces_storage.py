@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from services.safe_http import urlopen_same_origin
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -156,7 +157,7 @@ class DigitalOceanSpacesClient:
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=get_secure_ssl_context()) as resp:
+            with urlopen_same_origin(req, timeout=timeout, context=get_secure_ssl_context()) as resp:
                 return int(getattr(resp, "status", 200)), resp.read()
         except urllib.error.HTTPError as he:
             return int(he.code), he.read() if he.fp else b""

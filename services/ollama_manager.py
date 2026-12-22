@@ -20,6 +20,7 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from services.admin_vault import assert_vault_admin
@@ -147,7 +148,7 @@ def get_ollama_status(
     t0 = time.monotonic()
     try:
         req = urllib.request.Request(f"{clean_host}/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=max(0.3, float(timeout))) as resp:
+        with urlopen_no_redirect(req, timeout=max(0.3, float(timeout))) as resp:
             body = resp.read().decode("utf-8", errors="replace")
             payload = json.loads(body) if body.strip() else {}
             models = [

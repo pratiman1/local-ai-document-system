@@ -24,6 +24,7 @@ import logging
 import os
 import urllib.error
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from services.auth_db import require_admin
@@ -124,7 +125,7 @@ def _default_do_http(
 ) -> Dict[str, Any]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw) if raw.strip() else {}
             return {"ok": True, "status": int(getattr(resp, "status", 200)), "data": parsed}

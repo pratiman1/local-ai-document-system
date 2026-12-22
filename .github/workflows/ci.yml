@@ -117,6 +117,7 @@ jobs:
             tests/test_vault_crypto_hardening.py \
             tests/test_no_hardcoded_server_ips.py \
             tests/test_job_store_ownership.py \
+            tests/test_safe_http.py \
             tests/test_ephemeral_fleet_safety.py \
             tests/test_commit_c_ephemeral_orchestrator.py \
             tests/test_commit_d_nyayaflow_node3.py \
@@ -155,6 +156,7 @@ jobs:
             tests/test_vault_crypto_hardening.py \
             tests/test_no_hardcoded_server_ips.py \
             tests/test_job_store_ownership.py \
+            tests/test_safe_http.py \
             tests/test_guided_outcome_journey_and_recovery.py \
             tests/test_photo_exact_outcome_and_journey.py \
             tests/test_admin_vault_and_ai_polish.py \

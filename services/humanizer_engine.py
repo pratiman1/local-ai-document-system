@@ -24,6 +24,7 @@ import json
 import re
 import time
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -194,7 +195,7 @@ def _default_ollama_post(
 ) -> Dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_no_redirect(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 

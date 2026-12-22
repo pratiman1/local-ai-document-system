@@ -27,6 +27,7 @@ import secrets
 import time
 import urllib.parse
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser
@@ -112,7 +113,7 @@ def _default_exchange_code_for_tokens(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
+        with urlopen_no_redirect(req, timeout=15.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         raise AuthError(f"Google OAuth token exchange failed: {type(exc).__name__}") from exc
@@ -141,7 +142,7 @@ def _default_verify_id_token(id_token_str: str, client_id: str) -> Dict[str, Any
 
     url = f"{GOOGLE_TOKENINFO_ENDPOINT}?{urllib.parse.urlencode({'id_token': id_token_str})}"
     try:
-        with urllib.request.urlopen(url, timeout=15.0) as resp:
+        with urlopen_no_redirect(url, timeout=15.0) as resp:
             claims = json.loads(resp.read().decode("utf-8"))
             if isinstance(claims.get("email_verified"), str):
                 claims["email_verified"] = claims["email_verified"].lower() == "true"
