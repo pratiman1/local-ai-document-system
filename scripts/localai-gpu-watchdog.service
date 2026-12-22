@@ -8,8 +8,9 @@ Type=oneshot
 WorkingDirectory=/root/local-ai-document-system/current
 Environment="TZ=Asia/Kolkata"
 Environment="LOCALAI_NODE_ROLE=controller_studio_hub"
-Environment="LOCALAI_NODE1_DROPLET_ID=625526865"
-Environment="LOCALAI_NODE1_PUBLIC_IP=168.144.24.182"
+# LOCALAI_NODE1_PUBLIC_IP / LOCALAI_NODE1_DROPLET_ID live in a root-only file outside the repo
+# (template: scripts/fleet.env.example). The leading "-" keeps the unit startable if it is absent.
+EnvironmentFile=-/etc/localai/fleet.env
 ExecStart=/root/local-ai-document-system/current/venv/bin/python /root/local-ai-document-system/current/scripts/run_gpu_orphan_watchdog.py
 StandardOutput=append:/root/local-ai-document-system/shared/logs/gpu_watchdog.log
 StandardError=append:/root/local-ai-document-system/shared/logs/gpu_watchdog.log

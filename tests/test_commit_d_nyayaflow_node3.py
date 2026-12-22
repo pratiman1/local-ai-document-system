@@ -94,7 +94,7 @@ def test_nayay_droplet_is_immune_to_delete_and_node1_is_immune_to_power_off() ->
         "tags": [EPHEMERAL_GPU_TAG, NYAYAFLOW_NODE3_TAG],
         "networks": {
             "v4": [
-                {"ip_address": "139.59.10.20", "type": "public"},
+                {"ip_address": "203.0.113.20", "type": "public"},
                 {"ip_address": "10.122.0.9", "type": "private"},
             ]
         },
@@ -146,7 +146,7 @@ def test_admin_toggle_on_creates_then_off_stops_then_on_restarts_without_duplica
                 "tags": pl["tags"],
                 "networks": {
                     "v4": [
-                        {"ip_address": "139.59.44.55", "type": "public"},
+                        {"ip_address": "203.0.113.44", "type": "public"},
                         {"ip_address": "10.122.0.15", "type": "private"},
                     ]
                 },
@@ -221,7 +221,7 @@ def test_graceful_4s_offline_banner_when_node3_is_powered_off_or_unreachable(tmp
     store.update_state(
         droplet_id="888999000",
         private_ip="10.122.0.15",
-        public_ip="139.59.44.55",
+        public_ip="203.0.113.44",
         power_status="off",
         bootstrapped=1,
     )

@@ -115,6 +115,10 @@ jobs:
             tests/test_ai_budget_reservations.py \
             tests/test_server_hardening_scripts.py \
             tests/test_vault_crypto_hardening.py \
+            tests/test_no_hardcoded_server_ips.py \
+            tests/test_ephemeral_fleet_safety.py \
+            tests/test_commit_c_ephemeral_orchestrator.py \
+            tests/test_commit_d_nyayaflow_node3.py \
             tests/test_editorial_do_pipeline.py \
             tests/test_editorial_book_studio.py \
             tests/test_book_quality_benchmark.py \
@@ -148,6 +152,7 @@ jobs:
             tests/test_ai_budget_reservations.py \
             tests/test_server_hardening_scripts.py \
             tests/test_vault_crypto_hardening.py \
+            tests/test_no_hardcoded_server_ips.py \
             tests/test_admin_vault_and_ai_polish.py \
             tests/test_durable_background_jobs.py \
             tests/test_production_hardening_audit.py \

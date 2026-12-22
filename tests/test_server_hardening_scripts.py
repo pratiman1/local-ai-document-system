@@ -113,7 +113,7 @@ def test_dry_run_prints_every_stage_and_changes_nothing():
         "--dry-run",                                   # missing domain
         "--domain 'a;rm -rf /' --dry-run",             # injection-looking domain
         "--domain app.example.com --max-upload-mb x --dry-run",
-        "--domain app.example.com --restrict-8501-to '1.2.3.4;ls' --dry-run",
+        "--domain app.example.com --restrict-8501-to '192.0.2.4;ls' --dry-run",
         "--domain app.example.com --service 'bad name' --dry-run",
         "--domain app.example.com --bogus --dry-run",
     ],

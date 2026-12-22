@@ -87,3 +87,22 @@ The F5 resume token is HMAC-signed with a 24 h expiry but is still a bearer cred
 written without query strings (`log_format localai_noargs`), so tokens do not land on disk there. nginx's *error* log can still
 contain the full request line on upstream errors; keep `/var/log/nginx` root-only (default) and rotate it. The real fix is to move
 the token into a cookie, which is an app change tracked separately.
+
+## Server addresses and identifiers in a public repo
+
+Real IPs no longer appear in code, unit files, docs or test fixtures (`tests/test_no_hardcoded_server_ips.py` fails CI if a
+globally routable IPv4 is committed; fixtures use RFC 5737 documentation ranges).
+
+- `LOCALAI_NODE1_PUBLIC_IP` (the protected controller the ephemeral-GPU manager must never delete) is now read from the
+  environment. Template: `scripts/fleet.env.example` -> `/etc/localai/fleet.env` (root-only). **Set it to the current production
+  controller (the H100 droplet).** The old default was the retired CPU VPS. If it is unset the delete gate logs a warning and relies on
+  the droplet-id, tag and name checks.
+- `scripts/localai-gpu-watchdog.service` now loads `EnvironmentFile=-/etc/localai/fleet.env`. The unit installed on the droplet is
+  not changed until you copy it; until then the old literal values keep working. Create the env file **before** reinstalling the unit.
+- Removing an address from the current files does **not** remove it from git history or from anyone who already cloned the repo. Treat
+  the old addresses as known to attackers: keep SSH key-only (`PasswordAuthentication no`), restrict 22/8501 in the DigitalOcean Cloud
+  Firewall, and consider a DigitalOcean Reserved IP so the public address can be swapped without rebuilding. Rewriting history needs a
+  force-push to the public repo and is deliberately not done here.
+- Still in code and not addressed here (identifiers, not credentials, but they help target an account): the Node 1 droplet id default
+  `625526865` (`web_app.py`, `scripts/run_gpu_orphan_watchdog.py`), the NyayaFlow VPC UUID, SSH key ids and the H100 snapshot name in
+  `services/do_api_client.py`.
