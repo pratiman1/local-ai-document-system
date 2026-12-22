@@ -8,6 +8,9 @@ Type=simple
 WorkingDirectory=/root/local-ai-document-system
 Environment="TZ=Asia/Kolkata"
 Environment="APP_EXECUTION_MODE=server"
+# Bind address: 0.0.0.0 keeps today's behaviour. scripts/harden_exposure.sh --close-8501 switches it to
+# 127.0.0.1 through a systemd drop-in (survives unit re-sync) once HTTPS via nginx is verified.
+Environment="LOCALAI_BIND_ADDRESS=0.0.0.0"
 Environment="LOCALAI_DEVICE=cuda"
 Environment="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
 Environment="LOCALAI_MAX_CONCURRENT_JOBS=3"
@@ -22,7 +25,7 @@ Environment="LOCALAI_ELASTIC_ENABLED=true"
 Environment="LOCALAI_LOCAL_LLM_TIMEOUT=120"
 Environment="TOKENIZERS_PARALLELISM=false"
 LimitNOFILE=65535
-ExecStart=/root/local-ai-document-system/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none
+ExecStart=/root/local-ai-document-system/venv/bin/streamlit run web_app.py --server.port 8501 --server.address ${LOCALAI_BIND_ADDRESS} --server.headless true --server.fileWatcherType none
 Restart=always
 RestartSec=3
 StandardOutput=append:/root/local-ai-document-system/logs/streamlit.log

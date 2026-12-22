@@ -41,7 +41,9 @@ wait_healthy() {
 
 cd "$APP_DIR"
 
-if ! $SUDO systemctl list-unit-files --type=service | grep -q "^${SERVICE}\.service"; then
+# Capture first: `cmd | grep -q` can fail spuriously under pipefail (SIGPIPE when grep exits early).
+UNIT_LIST="$($SUDO systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)"
+if ! grep -q "^${SERVICE}\.service" <<<"$UNIT_LIST"; then
   log "ERROR: systemd unit ${SERVICE}.service is not installed. Refusing to deploy code that would not be restarted."
   exit 1
 fi
