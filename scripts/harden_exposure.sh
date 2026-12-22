@@ -72,6 +72,11 @@ map \$http_upgrade \$localai_connection_upgrade {
     ''      close;
 }
 
+# The app can carry its resume token in the query string (?sid=...). \$uri has no query string,
+# so the access log never records tokens (the default format logs the full request line).
+log_format localai_noargs '\$remote_addr - [\$time_local] "\$request_method \$uri \$server_protocol" '
+                          '\$status \$body_bytes_sent "\$http_user_agent"';
+
 EOF
   if [[ "$stage" == "http" ]]; then
     cat <<EOF
@@ -79,6 +84,7 @@ server {
     listen 80;
 $(ipv6_listen 80)
     server_name ${DOMAIN};
+    access_log /var/log/nginx/localai.access.log localai_noargs;
 
     location /.well-known/acme-challenge/ { root ${WEBROOT}; }
 
@@ -104,6 +110,7 @@ server {
     listen 80;
 $(ipv6_listen 80)
     server_name ${DOMAIN};
+    access_log /var/log/nginx/localai.access.log localai_noargs;
 
     location /.well-known/acme-challenge/ { root ${WEBROOT}; }
     location / { return 301 https://\$host\$request_uri; }
@@ -113,6 +120,7 @@ server {
     listen 443 ssl http2;
 $(ipv6_listen 443 ssl http2)
     server_name ${DOMAIN};
+    access_log /var/log/nginx/localai.access.log localai_noargs;
 
     ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;

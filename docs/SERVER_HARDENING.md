@@ -58,3 +58,32 @@ change with a backup, not a script that runs on a deploy. Suggested steps:
    Note `NoNewPrivileges=true` blocks `sudo`; choose one or run Ollama control through a small root-owned helper.
 6. `deploy_remote.sh` uses `git`/`pip`/`systemctl` in `DEPLOY_PATH`; change `DEPLOY_PATH`/`DEPLOY_USER` and give that user the same limited sudoers rule for restarting `localai-streamlit`.
 7. Rollback: restore the old unit and start it; the old path is untouched until you delete it.
+
+## Admin vault encryption (what changed and what to know before deploying)
+
+- **Server mode now requires `cryptography` (AES-256-GCM).** `requirements-server.txt` includes it and
+  `deploy_remote.sh` installs it before restarting. If it is missing the app fails its health check and the deploy rolls back
+  with a clear message. Temporary, deliberate downgrade only: `LOCALAI_ALLOW_STDLIB_VAULT=1`.
+- **Automatic upgrade of existing data.** On first start, any legacy `v1:hmac_ctr:` credential is re-encrypted to AES-256-GCM
+  (audit-logged as `VAULT_REENCRYPTED_AESGCM`). Nothing to do; it is idempotent and safe with several processes.
+- **Lost-key guard.** If `admin_vault.db` holds credentials but the master key file cannot be found, the vault raises
+  instead of silently creating a new key (which would make every stored credential unreadable). Typical cause: the
+  service now runs as a different user, so `~/.localai_secrets` is a different directory. Fix by restoring the key or by setting
+  `LOCALAI_VAULT_KEY_PATH`. `LOCALAI_VAULT_ALLOW_NEW_KEY=1` exists only for deliberately abandoning old credentials.
+  **Back up `~/.localai_secrets/vault.master.key` somewhere separate from the droplet.** Without it the vault cannot be recovered.
+- **Key file safety.** Created atomically with mode 0600 from the first byte (two processes starting together can no longer end
+  up with different keys); an empty or truncated key file is now an error instead of a publicly guessable key.
+- **`VAULT_MASTER_KEY` as a passphrase** is now stretched with PBKDF2 (600k iterations) instead of one SHA-256. Existing data
+  encrypted the old way still opens and is re-encrypted. Best practice is still a random 32-byte key:
+  `python -c "import secrets,base64;print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`.
+- **Undecryptable credentials are logged** (`Vault credential '<name>' cannot be decrypted ...`, key name only) instead of silently
+  reading as empty.
+- **Session signing key** (`storage/.session_hmac.key`) is now created 0600 without a brief world-readable window, and without the
+  same multi-process race. Existing key files keep working, so nobody is logged out.
+
+## Resume token in the URL (`?sid=`)
+
+The F5 resume token is HMAC-signed with a 24 h expiry but is still a bearer credential in the address bar. nginx's access log is now
+written without query strings (`log_format localai_noargs`), so tokens do not land on disk there. nginx's *error* log can still
+contain the full request line on upstream errors; keep `/var/log/nginx` root-only (default) and rotate it. The real fix is to move
+the token into a cookie, which is an app change tracked separately.

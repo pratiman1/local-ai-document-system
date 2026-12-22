@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from services.admin_vault import write_secret_file_exclusive
 from services.humanizer_engine import build_quality_signoff_report
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -38,17 +39,26 @@ def get_or_create_session_hmac_key(key_path: Optional[Path] = None) -> bytes:
         return hashlib.sha256(env_k.encode("utf-8")).digest()
     kp = Path(key_path) if key_path is not None else (PROJECT_ROOT / "storage" / ".session_hmac.key")
     kp.parent.mkdir(parents=True, exist_ok=True)
-    if kp.is_file():
-        raw = kp.read_bytes().strip()
-        if len(raw) >= 32:
-            return hashlib.sha256(raw).digest()
-    new_key = secrets.token_bytes(32)
-    kp.write_bytes(new_key)
-    try:
-        os.chmod(kp, 0o600)
-    except OSError:
-        pass
-    return hashlib.sha256(new_key).digest()
+    for _attempt in range(3):
+        if kp.is_file():
+            raw = kp.read_bytes()
+            trimmed = raw.strip()
+            # Historic behaviour: a hand-made key file with a trailing newline hashes the trimmed bytes.
+            if len(trimmed) >= 32:
+                return hashlib.sha256(trimmed).digest()
+            if len(raw) >= 32:
+                return hashlib.sha256(raw).digest()
+            # Truncated/corrupt: replace it (a session key only invalidates logins, unlike the vault key).
+            try:
+                kp.unlink()
+            except OSError:
+                pass
+        new_key = secrets.token_bytes(32)
+        # Created 0600 from the first byte (no world-readable window) and never overwrites a key that
+        # another process created concurrently.
+        if write_secret_file_exclusive(kp, new_key):
+            return hashlib.sha256(new_key).digest()
+    raise RuntimeError(f"Could not create or read the session signing key at {kp}")
 
 
 def issue_f5_resume_token(

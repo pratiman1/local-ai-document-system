@@ -81,6 +81,16 @@ def test_rendered_https_config_has_required_protections():
     assert "[::]" not in conf  # hosts without IPv6 must not get IPv6 listeners
 
 
+@pytest.mark.parametrize("stage", ["http", "https"])
+def test_access_log_never_records_query_strings(stage: str):
+    """The resume token travels in ?sid=...; the default nginx log format would write it to disk."""
+    conf = _render(stage, LOCALAI_NO_IPV6="1")
+    assert "log_format localai_noargs" in conf
+    fmt = conf.split("log_format localai_noargs", 1)[1].split(";", 2)[0] + conf.split("log_format localai_noargs", 1)[1].split(";", 2)[1]
+    assert "$uri" in fmt and "$request_uri" not in fmt and "$request " not in fmt and "$args" not in fmt
+    assert conf.count("access_log /var/log/nginx/localai.access.log localai_noargs;") == conf.count("server_name ")
+
+
 def test_rendered_http_stage_keeps_site_reachable_and_serves_acme():
     conf = _render("http", LOCALAI_NO_IPV6="1")
     assert "location /.well-known/acme-challenge/" in conf

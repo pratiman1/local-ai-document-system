@@ -6,9 +6,14 @@ Admin-Managed Encrypted Access Keys Vault (Zero-SSH Runtime Configuration).
 Security & Hygiene Guarantees:
   1. Authenticated Encryption at Rest:
      - Uses AES-256-GCM (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) when installed.
-     - Automatically falls back to 100% pure-Python stdlib Encrypt-then-MAC
-       (`HKDF-SHA256` + 16-byte CSPRNG nonce + SHA-256 CTR stream + `HMAC-SHA256` tag)
-       when `cryptography` is absent, with versioned ciphertext envelopes (`v1:aesgcm:` / `v1:hmac_ctr:`).
+     - Desktop mode may fall back to a pure-Python stdlib Encrypt-then-MAC
+       (`HKDF-SHA256` + 16-byte CSPRNG nonce + SHA-256 CTR stream + `HMAC-SHA256` tag) when
+       `cryptography` is absent (versioned envelopes `v1:aesgcm:` / `v1:hmac_ctr:`).
+     - Server mode REFUSES to start the vault without AES-256-GCM (override only with
+       `LOCALAI_ALLOW_STDLIB_VAULT=1`). Legacy `v1:hmac_ctr:` rows are re-encrypted to AES-GCM on load.
+  1b. Key-loss guard: if the vault already holds ciphertext but no master key can be found, the vault
+     raises instead of silently minting a new key (which would orphan every stored credential).
+     Override only with `LOCALAI_VAULT_ALLOW_NEW_KEY=1`.
   2. Zero-SSH Master Key Bootstrapping:
      - Reads `VAULT_MASTER_KEY` from environment if set; otherwise generates a 256-bit
        key once on first boot and saves it outside the web root (`~/.localai_secrets/vault.master.key`
@@ -27,9 +32,11 @@ Security & Hygiene Guarantees:
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -37,12 +44,18 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
 except Exception:
     _AESGCM = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
+
+class VaultConfigurationError(RuntimeError):
+    """The vault cannot be opened safely (missing key, missing AES-GCM backend, corrupt key file)."""
 
 
 DO_SPACES_REGIONS: Tuple[str, ...] = (
@@ -248,12 +261,25 @@ def _ctr_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
 
 
 class VaultCipher:
-    """Authenticated encryption wrapper supporting AES-256-GCM and zero-dependency stdlib EtM."""
+    """Authenticated encryption wrapper supporting AES-256-GCM and zero-dependency stdlib EtM.
 
-    def __init__(self, master_key: bytes) -> None:
-        if len(master_key) < 32:
-            master_key = hashlib.sha256(master_key).digest()
-        self._key = master_key[:32]
+    `legacy_keys` are older derivations of the same master secret. They are tried for decryption only,
+    and `decrypt_ex` reports when a value should be re-encrypted under the current key/backend.
+    """
+
+    def __init__(self, master_key: bytes, legacy_keys: Sequence[bytes] = ()) -> None:
+        self._key = self._normalise(master_key)
+        self._keys: List[bytes] = [self._key]
+        for lk in legacy_keys:
+            nk = self._normalise(lk)
+            if nk not in self._keys:
+                self._keys.append(nk)
+
+    @staticmethod
+    def _normalise(key: bytes) -> bytes:
+        if len(key) < 32:
+            key = hashlib.sha256(key).digest()
+        return key[:32]
 
     @property
     def backend_name(self) -> str:
@@ -276,23 +302,21 @@ class VaultCipher:
         blob = base64.urlsafe_b64encode(nonce + tag + ct).decode("ascii")
         return f"v1:hmac_ctr:{blob}"
 
-    def decrypt(self, envelope: str, aad: str = "") -> str:
-        if not envelope:
-            return ""
-        aad_b = (aad or "").encode("utf-8")
+    @staticmethod
+    def _decrypt_with_key(key: bytes, envelope: str, aad_b: bytes) -> str:
         if envelope.startswith("v1:aesgcm:"):
             if _AESGCM is None:
                 raise RuntimeError("Ciphertext requires `cryptography` package for AES-256-GCM decryption.")
             data = base64.urlsafe_b64decode(envelope[len("v1:aesgcm:"):].encode("ascii"))
             nonce, ct = data[:12], data[12:]
-            return _AESGCM(self._key).decrypt(nonce, ct, aad_b).decode("utf-8")
+            return _AESGCM(key).decrypt(nonce, ct, aad_b).decode("utf-8")
         if envelope.startswith("v1:hmac_ctr:"):
             data = base64.urlsafe_b64decode(envelope[len("v1:hmac_ctr:"):].encode("ascii"))
             if len(data) < 48:
                 raise ValueError("Corrupted vault ciphertext.")
             nonce, tag, ct = data[:16], data[16:48], data[48:]
-            enc_key = _hkdf_sha256(self._key, nonce, b"localai-vault-enc", 32)
-            mac_key = _hkdf_sha256(self._key, nonce, b"localai-vault-mac", 32)
+            enc_key = _hkdf_sha256(key, nonce, b"localai-vault-enc", 32)
+            mac_key = _hkdf_sha256(key, nonce, b"localai-vault-mac", 32)
             expected = hmac.new(mac_key, nonce + aad_b + ct, hashlib.sha256).digest()
             if not hmac.compare_digest(tag, expected):
                 raise ValueError("Vault authentication tag verification failed.")
@@ -300,32 +324,151 @@ class VaultCipher:
             return bytes(a ^ b for a, b in zip(ct, ks)).decode("utf-8")
         raise ValueError("Unsupported vault ciphertext envelope version.")
 
+    def decrypt_ex(self, envelope: str, aad: str = "") -> Tuple[str, bool]:
+        """Returns `(plaintext, needs_reencrypt)`. Authentication makes the right key unambiguous."""
+        if not envelope:
+            return "", False
+        aad_b = (aad or "").encode("utf-8")
+        last_exc: Optional[Exception] = None
+        for idx, key in enumerate(self._keys):
+            try:
+                plain = self._decrypt_with_key(key, envelope, aad_b)
+            except RuntimeError:
+                raise  # missing AES-GCM backend: not a key problem, trying other keys cannot help
+            except Exception as exc:  # wrong key / tampering / corruption
+                last_exc = exc
+                continue
+            needs_upgrade = idx > 0 or (_AESGCM is not None and not envelope.startswith("v1:aesgcm:"))
+            return plain, needs_upgrade
+        assert last_exc is not None
+        raise last_exc
 
-def load_or_bootstrap_master_key(key_file_path: Optional[Path] = None) -> Tuple[bytes, str]:
+    def decrypt(self, envelope: str, aad: str = "") -> str:
+        return self.decrypt_ex(envelope, aad)[0]
+
+
+def _is_server_mode() -> bool:
+    return os.environ.get("APP_EXECUTION_MODE", "").strip().lower() == "server"
+
+
+_PBKDF2_ITERATIONS = 600_000
+_PBKDF2_SALT = b"localai-vault-master-key-v2"
+_KEY_SHAPED_RE = re.compile(r"^[A-Za-z0-9_\-]+={0,2}$")
+
+
+@functools.lru_cache(maxsize=4)
+def _derive_passphrase_key(passphrase: str) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), _PBKDF2_SALT, _PBKDF2_ITERATIONS, dklen=32)
+
+
+def _resolve_env_master_keys(env_key: str) -> Tuple[bytes, List[bytes]]:
+    """`VAULT_MASTER_KEY` -> (primary key, legacy candidates tried for decryption only).
+
+    A 32+ byte url-safe-base64 value is used directly. Anything else is treated as a passphrase and
+    stretched with PBKDF2 (the previous single SHA-256 made weak passphrases cheap to brute-force).
+    Pre-hardening derivations stay as decryption candidates so existing vaults keep working and are
+    then re-encrypted under the new key.
     """
-    Zero-SSH Master Key bootstrapper:
-      1. Uses `VAULT_MASTER_KEY` env var if set.
-      2. Otherwise loads or generates a 256-bit key at `~/.localai_secrets/vault.master.key`
-         (or `key_file_path` / `LOCALAI_VAULT_KEY_PATH`) with strict `0600` permissions.
-    """
-    env_key = (os.environ.get("VAULT_MASTER_KEY") or "").strip()
-    if env_key:
+    legacy: List[bytes] = []
+    try:
+        lenient = base64.urlsafe_b64decode(env_key.encode("ascii"))
+        if len(lenient) >= 32:
+            legacy.append(lenient[:32])
+    except Exception:
+        pass
+    legacy.append(hashlib.sha256(env_key.encode("utf-8")).digest())
+
+    primary: Optional[bytes] = None
+    if _KEY_SHAPED_RE.match(env_key):
         try:
             decoded = base64.urlsafe_b64decode(env_key.encode("ascii"))
             if len(decoded) >= 32:
-                return decoded[:32], "env"
+                primary = decoded[:32]
         except Exception:
+            primary = None
+    if primary is None:
+        logger.warning(
+            "VAULT_MASTER_KEY is not a 32-byte url-safe base64 key; deriving the vault key with PBKDF2. "
+            "Prefer a random key: python -c \"import secrets,base64;print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())\""
+        )
+        primary = _derive_passphrase_key(env_key)
+    return primary, [k for k in dict.fromkeys(legacy) if k != primary]
+
+
+def write_secret_file_exclusive(target: Path, data: bytes) -> bool:
+    """Atomically create `target` (mode 0600 from the first byte) with `data`; never overwrites.
+
+    Returns True if this call created it, False if it already existed (another process won the race:
+    the caller must then read the existing file). The file never exists half-written.
+    """
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        try:
+            os.link(str(tmp), str(target))  # atomic, fails if target exists
+            return True
+        except FileExistsError:
+            return False
+        except OSError:  # filesystem without hard links
+            if target.exists():
+                return False
+            os.replace(str(tmp), str(target))
+            return True
+    finally:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
             pass
-        return hashlib.sha256(env_key.encode("utf-8")).digest(), "env"
+
+
+def resolve_master_keys(
+    key_file_path: Optional[Path] = None, *, allow_create: bool = True
+) -> Tuple[bytes, List[bytes], str]:
+    """Returns `(primary_key, legacy_keys, source)`.
+
+    1. `VAULT_MASTER_KEY` env var if set.
+    2. Otherwise the key file (`key_file_path` / `LOCALAI_VAULT_KEY_PATH` /
+       `~/.localai_secrets/vault.master.key`). A missing file is created (race-free, 0600) only when
+       `allow_create` is True; otherwise `VaultConfigurationError` is raised so a lost key never
+       silently becomes a new one. A truncated/corrupt file is an error, never a weak key.
+    """
+    env_key = (os.environ.get("VAULT_MASTER_KEY") or "").strip()
+    if env_key:
+        primary, legacy = _resolve_env_master_keys(env_key)
+        return primary, legacy, "env"
 
     env_path = (os.environ.get("LOCALAI_VAULT_KEY_PATH") or "").strip()
     target = Path(key_file_path) if key_file_path is not None else (
         Path(env_path) if env_path else (Path.home() / ".localai_secrets" / "vault.master.key")
     )
+
+    def _read_existing() -> Tuple[bytes, List[bytes], str]:
+        try:
+            decoded = base64.urlsafe_b64decode(target.read_text(encoding="utf-8").strip().encode("ascii"))
+        except Exception as exc:
+            raise VaultConfigurationError(f"Vault master key file {target} is unreadable or corrupt: {exc}") from exc
+        if len(decoded) < 32:
+            raise VaultConfigurationError(
+                f"Vault master key file {target} is truncated ({len(decoded)} bytes, need 32). "
+                "Restore it from backup; refusing to continue with a weak key."
+            )
+        return decoded[:32], [], str(target)
+
     if target.is_file():
-        raw_b64 = target.read_text(encoding="utf-8").strip()
-        decoded = base64.urlsafe_b64decode(raw_b64.encode("ascii"))
-        return decoded[:32], str(target)
+        return _read_existing()
+
+    if not allow_create:
+        raise VaultConfigurationError(
+            f"Vault master key not found at {target}, but the vault already contains encrypted credentials. "
+            "Creating a new key would make them permanently unreadable. Restore the key file (or set "
+            "VAULT_MASTER_KEY / LOCALAI_VAULT_KEY_PATH to where it lives; check that HOME is the same user "
+            "as before). Only if the old credentials are intentionally abandoned, set LOCALAI_VAULT_ALLOW_NEW_KEY=1."
+        )
 
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -333,19 +476,34 @@ def load_or_bootstrap_master_key(key_file_path: Optional[Path] = None) -> Tuple[
     except OSError:
         pass
     new_key = secrets.token_bytes(32)
-    encoded = base64.urlsafe_b64encode(new_key).decode("ascii")
-    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if write_secret_file_exclusive(target, base64.urlsafe_b64encode(new_key)):
+        return new_key, [], str(target)
+    return _read_existing()  # another process created it first: use theirs, never overwrite
+
+
+def load_or_bootstrap_master_key(key_file_path: Optional[Path] = None) -> Tuple[bytes, str]:
+    """Backward-compatible wrapper around `resolve_master_keys` returning `(key, source)`."""
+    primary, _legacy, source = resolve_master_keys(key_file_path, allow_create=True)
+    return primary, source
+
+
+def _db_has_ciphertext(db_path: Path) -> bool:
+    """True if the vault DB holds (or might hold) encrypted values. Errs on the side of True."""
+    if not Path(db_path).is_file():
+        return False
     try:
-        os.write(fd, encoded.encode("ascii"))
-    finally:
-        os.close(fd)
-    os.replace(tmp, target)
-    try:
-        os.chmod(target, 0o600)
-    except OSError:
-        pass
-    return new_key, str(target)
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM admin_credential_vault WHERE encrypted_value != '' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as exc:
+        return "no such table" not in str(exc).lower()
+    except Exception:
+        return True
 
 
 class AdminCredentialVault:
@@ -360,10 +518,23 @@ class AdminCredentialVault:
         base_storage = Path(__file__).resolve().parents[1] / "storage"
         self.db_path = Path(db_path) if db_path is not None else (base_storage / "admin_vault.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        master_key, self._key_source = load_or_bootstrap_master_key(master_key_path)
-        self._cipher = VaultCipher(master_key)
+        if _AESGCM is None:
+            if _is_server_mode() and os.environ.get("LOCALAI_ALLOW_STDLIB_VAULT", "").strip() != "1":
+                raise VaultConfigurationError(
+                    "Server mode requires the `cryptography` package for AES-256-GCM vault encryption "
+                    "(pip install -r requirements-server.txt). Set LOCALAI_ALLOW_STDLIB_VAULT=1 only as a "
+                    "temporary, deliberate downgrade."
+                )
+            logger.warning("`cryptography` is not installed: vault uses the stdlib HMAC-CTR fallback (desktop only).")
+        allow_create = (not _db_has_ciphertext(self.db_path)) or (
+            os.environ.get("LOCALAI_VAULT_ALLOW_NEW_KEY", "").strip() == "1"
+        )
+        master_key, legacy_keys, self._key_source = resolve_master_keys(master_key_path, allow_create=allow_create)
+        self._cipher = VaultCipher(master_key, legacy_keys=legacy_keys)
         self._lock = threading.RLock()
+        self._warned_undecryptable: set = set()
         self._init_schema()
+        self._migrate_envelopes()
 
     @property
     def encryption_backend(self) -> str:
@@ -411,6 +582,45 @@ class AdminCredentialVault:
                 CREATE INDEX IF NOT EXISTS idx_vault_audit_created
                     ON vault_audit_log (created_at DESC);
                 """
+            )
+
+    def _migrate_envelopes(self) -> int:
+        """Re-encrypts legacy `v1:hmac_ctr:` rows (and rows only readable via a legacy key derivation)
+        to AES-256-GCM under the current key. Idempotent; safe with several processes (compare-and-swap)."""
+        if _AESGCM is None:
+            return 0
+        migrated = 0
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key_name, encrypted_value FROM admin_credential_vault WHERE encrypted_value != ''"
+            ).fetchall()
+            for r in rows:
+                name, old = r["key_name"], r["encrypted_value"]
+                try:
+                    plain, needs_upgrade = self._cipher.decrypt_ex(old, aad=name)
+                except Exception:
+                    self._warn_undecryptable(name)
+                    continue
+                if not needs_upgrade:
+                    continue
+                cur = conn.execute(
+                    "UPDATE admin_credential_vault SET encrypted_value = ? WHERE key_name = ? AND encrypted_value = ?",
+                    (self._cipher.encrypt(plain, aad=name), name, old),
+                )
+                if cur.rowcount:
+                    self._audit(conn, "system", name, "VAULT_REENCRYPTED_AESGCM")
+                    migrated += 1
+        if migrated:
+            logger.info("Vault: re-encrypted %d credential(s) to AES-256-GCM.", migrated)
+        return migrated
+
+    def _warn_undecryptable(self, key_name: str) -> None:
+        if key_name not in self._warned_undecryptable:
+            self._warned_undecryptable.add(key_name)
+            logger.error(
+                "Vault credential '%s' cannot be decrypted with the current master key (wrong/rotated key or "
+                "corrupt data); it will read as empty until it is re-saved or the original key is restored.",
+                key_name,
             )
 
     def _audit(self, conn: sqlite3.Connection, admin_uid: str, key_name: str, action: str, status: str = "ok") -> None:
@@ -705,6 +915,7 @@ class AdminCredentialVault:
             try:
                 decrypted = self._cipher.decrypt(row["encrypted_value"], aad=key_name)
             except Exception:
+                self._warn_undecryptable(key_name)
                 decrypted = ""
         try:
             meta = json.loads(row["metadata_json"] or "{}")
