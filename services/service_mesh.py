@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -261,7 +262,7 @@ class MicroserviceClient:
     ) -> Dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             data = json.loads(raw)
             if not isinstance(data, dict):
@@ -324,7 +325,7 @@ class MicroserviceClient:
                 t0 = time.perf_counter()
                 try:
                     req = urllib.request.Request(f"{remote_url}/health", method="GET")
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    with urlopen_no_redirect(req, timeout=timeout) as resp:
                         http_healthy = 200 <= getattr(resp, "status", 200) < 300
                         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 except Exception:

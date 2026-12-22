@@ -27,6 +27,7 @@ import re
 import threading
 import time
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -238,7 +239,7 @@ def is_bridge_healthy(
         return False
     try:
         req = urllib.request.Request(f"{url}/health", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             return 200 <= getattr(resp, "status", 200) < 300
     except Exception:
         return False

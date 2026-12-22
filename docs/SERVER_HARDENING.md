@@ -106,3 +106,14 @@ globally routable IPv4 is committed; fixtures use RFC 5737 documentation ranges)
 - Still in code and not addressed here (identifiers, not credentials, but they help target an account): the Node 1 droplet id default
   `625526865` (`web_app.py`, `scripts/run_gpu_orphan_watchdog.py`), the NyayaFlow VPC UUID, SSH key ids and the H100 snapshot name in
   `services/do_api_client.py`.
+
+## Outbound HTTP: redirects are no longer followed blindly
+
+`urllib.request.urlopen` follows redirects and re-sends the original headers (including `Authorization`) to the redirect target. For the
+"loopback-only" calls (Ollama, IndicTrans bridge, microservices) that let any process on that port bounce the request to an internal
+address; for provider calls it could forward a bearer token to another host. All outbound calls now go through `services/safe_http.py`:
+`urlopen_no_redirect` (default; a redirect surfaces as an ordinary `HTTPError` 30x) and `urlopen_same_origin` (DigitalOcean Spaces only).
+`tests/test_safe_http.py` fails CI if a new bare `urllib.request.urlopen(` appears. `services/ai_provider.py` already blocks redirects and pins
+the resolved IP in server mode; its desktop-mode path still uses stock `urlopen` and is unchanged.
+If an admin-configured provider base URL used to work only because of a redirect (for example `http://` -> `https://`), it now fails
+with HTTP 301/308: use the final `https://` URL.
