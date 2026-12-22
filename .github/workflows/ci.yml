@@ -113,6 +113,7 @@ jobs:
             tests/test_reportlab_pdf_exporter.py \
             tests/test_ai_usage_and_rbac_budgets.py \
             tests/test_ai_budget_reservations.py \
+            tests/test_server_hardening_scripts.py \
             tests/test_editorial_do_pipeline.py \
             tests/test_editorial_book_studio.py \
             tests/test_book_quality_benchmark.py \
@@ -144,6 +145,7 @@ jobs:
             tests/test_phase5b_headless_decoupling.py \
             tests/test_ai_usage_and_rbac_budgets.py \
             tests/test_ai_budget_reservations.py \
+            tests/test_server_hardening_scripts.py \
             tests/test_admin_vault_and_ai_polish.py \
             tests/test_durable_background_jobs.py \
             tests/test_production_hardening_audit.py \
