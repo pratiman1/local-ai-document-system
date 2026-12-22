@@ -160,7 +160,9 @@ def test_guided_outcome_hub_renders_side_by_side_photo_and_jpg_download(tmp_path
         original_filename="PHOTO-2026-05-26-16-27-28.jpg",
         job_id="job_photo_ui",
     )
-    job = store.approve_review_and_set_outcome(job["id"], approved_by="admin", skipped_ai_polish=True)
+    job = store.approve_review_and_set_outcome(
+        job["id"], approved_by="admin", skipped_ai_polish=True, expected_user_id="admin", expected_tenant_id="ten_1"
+    )
     orig_bytes = _make_colored_photo_jpeg(color=(20, 140, 80))
     trans_bytes = _make_colored_photo_jpeg(color=(20, 140, 80), size=(320, 260))
 

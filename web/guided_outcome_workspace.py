@@ -592,7 +592,7 @@ def render_guided_outcome_workspace(
                         width="stretch",
                         key=f"{key_prefix}_fresh_paused_{jid}",
                     ):
-                        durable_store.close_job(jid, closed_by=user_id)
+                        durable_store.close_job(jid, closed_by=user_id, expected_user_id=user_id, expected_tenant_id=tenant_id)
                         st.session_state.pop("active_journey_job_id", None)
                         st.rerun()
             with p3:
@@ -602,7 +602,7 @@ def render_guided_outcome_workspace(
                     key=f"{key_prefix}_dismiss_paused_{jid}",
                     help="Archives this paused job so it no longer appears at the top of your workspace.",
                 ):
-                    durable_store.close_job(jid, closed_by=user_id)
+                    durable_store.close_job(jid, closed_by=user_id, expected_user_id=user_id, expected_tenant_id=tenant_id)
                     st.session_state.pop("active_journey_job_id", None)
                     st.rerun()
             return
@@ -710,6 +710,8 @@ def render_guided_outcome_workspace(
                         approved_by=user_id,
                         skipped_ai_polish=skip_polish,
                         outcome_artifacts=artifacts_meta,
+                        expected_user_id=user_id,
+                        expected_tenant_id=tenant_id,
                     )
                     st.rerun()
             with a2:
@@ -870,7 +872,7 @@ def render_guided_outcome_workspace(
                     width="stretch",
                     key=f"{key_prefix}_close_{jid}",
                 ):
-                    durable_store.close_job(jid, closed_by=user_id)
+                    durable_store.close_job(jid, closed_by=user_id, expected_user_id=user_id, expected_tenant_id=tenant_id)
                     st.rerun()
             if b2 is not None:
                 with b2:
@@ -894,7 +896,7 @@ def render_guided_outcome_workspace(
                     width="stretch",
                     key=f"{key_prefix}_back_rev_{jid}",
                 ):
-                    durable_store.reopen_job_for_edits(jid, reopened_by=user_id)
+                    durable_store.reopen_job_for_edits(jid, reopened_by=user_id, expected_user_id=user_id, expected_tenant_id=tenant_id)
                     st.rerun()
             return
 
@@ -957,6 +959,8 @@ def render_guided_outcome_workspace(
                                     checkpoint_data={"final_output_path": str(_gen_res["final_output_path"])},
                                     event_type="artifact",
                                     event_message=f"Linked final output: {_gen_res.get('filename') or Path(str(_gen_res['final_output_path'])).name}",
+                                    expected_user_id=user_id,
+                                    expected_tenant_id=tenant_id,
                                 )
                         except Exception as _regen_exc:
                             if hasattr(st, "warning"):
@@ -976,7 +980,7 @@ def render_guided_outcome_workspace(
                     width="stretch",
                     key=f"{key_prefix}_reopen_{jid}",
                 ):
-                    durable_store.reopen_job_for_edits(jid, reopened_by=user_id)
+                    durable_store.reopen_job_for_edits(jid, reopened_by=user_id, expected_user_id=user_id, expected_tenant_id=tenant_id)
                     st.rerun()
             with r3:
                 if st.button(

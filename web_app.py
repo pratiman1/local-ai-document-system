@@ -12183,6 +12183,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
             failure_checkpoint=fc_honest,
             event_type="recovery",
             event_message="Auto-resume blocked: input file not cached on disk; returned to ACTION_REQUIRED.",
+            expected_user_id=current_user.user_id,
+            expected_tenant_id=current_user.tenant_id,
         )
         return False
 
@@ -12225,6 +12227,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         checkpoint_data={"auto_boot_resumed_count": 1},
                         event_type="recovery",
                         event_message="Auto-resuming interrupted job after server restart.",
+                        expected_user_id=current_user.user_id,
+                        expected_tenant_id=current_user.tenant_id,
                     )
                     _respawn_or_resume_job(_orph_jid)
             _rec_summary = _durable_store.get_recovery_and_ready_summary(

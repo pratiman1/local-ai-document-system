@@ -61,6 +61,8 @@ def test_happy_path_5step_guided_closure_and_reopen(tmp_path: Path) -> None:
     # Explicit Step 3 Closure -> Step 4 Final Outcome Hub
     out_job = store.approve_review_and_set_outcome(
         jid,
+        expected_user_id="adv_1",
+        expected_tenant_id="tenant_a",
         approved_by="adv_1",
         skipped_ai_polish=True,
         human_locked_count=4,
@@ -74,7 +76,7 @@ def test_happy_path_5step_guided_closure_and_reopen(tmp_path: Path) -> None:
     assert "Mark Job Complete & Close" in j4["next_banner"]["cta_label"]
 
     # Explicit Step 4 Closure -> Step 5 Closed & Archived
-    closed_job = store.close_job(jid, closed_by="adv_1")
+    closed_job = store.close_job(jid, closed_by="adv_1", expected_user_id="adv_1", expected_tenant_id="tenant_a")
     assert closed_job is not None
     assert closed_job["status"] == "CLOSED"
     assert closed_job["closed_at"] != ""
@@ -83,7 +85,7 @@ def test_happy_path_5step_guided_closure_and_reopen(tmp_path: Path) -> None:
     assert all(s["state"] == "done" for s in j5["steps"])
 
     # Reopen for Edits -> back to Step 3
-    reopened = store.reopen_job_for_edits(jid, reopened_by="adv_1")
+    reopened = store.reopen_job_for_edits(jid, reopened_by="adv_1", expected_user_id="adv_1", expected_tenant_id="tenant_a")
     assert reopened is not None
     assert reopened["status"] == "NEEDS_REVIEW"
     assert reopened["closed_at"] == ""
@@ -175,7 +177,7 @@ def test_browser_close_relogin_restores_exact_step_and_recovery_badges(tmp_path:
         failure_checkpoint=classify_failure_for_user("Ollama timeout", failed_page=3, total_pages=8, succeeded_pages=[1, 2]),
     )
     j_ready, _ = store1.create_or_get_job(user_id="u1", tenant_id="t1", original_filename="ready_book.pdf", total_units=4)
-    store1.approve_review_and_set_outcome(j_ready["id"], approved_by="u1")
+    store1.approve_review_and_set_outcome(j_ready["id"], approved_by="u1", expected_user_id="u1", expected_tenant_id="t1")
 
     # Simulate browser close & fresh server/session re-login
     store2 = DurableJobStore(db_path=db_file)
@@ -200,7 +202,7 @@ def test_nyayaflow_handoff_strictly_hidden_when_admin_disables_module(tmp_path: 
     """
     store = DurableJobStore(db_path=tmp_path / "nf_iso.db")
     job, _ = store.create_or_get_job(user_id="u1", tenant_id="t1", original_filename="judgment.pdf", total_units=2)
-    out_job = store.approve_review_and_set_outcome(job["id"], approved_by="u1")
+    out_job = store.approve_review_and_set_outcome(job["id"], approved_by="u1", expected_user_id="u1", expected_tenant_id="t1")
     assert out_job is not None
 
     class _FakeCol:

@@ -76,6 +76,33 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
                 pass
 
 
+class JobOwnershipError(PermissionError):
+    """A job-store call tried to act on a job that belongs to a different user/tenant (or gave no owner)."""
+
+
+def _owner_scope(
+    expected_user_id: Optional[str],
+    expected_tenant_id: Optional[str],
+    *,
+    required_in_server_mode: bool = False,
+) -> Tuple[str, Tuple[str, ...]]:
+    """SQL fragment + params that pin a statement to `(user_id, tenant_id)`.
+
+    Mutators that only take a `job_id` used to trust the caller completely. They now accept the acting
+    owner; when given, a job owned by anyone else behaves exactly like a missing job (no information leak).
+    UI-facing mutators set `required_in_server_mode`, so in production an owner MUST be supplied.
+    """
+    has_u = expected_user_id is not None and str(expected_user_id).strip() != ""
+    has_t = expected_tenant_id is not None and str(expected_tenant_id).strip() != ""
+    if has_u != has_t:
+        raise ValueError("expected_user_id and expected_tenant_id must be given together.")
+    if has_u and has_t:
+        return " AND user_id = ? AND tenant_id = ?", (str(expected_user_id).strip(), str(expected_tenant_id).strip())
+    if required_in_server_mode and os.environ.get("APP_EXECUTION_MODE", "").strip().lower() == "server":
+        raise JobOwnershipError("This job operation requires the acting user_id and tenant_id in server mode.")
+    return "", ()
+
+
 class DurableJobStore:
     """Thread-safe, user-isolated SQLite WAL durable background job ledger & artifact store."""
 
@@ -288,6 +315,12 @@ class DurableJobStore:
                 (jid,),
             ).fetchone()
             if existing_by_id is not None:
+                if (
+                    str(existing_by_id["user_id"] or "") != clean_uid
+                    or str(existing_by_id["tenant_id"] or "") != clean_tid
+                ):
+                    # Never return, resume, or overwrite a job that belongs to someone else.
+                    raise JobOwnershipError("job_id already exists and belongs to a different owner.")
                 ex_status = str(existing_by_id["status"] or "").upper()
                 if ex_status in ("RUNNING", "QUEUED", "RESUMING"):
                     return self._row_to_dict(existing_by_id), False
@@ -388,11 +421,17 @@ class DurableJobStore:
         event_type: Optional[str] = None,
         event_message: Optional[str] = None,
         event_payload: Optional[Dict[str, Any]] = None,
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Atomically updates job progress, checkpoint, and optionally appends an ordered event."""
+        """Atomically updates job progress, checkpoint, and optionally appends an ordered event.
+
+        Pass `expected_user_id`/`expected_tenant_id` from any user-triggered path; internal workers that
+        already hold a verified job context may omit them."""
         now = _iso_now()
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id)
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
                 return None
             cur = dict(row)
@@ -476,10 +515,15 @@ class DurableJobStore:
         data: bytes,
         filename: str,
         mime: str = "application/pdf",
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
     ) -> Optional[str]:
         """Persists the final deliverable artifact to durable disk and links it in `background_jobs`."""
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id)
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT tenant_id, user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(
+                "SELECT tenant_id, user_id FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)
+            ).fetchone()
             if row is None:
                 return None
             jdir = self._job_artifact_dir(row["tenant_id"], row["user_id"], job_id)
@@ -708,8 +752,11 @@ class DurableJobStore:
         *,
         failure_checkpoint: Dict[str, Any],
         error_details: str = "",
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Transitions a job to `ACTION_REQUIRED` (Paused at Error) with structured page/stage checkpoint."""
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id)
         now = _iso_now()
         fc_json = json.dumps(failure_checkpoint or {}, ensure_ascii=False, default=str)
         fp = int(failure_checkpoint.get("failed_page") or 1)
@@ -717,7 +764,7 @@ class DurableJobStore:
         stage = str(failure_checkpoint.get("failed_stage") or "Translation")
         label = f"Action Required: Stopped at Page {fp} of {tp} ({stage})"
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
                 return None
             conn.execute(
@@ -750,11 +797,14 @@ class DurableJobStore:
         partial_outcome: bool = False,
         checkpoint_data: Optional[Dict[str, Any]] = None,
         note: str = "",
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Advances a completed (or partial-closed) job cleanly into Step 3 (`NEEDS_REVIEW`)."""
         now = _iso_now()
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id)
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
                 return None
             cur = dict(row)
@@ -801,9 +851,14 @@ class DurableJobStore:
         human_locked_count: int = 0,
         overflow_warning_count: int = 0,
         outcome_artifacts: Optional[Dict[str, Any]] = None,
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Explicit Step 3 closure: locks review sign-off, stores final artifacts, advances to Step 4 (`OUTCOME_READY`)."""
+        """Explicit Step 3 closure: locks review sign-off, stores final artifacts, advances to Step 4 (`OUTCOME_READY`).
+
+        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory."""
         now = _iso_now()
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id, required_in_server_mode=True)
         signoff = {
             "approved_by": str(approved_by or "user"),
             "approved_at": now,
@@ -812,7 +867,7 @@ class DurableJobStore:
             "overflow_warning_count": int(overflow_warning_count),
         }
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
                 return None
             cur = dict(row)
@@ -852,12 +907,22 @@ class DurableJobStore:
             updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
             return self._row_to_dict(updated) if updated else None
 
-    def close_job(self, job_id: str, *, closed_by: str = "") -> Optional[Dict[str, Any]]:
-        """Explicit Step 4 -> Step 5 closure: transitions job to `CLOSED` (archived receipt, downloads stay available)."""
+    def close_job(
+        self,
+        job_id: str,
+        *,
+        closed_by: str = "",
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Explicit Step 4 -> Step 5 closure: transitions job to `CLOSED` (archived receipt, downloads stay available).
+
+        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory."""
         now = _iso_now()
         label = "Closed & Archived (Step 5)"
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id, required_in_server_mode=True)
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
                 return None
             conn.execute(
@@ -882,12 +947,22 @@ class DurableJobStore:
             updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
             return self._row_to_dict(updated) if updated else None
 
-    def reopen_job_for_edits(self, job_id: str, *, reopened_by: str = "") -> Optional[Dict[str, Any]]:
-        """Reopens a `CLOSED` or `OUTCOME_READY` job back into Step 3 (`NEEDS_REVIEW`) for further edits."""
+    def reopen_job_for_edits(
+        self,
+        job_id: str,
+        *,
+        reopened_by: str = "",
+        expected_user_id: Optional[str] = None,
+        expected_tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Reopens a `CLOSED` or `OUTCOME_READY` job back into Step 3 (`NEEDS_REVIEW`) for further edits.
+
+        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory."""
         now = _iso_now()
         label = "Reopened for Edits (Step 3: Review & Sign-Off)"
+        scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id, required_in_server_mode=True)
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
                 return None
             conn.execute(
