@@ -1,0 +1,20 @@
+# ==============================================================================
+# CI-only dependencies (headless, no torch / PySide6 / GPU stack).
+# Used by .github/workflows/ci.yml. Keep in sync with what the offline suite needs.
+# ==============================================================================
+pytest>=8.0
+pymupdf>=1.23.0
+Pillow>=10.0.0
+pypdf>=4.0.0
+reportlab>=4.0.0
+streamlit>=1.30.0
+psutil>=5.9.0
+certifi
+requests>=2.31.0
+# Vault must be tested on the AES-256-GCM path that production should use.
+cryptography>=42.0.0
+python-docx>=1.1.0
+openpyxl>=3.1.2
+python-pptx>=0.6.23
+beautifulsoup4>=4.12.0
+ebooklib>=0.18

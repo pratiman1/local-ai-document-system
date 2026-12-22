@@ -25,6 +25,8 @@ human_review_flags.md
 /*.tiff
 /*.bmp
 !requirements.txt
+!requirements-ci.txt
+!requirements-server.txt
 *_extracted*.txt
 *_translated*.txt
 *_checkpoint.json
