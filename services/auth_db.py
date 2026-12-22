@@ -810,6 +810,35 @@ class AuthDatabase:
                 role=row["role"],
             )
 
+    def get_active_user(self, tenant_id: str, user_id: str) -> Optional[AuthenticatedUser]:
+        """
+        Looks up an ACTIVE user by (tenant_id, user_id). Used to attribute AI calls made in
+        background worker threads (which carry a TenantJobContext but no web session) to the
+        right user for budget enforcement. Never returns inactive users.
+        """
+        if not tenant_id or not user_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, tenant_id, username, email, full_name, role, is_active
+                FROM users
+                WHERE id = ? AND tenant_id = ?
+                LIMIT 1
+                """,
+                (str(user_id), str(tenant_id)),
+            ).fetchone()
+        if row is None or not row["is_active"]:
+            return None
+        return AuthenticatedUser(
+            user_id=row["id"],
+            tenant_id=row["tenant_id"],
+            username=row["username"],
+            email=row["email"],
+            full_name=row["full_name"],
+            role=row["role"],
+        )
+
     def revoke_session(self, raw_token: str) -> None:
         """Revokes a session token in SQLite."""
         if not raw_token:

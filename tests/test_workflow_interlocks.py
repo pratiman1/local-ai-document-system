@@ -107,6 +107,8 @@ def test_interlock_3_and_4_editorial_draft_persistence_and_rag_glossary_sync(tmp
 
 
 def test_interlock_6_nyayaflow_uses_admin_vault_legal_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # This test checks provider routing, not attribution: allow a paid call with no signed-in user in server mode.
+    monkeypatch.setenv("LOCALAI_ALLOW_UNATTRIBUTED_AI", "1")
     vault = AdminCredentialVault(db_path=tmp_path / "v.db", master_key_path=tmp_path / "v.key")
     rts = RuntimeSecretsService(vault=vault)
     admin = {"user_id": "adm", "role": "admin"}

@@ -105,7 +105,9 @@ def test_non_admin_receives_403_on_all_vault_and_ollama_controls(tmp_path: Path)
             stop_ollama(bad_actor)
 
 
-def test_do_inference_save_test_models_and_immediate_ai_polish_failover(tmp_path: Path) -> None:
+def test_do_inference_save_test_models_and_immediate_ai_polish_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # This test checks provider routing, not attribution: allow a paid call with no signed-in user in server mode.
+    monkeypatch.setenv("LOCALAI_ALLOW_UNATTRIBUTED_AI", "1")
     rts = _make_service(tmp_path)
     v0 = rts.cache_version
 

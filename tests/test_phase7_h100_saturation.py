@@ -286,7 +286,9 @@ def test_cuda_oom_circuit_breaker_recovers_ct2_and_hf_batches() -> None:
         assert tr._ct2_translator.calls >= 4
 
 
-def test_live_h100_gpu_telemetry_and_ollama_only_keep_alive(tmp_path) -> None:
+def test_live_h100_gpu_telemetry_and_ollama_only_keep_alive(tmp_path, monkeypatch) -> None:
+    # Provider-routing test, not attribution: allow a paid call with no signed-in user in server mode.
+    monkeypatch.setenv("LOCALAI_ALLOW_UNATTRIBUTED_AI", "1")
     fake_hp = {
         "device": "cuda",
         "cuda_available": True,

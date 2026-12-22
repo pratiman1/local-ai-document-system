@@ -9,22 +9,30 @@ Guarantees:
 - Stores ONLY usage metadata (user, role, provider, model, action, book title, tokens, USD cost,
   consent flag, latency). NEVER stores document text, prompts, or API keys.
 - Strictly enforces Admin-only RBAC on budget/policy writes (`role == 'admin'`).
-- Thread-local current actor registry (`set_current_ai_actor` / `get_current_ai_actor`) so
-  every AI call across the entire app is automatically budget-checked and logged per user.
+- Context-local current actor (`set_current_ai_actor` / `get_current_ai_actor`), with a tenant-context
+  resolver for worker threads, so every AI call is budget-checked and logged per user.
+- Atomic budget reservations (`reserve_budget` -> `record_ai_usage(reservation_id=...)` / `release_reservation`)
+  so concurrent calls cannot all pass the same stale spend total.
 
 100% pure-Python — zero PySide6 and zero `ui/` imports.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from services.storage_manager import get_default_storage_root
+
+logger = logging.getLogger(__name__)
 
 USD_TO_INR_APPROX = 85.0
 
@@ -52,17 +60,87 @@ MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float]] = {
 _DEFAULT_PAID_RATE: Tuple[float, float] = (0.65, 0.65)
 _FREE_PROVIDERS = frozenset({"ollama", "human_only", "offline_rules", "local_llm"})
 
-# Thread-local active user context for automatic budget enforcement & usage logging
-_ACTOR_LOCAL = threading.local()
+# Active user for automatic budget enforcement & usage logging.
+# A ContextVar (not threading.local) so `contextvars.copy_context()` can carry it into workers.
+_ACTOR_VAR: ContextVar[Optional[Any]] = ContextVar("localai_ai_actor", default=None)
+
+# Worker threads (ThreadPoolExecutor, background jobs) do NOT inherit the Streamlit thread's
+# context, but they always run inside `tenant_job_scope(ctx)`. The web app registers a resolver
+# that maps (tenant_id, user_id) -> authenticated user so those calls are still attributed.
+_ACTOR_RESOLVER: Optional[Callable[[str, str], Optional[Any]]] = None
+_ACTOR_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Any]]] = {}
+_ACTOR_CACHE_LOCK = threading.Lock()
+_ACTOR_CACHE_TTL_S = 60.0
+_ACTOR_CACHE_NEGATIVE_TTL_S = 5.0
+_ACTOR_CACHE_MAX = 512
 
 
 def set_current_ai_actor(actor: Optional[Any]) -> None:
-    """Binds the authenticated user for the current request/worker thread."""
-    _ACTOR_LOCAL.actor = actor
+    """Binds the authenticated user for the current request/worker context."""
+    _ACTOR_VAR.set(actor)
+
+
+def register_actor_resolver(resolver: Optional[Callable[[str, str], Optional[Any]]]) -> None:
+    """Registers `(tenant_id, user_id) -> user | None`, used to attribute AI calls made in worker threads."""
+    global _ACTOR_RESOLVER
+    _ACTOR_RESOLVER = resolver
+    with _ACTOR_CACHE_LOCK:
+        _ACTOR_CACHE.clear()
+
+
+def _actor_from_tenant_context() -> Optional[Any]:
+    resolver = _ACTOR_RESOLVER
+    if resolver is None:
+        return None
+    try:
+        from services.tenant_context import get_current_tenant_context
+
+        ctx = get_current_tenant_context()
+    except Exception:
+        return None
+    if ctx is None or not ctx.user_id:
+        return None
+    key = (ctx.tenant_id, ctx.user_id)
+    now = time.monotonic()
+    with _ACTOR_CACHE_LOCK:
+        hit = _ACTOR_CACHE.get(key)
+    if hit is not None:
+        ttl = _ACTOR_CACHE_TTL_S if hit[1] is not None else _ACTOR_CACHE_NEGATIVE_TTL_S
+        if now - hit[0] < ttl:
+            return hit[1]
+    try:
+        actor = resolver(ctx.tenant_id, ctx.user_id)
+    except Exception:
+        logger.warning("AI actor resolver failed for tenant=%s", ctx.tenant_id, exc_info=True)
+        actor = None
+    with _ACTOR_CACHE_LOCK:
+        if len(_ACTOR_CACHE) >= _ACTOR_CACHE_MAX:
+            _ACTOR_CACHE.clear()
+        _ACTOR_CACHE[key] = (now, actor)
+    return actor
 
 
 def get_current_ai_actor() -> Optional[Any]:
-    return getattr(_ACTOR_LOCAL, "actor", None)
+    actor = _ACTOR_VAR.get()
+    if actor is not None:
+        return actor
+    return _actor_from_tenant_context()
+
+
+def unattributed_paid_ai_blocked() -> bool:
+    """
+    True when a paid AI call with NO identifiable user must be refused.
+    Server mode is multi-user and budgets are per user, so an unattributed paid call would
+    bypass every budget and never be logged. Set LOCALAI_ALLOW_UNATTRIBUTED_AI=1 to relax.
+    """
+    if str(os.environ.get("LOCALAI_ALLOW_UNATTRIBUTED_AI", "")).strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    try:
+        from config.settings import is_server_mode
+
+        return bool(is_server_mode())
+    except Exception:
+        return False
 
 
 def _assert_budget_admin(actor: Any) -> str:
@@ -235,6 +313,22 @@ class AIUsageLedger:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_budget_reservations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL,
+                    usage_month TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ai_reservations_month ON ai_budget_reservations(usage_month, username)"
+            )
             now = datetime.now(timezone.utc).isoformat()
             conn.execute(
                 """
@@ -314,7 +408,7 @@ class AIUsageLedger:
         urole = str(role or "user").strip().lower()
         pol = self.get_global_policy()
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM user_ai_budgets WHERE username = ?", (uname,)).fetchone()
+            row = conn.execute("SELECT * FROM user_ai_budgets WHERE username = ? COLLATE NOCASE", (uname,)).fetchone()
             if row:
                 return {
                     "username": str(row["username"]),
@@ -416,12 +510,12 @@ class AIUsageLedger:
         with self._lock, self._connect() as conn:
             d_row = conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS c, COUNT(*) AS n, COALESCE(SUM(total_tokens), 0) AS t "
-                "FROM ai_usage_log WHERE username = ? AND usage_date = ?",
+                "FROM ai_usage_log WHERE username = ? COLLATE NOCASE AND usage_date = ?",
                 (uname, d_str),
             ).fetchone()
             m_row = conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS c, COUNT(*) AS n, COALESCE(SUM(total_tokens), 0) AS t "
-                "FROM ai_usage_log WHERE username = ? AND usage_month = ?",
+                "FROM ai_usage_log WHERE username = ? COLLATE NOCASE AND usage_month = ?",
                 (uname, m_str),
             ).fetchone()
         return {
@@ -435,38 +529,65 @@ class AIUsageLedger:
             "usage_month": m_str,
         }
 
-    def check_user_budget_and_policy(
+    def _month_sums(self, conn: sqlite3.Connection, username: str, month: str, now_iso: str) -> Dict[str, float]:
+        """Settled + still-open reserved spend for the user and the whole org, on `conn`."""
+        u_settled = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ai_usage_log WHERE username = ? COLLATE NOCASE AND usage_month = ?",
+            (username, month),
+        ).fetchone()[0]
+        o_settled = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ai_usage_log WHERE usage_month = ?", (month,)
+        ).fetchone()[0]
+        u_res = conn.execute(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) FROM ai_budget_reservations "
+            "WHERE username = ? COLLATE NOCASE AND usage_month = ? AND expires_at > ?",
+            (username, month, now_iso),
+        ).fetchone()[0]
+        o_res = conn.execute(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) FROM ai_budget_reservations "
+            "WHERE usage_month = ? AND expires_at > ?",
+            (month, now_iso),
+        ).fetchone()[0]
+        return {
+            "user_settled": float(u_settled or 0.0),
+            "org_settled": float(o_settled or 0.0),
+            "user_reserved": float(u_res or 0.0),
+            "org_reserved": float(o_res or 0.0),
+        }
+
+    def _evaluate_budget(
         self,
         *,
         username: str,
-        role: str = "user",
-        estimated_cost_usd: float = 0.0,
-        provider: str = "do_inference",
+        provider: str,
+        estimated_cost_usd: float,
+        pol: Dict[str, Any],
+        ub: Dict[str, Any],
+        spend: Dict[str, Any],
+        sums: Dict[str, float],
     ) -> Dict[str, Any]:
-        """
-        Strictly checks Admin RBAC allow-flag, per-user monthly budget, and global org cap.
-        Free local providers (`ollama`, `offline_rules`) are always allowed.
-        """
         prov = (provider or "").strip().lower()
-        pol = self.get_global_policy()
-        ub = self.get_user_budget(username, role=role)
-        spend = self.get_user_spend(username)
         limit = float(ub["monthly_budget_usd"])
-        used = float(spend["month_cost_usd"])
-        rem = max(0.0, round(limit - used, 6))
-        pct = round((used / limit) * 100.0, 1) if limit > 0 else (100.0 if used > 0 else 0.0)
+        used = float(sums["user_settled"])
+        reserved = float(sums["user_reserved"])
+        committed = used + reserved
+        est = max(0.0, float(estimated_cost_usd or 0.0))
+        rem = max(0.0, round(limit - committed, 6))
+        pct = round((committed / limit) * 100.0, 1) if limit > 0 else (100.0 if committed > 0 else 0.0)
 
         base = {
             "allowed": True,
             "reason": "",
             "user_today_spend_usd": spend["today_cost_usd"],
-            "user_month_spend_usd": used,
+            "user_month_spend_usd": round(used, 6),
+            "user_month_reserved_usd": round(reserved, 6),
             "user_monthly_budget_usd": limit,
             "remaining_usd": rem,
             "pct_used": min(100.0, pct),
             "allow_paid_do_ai": bool(ub["allow_paid_do_ai"]),
             "require_cost_consent": bool(ub["require_cost_consent"]),
             "enforce_hard_budget_stop": bool(pol["enforce_hard_budget_stop"]),
+            "reservation_id": 0,
         }
 
         if prov in _FREE_PROVIDERS:
@@ -480,25 +601,19 @@ class AIUsageLedger:
             }
 
         if pol["enforce_hard_budget_stop"]:
-            if limit <= 0.0 or (used + float(estimated_cost_usd or 0.0)) > limit:
+            if limit <= 0.0 or (committed + est) > limit:
                 return {
                     **base,
                     "allowed": False,
                     "reason": (
                         f"Monthly AI budget limit ({format_usd(limit)}) reached for `{username}` "
-                        f"(used {format_usd(used)}). Contact Admin to increase your monthly budget."
+                        f"(used {format_usd(committed)}). Contact Admin to increase your monthly budget."
                     ),
                 }
             org_cap = float(pol["global_monthly_cap_usd"])
             if org_cap > 0.0:
-                m_str = spend["usage_month"]
-                with self._lock, self._connect() as conn:
-                    org_row = conn.execute(
-                        "SELECT COALESCE(SUM(cost_usd), 0.0) AS c FROM ai_usage_log WHERE usage_month = ?",
-                        (m_str,),
-                    ).fetchone()
-                org_used = float(org_row["c"] or 0.0)
-                if (org_used + float(estimated_cost_usd or 0.0)) > org_cap:
+                org_used = float(sums["org_settled"]) + float(sums["org_reserved"])
+                if (org_used + est) > org_cap:
                     return {
                         **base,
                         "allowed": False,
@@ -507,8 +622,95 @@ class AIUsageLedger:
                             f"(used {format_usd(org_used)}). Contact Admin."
                         ),
                     }
-
         return base
+
+    def check_user_budget_and_policy(
+        self,
+        *,
+        username: str,
+        role: str = "user",
+        estimated_cost_usd: float = 0.0,
+        provider: str = "do_inference",
+    ) -> Dict[str, Any]:
+        """
+        Read-only budget/RBAC check (UI meters, pre-flight messages). Counts open reservations
+        but does NOT reserve anything. To actually spend, use `reserve_budget()` so concurrent
+        calls cannot all pass against the same stale total.
+        """
+        uname = str(username or "anonymous").strip()
+        pol = self.get_global_policy()
+        ub = self.get_user_budget(uname, role=role)
+        spend = self.get_user_spend(uname)
+        now = datetime.now(timezone.utc)
+        with self._lock, self._connect() as conn:
+            sums = self._month_sums(conn, uname, spend["usage_month"], now.isoformat())
+        return self._evaluate_budget(
+            username=uname,
+            provider=provider,
+            estimated_cost_usd=estimated_cost_usd,
+            pol=pol,
+            ub=ub,
+            spend=spend,
+            sums=sums,
+        )
+
+    def reserve_budget(
+        self,
+        *,
+        username: str,
+        role: str = "user",
+        estimated_cost_usd: float = 0.0,
+        provider: str = "do_inference",
+        ttl_seconds: int = 900,
+    ) -> Dict[str, Any]:
+        """
+        ATOMIC check-and-reserve. Runs under `BEGIN IMMEDIATE` (a cross-process write lock), so two
+        concurrent callers see each other's reservations. On success `reservation_id` > 0 holds
+        the estimated cost against the user's and the org's budget until it is settled
+        (`record_ai_usage(reservation_id=...)`), released (`release_reservation`), or expires.
+        Free providers are always allowed and reserve nothing (`reservation_id == 0`).
+        """
+        uname = str(username or "anonymous").strip()
+        prov = (provider or "").strip().lower()
+        est = max(0.0, float(estimated_cost_usd or 0.0))
+        # Policy/budget/spend reads use their own connections: do them BEFORE taking the write lock.
+        pol = self.get_global_policy()
+        ub = self.get_user_budget(uname, role=role)
+        spend = self.get_user_spend(uname)
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        month = now.strftime("%Y-%m")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM ai_budget_reservations WHERE expires_at <= ?", (now_iso,))
+            sums = self._month_sums(conn, uname, month, now_iso)
+            decision = self._evaluate_budget(
+                username=uname,
+                provider=prov,
+                estimated_cost_usd=est,
+                pol=pol,
+                ub=ub,
+                spend=spend,
+                sums=sums,
+            )
+            if decision["allowed"] and prov not in _FREE_PROVIDERS:
+                expires = (now + timedelta(seconds=max(30, int(ttl_seconds)))).isoformat()
+                cur = conn.execute(
+                    "INSERT INTO ai_budget_reservations "
+                    "(username, usage_month, provider, estimated_cost_usd, created_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (uname, month, prov, est, now_iso, expires),
+                )
+                decision["reservation_id"] = int(cur.lastrowid or 0)
+        return decision
+
+    def release_reservation(self, reservation_id: int) -> None:
+        """Drops a reservation (call failed / produced no billable output). Idempotent."""
+        rid = int(reservation_id or 0)
+        if rid <= 0:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM ai_budget_reservations WHERE id = ?", (rid,))
 
     # ---- Usage Logging & Admin Analytics ----
 
@@ -526,6 +728,7 @@ class AIUsageLedger:
         output_tokens: int = 0,
         consent_accepted: bool = True,
         latency_ms: int = 0,
+        reservation_id: int = 0,
     ) -> Dict[str, Any]:
         now = datetime.now(timezone.utc)
         iso_now = now.isoformat()
@@ -572,6 +775,9 @@ class AIUsageLedger:
                 ),
             )
             row_id = int(cur.lastrowid or 0)
+            if int(reservation_id or 0) > 0:
+                # Settle: the real cost row and the release of the estimate commit atomically.
+                conn.execute("DELETE FROM ai_budget_reservations WHERE id = ?", (int(reservation_id),))
         return {
             "id": row_id,
             "created_at": iso_now,
