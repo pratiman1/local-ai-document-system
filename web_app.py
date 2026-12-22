@@ -11170,8 +11170,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception:
             pass
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
-    from services.ai_usage_ledger import set_current_ai_actor as _set_ai_actor
+    from services.ai_usage_ledger import (
+        register_actor_resolver as _register_ai_actor_resolver,
+        set_current_ai_actor as _set_ai_actor,
+    )
     _set_ai_actor(current_user)
+    # Worker threads only carry a TenantJobContext; let them resolve the owning user so paid AI
+    # calls made in background jobs are budget-checked and logged against the right person.
+    _register_ai_actor_resolver(auth_db.get_active_user)
     if current_user is not None and session_token:
         try:
             if not st.query_params.get("sid"):

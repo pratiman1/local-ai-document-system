@@ -30,7 +30,9 @@ class _AdminActor:
     role = "admin"
 
 
-def test_runtime_secrets_lists_do_models_and_prefers_do_inference(tmp_path):
+def test_runtime_secrets_lists_do_models_and_prefers_do_inference(tmp_path, monkeypatch):
+    # This test checks provider routing, not attribution: allow a paid call with no signed-in user in server mode.
+    monkeypatch.setenv("LOCALAI_ALLOW_UNATTRIBUTED_AI", "1")
     vault = AdminCredentialVault(db_path=tmp_path / "vault.db", master_key_path=tmp_path / "vault.key")
     rts = RuntimeSecretsService(vault=vault)
     actor = _AdminActor()

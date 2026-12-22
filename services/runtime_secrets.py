@@ -24,6 +24,7 @@ Unified AI Polishing Dispatch:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -46,6 +47,8 @@ from services.ollama_manager import (
     select_best_installed_ollama_model,
 )
 from services.spaces_storage import DigitalOceanSpacesClient
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeSecretsService:
@@ -498,6 +501,7 @@ class RuntimeSecretsService:
             estimate_tokens,
             get_ai_usage_ledger,
             get_current_ai_actor,
+            unattributed_paid_ai_blocked,
         )
 
         eff_actor = actor if actor is not None else get_current_ai_actor()
@@ -506,26 +510,53 @@ class RuntimeSecretsService:
         actor_role = str(getattr(eff_actor, "role", "user") or "user").strip().lower() if eff_actor is not None else "user"
         actor_uid = int(getattr(eff_actor, "id", 0) or 0) if eff_actor is not None else 0
 
+        # Budget reservation held between `_check_budget` (reserve) and `_log_usage` (settle).
+        pending: Dict[str, int] = {"rid": 0}
+
+        def _release_pending() -> None:
+            rid = int(pending["rid"] or 0)
+            pending["rid"] = 0
+            if rid > 0:
+                try:
+                    ledger.release_reservation(rid)
+                except Exception:
+                    logger.warning("Could not release AI budget reservation %s", rid, exc_info=True)
+
         def _check_budget(prov_name: str, model_name: str) -> Tuple[bool, str]:
+            _release_pending()
             if not actor_uname:
+                if unattributed_paid_ai_blocked():
+                    logger.warning(
+                        "Blocked unattributed paid AI call (provider=%s, purpose=%s): no authenticated user "
+                        "context, so the budget cannot be enforced or the cost attributed.",
+                        prov_name,
+                        purpose,
+                    )
+                    return False, (
+                        "Paid AI call blocked: no signed-in user is attached to this request, so the monthly "
+                        "budget cannot be enforced."
+                    )
                 return True, ""
             est = estimate_ai_call_cost(
                 model=model_name,
                 provider=prov_name,
                 input_chars=len(system_prompt or "") + len(user_prompt or ""),
             )
-            chk = ledger.check_user_budget_and_policy(
+            chk = ledger.reserve_budget(
                 username=actor_uname,
                 role=actor_role,
                 estimated_cost_usd=est["estimated_cost_usd"],
                 provider=prov_name,
             )
+            pending["rid"] = int(chk.get("reservation_id") or 0)
             return bool(chk["allowed"]), str(chk.get("reason") or "")
 
         def _log_usage(prov_name: str, model_name: str, in_tok: int, out_tok: int, lat_ms: int) -> float:
             cost_v, _, _ = compute_cost_usd(
                 model=model_name, provider=prov_name, input_tokens=in_tok, output_tokens=out_tok
             )
+            rid = int(pending["rid"] or 0)
+            pending["rid"] = 0
             if actor_uname:
                 try:
                     ledger.record_ai_usage(
@@ -540,9 +571,20 @@ class RuntimeSecretsService:
                         output_tokens=out_tok,
                         consent_accepted=consent_accepted,
                         latency_ms=lat_ms,
+                        reservation_id=rid,
                     )
                 except Exception:
-                    pass
+                    # Never lose a billable call silently: the provider already charged for it.
+                    logger.error(
+                        "AI usage NOT recorded: user=%s provider=%s model=%s in_tokens=%s out_tokens=%s cost_usd=%s",
+                        actor_uname, prov_name, model_name, in_tok, out_tok, cost_v,
+                        exc_info=True,
+                    )
+                    if rid > 0:
+                        try:
+                            ledger.release_reservation(rid)
+                        except Exception:
+                            pass
             return cost_v
 
         priority = list(self.get_provider_priority())
@@ -553,6 +595,7 @@ class RuntimeSecretsService:
         budget_blocked = False
 
         for prov in priority:
+            _release_pending()  # a previous provider that failed must not keep its reservation
             if prov == "human_only":
                 break
 
@@ -786,6 +829,7 @@ class RuntimeSecretsService:
                 except Exception as exc:
                     reasons.append(self._vault.redact_secrets(f"Gemini error: {type(exc).__name__}"))
 
+        _release_pending()
         return {
             "text": "",
             "provider": "human_only",
