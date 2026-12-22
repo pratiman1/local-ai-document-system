@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -162,7 +163,7 @@ def check_local_llm_health(
 
     try:
         req = urllib.request.Request(f"{clean_url}/models", method="GET")
-        with urllib.request.urlopen(req, timeout=max(0.2, float(timeout))) as resp:
+        with urlopen_no_redirect(req, timeout=max(0.2, float(timeout))) as resp:
             body = resp.read().decode("utf-8", errors="replace")
             payload = json.loads(body) if body.strip() else {}
             models = [
@@ -488,7 +489,7 @@ def _call_local_chat_completion_with_reason(
     )
     eff_timeout = get_local_llm_timeout() if timeout is None else max(1.0, float(timeout))
     try:
-        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+        with urlopen_no_redirect(req, timeout=eff_timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
             choices = data.get("choices") or []

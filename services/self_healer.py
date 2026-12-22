@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -310,7 +311,7 @@ def check_torchvision_abi() -> Dict[str, Any]:
 def _probe_ollama(url: str = "http://127.0.0.1:11434/api/tags", timeout: float = 1.0) -> Tuple[bool, str]:
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             if 200 <= getattr(resp, "status", 200) < 300:
                 return True, "reachable"
             return False, f"HTTP {getattr(resp, 'status', 'error')}"

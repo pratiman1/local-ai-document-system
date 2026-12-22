@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -256,7 +257,7 @@ def _probe_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: floa
     try:
         safe_base = _validate_localhost_url(base_url)
         req = urllib.request.Request(f"{safe_base}/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         models = [
             str(m.get("name", "")).strip()
@@ -693,7 +694,7 @@ class DOServerlessTranslator(Translator):
     ) -> Dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     def translate(self, text: str, source: str, target: str, **kwargs: Any) -> TranslationOutput:
@@ -785,7 +786,7 @@ class OllamaTranslator(Translator):
     ) -> Dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     def translate(self, text: str, source: str, target: str, **kwargs: Any) -> TranslationOutput:
@@ -883,7 +884,7 @@ class OnlineAITranslator(Translator):
     ) -> Dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     def translate(self, text: str, source: str, target: str, **kwargs: Any) -> TranslationOutput:

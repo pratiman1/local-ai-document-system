@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from services.safe_http import urlopen_no_redirect
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -247,7 +248,7 @@ class RuntimeSecretsService:
                 code, body = transport_fn(url, headers)
             else:
                 req = urllib.request.Request(url, headers=headers, method="GET")
-                with urllib.request.urlopen(req, timeout=12.0, context=get_secure_ssl_context()) as resp:
+                with urlopen_no_redirect(req, timeout=12.0, context=get_secure_ssl_context()) as resp:
                     code = int(getattr(resp, "status", 200))
                     body = resp.read().decode("utf-8", errors="replace")
             latency_ms = int(round((time.monotonic() - t0) * 1000))
@@ -403,7 +404,7 @@ class RuntimeSecretsService:
         )
         try:
             ctx = get_secure_ssl_context() if url.startswith("https://") else None
-            with urllib.request.urlopen(req, timeout=max(2.0, float(timeout)), context=ctx) as resp:
+            with urlopen_no_redirect(req, timeout=max(2.0, float(timeout)), context=ctx) as resp:
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             models = [
                 str(m.get("id") or m.get("name") or "").strip()
@@ -863,7 +864,7 @@ class RuntimeSecretsService:
         }
         req = urllib.request.Request(url, data=raw, headers=req_headers, method="POST")
         ctx = get_secure_ssl_context() if url.startswith("https://") else None
-        with urllib.request.urlopen(req, timeout=max(3.0, float(timeout)), context=ctx) as resp:
+        with urlopen_no_redirect(req, timeout=max(3.0, float(timeout)), context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         usage = data.get("usage") if isinstance(data, dict) else {}
         in_tok = int((usage or {}).get("prompt_tokens") or 0)
@@ -939,7 +940,7 @@ class RuntimeSecretsService:
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=float(timeout), context=get_secure_ssl_context()) as resp:
+                with urlopen_no_redirect(req, timeout=float(timeout), context=get_secure_ssl_context()) as resp:
                     code = int(getattr(resp, "status", 200))
                     body = resp.read().decode("utf-8", errors="replace")
                     resp_headers = dict(resp.headers or {})
@@ -1013,7 +1014,7 @@ class RuntimeSecretsService:
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=float(timeout), context=get_secure_ssl_context()) as resp:
+                with urlopen_no_redirect(req, timeout=float(timeout), context=get_secure_ssl_context()) as resp:
                     code = int(getattr(resp, "status", 200))
                     body = resp.read().decode("utf-8", errors="replace")
                     resp_headers = dict(resp.headers or {})
