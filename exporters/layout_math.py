@@ -1027,6 +1027,16 @@ def _obstacle_free_redaction_rects(text_bbox: RectTuple, obstacles: Sequence[Any
     return rects
 
 
+def _css_align_for_direction(visual_align: str, rtl: bool) -> str:
+    """
+    CSS `text-align` value that puts text on the wanted side. MuPDF mirrors `left` and
+    `right` inside `dir="rtl"`, so they are swapped for right-to-left scripts.
+    """
+    if rtl:
+        return {"left": "right", "right": "left"}.get(visual_align, visual_align)
+    return visual_align
+
+
 def _draw_line_safe(
     page: pymupdf.Page,
     text: str,
@@ -1075,7 +1085,8 @@ def _draw_line_safe(
                 align_css = "right"
             else:
                 align_css = "left"
-            align_last_css = " text-align-last: right;" if (align_css == "justify" and rtl) else (" text-align-last: left;" if align_css == "justify" else "")
+            align_last_css = f" text-align-last: {_css_align_for_direction('right' if rtl else 'left', rtl)};" if align_css == "justify" else ""
+            align_css = _css_align_for_direction(align_css, rtl)
             r_int = max(0, min(255, int(round(color[0] * 255))))
             g_int = max(0, min(255, int(round(color[1] * 255))))
             b_int = max(0, min(255, int(round(color[2] * 255))))
@@ -1222,6 +1233,7 @@ def _render_region_as_html_paragraphs(
         align_css = "right" if rtl else "left"
     if rtl and align_css == "left":
         align_css = "right"
+    align_css = _css_align_for_direction(align_css, rtl)
     line_h = get_script_line_height(target_lang)
     parts: List[str] = []
     for i, ptxt in enumerate(paras):
