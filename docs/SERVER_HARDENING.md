@@ -39,8 +39,29 @@ The unit defaults to `0.0.0.0`, so installing it alone changes nothing.
   the NyayaFlow studio link (`services/nyayaflow_fleet_controller.py`, `web_app.py`); use `--restrict-8501-to` for the VPC range
   if another node needs direct access.
 - DigitalOcean Cloud Firewall: allow only 22/80/443 from the internet. `ufw` is host-level; the Cloud Firewall is the
-  stronger layer. `scripts/do_cloud_orchestrator.sh` and `services/do_api_client.py` still open 8501 for new droplets.
-- Raise HSTS from the initial one day to a year once HTTPS is confirmed permanent.
+  stronger layer. New droplets no longer open 8501: `scripts/do_cloud_orchestrator.sh` (ufw and Cloud Firewall) leaves it closed
+  unless you set `LOCALAI_OPEN_8501=1`, and `services/do_api_client.py` already only opened 22/80/443. **Already-existing droplets
+  and firewalls are not changed by this**: check the Cloud Firewall in the DigitalOcean console and remove any 8501 rule once
+  `--close-8501` is done (keep a VPC-only rule if another node needs it).
+- Raise HSTS from the initial one day to a year once HTTPS is confirmed permanent:
+  `bash scripts/harden_exposure.sh --domain app.example.com --hsts-max-age 31536000` (re-run is safe; the maximum accepted is two years).
+  Browsers remember HSTS for that long, so do this only when you will never need plain HTTP on this domain again.
+- `configure-ssl` in the admin cloud controller / `do_cloud_orchestrator.sh` now runs `harden_exposure.sh` (it used to write a
+  weaker second nginx site that logged `?sid=` tokens and set no security headers). Optional env `DO_LETSENCRYPT_EMAIL` sets the
+  Let's Encrypt contact address. If an old site `/etc/nginx/sites-enabled/<domain>` from the legacy function exists on a server,
+  remove it before running `harden_exposure.sh` (two server blocks for one domain conflict).
+
+### What the script now also does
+- nginx `server_tokens off` (no version in headers and error pages).
+- After the gate and firewall stages it makes a **read-only** self-check: does `http://<domain>` redirect to HTTPS, and does the
+  HTTPS response carry `Strict-Transport-Security`. It only warns; it never changes anything or fails the run.
+- The rendered nginx config is checked in CI with the real `nginx -t`, not just by string matching.
+
+### Prerequisites only you can do
+1. A domain (or subdomain) and a DNS `A` record pointing at the droplet's public IP (DigitalOcean DNS or your registrar). Wait until
+   `dig +short app.example.com` returns that IP.
+2. Ports 80 and 443 reachable from the internet (Cloud Firewall and `ufw`); Let's Encrypt validates over port 80.
+3. A quiet moment for the one `systemctl reload nginx`; the app itself is not restarted until `--close-8501`.
 
 ## Running as non-root: `scripts/migrate_to_nonroot.sh`
 

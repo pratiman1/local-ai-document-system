@@ -51,6 +51,17 @@ jobs:
             tesseract-ocr-hin \
             fonts-noto-core
 
+      - name: Ensure nginx is available (real `nginx -t` check of the HTTPS config)
+        run: |
+          # Only the binary is needed for `nginx -t`; policy-rc.d stops apt from starting a service on the runner.
+          if ! command -v nginx >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+            sudo chmod +x /usr/sbin/policy-rc.d
+            sudo apt-get install -y --no-install-recommends nginx-core
+            sudo rm -f /usr/sbin/policy-rc.d
+          fi
+          nginx -v
+
       - name: Install headless Python dependencies (no PySide6, no torch)
         run: |
           python -m pip install --upgrade pip
