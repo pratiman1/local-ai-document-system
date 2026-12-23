@@ -1,0 +1,14 @@
+# Store text with LF and check it out the same way on every OS.
+* text=auto eol=lf
+*.sh      text eol=lf
+*.service text eol=lf
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf
+
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.ttf  binary
+*.ttc  binary
+*.pdf  binary
