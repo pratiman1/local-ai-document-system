@@ -196,7 +196,9 @@ wait_health() { # url [extra curl args...]
 check_ssh_port_allowed() {
   command -v ufw >/dev/null 2>&1 || return 0
   local sshport
-  sshport="$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')"
+  # awk must read all of sshd's output: exiting early SIGPIPEs sshd (status 141), and under
+  # `set -o pipefail` that aborted the whole script silently on hosts with an active ufw.
+  sshport="$(sshd -T 2>/dev/null | awk '/^port / && !seen {print $2; seen=1}' || true)"
   sshport="${sshport:-22}"
   run ufw allow "${sshport}/tcp" >/dev/null
 }

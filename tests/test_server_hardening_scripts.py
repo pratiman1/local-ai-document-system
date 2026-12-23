@@ -211,3 +211,21 @@ def test_orchestrator_configure_ssl_delegates_to_the_hardened_script():
     assert r.returncode == 0, r.stderr
     assert "stage: https" in r.stdout and "certbot certonly" in r.stdout
     assert _bash(f'bash "{_ORCH}" configure-ssl --dry-run').returncode == 16
+
+
+def test_active_ufw_does_not_silently_abort_the_script(tmp_path: Path):
+    """Regression: `sshd -T | awk '...; exit'` died of SIGPIPE (status 141) under `set -o pipefail`, so on any
+    host with an active ufw the script stopped silently after the HTTPS check -- before the firewall and
+    --close-8501 stages -- and the operator believed they had run."""
+    (tmp_path / "ufw").write_text('#!/usr/bin/env bash\necho "Status: active"\n')
+    # Real `sshd -T` prints ~100 lines; make it big enough to still be writing when awk exits.
+    (tmp_path / "sshd").write_text('#!/usr/bin/env bash\necho "port 22"\nyes "filler 1" | head -c 400000\n')
+    for name in ("ufw", "sshd"):
+        (tmp_path / name).chmod(0o755)
+    r = _bash(
+        f'PATH="{tmp_path}:$PATH"; bash "{_HARDEN}" --domain app.example.com --close-8501 --dry-run; echo "exit=$?"'
+    )
+    assert "exit=0" in r.stdout, f"script aborted early:\n{r.stdout[-600:]}\n{r.stderr[-300:]}"
+    assert "ufw allow 80/tcp" in r.stdout
+    assert "10-loopback.conf" in r.stdout
+    assert "Done." in r.stdout
