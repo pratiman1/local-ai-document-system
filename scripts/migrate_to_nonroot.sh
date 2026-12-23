@@ -70,13 +70,44 @@ transform_unit() { # src dst
   install -m 644 "$tmp" "$dst"; rm -f "$tmp"
 }
 
-relocate_venv() { # rewrite absolute paths inside the copied virtualenv (text files only)
-  local v="$NEW_DIR/venv" f
-  [ -d "$v" ] || { log "no venv at $v (skipping relocation)"; return 0; }
-  while IFS= read -r -d '' f; do
-    if grep -Iq -- "$OLD_DIR" "$f" 2>/dev/null; then sed -i "s#${OLD_DIR}#${NEW_DIR}#g" "$f"; fi
-  done < <(find "$v" -type f \( -path '*/bin/*' -o -name 'pyvenv.cfg' -o -name '*.pth' -o -name '*.egg-link' -o -name 'activate*' \) -print0)
-  log "virtualenv paths rewritten (${OLD_DIR} -> ${NEW_DIR})"
+venv_dirs() { # root -> real (non-symlink) virtualenv directories under it: <root>/venv*, <root>/shared/venv*
+  local root="$1" d
+  for d in "$root"/venv "$root"/venv_* "$root"/shared/venv "$root"/shared/venv_*; do
+    if [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/pyvenv.cfg" ]; then printf '%s\n' "$d"; fi
+  done
+  return 0
+}
+
+relocate_venv() { # rewrite absolute paths inside every copied virtualenv (text files only)
+  local v f n=0
+  while IFS= read -r v; do
+    n=$((n + 1))
+    while IFS= read -r -d '' f; do
+      if grep -Iq -- "$OLD_DIR" "$f" 2>/dev/null; then sed -i "s#${OLD_DIR}#${NEW_DIR}#g" "$f"; fi
+    done < <(find "$v" -type f \( -path '*/bin/*' -o -name 'pyvenv.cfg' -o -name '*.pth' -o -name '*.egg-link' -o -name 'activate*' \) -print0)
+  done < <(venv_dirs "$NEW_DIR")
+  if [ "$n" -eq 0 ]; then log "no virtualenv found under ${NEW_DIR} (skipping relocation)"; else log "paths rewritten in ${n} virtualenv(s) (${OLD_DIR} -> ${NEW_DIR})"; fi
+}
+
+relocate_links() { # an absolute symlink into the old tree would keep pointing at /root, which APP_USER cannot read
+  local l t n=0
+  while IFS= read -r -d '' l; do
+    t="$(readlink "$l")"; ln -sfn "${NEW_DIR}${t#"$OLD_DIR"}" "$l"; n=$((n + 1))
+  done < <(find "$NEW_DIR" -type l -lname "${OLD_DIR}/*" -print0)
+  log "retargeted ${n} absolute symlink(s) into ${NEW_DIR}"
+  while IFS= read -r -d '' l; do
+    log "WARNING: ${l} points to $(readlink "$l"), outside the app folder and not readable by ${APP_USER}"
+  done < <(find "$NEW_DIR" -type l -lname "${OLD_HOME}/*" -print0)
+}
+
+dropin_dir() { printf '%s/%s.service.d' "$UNIT_DIR" "$1"; }
+
+transform_dropins() { # unit: follow the move inside the unit's drop-in files (in place; originals are in the backup)
+  local f
+  for f in "$(dropin_dir "$1")"/*.conf; do
+    [ -f "$f" ] || continue
+    if grep -q "$OLD_DIR" "$f"; then sed -i "s#${OLD_DIR}#${NEW_DIR}#g" "$f"; log "rewrote paths in drop-in $(basename "$(dirname "$f")")/$(basename "$f")"; fi
+  done
 }
 
 preflight() {
@@ -87,6 +118,14 @@ preflight() {
   grep -q "$OLD_DIR" "$(unit_file "$SERVICE")" || die "$SERVICE does not run from $OLD_DIR; nothing to migrate (or already migrated)"
   local key; key="$(vault_key_path)"
   [ -s "$key" ] || die "vault master key not found at $key. Without it stored credentials become unreadable. Set LOCALAI_VAULT_KEY_PATH if it lives elsewhere."
+  local v h
+  while IFS= read -r v; do
+    h="$(sed -n 's/^home *= *//p' "$v/pyvenv.cfg")"
+    case "$h" in
+      "$OLD_DIR"/*) ;; # inside the app folder: rewritten by the copy
+      "$OLD_HOME"/*) die "virtualenv ${v} uses a Python under ${OLD_HOME} (${h}); ${APP_USER} cannot run it. Recreate the venv with a system Python first." ;;
+    esac
+  done < <(venv_dirs "$OLD_DIR")
   local need_kb avail_kb
   need_kb="$(du -sk "$OLD_DIR" | cut -f1)"; mkdir -p "$(dirname "$NEW_DIR")"
   avail_kb="$(df -Pk "$(dirname "$NEW_DIR")" | awk 'NR==2{print $4}')"
@@ -103,10 +142,10 @@ do_plan() {
   preflight
   log "would: create system user '${APP_USER}' (home ${APP_HOME}, key-only login, password locked)"
   log "would: stop: $(units_to_move | paste -sd' ' -)"
-  log "would: copy ${OLD_DIR} -> ${NEW_DIR} (old copy stays), fix venv paths, chown ${APP_USER}, chmod o-rwx"
+  log "would: copy ${OLD_DIR} -> ${NEW_DIR} (old copy stays), fix paths in every venv and absolute symlink, chown ${APP_USER}, chmod o-rwx"
   log "would: copy $(vault_key_path) -> ${APP_HOME}/.localai_secrets/ (0600)"
   log "would: install sudoers ${SUDOERS_DIR}/localai-deploy (validated with visudo -cf) and helper ${HELPER}"
-  log "would: rewrite units to ${NEW_DIR} + User=${APP_USER} (originals saved under ${BACKUP_ROOT}/<timestamp>/), start, wait for health, auto-rollback if unhealthy"
+  log "would: rewrite units and their drop-ins to ${NEW_DIR} + User=${APP_USER} (originals saved under ${BACKUP_ROOT}/<timestamp>/), start, wait for health, auto-rollback if unhealthy"
 }
 
 do_apply() {
@@ -115,7 +154,14 @@ do_apply() {
   local ts bdir; ts="$(date +%Y%m%d-%H%M%S)"; bdir="${BACKUP_ROOT}/${ts}"
   mkdir -p "$bdir"; chmod 700 "$BACKUP_ROOT" "$bdir"
   local moving; moving="$(units_to_move)"
-  local u; for u in $moving; do cp -p "$(unit_file "$u")" "$bdir/${u}.service"; done
+  local u f
+  for u in $moving; do
+    cp -p "$(unit_file "$u")" "$bdir/${u}.service"
+    for f in "$(dropin_dir "$u")"/*.conf; do
+      [ -f "$f" ] || continue
+      mkdir -p "$bdir/${u}.service.d"; cp -p "$f" "$bdir/${u}.service.d/"
+    done
+  done
   printf '%s\n' "$bdir" >"$STATE_FILE"
   printf '%s\n' "$moving" >"$bdir/units.list"
   log "unit backup: $bdir"
@@ -131,6 +177,7 @@ do_apply() {
   mkdir -p "$NEW_DIR"
   copy_tree "$OLD_DIR" "$NEW_DIR"
   relocate_venv
+  relocate_links
 
   local keydir="${APP_HOME}/.localai_secrets"
   mkdir -p "$keydir"; chmod 700 "$keydir"
@@ -146,7 +193,7 @@ do_apply() {
 
   install_sudoers_and_helper
 
-  for u in $moving; do transform_unit "$bdir/${u}.service" "$(unit_file "$u")"; done
+  for u in $moving; do transform_unit "$bdir/${u}.service" "$(unit_file "$u")"; transform_dropins "$u"; done
   systemctl daemon-reload
   systemctl start "${SERVICE}.service"
   if wait_healthy; then
@@ -179,7 +226,15 @@ do_rollback() {
   [ -n "$bdir" ] && [ -d "$bdir" ] || die "no migration backup recorded at ${STATE_FILE}"
   local u units; mapfile -t units <"$bdir/units.list"
   for u in "${units[@]}"; do [ -n "$u" ] && { systemctl stop "${u}.service" 2>/dev/null || true; }; done
-  for u in "${units[@]}"; do [ -n "$u" ] && install -m 644 "$bdir/${u}.service" "$(unit_file "$u")"; done
+  local f
+  for u in "${units[@]}"; do
+    [ -n "$u" ] || continue
+    install -m 644 "$bdir/${u}.service" "$(unit_file "$u")"
+    for f in "$bdir/${u}.service.d"/*.conf; do
+      [ -f "$f" ] || continue
+      install -m 644 "$f" "$(dropin_dir "$u")/$(basename "$f")"
+    done
+  done
   systemctl daemon-reload
   systemctl start "${SERVICE}.service" || true
   if wait_healthy; then log "rollback healthy: running as before from ${OLD_DIR}"; else log "CRITICAL: rollback is not healthy; inspect: journalctl -u ${SERVICE} -n 80"; return 1; fi

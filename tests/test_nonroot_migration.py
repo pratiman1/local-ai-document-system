@@ -171,3 +171,73 @@ def test_deploy_script_never_blocks_on_sudo_password_and_skips_unit_sync_when_no
     text = (REPO / "scripts" / "deploy_remote.sh").read_text()
     assert 'SUDO="sudo -n"' in text
     assert "SYNC_UNIT=1 ignored for a non-root deploy user" in text
+
+
+# --- release-folder layout (current -> releases/<sha>, venv + data in shared/) and systemd drop-ins ------------------------
+DROPIN_BIND = (
+    '[Service]\nEnvironment="LOCALAI_BIND_ADDRESS=0.0.0.0"\nExecStart=\n'
+    "ExecStart={old}/current/venv/bin/streamlit run web_app.py --server.address ${{LOCALAI_BIND_ADDRESS}}\n"
+)
+DROPIN_FLEET = "[Service]\nEnvironmentFile=-/etc/localai/fleet.env\n"
+
+
+@pytest.fixture()
+def release_box(box):
+    old = box.old_dir
+    shutil.rmtree(old / "venv")
+    (old / "shared" / "venv" / "bin").mkdir(parents=True)
+    (old / "shared" / "storage").mkdir(parents=True)
+    (old / "shared" / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    _exe(old / "shared" / "venv" / "bin" / "streamlit", f"#!{old}/shared/venv/bin/python\n")
+    (old / "releases" / "abc1234").mkdir(parents=True)
+    (old / "releases" / "abc1234" / "venv").symlink_to("../../shared/venv")  # relative links must survive as they are
+    (old / "current").symlink_to("releases/abc1234")
+    (old / "shared" / "abs_link").symlink_to(old / "shared" / "storage")  # absolute link into the old tree
+    d = box.unit_dir / "localai-streamlit.service.d"
+    d.mkdir()
+    (d / "05-bind-address.conf").write_text(DROPIN_BIND.format(old=old))
+    (d / "10-fleet-env.conf").write_text(DROPIN_FLEET)
+    box.dropin_dir = d
+    return box
+
+
+def test_release_layout_is_relocated_and_dropins_rewritten(release_box):
+    b = release_box
+    r = b.run("apply", "--yes")
+    assert r.returncode == 0, r.stderr + r.stdout
+    new = b.new_dir
+    assert str(new) in (new / "shared" / "venv" / "bin" / "streamlit").read_text(), "shared/venv launcher must be relocated"
+    assert str(b.old_dir) not in (new / "shared" / "venv" / "bin" / "streamlit").read_text()
+    assert (new / "shared" / "abs_link").readlink() == new / "shared" / "storage", "absolute link must be retargeted"
+    assert (new / "current").readlink() == Path("releases/abc1234"), "relative links must be left alone"
+    assert (new / "releases" / "abc1234" / "venv").resolve() == (new / "shared" / "venv").resolve()
+    bind = (b.dropin_dir / "05-bind-address.conf").read_text()
+    assert str(new) in bind and str(b.old_dir) not in bind, "drop-in ExecStart must follow the move"
+    assert (b.dropin_dir / "10-fleet-env.conf").read_text() == DROPIN_FLEET
+
+
+def test_unhealthy_new_install_restores_dropins(release_box):
+    b = release_box
+    original = (b.dropin_dir / "05-bind-address.conf").read_text()
+    r = b.run("apply", "--yes", env={"FAKE_UNHEALTHY_NEW": "1"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert (b.dropin_dir / "05-bind-address.conf").read_text() == original
+
+
+def test_manual_rollback_restores_dropins(release_box):
+    b = release_box
+    original = (b.dropin_dir / "05-bind-address.conf").read_text()
+    assert b.run("apply", "--yes").returncode == 0
+    assert (b.dropin_dir / "05-bind-address.conf").read_text() != original
+    assert b.run("rollback").returncode == 0
+    assert (b.dropin_dir / "05-bind-address.conf").read_text() == original
+
+
+def test_venv_python_under_old_home_is_refused_before_anything_changes(release_box):
+    b = release_box
+    (b.old_dir / "shared" / "venv" / "pyvenv.cfg").write_text(f"home = {b.tmp}/root/.local/py312/bin\n")
+    for args in (("plan",), ("apply", "--yes")):
+        r = b.run(*args)
+        assert r.returncode != 0 and "cannot run it" in r.stderr, r.stdout + r.stderr
+    assert not b.new_dir.exists()
+    assert not b.log.exists() or "useradd" not in b.log.read_text()
