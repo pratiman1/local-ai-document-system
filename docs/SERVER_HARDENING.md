@@ -71,7 +71,7 @@ of a deploy**: run it yourself, on the server, in a quiet window.
 
 ```bash
 sudo bash scripts/migrate_to_nonroot.sh plan            # read-only: checks and what would change
-sudo bash scripts/migrate_to_nonroot.sh apply --yes     # stops the service for a few minutes, copies, restarts, checks health
+sudo bash scripts/migrate_to_nonroot.sh apply --yes     # copies while the app runs, then stops it for a final sync, restarts, checks health
 sudo bash scripts/migrate_to_nonroot.sh rollback        # back to the root install
 sudo bash scripts/migrate_to_nonroot.sh harden          # optional, separate: systemd sandbox drop-in (auto-undone if unhealthy)
 ```
