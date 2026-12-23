@@ -139,7 +139,8 @@ cmd_bootstrap() {
   run_cmd ufw allow 22/tcp
   run_cmd ufw allow 80/tcp
   run_cmd ufw allow 443/tcp
-  run_cmd ufw allow 8501/tcp
+  # The app is reached through nginx on 443. Plain-HTTP 8501 stays closed unless you opt in (legacy / VPC-only setups).
+  if [[ "${LOCALAI_OPEN_8501:-0}" == "1" ]]; then run_cmd ufw allow 8501/tcp; fi
   run_cmd ufw --force enable
   log_info "Ubuntu bootstrap complete."
 }
@@ -296,12 +297,17 @@ cmd_provision_firewall() {
   require_do_token
   local fw_name="localai-prod-fw"
   log_info "Applying DigitalOcean Cloud Firewall '${fw_name}'..."
+  local inbound="protocol:tcp,ports:22,address:0.0.0.0/0 protocol:tcp,ports:80,address:0.0.0.0/0 protocol:tcp,ports:443,address:0.0.0.0/0"
+  if [[ "${LOCALAI_OPEN_8501:-0}" == "1" ]]; then
+    inbound="${inbound} protocol:tcp,ports:8501,address:0.0.0.0/0"
+    log_info "LOCALAI_OPEN_8501=1: plain-HTTP port 8501 is open to the internet (not recommended)."
+  fi
   doctl_exec compute firewall create \
     --name "${fw_name}" \
-    --inbound-rules "protocol:tcp,ports:22,address:0.0.0.0/0 protocol:tcp,ports:80,address:0.0.0.0/0 protocol:tcp,ports:443,address:0.0.0.0/0 protocol:tcp,ports:8501,address:0.0.0.0/0" \
+    --inbound-rules "${inbound}" \
     --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0 protocol:udp,ports:all,address:0.0.0.0/0 protocol:icmp,address:0.0.0.0/0" \
     --tag-names "localai-doc-system"
-  log_info "Cloud Firewall '${fw_name}' applied (Ollama 11434 & Bridge 8099 stay strictly loopback-only)."
+  log_info "Cloud Firewall '${fw_name}' applied (Ollama 11434 & Bridge 8099 stay strictly loopback-only; 8501 is closed unless LOCALAI_OPEN_8501=1)."
 }
 
 # ------------------------------------------------------------------------------
@@ -342,31 +348,18 @@ cmd_configure_ssl() {
     log_err "--domain is required for configure-ssl."
     exit 16
   fi
-  log_info "Configuring Nginx + Let's Encrypt HTTPS for '${DOMAIN_NAME}'..."
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[DRY-RUN] Write /etc/nginx/sites-available/${DOMAIN_NAME} proxying 127.0.0.1:8501 (WebSocket enabled)"
-    echo "[DRY-RUN] certbot --nginx -d ${DOMAIN_NAME} --non-interactive --agree-tos --register-unsafely-without-email"
-    return 0
-  fi
-  cat > "/etc/nginx/sites-available/${DOMAIN_NAME}" <<EOF
-server {
-    listen 80;
-    server_name ${DOMAIN_NAME};
-    location / {
-        proxy_pass http://127.0.0.1:8501;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_read_timeout 86400;
-    }
-}
-EOF
-  ln -sf "/etc/nginx/sites-available/${DOMAIN_NAME}" "/etc/nginx/sites-enabled/${DOMAIN_NAME}"
-  nginx -t && systemctl reload nginx
-  certbot --nginx -d "${DOMAIN_NAME}" --non-interactive --agree-tos --register-unsafely-without-email
-  log_info "HTTPS enabled for https://${DOMAIN_NAME}"
+  # One implementation only: scripts/harden_exposure.sh (staged, health-gated, no query strings in access logs, security headers,
+  # HTTP->HTTPS redirect, automatic rollback). A second nginx site for the same domain would conflict with it.
+  local here harden
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  harden="${here}/harden_exposure.sh"
+  [[ -f "$harden" ]] || { log_err "harden_exposure.sh not found next to this script (${here})."; exit 17; }
+  log_info "Configuring Nginx + Let's Encrypt HTTPS for '${DOMAIN_NAME}' via harden_exposure.sh..."
+  local args=(--domain "$DOMAIN_NAME" --service "$SERVICE_NAME")
+  [[ -n "${DO_LETSENCRYPT_EMAIL:-}" ]] && args+=(--email "$DO_LETSENCRYPT_EMAIL")
+  [[ "$DRY_RUN" == "true" ]] && args+=(--dry-run)
+  bash "$harden" "${args[@]}"
+  [[ "$DRY_RUN" == "true" ]] || log_info "HTTPS enabled for https://${DOMAIN_NAME} (plain-HTTP 8501 is still open until you re-run harden_exposure.sh with --close-8501)."
 }
 
 case "$ACTION" in

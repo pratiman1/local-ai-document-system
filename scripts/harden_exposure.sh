@@ -9,6 +9,7 @@
 #   bash scripts/harden_exposure.sh --domain app.example.com --email you@example.com
 #   bash scripts/harden_exposure.sh --domain app.example.com --close-8501 \
 #        --restrict-8501-to 10.116.0.0/20        # keep VPC (e.g. NyayaFlow node) access
+#   bash scripts/harden_exposure.sh --domain app.example.com --hsts-max-age 31536000   # once HTTPS is permanent
 #
 # Stages (each one verified before the next; nothing is closed until HTTPS works):
 #   1. install nginx + certbot
@@ -17,6 +18,7 @@
 #   4. verify https://<domain>/_stcore/health through nginx          <-- gate
 #   5. ufw: allow 80/443; optional --restrict-8501-to CIDRs
 #   6. --close-8501: bind Streamlit to 127.0.0.1 via a systemd drop-in; verify; auto-rollback
+#   7. read-only self-check of what the public now sees (redirect, HSTS header) -- warns, never changes anything
 #
 # Requirements: a DNS A record for --domain pointing at this server BEFORE running.
 # Does NOT change which Linux user runs the app (see docs/SERVER_HARDENING.md).
@@ -31,6 +33,7 @@ APP_PORT="8501"
 RESTRICT_CIDRS=""
 CLOSE_8501="false"
 DRY_RUN="false"
+HSTS_MAX_AGE="86400"   # start at one day; raise with --hsts-max-age once HTTPS is confirmed permanent
 
 NGINX_SITE_NAME="localai"
 NGINX_SITES_AVAILABLE="/etc/nginx/sites-available"
@@ -67,6 +70,8 @@ render_nginx_conf() {
   local stage="$1" # http | https
   cat <<EOF
 # Managed by scripts/harden_exposure.sh -- stage: ${stage}
+server_tokens off;
+
 map \$http_upgrade \$localai_connection_upgrade {
     default upgrade;
     ''      close;
@@ -132,8 +137,8 @@ $(ipv6_listen 443 ssl http2)
     add_header Referrer-Policy "no-referrer" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
-    # Short HSTS first; raise to a year once you are sure HTTPS is permanent.
-    add_header Strict-Transport-Security "max-age=86400" always;
+    # Short HSTS first (default one day); raise with --hsts-max-age once you are sure HTTPS is permanent.
+    add_header Strict-Transport-Security "max-age=${HSTS_MAX_AGE}" always;
 
     client_max_body_size ${MAX_UPLOAD_MB}m;
 
@@ -196,6 +201,24 @@ check_ssh_port_allowed() {
   run ufw allow "${sshport}/tcp" >/dev/null
 }
 
+# Read-only look at what the public sees. Warns only: by this point the gate in stage 4 has already passed.
+verify_public_surface() {
+  [[ "$DRY_RUN" == "true" ]] && { log "[dry-run] would check: HTTP->HTTPS redirect and the Strict-Transport-Security header"; return 0; }
+  local head
+  head="$(curl -sS -I --max-time 8 --resolve "${DOMAIN}:80:127.0.0.1" "http://${DOMAIN}/" 2>/dev/null || true)"
+  if grep -qiE '^HTTP/[0-9.]+ 30[18]' <<<"$head" && grep -qi "^location: https://" <<<"$head"; then
+    log "check ok: http://${DOMAIN} redirects to HTTPS"
+  else
+    warn "http://${DOMAIN} did not answer with a redirect to HTTPS"
+  fi
+  head="$(curl -sS -I --max-time 8 --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" 2>/dev/null || true)"
+  if grep -qi "^strict-transport-security:" <<<"$head"; then
+    log "check ok: HSTS header present (max-age=${HSTS_MAX_AGE})"
+  else
+    warn "HTTPS response has no Strict-Transport-Security header"
+  fi
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -203,6 +226,7 @@ parse_args() {
       --email)             EMAIL="${2:?}"; shift 2 ;;
       --service)           SERVICE="${2:?}"; shift 2 ;;
       --max-upload-mb)     MAX_UPLOAD_MB="${2:?}"; shift 2 ;;
+      --hsts-max-age)      HSTS_MAX_AGE="${2:?}"; shift 2 ;;
       --restrict-8501-to)  RESTRICT_CIDRS="${2:?}"; shift 2 ;;
       --close-8501)        CLOSE_8501="true"; shift ;;
       --dry-run)           DRY_RUN="true"; shift ;;
@@ -213,6 +237,11 @@ parse_args() {
   [[ -n "$DOMAIN" ]] || die "--domain is required (needs a DNS A record pointing at this server)"
   [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "invalid domain: $DOMAIN"
   [[ "$MAX_UPLOAD_MB" =~ ^[0-9]+$ ]] || die "--max-upload-mb must be a number"
+  # 2 years is the browser-preload ceiling; a huge value is hard to undo, so refuse anything above it.
+  if [[ ! "$HSTS_MAX_AGE" =~ ^[0-9]{1,9}$ ]] || (( 10#$HSTS_MAX_AGE > 63072000 )); then
+    die "--hsts-max-age must be 0..63072000 seconds"
+  fi
+  HSTS_MAX_AGE=$((10#$HSTS_MAX_AGE))   # normalise (no leading zeros)
   [[ "$SERVICE" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "invalid service name: $SERVICE"
   if [[ -n "$RESTRICT_CIDRS" ]]; then
     local c
@@ -312,6 +341,8 @@ main() {
   else
     log "Port ${APP_PORT} is still reachable directly. After confirming https://${DOMAIN} in a browser, re-run with --close-8501."
   fi
+
+  verify_public_surface
 
   log "Done. Remember: update GOOGLE_OAUTH_REDIRECT_URI (if used) and any bookmarks to https://${DOMAIN}; then cert renewal is automatic (certbot.timer)."
 }

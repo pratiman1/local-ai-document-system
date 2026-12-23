@@ -89,7 +89,7 @@ DO_ALLOWED_ACTIONS: Dict[str, Dict[str, Any]] = {
         "label": "🛡️ Apply DigitalOcean Cloud Firewall",
         "billable": False,
         "requires_token": True,
-        "description": "Allows 22/80/443/8501 while keeping Ollama (11434) and IndicTrans Bridge (8099) strictly loopback.",
+        "description": "Allows only 22/80/443 from the internet (8501 stays closed) while keeping Ollama (11434) and IndicTrans Bridge (8099) strictly loopback.",
     },
     "configure-ssl": {
         "label": "🔒 Configure Nginx + Let's Encrypt HTTPS",

@@ -121,3 +121,88 @@ def test_dry_run_prints_every_stage_and_changes_nothing():
 def test_bad_arguments_are_rejected(args: str):
     r = _bash(f'bash "{_HARDEN}" {args}')
     assert r.returncode != 0
+
+
+# ---- HTTPS step: HSTS flag, server_tokens, real nginx validation, post-run check, orchestrator ----
+
+_ORCH = _ROOT / "scripts" / "do_cloud_orchestrator.sh"
+
+
+def test_server_tokens_off_and_default_hsts_is_short():
+    conf = _render("https", LOCALAI_NO_IPV6="1")
+    assert "server_tokens off;" in conf
+    assert 'Strict-Transport-Security "max-age=86400" always;' in conf
+
+
+def test_hsts_max_age_flag_is_rendered_and_validated():
+    r = _bash(f'source "{_HARDEN}"; DOMAIN=app.example.com; MAX_UPLOAD_MB=200; APP_PORT=8501; WEBROOT=/w; '
+              f'HSTS_MAX_AGE=31536000; render_nginx_conf https', LOCALAI_NO_IPV6="1")
+    assert 'max-age=31536000' in r.stdout
+    ok = _bash(f'bash "{_HARDEN}" --domain app.example.com --hsts-max-age 007 --dry-run')
+    assert ok.returncode == 0, ok.stderr
+    for bad in ("abc", "-5", "63072001", "1;ls"):
+        r = _bash(f'bash "{_HARDEN}" --domain app.example.com --hsts-max-age \'{bad}\' --dry-run')
+        assert r.returncode != 0, bad
+
+
+@pytest.mark.skipif(shutil.which("nginx") is None or shutil.which("openssl") is None, reason="nginx/openssl not installed")
+@pytest.mark.parametrize("stage", ["http", "https"])
+def test_rendered_config_passes_real_nginx_syntax_check(stage: str, tmp_path: Path):
+    """Not a string match: the rendered file is loaded by the real nginx binary (`nginx -t`)."""
+    conf = _render(stage, LOCALAI_NO_IPV6="1")
+    key, crt = tmp_path / "k.pem", tmp_path / "c.pem"
+    gen = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
+                          "-days", "1", "-subj", "/CN=app.example.com"], capture_output=True, text=True)
+    assert gen.returncode == 0, gen.stderr
+    conf = (conf.replace("/etc/letsencrypt/live/app.example.com/fullchain.pem", str(crt))
+                .replace("/etc/letsencrypt/live/app.example.com/privkey.pem", str(key))
+                .replace("/var/log/nginx/localai.access.log", str(tmp_path / "access.log"))
+                .replace("root /var/www/html;", f"root {tmp_path};"))
+    site = tmp_path / "site.conf"
+    site.write_text(conf)
+    main = tmp_path / "nginx.conf"
+    temps = " ".join(f"{d}_temp_path {tmp_path}/{d};" for d in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+    main.write_text(f"pid {tmp_path}/n.pid;\nerror_log {tmp_path}/error.log;\nevents {{}}\nhttp {{\n  {temps}\n  include {site};\n}}\n")
+    r = subprocess.run(["nginx", "-t", "-c", str(main), "-p", str(tmp_path)], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+
+
+def _fake_curl(tmp_path: Path, http_head: str, https_head: str) -> str:
+    (tmp_path / "http.txt").write_text(http_head)
+    (tmp_path / "https.txt").write_text(https_head)
+    curl = tmp_path / "curl"
+    curl.write_text(f'#!/usr/bin/env bash\ncase "$*" in *"http://"*) cat "{tmp_path}/http.txt";; *) cat "{tmp_path}/https.txt";; esac\n')
+    curl.chmod(0o755)
+    return f'PATH="{tmp_path}:$PATH"'
+
+
+def test_post_run_check_passes_on_a_good_site_and_warns_on_a_bad_one(tmp_path: Path):
+    run = f'source "{_HARDEN}"; DOMAIN=app.example.com; DRY_RUN=false; HSTS_MAX_AGE=86400; verify_public_surface'
+    good = _bash(f'{_fake_curl(tmp_path, "HTTP/1.1 301 Moved Permanently\r\nLocation: https://app.example.com/\r\n", "HTTP/2 200\r\nstrict-transport-security: max-age=86400\r\n")}; {run}')
+    assert good.returncode == 0 and "redirects to HTTPS" in good.stdout and "HSTS header present" in good.stdout
+    assert "WARNING" not in good.stderr
+    bad = _bash(f'{_fake_curl(tmp_path, "HTTP/1.1 200 OK\r\n", "HTTP/2 200\r\n")}; {run}')
+    assert bad.returncode == 0, "self-check must warn, never fail the run"
+    assert "did not answer with a redirect" in bad.stderr and "no Strict-Transport-Security" in bad.stderr
+
+
+def test_new_droplets_do_not_open_plain_http_8501_by_default():
+    text = _ORCH.read_text(encoding="utf-8")
+    assert "ports:8501" in text and 'LOCALAI_OPEN_8501:-0}" == "1"' in text
+    # the only 8501 firewall opens left are behind the explicit opt-in
+    assert "ufw allow 8501/tcp" in text and text.count("LOCALAI_OPEN_8501") >= 3
+    r = _bash(f'bash "{_ORCH}" provision-firewall --dry-run')
+    assert r.returncode == 0, r.stderr
+    assert "ports:443" in r.stdout and "8501" not in r.stdout.split("--outbound-rules")[0]
+    r = _bash(f'LOCALAI_OPEN_8501=1 bash "{_ORCH}" provision-firewall --dry-run')
+    assert "ports:8501" in r.stdout.split("--outbound-rules")[0]
+
+
+def test_orchestrator_configure_ssl_delegates_to_the_hardened_script():
+    text = _ORCH.read_text(encoding="utf-8")
+    assert "harden_exposure.sh" in text
+    assert "certbot --nginx" not in text and 'Connection "upgrade"' not in text, "legacy weaker nginx config must be gone"
+    r = _bash(f'bash "{_ORCH}" configure-ssl --domain app.example.com --dry-run')
+    assert r.returncode == 0, r.stderr
+    assert "stage: https" in r.stdout and "certbot certonly" in r.stdout
+    assert _bash(f'bash "{_ORCH}" configure-ssl --dry-run').returncode == 16
