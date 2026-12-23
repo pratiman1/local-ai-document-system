@@ -217,6 +217,11 @@ def build_release_tarball_bytes(
     }
 
 
+# The controller's own key lives in the home of whoever runs the app (/root, or the service user's home
+# after the non-root migration). The remote side of the connection is unaffected.
+DEFAULT_FLEET_SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519_klingua_fleet")
+
+
 def build_ssh_base_argv(
     *,
     host: str,

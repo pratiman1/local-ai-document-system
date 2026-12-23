@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -330,3 +331,19 @@ def test_without_rsync_it_still_migrates_with_a_long_downtime_warning(box):
     assert "rsync not found" in r.stdout
     assert (box.new_dir / "storage" / "tenant.db").read_text() == "DATA"
     assert not any(c.startswith("rsync") for c in _calls(box))
+
+
+def test_fleet_ssh_paths_follow_the_service_user_home(tmp_path):
+    """After the migration the app cannot read /root: its own SSH files must come from $HOME."""
+    code = (
+        "from services import gpu_ephemeral_orchestrator as g, nyayaflow_fleet_controller as n\n"
+        "import inspect\n"
+        "print(inspect.signature(g.run_ephemeral_gpu_translation_job).parameters['fleet_ssh_key_path'].default)\n"
+        "print(n.DEFAULT_FLEET_SSH_KEY)\n"
+        "print(n.DEFAULT_NODE3_KNOWN_HOSTS)\n"
+    )
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    repo = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    paths = [Path(line) for line in out.stdout.strip().splitlines()[-3:]]
+    assert [p.parent for p in paths] == [tmp_path / ".ssh"] * 3
