@@ -125,7 +125,7 @@ def extract_paragraphs(
         for info in g[:-1]:
             total_inner += 1
             edge_gap = (info["x0"] - left) if rtl else (right - info["x1"])
-            if edge_gap <= 0.9 * max(6.0, info["size"]):
+            if edge_gap <= 1.0:  # justified lines end exactly on the edge; ragged ones do not
                 full_lines += 1
     block_justified = total_inner >= 2 and (full_lines / float(total_inner)) >= 0.65
 

@@ -3,7 +3,7 @@
 # Move the Streamlit app from root to a dedicated unprivileged user. Run ON the server, as root.
 #
 #   bash scripts/migrate_to_nonroot.sh plan                 # read-only: checks + exactly what would change (default)
-#   bash scripts/migrate_to_nonroot.sh apply --yes          # migrate (stops the service for a few minutes: do it in a quiet window)
+#   bash scripts/migrate_to_nonroot.sh apply --yes          # migrate (bulk copy runs while the app is up; it is stopped only for the final sync: quiet window)
 #   bash scripts/migrate_to_nonroot.sh rollback             # back to the untouched root install (use within the first hours)
 #   bash scripts/migrate_to_nonroot.sh harden | unharden    # optional systemd sandbox drop-in (separate step, auto-undone if unhealthy)
 #
@@ -133,8 +133,33 @@ preflight() {
   log "preflight ok: copy ~$((need_kb / 1024)) MB to ${NEW_DIR}"
 }
 
+have_rsync() { [ "${MIGRATE_NO_RSYNC:-0}" != "1" ] && command -v rsync >/dev/null 2>&1; } # MIGRATE_NO_RSYNC=1: test hook
+
 copy_tree() { # src dst
-  if command -v rsync >/dev/null 2>&1; then rsync -aHAX --numeric-ids "$1/" "$2/"; else cp -a "$1/." "$2/"; fi
+  if have_rsync; then rsync -aHAX --numeric-ids "$1/" "$2/"; else cp -a "$1/." "$2/"; fi
+}
+
+# Two-pass copy keeps the downtime short: the bulk is copied while the app still runs (low priority), then, with the
+# app stopped, only what changed meanwhile is synced. Without rsync we fall back to one copy with the app stopped.
+warm_copy() {
+  local pre=()
+  command -v ionice >/dev/null 2>&1 && pre+=(ionice -c3)
+  command -v nice >/dev/null 2>&1 && pre+=(nice -n 19)
+  "${pre[@]+"${pre[@]}"}" rsync -aHAX --numeric-ids "${OLD_DIR}/" "${NEW_DIR}/"
+}
+
+final_sync() { # app stopped: the difference since the first copy, then a content check of every database file
+  rsync -aHAX --numeric-ids --delete "${OLD_DIR}/" "${NEW_DIR}/"
+  # rsync's size+mtime shortcut can miss a database rewritten within the same second, so compare these by content
+  rsync -aHAX --numeric-ids --checksum --include='*/' --include='*.db' --include='*.db-wal' --include='*.db-shm' \
+    --include='*.sqlite' --include='*.sqlite3' --exclude='*' "${OLD_DIR}/" "${NEW_DIR}/"
+}
+
+on_failure_while_stopped() { # a step failed after the services were stopped: never leave the app down
+  trap - ERR
+  log "FAILED while the app was stopped: rolling back automatically"
+  do_rollback || true
+  exit 1
 }
 
 do_plan() {
@@ -142,14 +167,19 @@ do_plan() {
   preflight
   log "would: create system user '${APP_USER}' (home ${APP_HOME}, key-only login, password locked)"
   log "would: stop: $(units_to_move | paste -sd' ' -)"
-  log "would: copy ${OLD_DIR} -> ${NEW_DIR} (old copy stays), fix paths in every venv and absolute symlink, chown ${APP_USER}, chmod o-rwx"
+  if have_rsync; then
+    log "would: copy ${OLD_DIR} -> ${NEW_DIR} while the app keeps running (low priority), then stop it and sync only the changes: downtime is the final sync, not the whole copy"
+  else
+    log "WARNING: rsync not found, so the whole copy would run with the app stopped (long downtime): apt-get install -y rsync first"
+  fi
+  log "would: fix paths in every venv and absolute symlink, chown ${APP_USER}, chmod o-rwx (the old copy stays)"
   log "would: copy $(vault_key_path) -> ${APP_HOME}/.localai_secrets/ (0600)"
   log "would: install sudoers ${SUDOERS_DIR}/localai-deploy (validated with visudo -cf) and helper ${HELPER}"
   log "would: rewrite units and their drop-ins to ${NEW_DIR} + User=${APP_USER} (originals saved under ${BACKUP_ROOT}/<timestamp>/), start, wait for health, auto-rollback if unhealthy"
 }
 
 do_apply() {
-  [ "$YES" = "1" ] || die "apply stops the service for a few minutes; re-run with --yes in a quiet window (see plan first)"
+  [ "$YES" = "1" ] || die "apply stops the service briefly (for the final sync); re-run with --yes in a quiet window (see plan first)"
   preflight
   local ts bdir; ts="$(date +%Y%m%d-%H%M%S)"; bdir="${BACKUP_ROOT}/${ts}"
   mkdir -p "$bdir"; chmod 700 "$BACKUP_ROOT" "$bdir"
@@ -173,9 +203,20 @@ do_apply() {
     log "created user ${APP_USER}"
   fi
 
+  local warm=0
+  if have_rsync; then
+    warm=1
+    mkdir -p "$NEW_DIR"
+    log "copying ${OLD_DIR} -> ${NEW_DIR} while the app keeps running (low priority; this is the long part)"
+    warm_copy || die "the first copy failed; the app was NOT touched. Remove the partial copy ('rm -rf ${NEW_DIR}') and run apply again"
+  else
+    log "WARNING: rsync not found: copying with the app stopped (long downtime)"
+  fi
+
+  set -E; trap on_failure_while_stopped ERR
   for u in $moving; do systemctl stop "${u}.service" || true; done
   mkdir -p "$NEW_DIR"
-  copy_tree "$OLD_DIR" "$NEW_DIR"
+  if [ "$warm" = "1" ]; then final_sync; log "final sync done (app stopped only for this)"; else copy_tree "$OLD_DIR" "$NEW_DIR"; fi
   relocate_venv
   relocate_links
 
@@ -196,6 +237,7 @@ do_apply() {
   for u in $moving; do transform_unit "$bdir/${u}.service" "$(unit_file "$u")"; transform_dropins "$u"; done
   systemctl daemon-reload
   systemctl start "${SERVICE}.service"
+  trap - ERR
   if wait_healthy; then
     for u in $moving; do [ "$u" = "$SERVICE" ] || systemctl restart "${u}.service" 2>/dev/null || true; done
     log "HEALTHY as ${APP_USER}: $(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null || true)"
