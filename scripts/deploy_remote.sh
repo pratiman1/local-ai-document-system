@@ -5,6 +5,9 @@
 #
 # Usage: deploy_remote.sh <app_dir> <branch> <service> [target_sha]
 #
+# <app_dir> is either a git checkout, or a release-folder layout (current -> releases/<sha>, shared/), which needs
+# REPO_URL in the environment.
+#
 # Guarantees:
 #   * refuses to deploy over uncommitted tracked changes
 #   * deploys an exact commit (fast-forward only), never "whatever is newest"
@@ -40,6 +43,176 @@ wait_healthy() {
   return 1
 }
 
+install_deps() { # uses ./venv and ./requirements-server.txt of the current directory
+  [ -x "./venv/bin/pip" ] && [ -f requirements-server.txt ] || return 0
+  local constraints rc=0
+  constraints="$(mktemp)"
+  ./venv/bin/pip freeze 2>/dev/null \
+    | grep -iE '^(torch|torchvision|torchaudio|transformers|ctranslate2|sentencepiece|IndicTransToolkit|tokenizers|numpy)==' \
+    > "$constraints" || true
+  log "installing dependencies (ML stack frozen via constraints)"
+  ./venv/bin/pip install --disable-pip-version-check -q -c "$constraints" -r requirements-server.txt || rc=1
+  rm -f "$constraints"
+  return "$rc"
+}
+
+FLEET_CHANGED=0
+SYNC_COPY="$(mktemp)"
+# After the non-root migration (scripts/migrate_to_nonroot.sh) the fleet.env merge needs root; it goes through a root-owned
+# copy of sync_fleet_env.sh that sudoers allows by exact path. As root (or before the migration) the repo copy is used.
+FLEET_HELPER="${FLEET_HELPER:-/usr/local/sbin/localai-sync-fleet-env}"
+run_fleet_sync() {
+  if [ "$(id -u)" -ne 0 ] && [ -x "$FLEET_HELPER" ]; then sudo -n "$FLEET_HELPER" "$@"; else SUDO="$SUDO" bash "$SYNC_COPY" "$@"; fi
+}
+
+# ---- release-folder layout -------------------------------------------------------------------------
+# <app_dir>/current -> releases/<sha>, data and venv in <app_dir>/shared (not a git checkout). Each deploy builds a NEW
+# release folder from a bare mirror in shared/deploy-repo.git, then switches the `current` link; old releases are kept.
+DATA_NAMES="storage logs models artifacts exports uploads venv venv_yanfu"
+
+switch_current() { # atomic: build the new link aside, then rename it over `current`
+  rm -f .current.tmp
+  ln -s "$1" .current.tmp
+  mv -T .current.tmp current
+}
+
+restart_release() {
+  $SUDO systemctl restart "$SERVICE" || return 1
+  # The health sidecar also runs from current/, where it is installed.
+  $SUDO systemctl try-restart localai-health 2>/dev/null || true
+}
+
+release_deploy() {
+  local app cur old_target old_dir old_sha cache new tmp name link f found workdir index edited sync_out
+  app="$(pwd -P)"
+  cur="${app}/current"
+  cache="${app}/shared/deploy-repo.git"
+  old_target="$(readlink current)"
+  old_dir="$(cd current && pwd -P)"
+
+  command -v git >/dev/null || { log "ERROR: git is not installed on the server"; return 1; }
+  case "${REPO_URL:-}" in
+    https://*|git@*|ssh://*|file://*) ;;
+    *) log "ERROR: REPO_URL is required for a release-folder deploy"; return 1 ;;
+  esac
+  workdir="$(systemctl show "$SERVICE" -p WorkingDirectory --value 2>/dev/null || true)"
+  if [ "$workdir" != "$cur" ] && [ "$workdir" != "${APP_DIR%/}/current" ]; then
+    log "ERROR: ${SERVICE} runs from '${workdir}', not ${cur}; switching releases would not change the running app."
+    return 1
+  fi
+
+  [ -d "$cache" ] || git init -q --bare "$cache" || return 1
+  git --git-dir="$cache" fetch -q "$REPO_URL" "+refs/heads/${BRANCH}:refs/heads/${BRANCH}" \
+    || { log "ERROR: cannot fetch ${BRANCH} from the repository"; return 1; }
+  [ -n "$TARGET_SHA" ] || TARGET_SHA="$(git --git-dir="$cache" rev-parse "refs/heads/${BRANCH}")"
+  TARGET_SHA="$(git --git-dir="$cache" rev-parse --verify -q "${TARGET_SHA}^{commit}")" \
+    || { log "ERROR: requested commit not found on ${BRANCH}"; return 1; }
+
+  # Hand edits in the live release would silently disappear from the app: refuse, like the git-checkout path does.
+  old_sha="$(head -n1 "${old_dir}/RELEASE_SHA" 2>/dev/null || basename "$old_dir")"
+  if git --git-dir="$cache" cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
+    index="$(mktemp -u)"
+    GIT_INDEX_FILE="$index" git --git-dir="$cache" read-tree "$old_sha" || return 1
+    edited="$(GIT_INDEX_FILE="$index" git --git-dir="$cache" --work-tree="$old_dir" \
+      diff --numstat --ignore-space-at-eol --diff-filter=M "$old_sha" -- | awk -F'\t' '$1 != "0" || $2 != "0" { print $3 }')" || return 1
+    rm -f "$index"
+    if [ -n "$edited" ]; then
+      log "ERROR: files in the live release differ from commit ${old_sha}; commit them to ${BRANCH} or revert them first:"
+      head -n 20 <<<"$edited"
+      return 1
+    fi
+  else
+    log "WARNING: commit '${old_sha}' of the live release is unknown; cannot check it for hand edits (it is kept on disk)"
+  fi
+
+  new="${app}/releases/${TARGET_SHA:0:7}"
+  # Never overwrite an existing release: it may be the live one or the one to go back to.
+  if [ -e "$new" ]; then new="${new}-$(date +%Y%m%d%H%M%S)"; fi
+  tmp="${new}.tmp"
+  rm -rf "$tmp"
+  mkdir -p "$tmp" || return 1
+  git --git-dir="$cache" archive "$TARGET_SHA" | tar -x -C "$tmp" || { rm -rf "$tmp"; return 1; }
+  printf '%s\n' "${TARGET_SHA:0:7}" > "${tmp}/RELEASE_SHA"
+
+  # 1. Data written INSIDE the live release (not in shared/) would be left behind: refuse.
+  for name in $DATA_NAMES; do
+    [ -d "${old_dir}/${name}" ] && [ ! -L "${old_dir}/${name}" ] || continue
+    found=""
+    while IFS= read -r f; do
+      [ -e "${tmp}/${name}/${f}" ] || { found="$f"; break; }
+    done < <(cd "${old_dir}/${name}" && find . \( -type f -o -type l \) ! -path '*/__pycache__/*')
+    if [ -n "$found" ]; then
+      log "ERROR: ${old_dir}/${name} is a real folder holding data (e.g. ${found#./}). Move it to ${app}/shared/${name} and link it first."
+      rm -rf "$tmp"
+      return 1
+    fi
+  done
+  # Same for databases and key files anywhere else in the release (find does not follow the links into shared/).
+  while IFS= read -r f; do
+    [ -e "${tmp}/${f#./}" ] && continue
+    log "ERROR: the live release holds ${f#./}, which a new release would not have. Move it out (or to shared/) and link it first."
+    rm -rf "$tmp"
+    return 1
+  done < <(cd "$old_dir" && find . -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.key' \))
+  # 2. Recreate every link of the live release, then link any shared data folder it did not have.
+  while IFS= read -r link; do
+    name="${link##*/}"
+    rm -rf "${tmp:?}/${name}"
+    ln -s "$(readlink "$link")" "${tmp}/${name}"
+  done < <(find "$old_dir" -mindepth 1 -maxdepth 1 -type l)
+  for name in $DATA_NAMES; do
+    if [ ! -L "${tmp}/${name}" ] && [ -e "${app}/shared/${name}" ]; then
+      rm -rf "${tmp:?}/${name}"
+      ln -s "../../shared/${name}" "${tmp}/${name}"
+    fi
+  done
+  # 3. Server-only settings files are not in git: carry them over.
+  for f in "$old_dir"/.env* "$old_dir"/.streamlit/secrets.toml; do
+    [ -f "$f" ] || continue
+    name="${f#"$old_dir"/}"
+    [ -e "${tmp}/${name}" ] || { mkdir -p "$(dirname "${tmp}/${name}")" && cp -a "$f" "${tmp}/${name}"; } || return 1
+  done
+  mv "$tmp" "$new" || return 1
+
+  cd "$new" || return 1
+  if [ ! -x ./venv/bin/streamlit ]; then
+    log "ERROR: venv/bin/streamlit is missing in the new release; live release left in place"
+    cd "$app" && rm -rf "$new"; return 1
+  fi
+  if ! install_deps; then
+    log "ERROR: dependency install failed; live release left in place"
+    cd "$app" && rm -rf "$new"; return 1
+  fi
+  if [ -f scripts/sync_fleet_env.sh ]; then
+    cp scripts/sync_fleet_env.sh "$SYNC_COPY"
+    if ! sync_out="$(FLEET_ENV_B64="${FLEET_ENV_B64:-}" run_fleet_sync "$SERVICE" 2>&1)"; then
+      printf '%s\n' "$sync_out"
+      log "ERROR: fleet configuration sync failed; live release left in place"
+      cd "$app" && rm -rf "$new"; return 1
+    fi
+    printf '%s\n' "$sync_out"
+    if grep -q 'fleet-env\] updated' <<<"$sync_out"; then FLEET_CHANGED=1; fi
+  fi
+  cd "$app" || return 1
+
+  switch_current "releases/${new##*/}" || return 1
+  log "switched current: ${old_target} -> releases/${new##*/}"
+  if restart_release && wait_healthy; then
+    log "deployment healthy: service=${SERVICE} commit=${TARGET_SHA}"
+    return 0
+  fi
+  log "ERROR: ${SERVICE} did not become healthy within ${HEALTH_TIMEOUT}s; ROLLBACK to ${old_target}"
+  $SUDO journalctl -u "$SERVICE" -n 40 --no-pager || true
+  switch_current "$old_target"
+  if [ "$FLEET_CHANGED" = "1" ]; then run_fleet_sync --restore || true; fi
+  if restart_release && wait_healthy; then
+    log "rollback healthy on ${old_target}"
+  else
+    log "CRITICAL: rollback to ${old_target} is NOT healthy -- manual intervention required"
+  fi
+  return 1
+}
+
 cd "$APP_DIR"
 
 # Capture first: `cmd | grep -q` can fail spuriously under pipefail (SIGPIPE when grep exits early).
@@ -47,6 +220,11 @@ UNIT_LIST="$($SUDO systemctl list-unit-files --type=service --no-legend --no-pag
 if ! grep -q "^${SERVICE}\.service" <<<"$UNIT_LIST"; then
   log "ERROR: systemd unit ${SERVICE}.service is not installed. Refusing to deploy code that would not be restarted."
   exit 1
+fi
+
+if [ -L current ] && [ -d releases ] && [ ! -e .git ]; then
+  # stdin is this script itself (ssh ... bash -s): keep child commands away from it.
+  release_deploy </dev/null; exit $?
 fi
 
 if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -69,15 +247,6 @@ git merge --ff-only "$TARGET_SHA"
 NEW_SHA="$(git rev-parse HEAD)"
 log "deploying commit: ${NEW_SHA}"
 
-FLEET_CHANGED=0
-SYNC_COPY="$(mktemp)"
-# After the non-root migration (scripts/migrate_to_nonroot.sh) the fleet.env merge needs root; it goes through a root-owned
-# copy of sync_fleet_env.sh that sudoers allows by exact path. As root (or before the migration) the repo copy is used.
-FLEET_HELPER="${FLEET_HELPER:-/usr/local/sbin/localai-sync-fleet-env}"
-run_fleet_sync() {
-  if [ "$(id -u)" -ne 0 ] && [ -x "$FLEET_HELPER" ]; then sudo -n "$FLEET_HELPER" "$@"; else SUDO="$SUDO" bash "$SYNC_COPY" "$@"; fi
-}
-
 rollback() {
   log "ROLLBACK to ${PREV_SHA}"
   git reset --hard "$PREV_SHA"
@@ -90,19 +259,10 @@ rollback() {
   fi
 }
 
-if [ -x "./venv/bin/pip" ] && [ -f requirements-server.txt ]; then
-  CONSTRAINTS="$(mktemp)"
-  ./venv/bin/pip freeze 2>/dev/null \
-    | grep -iE '^(torch|torchvision|torchaudio|transformers|ctranslate2|sentencepiece|IndicTransToolkit|tokenizers|numpy)==' \
-    > "$CONSTRAINTS" || true
-  log "installing dependencies (ML stack frozen via constraints)"
-  if ! ./venv/bin/pip install --disable-pip-version-check -q -c "$CONSTRAINTS" -r requirements-server.txt; then
-    log "ERROR: dependency install failed; reverting code, service left untouched"
-    git reset --hard "$PREV_SHA"
-    rm -f "$CONSTRAINTS"
-    exit 1
-  fi
-  rm -f "$CONSTRAINTS"
+if ! install_deps; then
+  log "ERROR: dependency install failed; reverting code, service left untouched"
+  git reset --hard "$PREV_SHA"
+  exit 1
 fi
 
 # Fleet configuration (account ids) from GitHub variables -> /etc/localai/fleet.env, plus the systemd drop-in that

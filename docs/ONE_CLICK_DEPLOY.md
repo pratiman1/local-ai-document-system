@@ -31,9 +31,18 @@ checks `/_stcore/health` and **rolls back automatically** if it is not healthy.
   are left alone) and installs a systemd drop-in so the service reads that file. A failed health check restores the previous file.
 - A variable you never set is not an error: the app deploys, and only the feature that needs it stays refused with a clear message.
 
+## Server folder layouts
+The deploy handles both, chosen automatically:
+- **Git checkout** in the app directory: fast-forwarded to the exact commit, as described above.
+- **Release folders** (`current -> releases/<sha>`, data and venv in `shared/`): a new release is built from a mirror in
+  `shared/deploy-repo.git`, `current` is switched, and switched back if the health check fails. It refuses to deploy if the
+  live release has hand-edited files, data folders that are not in `shared/`, or database/key files of its own. Old releases are kept, so delete old ones
+  yourself now and then. The server downloads from the public GitHub URL; a private repository would need a server credential.
+  Python packages live in the shared venv, so a rollback restores the code but not package versions.
+
 ## Day to day
 - Normal change: open a PR -> CI -> merge -> approve the deploy in Actions (auto-deploy on), or run the workflow by hand.
-- Roll back: run the workflow on the older commit's branch/ref, or on the server `git -C <app dir> reset --hard <sha> && systemctl restart localai-streamlit`.
+- Roll back: run the workflow on the older commit's branch/ref, or on the server `git -C <app dir> reset --hard <sha> && systemctl restart localai-streamlit` (release folders: `ln -sfn releases/<sha> current && systemctl restart localai-streamlit`).
 - Change an id (for example a new snapshot): edit the repository variable, deploy again.
 
 ## Not covered (needs you)
