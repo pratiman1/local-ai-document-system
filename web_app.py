@@ -193,6 +193,7 @@ from web.guided_outcome_workspace import (
 from web.session_persistence import (
     build_signoff_report_from_lang_bundle,
     issue_f5_resume_token,
+    url_resume_token_enabled,
     verify_f5_resume_token,
 )
 from services.do_cloud_controller import (
@@ -11158,7 +11159,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
         st.session_state, _req_cookies
     )
     # Priority 2: HMAC-signed F5 query-param fallback when cookies are absent (e.g. HTTP/reverse proxy)
-    if not session_token:
+    _url_resume_ok = url_resume_token_enabled()
+    if not _url_resume_ok:
+        # Server mode: a token in the URL is a leak (history, Referer, proxy logs). Never accept it; strip it.
+        try:
+            if st.query_params.get("sid"):
+                del st.query_params["sid"]
+        except Exception:
+            pass
+    if not session_token and _url_resume_ok:
         try:
             _qp_sid = st.query_params.get("sid")
             if _qp_sid:
@@ -11178,7 +11187,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
     # Worker threads only carry a TenantJobContext; let them resolve the owning user so paid AI
     # calls made in background jobs are budget-checked and logged against the right person.
     _register_ai_actor_resolver(auth_db.get_active_user)
-    if current_user is not None and session_token:
+    if current_user is not None and session_token and _url_resume_ok:
         try:
             if not st.query_params.get("sid"):
                 st.query_params["sid"] = issue_f5_resume_token(session_token)

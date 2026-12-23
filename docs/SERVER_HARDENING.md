@@ -117,3 +117,14 @@ address; for provider calls it could forward a bearer token to another host. All
 the resolved IP in server mode; its desktop-mode path still uses stock `urlopen` and is unchanged.
 If an admin-configured provider base URL used to work only because of a redirect (for example `http://` -> `https://`), it now fails
 with HTTP 301/308: use the final `https://` URL.
+
+## Session token no longer in the URL (server mode)
+
+The F5/restart resume token used to be copied into `?sid=` as well as the `localai_sid` cookie. A URL is copied, bookmarked, sent in Referer
+headers and kept in browser and proxy history, so in server mode the token is no longer written to the URL, a `?sid=` already present is
+ignored and removed, and sessions restore from the cookie only. Desktop mode (single user, loopback) is unchanged.
+Override with `LOCALAI_URL_RESUME_TOKEN=1` (allow) or `0` (block).
+Effects: old bookmarks with `?sid=` no longer log you in (sign in once; the cookie then handles refreshes). Tokens already written to nginx/proxy
+logs before PR #4's `localai_noargs` log format are valid for up to 24 h: sign everyone out once after deploying (restart is not enough; revoke
+sessions) if old logs may have been shared.
+Remaining limit: the cookie is set from JavaScript (Streamlit cannot set HttpOnly cookies), so an XSS bug could read it; it is SameSite=Strict and Secure over HTTPS.
