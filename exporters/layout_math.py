@@ -1221,7 +1221,7 @@ def _render_region_as_html_paragraphs(
             spacing_pt.append(max(0.0, float(source_paragraphs[i].get("space_before_pt", 0.0) or 0.0)))
         else:
             spacing_pt.append(0.0)
-    fs = max(float(s_min), min(24.0, float(font_size)))
+    fs = max(float(s_min), min(96.0, float(font_size)))  # keep large titles large
     r_i = max(0, min(255, int(round(float(color_rgb[0]) * 255))))
     g_i = max(0, min(255, int(round(float(color_rgb[1]) * 255))))
     b_i = max(0, min(255, int(round(float(color_rgb[2]) * 255))))
@@ -1427,6 +1427,41 @@ def ensure_scanned_page_text_region(
     return rid
 
 
+def _free_bottom(
+    page: pymupdf.Page,
+    region: Dict[str, Any],
+    regions: Sequence[Dict[str, Any]],
+    obstacles: Sequence[Dict[str, Any]],
+) -> float:
+    """
+    Lowest y this region's text may reach without touching what lies below it: other
+    text, pictures, ruled lines, or the edge of a box that encloses the region.
+    """
+    x0, y0, x1, y1 = [float(v) for v in region["bbox"][:4]]
+
+    def _shares_column(bx0: float, bx1: float) -> bool:
+        return bx1 > x0 + 1.0 and bx0 < x1 - 1.0
+
+    floor = float(page.rect.y1) - 20.0
+    # Tightly set blocks overlap by a point or two, so "below" means past the middle.
+    middle = (y0 + y1) / 2.0
+    for other in list(regions) + list(obstacles):
+        ob = other.get("bbox")
+        if other is region or not ob or len(ob) < 4 or not _shares_column(float(ob[0]), float(ob[2])):
+            continue
+        if float(ob[1]) > middle:
+            floor = min(floor, float(ob[1]) - 2.0)
+    for drawing in page.get_drawings():
+        r = drawing.get("rect")
+        if r is None or not (r.x1 >= x0 and r.x0 <= x1):
+            continue
+        if r.y0 > middle:  # a rule or box further down
+            floor = min(floor, r.y0 - 2.0)
+        elif r.y0 <= y0 + 2.0 and r.y1 >= y1 - 2.0 and r.y1 < float(page.rect.y1) - 2.0:  # enclosing cell
+            floor = min(floor, r.y1 - 2.0)
+    return max(y1, floor)
+
+
 def _reconstruct_pages_on_doc(
     doc: Any,
     layout_by_page: Dict[int, Dict[str, Any]],
@@ -1545,9 +1580,13 @@ def _reconstruct_pages_on_doc(
                 for obs in reg_obstacles
                 if obs.get("bbox")
             ):
+                # Translations often need more lines than the source. Let them use empty
+                # space below (up to double the height, at least two lines) before shrinking the type.
+                extra = max(rb[3] - rb[1], 3.0 * float(reg.get("font_size", 11.0)))
+                roomy_y1 = min(_free_bottom(page, reg, ordered_regions, obstacles), rb[3] + extra)
                 if _render_region_as_html_paragraphs(
                     page,
-                    reg["bbox"],
+                    [rb[0], rb[1], rb[2], roomy_y1],
                     t_text,
                     source_paragraphs=src_paras,
                     font_size=float(reg.get("font_size", 11.0)),
