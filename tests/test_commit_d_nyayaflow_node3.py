@@ -111,20 +111,21 @@ def test_nayay_droplet_is_immune_to_delete_and_node1_is_immune_to_power_off() ->
         client.destroy_droplet_verified(
             current_user=ADMIN,
             droplet_id=777000111,
-            node1_droplet_id=625526865,
+            node1_droplet_id=100000001,
         )
 
-    # Node 1 (`625526865`) cannot be powered off via `power_action_nyayaflow_droplet`
+    # Node 1 (`100000001`) cannot be powered off via `power_action_nyayaflow_droplet`
     with pytest.raises(PermissionError, match="protected Node 1 controller"):
         client.power_action_nyayaflow_droplet(
             current_user=ADMIN,
-            droplet_id=625526865,
+            droplet_id=100000001,
             action_type="power_off",
-            node1_droplet_id=625526865,
+            node1_droplet_id=100000001,
         )
 
 
-def test_admin_toggle_on_creates_then_off_stops_then_on_restarts_without_duplicate(tmp_path: Path) -> None:
+def test_admin_toggle_on_creates_then_off_stops_then_on_restarts_without_duplicate(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOCALAI_NODE1_DROPLET_ID", "100000001")  # protected controller now comes from the environment
     calls: List[Tuple[str, str, Dict[str, Any]]] = []
     live_droplets: List[Dict[str, Any]] = []
 

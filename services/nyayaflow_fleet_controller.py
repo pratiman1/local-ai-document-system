@@ -478,7 +478,7 @@ def handle_admin_nyayaflow_module_toggle(
     repo_root: Path,
     storage_root: Path,
     do_api_token: str,
-    node1_droplet_id: Any = "625526865",
+    node1_droplet_id: Any = None,
     do_client: Optional[DigitalOceanAPIClient] = None,
     state_store: Optional[NyayaFlowFleetStateStore] = None,
     inference_secrets: Optional[Dict[str, str]] = None,

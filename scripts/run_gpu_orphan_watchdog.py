@@ -200,7 +200,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"ok": False, "skipped": "no_do_personal_access_token_configured"}))
             return 0
 
-        node1_id = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "625526865").strip()
+        node1_id = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
+        if not node1_id.isdigit():
+            # Fail closed AND loud: without the protected id the sweep must not delete anything, and a
+            # non-zero exit makes systemd show the unit as failed instead of silently doing nothing.
+            print(json.dumps({"ok": False, "error": "LOCALAI_NODE1_DROPLET_ID_not_set_or_not_numeric",
+                              "hint": "create /etc/localai/fleet.env from scripts/fleet.env.example"}))
+            return 2
         node1_ip = os.environ.get("LOCALAI_NODE1_PUBLIC_IP", DEFAULT_NODE1_PUBLIC_IP).strip()
         nyaya_id = os.environ.get("LOCALAI_NYAYAFLOW_DROPLET_ID", "").strip()
         nyaya_host = os.environ.get("LOCALAI_NYAYAFLOW_HOST", "").strip()

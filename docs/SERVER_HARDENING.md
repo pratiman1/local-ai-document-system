@@ -103,9 +103,20 @@ globally routable IPv4 is committed; fixtures use RFC 5737 documentation ranges)
   the old addresses as known to attackers: keep SSH key-only (`PasswordAuthentication no`), restrict 22/8501 in the DigitalOcean Cloud
   Firewall, and consider a DigitalOcean Reserved IP so the public address can be swapped without rebuilding. Rewriting history needs a
   force-push to the public repo and is deliberately not done here.
-- Still in code and not addressed here (identifiers, not credentials, but they help target an account): the Node 1 droplet id default
-  `625526865` (`web_app.py`, `scripts/run_gpu_orphan_watchdog.py`), the NyayaFlow VPC UUID, SSH key ids and the H100 snapshot name in
-  `services/do_api_client.py`.
+- Still in code and not addressed here (identifiers, not credentials, but they help target an account): the NyayaFlow VPC UUID, SSH key
+  ids and the H100 snapshot name in `services/do_api_client.py`.
+
+## Protected controller droplet id is configuration, not code
+
+The Node 1 droplet id used to be the default of `LOCALAI_NODE1_DROPLET_ID` in `web_app.py`, `scripts/run_gpu_orphan_watchdog.py` and
+`services/nyayaflow_fleet_controller.py`. It is now read only from the environment (`/etc/localai/fleet.env`, template
+`scripts/fleet.env.example`). **Set it before deploying this change**, in the file loaded by both `localai-streamlit.service` and
+`localai-gpu-watchdog.service`. When it is missing:
+- NyayaFlow **OFF** (`power_off`/`shutdown`) is refused with a clear error (fail closed; it is recorded as an incident, nothing is powered off);
+  NyayaFlow **ON** (`power_on`) keeps working.
+- The orphan watchdog prints `LOCALAI_NODE1_DROPLET_ID_not_set_or_not_numeric` and exits 2 (systemd shows the unit failed) instead of sweeping.
+- Ephemeral-GPU destroy was already fail-closed.
+Use the id of the CURRENT production controller. The old value is still in git history; treat it as public.
 
 ## Outbound HTTP: redirects are no longer followed blindly
 

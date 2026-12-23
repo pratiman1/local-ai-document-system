@@ -46,6 +46,16 @@ DEFAULT_H100_SIZE_SLUG = "gpu-h100x1-80gb"
 # set LOCALAI_NODE1_PUBLIC_IP in the service environment (see scripts/fleet.env.example).
 DEFAULT_NODE1_PUBLIC_IP = os.environ.get("LOCALAI_NODE1_PUBLIC_IP", "").strip()
 
+
+def resolve_node1_droplet_id(explicit: Any = None) -> str:
+    """
+    The protected controller droplet id: the explicit argument if given, else `LOCALAI_NODE1_DROPLET_ID`
+    (read at call time), else "". There is deliberately no hardcoded default: destructive calls that need
+    the id fail closed when it is empty.
+    """
+    given = str(explicit if explicit is not None else "").strip()
+    return given or os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
+
 NYAYAFLOW_NODE3_TAG = "NAYAY"
 NYAYAFLOW_NODE3_NAME = "ubuntu-s-2vcpu-2gb-amd-blr1"
 NYAYAFLOW_NODE3_DEFAULT_VPC = "8edd299d-4543-4d62-a846-7f36444a8077"
@@ -1006,23 +1016,31 @@ class DigitalOceanAPIClient:
         current_user: Any,
         droplet_id: Any,
         action_type: str,
-        node1_droplet_id: Any = "625526865",
+        node1_droplet_id: Any = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes `power_on`, `shutdown`, or `power_off` on the Dedicated NyayaFlow Node 3 Droplet.
-        Hard-blocks any power action against `node1_droplet_id` (`Booker.AI`).
+        Hard-blocks any power action against the protected Node 1 controller (`LOCALAI_NODE1_DROPLET_ID`).
+        `shutdown`/`power_off` fail closed when the protected id is not configured.
         """
         require_admin(current_user)
         clean_id = str(droplet_id or "").strip()
         if not clean_id.isdigit():
             raise ValueError(f"Invalid numeric droplet_id: {clean_id!r}")
-        clean_n1 = str(node1_droplet_id or "").strip()
+        clean_n1 = resolve_node1_droplet_id(node1_droplet_id)
+        if clean_n1 and not clean_n1.isdigit():
+            raise PermissionError("Refusing power action: the protected Node 1 droplet id is not numeric.")
         if clean_n1 and clean_id == clean_n1:
             raise PermissionError(f"Refusing power action {action_type!r} on protected Node 1 controller ({clean_id})!")
         clean_act = (action_type or "").strip().lower()
         if clean_act not in ("power_on", "power_off", "shutdown"):
             raise ValueError(f"Unsupported NyayaFlow power action: {action_type!r}")
+        if clean_act in ("power_off", "shutdown") and not clean_n1:
+            raise PermissionError(
+                f"Refusing {clean_act!r} (fail-closed): the protected Node 1 droplet id is not configured. "
+                "Set LOCALAI_NODE1_DROPLET_ID (see scripts/fleet.env.example)."
+            )
         return self._request(
             "POST",
             f"/droplets/{clean_id}/actions",
