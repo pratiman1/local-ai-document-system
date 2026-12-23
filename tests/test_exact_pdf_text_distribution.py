@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from exporters.universal_exact_exporter import _split_text_by_region_size
+import pymupdf
+
+from exporters.universal_exact_exporter import _split_text_by_region_size, export_exact_pdf_copy
 
 SENTENCE = "यह एक वाक्य है।"
 
@@ -26,3 +28,23 @@ def test_nothing_is_lost_and_order_is_kept():
 
 def test_fewer_sentences_than_regions_leaves_trailing_regions_empty():
     assert _split_text_by_region_size([SENTENCE], ["a", "b", "c"]) == [SENTENCE, "", ""]
+
+
+def test_region_without_letters_receives_no_page_text():
+    doc = pymupdf.open()
+    page = doc.new_page(width=432, height=648)
+    page.insert_text((60, 100), "The principles of the law are explained here. " * 1, fontsize=10)
+    page.insert_text((60, 200), "1 = 1/2 + 1/4 + 1/8 + 1/16", fontsize=10)
+    page.insert_text((60, 300), "Jurists have interpreted them over time.", fontsize=10)
+    source = doc.tobytes()
+
+    result = export_exact_pdf_copy(
+        source,
+        translated_pages=[{"page_number": 1, "translated_text": " ".join([SENTENCE] * 6)}],
+        target_lang="hin",
+    )
+
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        equation_band = out[0].get_text("text", clip=pymupdf.Rect(0, 185, 432, 210))
+    assert "1/16" in equation_band
+    assert "वाक्य" not in equation_band

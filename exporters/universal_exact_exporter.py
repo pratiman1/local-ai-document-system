@@ -1284,9 +1284,16 @@ def export_exact_pdf_copy(
                     lines_alt = [pr.strip() for pr in page_txt.splitlines() if pr.strip()]
                     if len(lines_alt) > len(paras):
                         paras = lines_alt
+                targets = regs
                 if len(paras) != len(regs):
-                    paras = _split_text_by_region_size(paras, [str(r.get("text") or "") for r in regs])
-                for r_idx, reg in enumerate(regs):
+                    # Regions without a single letter (equation rules, bare numbers) get no share: "" leaves
+                    # them un-redacted and undrawn, so no prose is stamped on top of the lines around them.
+                    targets = [r for r in regs if any(c.isalpha() for c in str(r.get("text") or ""))] or regs
+                    paras = _split_text_by_region_size(paras, [str(r.get("text") or "") for r in targets])
+                    for reg in regs:
+                        if str(reg["region_id"]) in missing_rids:
+                            region_map[str(reg["region_id"])] = ""
+                for r_idx, reg in enumerate(targets):
                     rid = str(reg["region_id"])
                     if rid in missing_rids:
                         region_map[rid] = paras[r_idx]
