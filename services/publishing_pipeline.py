@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -48,6 +49,7 @@ FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
     "llama3.3-70b-instruct",
 )
 DEFAULT_FRONTIER_LITERARY_MODEL = "qwen3.8-max"
+PROVIDER_FAILURE_LIMIT = 8
 
 
 def build_publisher_transcreation_prompt(
@@ -700,6 +702,11 @@ def run_literary_copy_editor_pass(
             c_prev = page_prev_tail if c_idx == 0 else _tail_context(paired_chunks[c_idx - 1][1])
             chunk_tasks.append((i, c_idx, src_c, tgt_c, c_prev))
 
+    # Circuit breaker: if the provider has not answered once and keeps failing, stop calling it.
+    # Without this a dead provider costs one timeout per chunk (hours on a whole book).
+    breaker_lock = threading.Lock()
+    breaker = {"answered": False, "failures": 0, "reason": ""}
+
     def _polish_one_chunk(task_item: Tuple[int, int, str, str, str]) -> Tuple[int, int, Optional[str], str]:
         p_idx, c_idx, src_chunk, tgt_chunk, prev_tail_c = task_item
         prompt_parts: List[str] = []
@@ -709,6 +716,10 @@ def run_literary_copy_editor_pass(
             prompt_parts.append(f"<source_text>\n{src_chunk}\n</source_text>")
         prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
         user_prompt = "\n\n".join(prompt_parts)
+
+        with breaker_lock:
+            if not breaker["answered"] and breaker["failures"] >= PROVIDER_FAILURE_LIMIT:
+                return p_idx, c_idx, None, f"ai_provider_unavailable: {breaker['reason']}"
 
         cand: Optional[str] = None
         last_reason = ""
@@ -731,6 +742,13 @@ def run_literary_copy_editor_pass(
             if not transient or attempt >= 2 or transport_fn is not None:
                 break
             time.sleep((0.8 if is_pub_trans else 0.5) * (2 ** attempt))
+
+        with breaker_lock:
+            if cand:
+                breaker["answered"] = True
+            else:
+                breaker["failures"] += 1
+                breaker["reason"] = last_reason or "empty"
 
         if not cand:
             logger.warning("Pass-2 chunk failed on page_idx=%d chunk=%d: %s", p_idx, c_idx, last_reason or "empty")
