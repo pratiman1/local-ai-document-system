@@ -103,8 +103,7 @@ globally routable IPv4 is committed; fixtures use RFC 5737 documentation ranges)
   the old addresses as known to attackers: keep SSH key-only (`PasswordAuthentication no`), restrict 22/8501 in the DigitalOcean Cloud
   Firewall, and consider a DigitalOcean Reserved IP so the public address can be swapped without rebuilding. Rewriting history needs a
   force-push to the public repo and is deliberately not done here.
-- Still in code and not addressed here (identifiers, not credentials, but they help target an account): the H100 snapshot name in
-  `services/do_api_client.py`.
+- The H100 snapshot name is configuration too (`LOCALAI_H100_SNAPSHOT_NAME`). Deploy-time sync of all of these: `docs/ONE_CLICK_DEPLOY.md`.
 
 ## Protected controller droplet id is configuration, not code
 

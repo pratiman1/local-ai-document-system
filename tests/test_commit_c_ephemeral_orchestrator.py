@@ -31,7 +31,7 @@ from typing import Any, Dict, Iterator, List, Optional
 import pytest
 
 from scripts.run_gpu_orphan_watchdog import evaluate_droplet_for_watchdog_sweep, run_watchdog_sweep
-from services.do_api_client import DEFAULT_H100_SNAPSHOT_NAME, EPHEMERAL_GPU_TAG, DigitalOceanAPIClient
+from services.do_api_client import EPHEMERAL_GPU_TAG, DigitalOceanAPIClient
 from services.fleet_code_deployer import build_release_tarball_bytes, build_remote_python_exec_arg
 from services.gpu_ephemeral_orchestrator import (
     GpuFleetRunLedger,
@@ -41,6 +41,7 @@ from services.gpu_ephemeral_orchestrator import (
 )
 from translation.batch_optimizer import TranslationMemoryCache
 
+TEST_SNAPSHOT_NAME = "snapshots-test-gpu-h100x1-0000000000000"  # fake; the real name is configuration
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 

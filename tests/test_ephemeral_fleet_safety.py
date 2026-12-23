@@ -26,7 +26,6 @@ import pytest
 from services.admin_vault import AdminCredentialVault
 from services.auth_db import AuthError
 from services.do_api_client import (
-    DEFAULT_H100_SNAPSHOT_NAME,
     EPHEMERAL_GPU_NAME_PREFIX,
     EPHEMERAL_GPU_TAG,
     DigitalOceanAPIClient,
@@ -36,6 +35,7 @@ from services.do_api_client import (
 from services.do_cloud_controller import DO_ALLOWED_REGIONS, get_node_role, scrub_cloud_secrets
 from services.thread_manager import sanitize_error_message
 
+TEST_SNAPSHOT_NAME = "snapshots-test-gpu-h100x1-0000000000000"  # fake; the real name is configuration
 ADMIN_USER = type("Admin", (), {"user_id": "usr_admin", "username": "admin", "role": "admin", "tenant_id": "t1"})()
 REGULAR_USER = type("Member", (), {"user_id": "usr_member", "username": "member", "role": "member", "tenant_id": "t1"})()
 
@@ -77,7 +77,7 @@ def test_resolve_snapshot_by_name_exact_match_and_ambiguity_guards() -> None:
             "data": {
                 "snapshots": [
                     {"id": "259979396", "name": "Booker.AI-1797519104938", "regions": ["blr1", "nyc2"]},
-                    {"id": "260521721", "name": DEFAULT_H100_SNAPSHOT_NAME, "regions": ["nyc2"]},
+                    {"id": "260521721", "name": TEST_SNAPSHOT_NAME, "regions": ["nyc2"]},
                     {"id": "260521799", "name": "snapshots-gpu-h100x1-80gb-nyc", "regions": ["nyc2"]},
                 ]
             },
@@ -86,10 +86,10 @@ def test_resolve_snapshot_by_name_exact_match_and_ambiguity_guards() -> None:
     client = DigitalOceanAPIClient(api_token="dop_v1_unit_test_token_1234567890", http_fn=mock_http)
 
     with pytest.raises(AuthError):
-        client.resolve_snapshot_by_name(current_user=REGULAR_USER, exact_name=DEFAULT_H100_SNAPSHOT_NAME)
+        client.resolve_snapshot_by_name(current_user=REGULAR_USER, exact_name=TEST_SNAPSHOT_NAME)
 
     # Exact match resolves canonical nyc2 snapshot without colliding with `-nyc` prefix
-    snap = client.resolve_snapshot_by_name(current_user=ADMIN_USER, exact_name=DEFAULT_H100_SNAPSHOT_NAME)
+    snap = client.resolve_snapshot_by_name(current_user=ADMIN_USER, exact_name=TEST_SNAPSHOT_NAME)
     assert snap["id"] == "260521721"
     assert snap["regions"] == ["nyc2"]
 
@@ -104,15 +104,15 @@ def test_resolve_snapshot_by_name_exact_match_and_ambiguity_guards() -> None:
             "status": 200,
             "data": {
                 "snapshots": [
-                    {"id": "111", "name": DEFAULT_H100_SNAPSHOT_NAME, "regions": ["nyc2"]},
-                    {"id": "222", "name": DEFAULT_H100_SNAPSHOT_NAME, "regions": ["nyc2"]},
+                    {"id": "111", "name": TEST_SNAPSHOT_NAME, "regions": ["nyc2"]},
+                    {"id": "222", "name": TEST_SNAPSHOT_NAME, "regions": ["nyc2"]},
                 ]
             },
         }
 
     dup_client = DigitalOceanAPIClient(api_token="dop_v1_unit_test_token_1234567890", http_fn=dup_http)
     with pytest.raises(RuntimeError, match="2 droplet snapshots share exact name"):
-        dup_client.resolve_snapshot_by_name(current_user=ADMIN_USER, exact_name=DEFAULT_H100_SNAPSHOT_NAME)
+        dup_client.resolve_snapshot_by_name(current_user=ADMIN_USER, exact_name=TEST_SNAPSHOT_NAME)
 
 
 def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
