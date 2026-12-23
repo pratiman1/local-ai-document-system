@@ -101,6 +101,7 @@ jobs:
           TARGET_BRANCH: ${{ steps.target.outputs.branch }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
           FLEET_ENV_B64: ${{ steps.fleet.outputs.b64 }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh
@@ -116,5 +117,5 @@ jobs:
           fi
           ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes \
             "$DEPLOY_USER@$DEPLOY_HOST" \
-            env "FLEET_ENV_B64=$FLEET_ENV_B64" bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" "$TARGET_SHA" \
+            env "FLEET_ENV_B64=$FLEET_ENV_B64" "REPO_URL=$REPO_URL" bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" "$TARGET_SHA" \
             < scripts/deploy_remote.sh
