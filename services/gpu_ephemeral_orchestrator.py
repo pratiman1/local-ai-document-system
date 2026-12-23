@@ -55,6 +55,7 @@ from services.do_api_client import (
 )
 from services.do_cloud_controller import DO_ALLOWED_REGIONS, get_node_role
 from services.fleet_code_deployer import (
+    DEFAULT_FLEET_SSH_KEY,
     build_remote_python_exec_arg,
     build_ssh_base_argv,
     deploy_worker_release_over_ssh,
@@ -612,7 +613,7 @@ class EphemeralGpuLease:
         repo_root: Path,
         api_token: str,
         node1_droplet_id: Any,
-        fleet_ssh_key_path: str = "/root/.ssh/id_ed25519_klingua_fleet",
+        fleet_ssh_key_path: str = DEFAULT_FLEET_SSH_KEY,
         fleet_ssh_key_ids: Optional[Sequence[Any]] = None,
         snapshot_name: str = DEFAULT_H100_SNAPSHOT_NAME,
         node1_ip: str = DEFAULT_NODE1_PUBLIC_IP,
@@ -853,7 +854,7 @@ def run_ephemeral_gpu_translation_job(
     repo_root: Path,
     api_token: str,
     node1_droplet_id: Any,
-    fleet_ssh_key_path: str = "/root/.ssh/id_ed25519_klingua_fleet",
+    fleet_ssh_key_path: str = DEFAULT_FLEET_SSH_KEY,
     fleet_ssh_key_ids: Optional[Sequence[Any]] = None,
     snapshot_name: str = DEFAULT_H100_SNAPSHOT_NAME,
     node1_ip: str = DEFAULT_NODE1_PUBLIC_IP,

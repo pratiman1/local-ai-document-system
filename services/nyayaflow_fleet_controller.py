@@ -51,6 +51,7 @@ from services.do_api_client import (
 )
 from services.do_cloud_controller import get_node_role
 from services.fleet_code_deployer import (
+    DEFAULT_FLEET_SSH_KEY,
     build_remote_python_exec_arg,
     build_ssh_base_argv,
     deploy_worker_release_over_ssh,
@@ -59,8 +60,7 @@ from services.fleet_code_deployer import (
 from services.runtime_incident_store import record_runtime_incident
 
 MAX_LEGAL_TRANSFER_BYTES = 150 * 1024 * 1024
-DEFAULT_FLEET_SSH_KEY = "/root/.ssh/id_ed25519_klingua_fleet"
-DEFAULT_NODE3_KNOWN_HOSTS = "/root/.ssh/klingua_node3_known_hosts"
+DEFAULT_NODE3_KNOWN_HOSTS = str(Path.home() / ".ssh" / "klingua_node3_known_hosts")
 
 OFFLINE_NYAYAFLOW_BANNER = (
     "⚠️ Dedicated NyayaFlow Server (`ubuntu-s-2vcpu-2gb-amd-blr1`) is currently powered off "
