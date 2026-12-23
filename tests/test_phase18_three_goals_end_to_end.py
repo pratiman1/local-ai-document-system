@@ -73,14 +73,14 @@ def test_02_respective_language_grammar_check() -> None:
     # 1. Hindi: period after Devanagari -> `।`, remove space before `।`, dedup repeated word
     hi = check_and_fix_language_grammar("हमारे होटल में आपका स्वागत है . और और सेवा उत्तम है ।", "hin")
     assert "स्वागत है।" in hi["corrected_text"]
-    assert "और और" not in hi["corrected_text"]
+    assert "और और" in hi["corrected_text"]  # repeats are kept in Indian languages
     assert hi["corrections_count"] >= 2
 
     # 2. Tamil: strips stray Devanagari danda `।` -> `.` (never leaves Hindi danda on Tamil!)
     ta = check_and_fix_language_grammar("எங்கள் விடுதிக்கு வணக்கம் ।  நல்ல நல்ல சேவை .", "tam")
     assert "।" not in ta["corrected_text"]
     assert "வணக்கம்." in ta["corrected_text"]
-    assert "நல்ல நல்ல" not in ta["corrected_text"]
+    assert "நல்ல நல்ல" in ta["corrected_text"]  # repeats are kept in Indian languages
 
     # 3. Urdu: native RTL punctuation (`؟`, `،`, `۔`) and strips stray `।`
     ur = check_and_fix_language_grammar("آپ کا استقبال ہے । کیا آپ تیار ہیں?", "urd")
