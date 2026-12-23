@@ -96,6 +96,29 @@ def resolve_script_font_path(target_lang: str) -> Optional[str]:
     return found_path
 
 
+# Urdu is read in Nastaliq. MuPDF's built-in Arabic font is Naskh, so Nastaliq must be
+# handed to `insert_htmlbox` explicitly, and it needs much taller lines.
+NASTALIQ_LINE_HEIGHT = 2.1
+
+
+def _htmlbox_font(target_lang: str) -> Tuple[str, str, Optional["pymupdf.Archive"]]:
+    """`(@font-face css, font-family, archive)` for `insert_htmlbox` in this language."""
+    default = ("", "sans-serif", None)
+    if (target_lang or "").strip().lower().split("_")[0].split("-")[0] not in ("urd", "ur"):
+        return default
+    found = resolve_script_font_path("urd")
+    if not found or "nastaliq" not in Path(found).name.lower():
+        return default  # not installed: keep the built-in Naskh
+    folder = Path(found).parent
+    faces = ""
+    for weight, style in (("normal", "Regular"), ("bold", "Bold")):
+        file = folder / f"NotoNastaliqUrdu-{style}.ttf"
+        if not file.is_file():
+            file = Path(found)
+        faces += f"@font-face{{font-family:urdunastaliq;font-weight:{weight};src:url({file.name});}}"
+    return faces, "urdunastaliq", pymupdf.Archive(str(folder))
+
+
 def check_indic_shaping_readiness() -> Dict[str, Any]:
     """
     Runtime readiness check for Indic/Urdu complex-script shaping & font availability.
@@ -167,6 +190,7 @@ def _stamp_htmlbox_with_exact_unicode(
     dpi: int = 220,
     first_line_indent_pt: float = 0.0,
     target_lang: str = "hin",
+    archive: Optional["pymupdf.Archive"] = None,
 ) -> bool:
     """
     Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL typography via MuPDF `insert_htmlbox`
@@ -189,6 +213,7 @@ def _stamp_htmlbox_with_exact_unicode(
             html_body,
             css=css,
             scale_low=scale_low,
+            archive=archive,
         )
         if not (isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0):
             return False
@@ -1092,6 +1117,9 @@ def _draw_line_safe(
             b_int = max(0, min(255, int(round(color[2] * 255))))
             weight_css = "bold" if bold else "normal"
 
+            faces, family, archive = _htmlbox_font(target_lang)
+            line_height = NASTALIQ_LINE_HEIGHT if archive else 1.25
+
             pr = page.rect
             if line_bbox and len(line_bbox) >= 4:
                 bx0, by0, bx1, by1 = [float(v) for v in line_bbox[:4]]
@@ -1106,13 +1134,15 @@ def _draw_line_safe(
                 rx1 = pr.x1 - 4.0
                 ry1 = min(pr.y1, baseline_y + font_size * 0.65)
 
+            if archive:  # room for Nastaliq's slope, so a single line is not shrunk
+                ry1 = min(pr.y1, max(ry1, ry0 + font_size * (NASTALIQ_LINE_HEIGHT + 0.2)))
             if rx1 > rx0 + 2.0 and ry1 > ry0 + 2.0:
                 rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
                 safe_html = f'<div dir="{dir_attr}">{html_lib.escape(text)}</div>'
                 css = (
-                    f"div {{ font-family: sans-serif; font-size: {font_size:.2f}pt; "
+                    f"{faces}div {{ font-family: {family}; font-size: {font_size:.2f}pt; "
                     f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
-                    f"text-align: {align_css};{align_last_css} line-height: 1.25; margin: 0; padding: 0; }}"
+                    f"text-align: {align_css};{align_last_css} line-height: {line_height}; margin: 0; padding: 0; }}"
                 )
                 if _stamp_htmlbox_with_exact_unicode(
                     page,
@@ -1122,9 +1152,10 @@ def _draw_line_safe(
                     text,
                     scale_low=0.35,
                     target_lang=target_lang,
+                    archive=archive,
                 ):
                     return
-                rc = page.insert_htmlbox(rect, safe_html, css=css)
+                rc = page.insert_htmlbox(rect, safe_html, css=css, archive=archive)
                 # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
                 if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
                     return
@@ -1234,14 +1265,15 @@ def _render_region_as_html_paragraphs(
     if rtl and align_css == "left":
         align_css = "right"
     align_css = _css_align_for_direction(align_css, rtl)
-    line_h = get_script_line_height(target_lang)
+    faces, family, archive = _htmlbox_font(target_lang)
+    line_h = NASTALIQ_LINE_HEIGHT if archive else get_script_line_height(target_lang)
     parts: List[str] = []
     for i, ptxt in enumerate(paras):
         ind = indents[i] if i < len(indents) else 0.0
         style = f"text-indent:{ind * fs:.2f}pt;margin:{(spacing_pt[i] if i else 0.0):.2f}pt 0 0 0;"
         parts.append(f'<p style="{style}">{html_lib.escape(ptxt)}</p>')
     css = (
-        f"div{{font-family:sans-serif;font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
+        f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
         f"color:rgb({r_i},{g_i},{b_i});text-align:{align_css};line-height:{line_h:.2f};}}"
         "p{padding:0;}"
     )
@@ -1265,6 +1297,7 @@ def _render_region_as_html_paragraphs(
             scale_low=min_scale,
             first_line_indent_pt=first_ind_pt,
             target_lang=target_lang,
+            archive=archive,
         ):
             return True
     try:
@@ -1273,6 +1306,7 @@ def _render_region_as_html_paragraphs(
             html_body,
             css=css,
             scale_low=min_scale,
+            archive=archive,
         )
     except Exception:
         return False
