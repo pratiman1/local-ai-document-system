@@ -32,6 +32,23 @@ from services.humanizer_engine import build_quality_signoff_report
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def url_resume_token_enabled() -> bool:
+    """
+    Whether the signed resume token may travel in the `?sid=` URL query string.
+
+    A URL is copied, bookmarked, shared, sent in Referer headers and written to proxy/browser history, so a
+    bearer token there is a leak. The `localai_sid` SameSite cookie already restores sessions on F5 and after
+    a server restart, so in server mode the URL token is OFF (and any `?sid=` already in a URL is ignored and
+    stripped). Desktop mode (single user, loopback) keeps it. Override with LOCALAI_URL_RESUME_TOKEN=1/0.
+    """
+    override = (os.environ.get("LOCALAI_URL_RESUME_TOKEN") or "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    return os.environ.get("APP_EXECUTION_MODE", "").strip().lower() != "server"
+
+
 def get_or_create_session_hmac_key(key_path: Optional[Path] = None) -> bytes:
     """Returns a 32-byte HMAC signing key from env or a `0600` file in storage."""
     env_k = (os.environ.get("VAULT_MASTER_KEY") or "").strip()
