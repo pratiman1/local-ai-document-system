@@ -904,6 +904,21 @@ def _extract_ocr_block_regions(
     return regions
 
 
+def _is_stacked_fraction(region: Dict[str, Any], graphics: Sequence[Dict[str, Any]]) -> bool:
+    """True for a block of short lines, many without letters, that has a drawn rule inside it."""
+    lines = [ln.strip() for ln in str(region.get("text") or "").splitlines() if ln.strip()]
+    letterless = sum(1 for ln in lines if not any(c.isalpha() for c in ln))
+    if letterless < 2 or letterless * 3 < len(lines) or max(len(ln) for ln in lines) > 25:
+        return False
+    x0, y0, x1, y1 = region["bbox"]
+    return any(
+        g.get("kind") == "vector_graphic"
+        and g["bbox"][0] >= x0 - 2 and g["bbox"][1] >= y0 - 2
+        and g["bbox"][2] <= x1 + 2 and g["bbox"][3] <= y1 + 2
+        for g in graphics
+    )
+
+
 def _split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequence[str]) -> List[str]:
     """
     Shares translated page text across regions in reading order, in proportion to how much source text
@@ -1288,7 +1303,11 @@ def export_exact_pdf_copy(
                 if len(paras) != len(regs):
                     # Regions without a single letter (equation rules, bare numbers) get no share: "" leaves
                     # them un-redacted and undrawn, so no prose is stamped on top of the lines around them.
-                    targets = [r for r in regs if any(c.isalpha() for c in str(r.get("text") or ""))] or regs
+                    targets = [
+                        r for r in regs
+                        if any(c.isalpha() for c in str(r.get("text") or ""))
+                        and not _is_stacked_fraction(r, pl.get("graphics", []))
+                    ] or regs
                     paras = _split_text_by_region_size(paras, [str(r.get("text") or "") for r in targets])
                     for reg in regs:
                         if str(reg["region_id"]) in missing_rids:
@@ -1297,6 +1316,16 @@ def export_exact_pdf_copy(
                     rid = str(reg["region_id"])
                     if rid in missing_rids:
                         region_map[rid] = paras[r_idx]
+
+    # Stacked fractions lose their layout when redrawn as running text, so they stay exactly as printed.
+    for pl in page_layouts:
+        regs = pl.get("text_regions", [])
+        stacks = [r["bbox"] for r in regs if _is_stacked_fraction(r, pl.get("graphics", []))]
+        for reg in regs:
+            x0, y0, x1, y1 = reg["bbox"]
+            # Includes boxes lying inside a fraction, such as the operator between its two halves.
+            if any(x0 >= a - 2 and y0 >= b - 2 and x1 <= c + 2 and y1 <= d + 2 for a, b, c, d in stacks):
+                region_map[str(reg["region_id"])] = ""
 
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.

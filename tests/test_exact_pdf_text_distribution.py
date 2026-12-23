@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pymupdf
 
-from exporters.universal_exact_exporter import _split_text_by_region_size, export_exact_pdf_copy
+from exporters.universal_exact_exporter import _is_stacked_fraction, _split_text_by_region_size, export_exact_pdf_copy
 
 SENTENCE = "यह एक वाक्य है।"
 
@@ -48,3 +48,12 @@ def test_region_without_letters_receives_no_page_text():
         equation_band = out[0].get_text("text", clip=pymupdf.Rect(0, 185, 432, 210))
     assert "1/16" in equation_band
     assert "वाक्य" not in equation_band
+
+
+def test_stacked_fraction_is_detected_only_with_a_rule_inside_it():
+    region = {"bbox": [200, 300, 400, 380], "text": "There is no God\nbut God\n1\n2"}
+    rule = {"kind": "vector_graphic", "bbox": [210, 330, 390, 332]}
+    assert _is_stacked_fraction(region, [rule])
+    assert not _is_stacked_fraction(region, [])
+    prose = {"bbox": [200, 300, 400, 380], "text": "A heading\nand an ordinary sentence of running text here."}
+    assert not _is_stacked_fraction(prose, [rule])
