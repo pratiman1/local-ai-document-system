@@ -130,6 +130,7 @@ jobs:
             tests/test_no_hardcoded_droplet_id.py \
             tests/test_no_hardcoded_do_account_ids.py \
             tests/test_one_click_deploy.py \
+            tests/test_nonroot_migration.py \
             tests/test_ephemeral_fleet_safety.py \
             tests/test_commit_c_ephemeral_orchestrator.py \
             tests/test_commit_d_nyayaflow_node3.py \
@@ -174,6 +175,7 @@ jobs:
             tests/test_no_hardcoded_droplet_id.py \
             tests/test_no_hardcoded_do_account_ids.py \
             tests/test_one_click_deploy.py \
+            tests/test_nonroot_migration.py \
             tests/test_guided_outcome_journey_and_recovery.py \
             tests/test_photo_exact_outcome_and_journey.py \
             tests/test_admin_vault_and_ai_polish.py \

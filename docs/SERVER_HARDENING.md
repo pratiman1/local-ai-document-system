@@ -42,22 +42,42 @@ The unit defaults to `0.0.0.0`, so installing it alone changes nothing.
   stronger layer. `scripts/do_cloud_orchestrator.sh` and `services/do_api_client.py` still open 8501 for new droplets.
 - Raise HSTS from the initial one day to a year once HTTPS is confirmed permanent.
 
-## What is deliberately NOT automated: running as non-root
+## Running as non-root: `scripts/migrate_to_nonroot.sh`
 
-The app runs as `root` and uses `/root/local-ai-document-system`. Moving it is a data migration on a live
-multi-tenant server (SQLite WAL files, the vault, model caches, GPU access, Ollama control), so it should be a planned
-change with a backup, not a script that runs on a deploy. Suggested steps:
+The app used to run as `root` from `/root/local-ai-document-system`. A compromise of the web app (or of a document parser) then
+meant a compromise of the whole server. The script moves it to an unprivileged `localai` user. It is **a planned change, not part
+of a deploy**: run it yourself, on the server, in a quiet window.
 
-1. Back up `storage/`, `data/`, `*.db*` and the environment file. Stop the service.
-2. `useradd --system --create-home --shell /usr/sbin/nologin localai`; add it to the `video`/`render` groups if the GPU needs it.
-3. Move (or bind-mount) the project to `/opt/local-ai-document-system`; `chown -R localai:localai`; `chmod 700` the storage and vault paths.
-4. Update `WorkingDirectory` / `ExecStart` paths, add `User=localai`, then add the sandbox options:
-   `NoNewPrivileges=true`, `ProtectSystem=full`, `ProtectHome=true`, `ReadWritePaths=<storage and data dirs>`.
-   Add them one at a time and watch `journalctl`; `PrivateTmp=true` can break code that shares `/tmp/klingua_*` between processes.
-5. Install `scripts/sudoers_localai_ollama.tmpl` (limited `systemctl start|stop|restart ollama`) so the app can still manage Ollama.
-   Note `NoNewPrivileges=true` blocks `sudo`; choose one or run Ollama control through a small root-owned helper.
-6. `deploy_remote.sh` uses `git`/`pip`/`systemctl` in `DEPLOY_PATH`; change `DEPLOY_PATH`/`DEPLOY_USER` and give that user the same limited sudoers rule for restarting `localai-streamlit`.
-7. Rollback: restore the old unit and start it; the old path is untouched until you delete it.
+```bash
+sudo bash scripts/migrate_to_nonroot.sh plan            # read-only: checks and what would change
+sudo bash scripts/migrate_to_nonroot.sh apply --yes     # stops the service for a few minutes, copies, restarts, checks health
+sudo bash scripts/migrate_to_nonroot.sh rollback        # back to the root install
+sudo bash scripts/migrate_to_nonroot.sh harden          # optional, separate: systemd sandbox drop-in (auto-undone if unhealthy)
+```
+
+How it keeps you safe:
+
+- **Copy, never move.** `/root/local-ai-document-system`, `/root/.localai_secrets` and the original unit files stay exactly as
+  they were (units are saved under `/var/backups/localai-migration/<timestamp>/`). Rollback is "put the old units back, start".
+- **It refuses to start without the vault master key**, so stored credentials cannot become unreadable. The key is copied to
+  `/var/lib/localai/.localai_secrets/` (0600). Still keep an off-server backup of `vault.master.key`.
+- **Automatic rollback** if the service is not healthy as the new user within `HEALTH_TIMEOUT` (default 180 s).
+- **Sudoers is narrow and validated** (`visudo -cf` before install): `localai` may only restart its own service, read its journal,
+  run the root-owned fleet-config helper `/usr/local/sbin/localai-sync-fleet-env`, and start/stop/restart Ollama. No `ALL`.
+- Virtualenv paths are rewritten in place. Re-create the venv (`python -m venv venv && pip install -r ...`) if you see import errors.
+
+**Things to know**
+
+- Data written *after* the migration lives only in `/opt/local-ai-document-system`. Do not roll back days later without copying it
+  back. Delete the old `/root` copy only once you are happy (it contains full database copies).
+- After migrating, update the deploy target: `DEPLOY_USER=localai` (its home is `/var/lib/localai`; put the deploy public key in
+  `/var/lib/localai/.ssh/authorized_keys`) and `DEPLOY_PATH=/opt/local-ai-document-system`. Re-run `scripts/setup_github_deploy.sh`.
+- `deploy_remote.sh` uses `sudo -n` for non-root users, so a missing sudoers rule fails fast (and rolls back) instead of hanging.
+  The fleet-config helper is a root-owned *copy* made at migration time; re-run `apply`'s helper step (or copy
+  `scripts/sync_fleet_env.sh` to it as root) if that script changes. The optional `SYNC_UNIT=1` unit copy is ignored for non-root.
+- `NoNewPrivileges` is deliberately not set by `harden`, because the app uses `sudo` for Ollama control.
+- Not verified on a real server by me: GPU device access (the user is added to `video`/`render` if those groups exist), the Ollama
+  service and model paths (Ollama keeps its own user and data; unaffected), certbot/nginx (unchanged), and `PrivateTmp` (not enabled).
 
 ## Admin vault encryption (what changed and what to know before deploying)
 
