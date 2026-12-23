@@ -53,6 +53,18 @@ def box(tmp_path: Path):
     _exe(bindir / "getent", f'if [ "$1" = passwd ] && [ -e "{user_marker}" ]; then echo "localai:x:999:999::/::/bin/bash"; exit 0; fi; exit 2')
     for name in ("passwd", "usermod", "chown"):
         _exe(bindir / name, f'echo "{name} $*" >> "{log}"')
+    real_rsync = shutil.which("rsync")
+    if real_rsync:  # recording wrapper: can fail on call N, and can act like a live app writing during the first copy
+        counter = tmp_path / "rsync_calls"
+        _exe(bindir / "rsync", f'''n=$(cat "{counter}" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "{counter}"
+echo "rsync $*" >> "{log}"
+if [ "${{FAKE_RSYNC_FAIL_ON:-}}" = "$n" ]; then echo "rsync: simulated failure" >&2; exit 23; fi
+"{real_rsync}" "$@"; rc=$?
+if [ "${{FAKE_WRITES_AFTER_WARM_COPY:-}}" = "1" ] && [ "$n" = "1" ]; then
+  db="$OLD_DIR/storage/tenant.db"; ts=$(stat -c %Y "$db"); printf 'DAT2' > "$db"; touch -d "@$ts" "$db"
+  echo late > "$OLD_DIR/storage/late.txt"; rm -f "$OLD_DIR/storage/gone.txt"
+fi
+exit $rc''')
     env = {
         **os.environ,
         "PATH": f"{bindir}:{os.environ['PATH']}",
@@ -247,3 +259,72 @@ def test_venv_python_under_old_home_is_refused_before_anything_changes(release_b
         assert r.returncode != 0 and "cannot run it" in r.stderr, r.stdout + r.stderr
     assert not b.new_dir.exists()
     assert not b.log.exists() or "useradd" not in b.log.read_text()
+
+
+# --- copy while the app runs, then stop it and sync only the difference ---------------------------------------------------
+needs_rsync = pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync required")
+
+
+def _calls(box) -> list[str]:
+    return box.log.read_text().splitlines() if box.log.exists() else []
+
+
+@needs_rsync
+def test_bulk_copy_happens_before_the_service_is_stopped(box):
+    r = box.run("apply", "--yes")
+    assert r.returncode == 0, r.stderr + r.stdout
+    calls = _calls(box)
+    first_copy = next(i for i, c in enumerate(calls) if c.startswith("rsync") and "--delete" not in c)
+    stop = next(i for i, c in enumerate(calls) if c.startswith("systemctl stop"))
+    final_sync = next(i for i, c in enumerate(calls) if c.startswith("rsync") and "--delete" in c)
+    assert first_copy < stop < final_sync, calls
+
+
+@needs_rsync
+def test_changes_made_while_the_first_copy_ran_are_picked_up(box):
+    (box.old_dir / "storage" / "gone.txt").write_text("x")
+    r = box.run("apply", "--yes", env={"FAKE_WRITES_AFTER_WARM_COPY": "1"})
+    assert r.returncode == 0, r.stderr + r.stdout
+    storage = box.new_dir / "storage"
+    # same size and same mtime as the copy already made: only a content check can notice this one
+    assert (storage / "tenant.db").read_text() == "DAT2", "database changed during the first copy must be re-copied"
+    assert (storage / "late.txt").read_text().strip() == "late"
+    assert not (storage / "gone.txt").exists(), "files deleted meanwhile must not survive in the new tree"
+
+
+@needs_rsync
+def test_first_copy_failure_leaves_the_service_untouched(box):
+    original = (box.unit_dir / "localai-streamlit.service").read_text()
+    r = box.run("apply", "--yes", env={"FAKE_RSYNC_FAIL_ON": "1"})
+    assert r.returncode != 0 and "was NOT touched" in r.stderr and "rm -rf" in r.stderr, r.stdout + r.stderr
+    assert not any(c.startswith("systemctl stop") for c in _calls(box)), "must not stop anything before the first copy worked"
+    assert (box.unit_dir / "localai-streamlit.service").read_text() == original
+
+
+@needs_rsync
+def test_failure_while_stopped_rolls_back_instead_of_leaving_the_app_down(box):
+    original = (box.unit_dir / "localai-streamlit.service").read_text()
+    r = box.run("apply", "--yes", env={"FAKE_RSYNC_FAIL_ON": "2"})  # 1 = first copy, 2 = final sync (service stopped)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "rolling back" in r.stdout and "rollback healthy" in r.stdout
+    assert (box.unit_dir / "localai-streamlit.service").read_text() == original
+    calls = _calls(box)
+    stop = next(i for i, c in enumerate(calls) if c.startswith("systemctl stop"))
+    assert any(c.startswith("systemctl start") for c in calls[stop:]), "the old service must be started again"
+
+
+@needs_rsync
+def test_plan_describes_the_short_downtime(box):
+    r = box.run("plan")
+    assert r.returncode == 0, r.stderr
+    assert "while the app keeps running" in r.stdout
+
+
+def test_without_rsync_it_still_migrates_with_a_long_downtime_warning(box):
+    env = {"MIGRATE_NO_RSYNC": "1"}
+    assert "rsync not found" in box.run("plan", env=env).stdout
+    r = box.run("apply", "--yes", env=env)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "rsync not found" in r.stdout
+    assert (box.new_dir / "storage" / "tenant.db").read_text() == "DATA"
+    assert not any(c.startswith("rsync") for c in _calls(box))
