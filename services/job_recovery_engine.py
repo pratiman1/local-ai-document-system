@@ -42,7 +42,11 @@ def classify_failure_for_user(
     fp = max(1, int(failed_page or 1))
     tp = max(fp, int(total_pages or fp))
 
-    if any(k in low for k in ("402", "429", "quota", "insufficient", "balance", "rate limit", "billing")):
+    if "gpu setup is incomplete" in low:
+        plain_reason = "The GPU server settings are incomplete, so no GPU could be started."
+        recommended_fix = "Ask your administrator to complete the GPU settings and restart the app, then retry."
+        suggested_fallback = "human_only"
+    elif any(k in low for k in ("402", "429", "quota", "insufficient", "balance", "rate limit", "billing")):
         plain_reason = "Cloud AI inference quota or balance limit was reached during this step."
         recommended_fix = "Top up / update the key in Admin Access Vault, or click 'Retry With Fallback Mode' to finish offline."
         suggested_fallback = "local_ollama_or_raw"

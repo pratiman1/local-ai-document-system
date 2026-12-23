@@ -1879,6 +1879,17 @@ def _resolve_exact_artifact_bytes(eart: Optional[Dict[str, Any]]) -> Tuple[bytes
     return b"", "Output file bytes missing or unreadable on disk — open Book Library to rebuild."
 
 
+def _has_do_fleet_token() -> bool:
+    """True when the vault holds a DigitalOcean token usable for H100 bursts."""
+    try:
+        from services.runtime_secrets import get_runtime_secrets_service
+
+        rec = get_runtime_secrets_service().vault.get_internal_record("do_personal_access_token") or {}
+    except Exception:
+        return False
+    return str(rec.get("value") or "").strip().startswith("dop_v1_")
+
+
 def run_multilang_processing_stages(
     *,
     file_bytes: bytes,
@@ -1995,6 +2006,7 @@ def run_multilang_processing_stages(
             )
 
     from services.gpu_ephemeral_orchestrator import (
+        ephemeral_gpu_setup_problem,
         run_ephemeral_gpu_translation_job,
         should_bypass_ephemeral_gpu,
     )
@@ -2034,6 +2046,14 @@ def run_multilang_processing_stages(
             _do_pat_for_burst = ""
 
     if not _bypass_gpu and _do_pat_for_burst:
+        if existing_gpu_lease is None:
+            _gpu_problem = ephemeral_gpu_setup_problem(
+                total_pages=_quick_pages,
+                has_do_token=lambda: True,
+                force_gpu=bool(force_ephemeral_gpu),
+            )
+            if _gpu_problem:
+                raise ValueError(_gpu_problem)
         with tenant_job_scope(ctx):
             _burst_t0 = time.perf_counter()
             if ext in (".pdf", ".png", ".jpg", ".jpeg"):
@@ -13308,6 +13328,25 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 and Path(uploaded_file.name).suffix.lower() == ".pdf"
                 and str(st.session_state.get("_step1_corrupt_pdf_reason") or "").strip()
             )
+            # H100 settings gate: block Start when this job needs the GPU and the server cannot provision one.
+            def _gpu_issue_for(split_mode: str, split_pages: List[int]) -> str:
+                runs_chunked = use_chunked_mode and len(target_langs or []) == 1 and _up_is_pdf
+                if uploaded_file is None or doc_profile is None or mode_choice != "offline" or runs_chunked:
+                    return ""
+                from services.gpu_ephemeral_orchestrator import ephemeral_gpu_setup_problem
+
+                first_book_pages = (
+                    len(split_pages) if split_mode != "full" and split_pages else int(doc_profile.get("page_count") or 1)
+                )
+                return ephemeral_gpu_setup_problem(
+                    total_pages=max([first_book_pages] + [int(b.get("pages") or 1) for b in _batch_books_meta[1:]]),
+                    has_do_token=_has_do_fleet_token,
+                )
+
+            _gpu_setup_issue = _gpu_issue_for(_split_mode_selected, _split_selected_pages)
+            if _gpu_setup_issue:
+                st.error(f"⚠️ {_gpu_setup_issue}")
+
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 _bg_btn_lbl = (
@@ -13319,14 +13358,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _bg_btn_lbl,
                     type="primary",
                     key="step2_start_bg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err) or _step1_corrupt_block),
+                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err) or _step1_corrupt_block or bool(_gpu_setup_issue)),
                     help="Runs in Solo Full-Capacity Turbo mode when idle, or enters the FIFO Auto-Queue if another user is running.",
                 )
             with btn_col2:
                 run_clicked = st.button(
                     "▶ Run Live Foreground Pipeline (Watch Page-by-Page)",
                     key="step2_start_fg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok or _step1_corrupt_block),
+                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok or _step1_corrupt_block or bool(_gpu_setup_issue)),
                 )
 
             _preflight_launch_now = bool(st.session_state.pop("_preflight_trigger_launch", False))
@@ -13345,7 +13384,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _split_selected_pages = list(st.session_state.pop("_preflight_split_pages", []) or [])
                     _split_save_remainder = bool(st.session_state.pop("_preflight_split_save_remainder", True))
 
-            if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs:
+            # The preflight dialog can change the page selection, so judge the job that is actually about to start.
+            _gpu_launch_issue = _gpu_issue_for(_split_mode_selected, _split_selected_pages) if _preflight_launch_now else _gpu_setup_issue
+            if _gpu_launch_issue and _gpu_launch_issue != _gpu_setup_issue:
+                st.error(f"⚠️ {_gpu_launch_issue}")
+
+            if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs and not _gpu_launch_issue:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
                 bg_ready = True
                 if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) and not api_key_bg.strip():
@@ -13498,7 +13542,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             # Commit 3: Lease ONE warm ephemeral H100 across the entire multi-book batch
                             # whenever offline mode + DO PAT + >2-page book are detected, saving (N-1)*~2.5 min boots.
                             from contextlib import nullcontext as _nullctx
-                            from services.gpu_ephemeral_orchestrator import EphemeralGpuLease, should_bypass_ephemeral_gpu
+                            from services.gpu_ephemeral_orchestrator import (
+                                EphemeralGpuLease,
+                                missing_ephemeral_gpu_settings,
+                                should_bypass_ephemeral_gpu,
+                            )
 
                             _batch_pat = ""
                             _node1_id_b = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
@@ -13527,6 +13575,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             _needs_shared_gpu = True
                                             break
 
+                            _missing_gpu = missing_ephemeral_gpu_settings() if (_needs_shared_gpu and _batch_pat) else []
+                            if _missing_gpu:
+                                raise ValueError(f"GPU setup is incomplete on this server (not set: {', '.join(_missing_gpu)}).")
                             _lease_cm = (
                                 EphemeralGpuLease(
                                     ctx=kw["ctx"],

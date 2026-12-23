@@ -130,6 +130,38 @@ def should_bypass_ephemeral_gpu(
     return False, "ephemeral_h100_burst"
 
 
+def missing_ephemeral_gpu_settings() -> List[str]:
+    """Names of the settings an H100 burst cannot start without (empty list when all are set)."""
+    missing: List[str] = []
+    if not DEFAULT_H100_SNAPSHOT_NAME:
+        missing.append("LOCALAI_H100_SNAPSHOT_NAME")
+    if not resolve_fleet_ssh_key_ids():
+        missing.append("LOCALAI_FLEET_SSH_KEY_IDS")
+    return missing
+
+
+def ephemeral_gpu_setup_problem(
+    *,
+    total_pages: int,
+    has_do_token: Callable[[], bool],
+    force_gpu: bool = False,
+) -> str:
+    """
+    A user-facing message when this job would be sent to an H100 that cannot be provisioned, else "".
+    Jobs that run locally (small job, GPU disabled, not the controller, no Node 1 id or DO token) are never blocked.
+    """
+    bypass, _ = should_bypass_ephemeral_gpu(total_pages=total_pages, force_gpu=force_gpu)
+    if bypass or not os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip().isdigit():
+        return ""
+    missing = missing_ephemeral_gpu_settings()
+    if not missing or not has_do_token():
+        return ""
+    return (
+        f"GPU setup is incomplete on this server (not set: {', '.join(missing)}). "
+        "Ask your administrator to add these to /etc/localai/fleet.env and restart the app."
+    )
+
+
 class GpuFleetRunLedger:
     """
     SQLite WAL ledger (`storage/gpu_fleet_runs.db`) shared between `web_app.py` and the
