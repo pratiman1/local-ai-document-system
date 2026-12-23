@@ -254,7 +254,8 @@ do_apply() {
 install_sudoers_and_helper() {
   local sc jc tmp; sc="$(command -v systemctl || echo /usr/bin/systemctl)"; jc="$(command -v journalctl || echo /usr/bin/journalctl)"
   install -d -m 755 "$(dirname "$HELPER")"
-  install -m 755 -o root -g root "${NEW_DIR}/scripts/sync_fleet_env.sh" "$HELPER" 2>/dev/null || install -m 755 "${NEW_DIR}/scripts/sync_fleet_env.sh" "$HELPER"
+  # From this script's own directory (works for a plain checkout and for current/scripts in a release-folder install).
+  install -m 755 -o root -g root "${SCRIPT_DIR}/sync_fleet_env.sh" "$HELPER" 2>/dev/null || install -m 755 "${SCRIPT_DIR}/sync_fleet_env.sh" "$HELPER"
   tmp="$(mktemp)"
   sed -e "s#__APP_USER__#${APP_USER}#g" -e "s#__SERVICE__#${SERVICE}#g" -e "s#__SYSTEMCTL__#${sc}#g" \
       -e "s#__JOURNALCTL__#${jc}#g" -e "s#__HELPER__#${HELPER}#g" "${SCRIPT_DIR}/sudoers_localai_deploy.tmpl" >"$tmp"
