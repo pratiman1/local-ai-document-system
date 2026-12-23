@@ -137,12 +137,12 @@ def test_02_job_execution_controller_pause_resume_and_cancel_preserves_pages() -
 # ---------------------------------------------------------------------------
 
 def test_03_grammar_diff_inspector_xss_safe_and_safety_revert() -> None:
-    # Real Hindi grammar fixes (period -> danda, duplicate word removal)
+    # Real Hindi grammar fixes (period -> danda); repeated words are kept
     rep = inspect_and_fix_page_grammar("यह एक और और किताब है . <script>alert(1)</script>", target_lang="hin")
     assert rep["safety_status"] == "passed"
     assert rep["corrections_count"] >= 2
     assert "।" in rep["corrected_text"]
-    assert "removed_duplicate_words" in rep["applied_rules"]
+    assert "और और" in rep["corrected_text"]
     assert len(rep["rule_labels"]) == len(rep["applied_rules"])
     # XSS protection: raw <script> must NEVER appear unescaped in diff_html
     assert "<script>" not in rep["diff_html"]

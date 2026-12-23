@@ -163,7 +163,8 @@ jobs:
             tests/test_master_phase2_durable_jobs_and_health_api.py \
             tests/test_master_phase4_nyayaflow_isolation_and_rag.py \
             tests/test_multilang_isolation_release_and_pdf_compact.py \
-            tests/test_no_undefined_names_ast.py
+            tests/test_no_undefined_names_ast.py \
+            tests/test_grammar_preserves_meaning.py
 
       # Same tests as production (APP_EXECUTION_MODE=server). One test builds an unverified
       # context and is rejected earlier in server mode (safe behaviour), so it is deselected here.

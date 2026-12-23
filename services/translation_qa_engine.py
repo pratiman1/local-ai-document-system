@@ -353,8 +353,10 @@ def _check_paragraph_deterministic(
             problem_description=f"Repeated adjacent word detected: '{dup_m.group(1)} {dup_m.group(1)}'.",
             error_category="Grammar",
             severity="medium",
+            # Repetition is often correct grammar in Indian languages: flag for a
+            # human, and keep the score below the auto-fix threshold.
             suggested_correction=fixed_dup,
-            confidence_score=0.87,
+            confidence_score=0.87 if tgt_code == "eng" else 0.60,
         ))
 
     # 3. Unnatural Translation (language-profile calques + repetitive starters)

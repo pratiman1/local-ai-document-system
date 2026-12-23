@@ -74,7 +74,7 @@ _DEVANAGARI_ABBREV_STEMS = frozenset({
     # Titles & honorifics
     "डॉ", "प्रो", "श्री", "श्रीमती", "सुश्री", "स्व", "पं",
     # Bibliographic, corporate & academic degree abbreviations
-    "पृ", "सं", "लि", "प्रा", "वोल", "वोल्स", "वॉल", "खंड", "अध्याय", "अनु", "क्र", "नं",
+    "पृ", "सं", "लि", "रु", "प्रा", "वोल", "वोल्स", "वॉल", "खंड", "अध्याय", "अनु", "क्र", "नं",
     "पीएच", "एमए", "बीए", "बीएससी", "एमएससी", "एलएलबी", "एलएलएम", "ई", "पू",
     # Transliterated Latin initials A..Z (excludes है/हैं/था/थी/थे/की so sentence verbs convert to `।`)
     "ए", "बी", "सी", "डी", "एफ", "एफ़", "जी", "एच", "आई", "जे",
@@ -118,17 +118,17 @@ def _has_non_ascii_letters(text: str) -> bool:
     return any(ord(ch) > 127 and ch.isalpha() for ch in text)
 
 
-def _collapse_repeated_words(text: str) -> Tuple[str, int]:
-    """Removes immediate accidental duplicate words (e.g., 'the the', 'और और')."""
-    count = 0
+# Only these English words are safe to de-duplicate. Indian languages (and Urdu) repeat
+# words on purpose ("धीरे धीरे", "வேறு வேறு"), so their text is never changed here.
+_ENGLISH_ACCIDENTAL_REPEATS = ("the", "a", "an", "of", "to", "in", "and", "is")
 
-    def _repl(match: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return match.group(1)
 
-    cleaned = re.sub(r"(?<!\S)([^\s.,?!।॥،؟۔:;()\[\]\"']{2,})(\s+\1)+(?!\S)", _repl, text)
-    return cleaned, count
+def _collapse_repeated_words(text: str, lang: str) -> Tuple[str, int]:
+    """Removes accidental duplicate English function words (e.g., 'the the')."""
+    if lang != "eng":
+        return text, 0
+    words = "|".join(_ENGLISH_ACCIDENTAL_REPEATS)
+    return re.subn(rf"(?<!\S)({words})([ \t]+\1)+(?!\S)", r"\1", text, flags=re.IGNORECASE)
 
 
 def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any]:
@@ -251,7 +251,7 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
             fixes += 1
             applied.append("dravidian_gujarati_punctuation_spacing")
             out = sp_punct
-        after_p = re.sub(r"([.?!])([^\s\n0-9\"'\)\]])", r"\1 \2", out)
+        after_p = re.sub(r"([.?!])([^\s\n0-9.?!\"'\)\]])", r"\1 \2", out)
         if after_p != out:
             fixes += 1
             applied.append("space_after_sentence_terminator")
@@ -317,7 +317,7 @@ def check_and_fix_language_grammar(text: str, target_lang: str) -> Dict[str, Any
             out = cap_fixed
 
     # 3. Duplicate adjacent word removal
-    deduped, dup_cnt = _collapse_repeated_words(out)
+    deduped, dup_cnt = _collapse_repeated_words(out, lang)
     if dup_cnt > 0:
         fixes += dup_cnt
         applied.append("removed_duplicate_words")
