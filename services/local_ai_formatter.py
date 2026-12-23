@@ -439,6 +439,12 @@ def _call_local_chat_completion_with_reason(
         except Exception as exc:
             return None, f"transport_error: {type(exc).__name__}"
 
+    # Why the cloud provider was not used; reported with a local failure so it is not lost.
+    cloud_reason = ""
+
+    def _local_failure(reason: str) -> Tuple[Optional[str], str]:
+        return None, f"{reason} [cloud AI: {cloud_reason[:200]}]" if cloud_reason else reason
+
     # Zero-SSH Admin Vault Priority Resolution (DO Serverless Inference -> Ollama -> External AI)
     if base_url is None:
         try:
@@ -462,12 +468,13 @@ def _call_local_chat_completion_with_reason(
                 )
                 if not vres.get("used_fallback") and vres.get("text"):
                     return str(vres["text"]).strip(), ""
-        except Exception:
-            pass
+                cloud_reason = str(vres.get("fallback_reason") or "")
+        except Exception as exc:
+            cloud_reason = type(exc).__name__
 
     url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
     if not url:
-        return None, "Local LLM is disabled / AI Polishing is offline (configure DigitalOcean Inference or start Local Ollama in Admin → Cloud & AI Access Keys)."
+        return _local_failure("Local LLM is disabled / AI Polishing is offline (configure DigitalOcean Inference or start Local Ollama in Admin → Cloud & AI Access Keys).")
 
     # Auto-select best installed Ollama model if requested model isn't pulled
     if base_url is None:
@@ -498,19 +505,19 @@ def _call_local_chat_completion_with_reason(
                 content = msg.get("content")
                 if isinstance(content, str) and content.strip():
                     return content.strip(), ""
-            return None, "Local LLM returned an empty response."
+            return _local_failure("Local LLM returned an empty response.")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return None, f"Model '{model_name}' not found in Ollama (HTTP 404). Run `ollama pull {model_name}` or pick an installed model."
-        return None, f"Local LLM HTTP error {exc.code}."
+            return _local_failure(f"Model '{model_name}' not found in Ollama (HTTP 404). Run `ollama pull {model_name}` or pick an installed model.")
+        return _local_failure(f"Local LLM HTTP error {exc.code}.")
     except TimeoutError:
-        return None, f"Local LLM timed out after {eff_timeout:.0f}s (try a smaller model like qwen2.5:0.5b or raise LOCALAI_LOCAL_LLM_TIMEOUT)."
+        return _local_failure(f"Local LLM timed out after {eff_timeout:.0f}s (try a smaller model like qwen2.5:0.5b or raise LOCALAI_LOCAL_LLM_TIMEOUT).")
     except urllib.error.URLError as exc:
         if isinstance(getattr(exc, "reason", None), TimeoutError) or "timed out" in str(exc).lower():
-            return None, f"Local LLM timed out after {eff_timeout:.0f}s (try a smaller model like qwen2.5:0.5b or raise LOCALAI_LOCAL_LLM_TIMEOUT)."
-        return None, f"Could not reach Local LLM at {url} ({exc.reason})."
+            return _local_failure(f"Local LLM timed out after {eff_timeout:.0f}s (try a smaller model like qwen2.5:0.5b or raise LOCALAI_LOCAL_LLM_TIMEOUT).")
+        return _local_failure(f"Could not reach Local LLM at {url} ({exc.reason}).")
     except Exception as exc:
-        return None, f"Local LLM error ({type(exc).__name__})."
+        return _local_failure(f"Local LLM error ({type(exc).__name__}).")
 
 
 def _call_local_chat_completion(
