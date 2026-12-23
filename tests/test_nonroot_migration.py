@@ -203,6 +203,7 @@ DROPIN_FLEET = "[Service]\nEnvironmentFile=-/etc/localai/fleet.env\n"
 def release_box(box):
     old = box.old_dir
     shutil.rmtree(old / "venv")
+    shutil.rmtree(old / "scripts")  # in a release-folder install the scripts live only under current/, not at the top
     (old / "shared" / "venv" / "bin").mkdir(parents=True)
     (old / "shared" / "storage").mkdir(parents=True)
     (old / "shared" / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
@@ -232,6 +233,7 @@ def test_release_layout_is_relocated_and_dropins_rewritten(release_box):
     bind = (b.dropin_dir / "05-bind-address.conf").read_text()
     assert str(new) in bind and str(b.old_dir) not in bind, "drop-in ExecStart must follow the move"
     assert (b.dropin_dir / "10-fleet-env.conf").read_text() == DROPIN_FLEET
+    assert Path(b.env["HELPER"]).exists(), "the root helper must be installed even though <app>/scripts does not exist"
 
 
 def test_unhealthy_new_install_restores_dropins(release_box):
