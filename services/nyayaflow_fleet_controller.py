@@ -7,8 +7,8 @@ and Graceful `4.0s`-Timeout Offline Handling.
 
 Architectural & Security Guarantees:
   1. Exact DigitalOcean Blueprint (`NYAYAFLOW_NODE3_BLUEPRINT`):
-     - `blr1`, `s-2vcpu-2gb-amd`, `ubuntu-24-04-x64`, `ssh_keys=[61736052, 61313410]`,
-       `tags=["NAYAY"]`, `vpc_uuid="8edd299d-4543-4d62-a846-7f36444a8077"`.
+     - `blr1`, `s-2vcpu-2gb-amd`, `ubuntu-24-04-x64`, `ssh_keys` (LOCALAI_FLEET_SSH_KEY_IDS),
+       `tags=["NAYAY"]`, `vpc_uuid` (LOCALAI_NYAYAFLOW_VPC_UUID).
   2. Admin & Governance ON/OFF Coupling:
      - Switching NyayaFlow AI OFF powers off Node 3 (`POST /v2/droplets/{id}/actions` `power_off`)
        while preserving 100% of legal cases and RAG data on Node 3's persistent NVMe disk.
@@ -47,6 +47,7 @@ from services.do_api_client import (
     DigitalOceanAPIClient,
     extract_droplet_private_ipv4,
     extract_droplet_public_ipv4,
+    resolve_nyayaflow_vpc_uuid,
 )
 from services.do_cloud_controller import get_node_role
 from services.fleet_code_deployer import (
@@ -103,7 +104,7 @@ class NyayaFlowFleetStateStore:
                     droplet_name    TEXT NOT NULL DEFAULT 'ubuntu-s-2vcpu-2gb-amd-blr1',
                     region          TEXT NOT NULL DEFAULT 'blr1',
                     size_slug       TEXT NOT NULL DEFAULT 's-2vcpu-2gb-amd',
-                    vpc_uuid        TEXT NOT NULL DEFAULT '8edd299d-4543-4d62-a846-7f36444a8077',
+                    vpc_uuid        TEXT NOT NULL DEFAULT '',
                     private_ip      TEXT NOT NULL DEFAULT '',
                     public_ip       TEXT NOT NULL DEFAULT '',
                     power_status    TEXT NOT NULL DEFAULT 'not_created',
@@ -176,7 +177,7 @@ def sync_node3_state_from_do(
         droplet_name=str(droplet.get("name") or NYAYAFLOW_NODE3_NAME),
         region=str((droplet.get("region") or {}).get("slug") or "blr1"),
         size_slug=str(droplet.get("size_slug") or "s-2vcpu-2gb-amd"),
-        vpc_uuid=str(droplet.get("vpc_uuid") or NYAYAFLOW_NODE3_BLUEPRINT["vpc_uuid"]),
+        vpc_uuid=str(droplet.get("vpc_uuid") or resolve_nyayaflow_vpc_uuid()),
         private_ip=extract_droplet_private_ipv4(droplet),
         public_ip=extract_droplet_public_ipv4(droplet),
         power_status=str(droplet.get("status") or "unknown"),

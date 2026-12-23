@@ -3,7 +3,7 @@ tests/test_commit_d_nyayaflow_node3.py
 --------------------------------------
 Commit D Regression & Security Tests for Dedicated NyayaFlow AI Server (Node 3):
   1. Exact DigitalOcean Blueprint match (`blr1`, `s-2vcpu-2gb-amd`, `ubuntu-24-04-x64`,
-     `ssh_keys=[61736052, 61313410]`, `tags=["NAYAY"]`, `vpc_uuid="8edd299d-..."`,
+     `tags=["NAYAY"]`, SSH keys and `vpc_uuid` from the environment,
      `name="ubuntu-s-2vcpu-2gb-amd-blr1"`).
   2. Hard DELETE protection for `"NAYAY"` tag & `"ubuntu-s-2vcpu-2gb-amd-blr1"` inside
      `destroy_droplet_verified()`, plus Node 1 power-action immunity.
@@ -29,7 +29,6 @@ import pytest
 from services.do_api_client import (
     EPHEMERAL_GPU_TAG,
     NYAYAFLOW_NODE3_BLUEPRINT,
-    NYAYAFLOW_NODE3_DEFAULT_VPC,
     NYAYAFLOW_NODE3_NAME,
     NYAYAFLOW_NODE3_TAG,
     DigitalOceanAPIClient,
@@ -49,18 +48,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ADMIN = type("Admin", (), {"user_id": "adm_1", "username": "admin", "role": "admin", "tenant_id": "t1"})()
 
 
-def test_exact_user_blueprint_and_headless_import_isolation() -> None:
-    assert NYAYAFLOW_NODE3_BLUEPRINT == {
+def test_exact_user_blueprint_and_headless_import_isolation(monkeypatch) -> None:
+    monkeypatch.setenv("LOCALAI_FLEET_SSH_KEY_IDS", "100000011,100000012")
+    monkeypatch.setenv("LOCALAI_NYAYAFLOW_VPC_UUID", "00000000-0000-4000-8000-000000000001")
+    from services.do_api_client import build_nyayaflow_node3_blueprint
+    assert build_nyayaflow_node3_blueprint() == {
         "region": "blr1",
         "size": "s-2vcpu-2gb-amd",
         "image": "ubuntu-24-04-x64",
-        "ssh_keys": [61736052, 61313410],
+        "ssh_keys": [100000011, 100000012],
         "backups": False,
         "ipv6": False,
         "monitoring": True,
         "tags": ["NAYAY"],
         "user_data": "",
-        "vpc_uuid": "8edd299d-4543-4d62-a846-7f36444a8077",
+        "vpc_uuid": "00000000-0000-4000-8000-000000000001",
         "name": "ubuntu-s-2vcpu-2gb-amd-blr1",
     }
 
@@ -126,6 +128,8 @@ def test_nayay_droplet_is_immune_to_delete_and_node1_is_immune_to_power_off() ->
 
 def test_admin_toggle_on_creates_then_off_stops_then_on_restarts_without_duplicate(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("LOCALAI_NODE1_DROPLET_ID", "100000001")  # protected controller now comes from the environment
+    monkeypatch.setenv("LOCALAI_FLEET_SSH_KEY_IDS", "100000011,100000012")
+    monkeypatch.setenv("LOCALAI_NYAYAFLOW_VPC_UUID", "00000000-0000-4000-8000-000000000001")
     calls: List[Tuple[str, str, Dict[str, Any]]] = []
     live_droplets: List[Dict[str, Any]] = []
 
@@ -182,7 +186,8 @@ def test_admin_toggle_on_creates_then_off_stops_then_on_restarts_without_duplica
     assert r_on1["droplet_id"] == "888999000"
     create_calls = [c for c in calls if c[0] == "POST" and c[1].endswith("/droplets")]
     assert len(create_calls) == 1
-    assert create_calls[0][2] == NYAYAFLOW_NODE3_BLUEPRINT
+    from services.do_api_client import build_nyayaflow_node3_blueprint
+    assert create_calls[0][2] == build_nyayaflow_node3_blueprint()
 
     store.update_state(bootstrapped=1, power_status="active")
 

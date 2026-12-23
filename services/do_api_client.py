@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 from services.safe_http import urlopen_no_redirect
@@ -58,22 +59,58 @@ def resolve_node1_droplet_id(explicit: Any = None) -> str:
 
 NYAYAFLOW_NODE3_TAG = "NAYAY"
 NYAYAFLOW_NODE3_NAME = "ubuntu-s-2vcpu-2gb-amd-blr1"
-NYAYAFLOW_NODE3_DEFAULT_VPC = "8edd299d-4543-4d62-a846-7f36444a8077"
 NYAYAFLOW_PROTECTED_TAGS = frozenset({NYAYAFLOW_NODE3_TAG, "nayay", "klingua-nyayaflow"})
 
 NYAYAFLOW_NODE3_BLUEPRINT: Dict[str, Any] = {
     "region": "blr1",
     "size": "s-2vcpu-2gb-amd",
     "image": "ubuntu-24-04-x64",
-    "ssh_keys": [61736052, 61313410],
+    "ssh_keys": [],  # filled from LOCALAI_FLEET_SSH_KEY_IDS by build_nyayaflow_node3_blueprint()
     "backups": False,
     "ipv6": False,
     "monitoring": True,
     "tags": [NYAYAFLOW_NODE3_TAG],
     "user_data": "",
-    "vpc_uuid": NYAYAFLOW_NODE3_DEFAULT_VPC,
+    "vpc_uuid": "",  # filled from LOCALAI_NYAYAFLOW_VPC_UUID by build_nyayaflow_node3_blueprint()
     "name": NYAYAFLOW_NODE3_NAME,
 }
+
+
+_SSH_KEY_ID_RE = re.compile(r"^(?:\d{1,12}|[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){15,31})$")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def parse_ssh_key_ids(raw: Any) -> List[Any]:
+    """Parses DigitalOcean SSH key ids (numeric) or fingerprints from a list or a comma/space separated string."""
+    items = raw.replace(",", " ").split() if isinstance(raw, str) else [str(x) for x in (raw or ())]
+    out: List[Any] = []
+    for item in (i.strip() for i in items):
+        if not item:
+            continue
+        if not _SSH_KEY_ID_RE.fullmatch(item):
+            raise ValueError(f"Invalid DigitalOcean SSH key id/fingerprint: {item!r}")
+        out.append(int(item) if item.isdigit() else item)
+    return out
+
+
+def resolve_fleet_ssh_key_ids(explicit: Any = None) -> List[Any]:
+    """SSH key ids for fleet droplets: explicit argument, else `LOCALAI_FLEET_SSH_KEY_IDS`, else [] (no hardcoded default)."""
+    given = parse_ssh_key_ids(explicit) if explicit else []
+    return given or parse_ssh_key_ids(os.environ.get("LOCALAI_FLEET_SSH_KEY_IDS", ""))
+
+
+def resolve_nyayaflow_vpc_uuid(explicit: Any = None) -> str:
+    """VPC for NyayaFlow Node 3: explicit argument, else `LOCALAI_NYAYAFLOW_VPC_UUID`, else "" (invalid values are ignored)."""
+    cand = str(explicit if explicit is not None else "").strip() or os.environ.get("LOCALAI_NYAYAFLOW_VPC_UUID", "").strip()
+    return cand if _UUID_RE.fullmatch(cand) else ""
+
+
+def build_nyayaflow_node3_blueprint() -> Dict[str, Any]:
+    """The Node 3 blueprint with the account-specific SSH keys and VPC taken from the environment at call time."""
+    spec = dict(NYAYAFLOW_NODE3_BLUEPRINT)
+    spec["ssh_keys"] = resolve_fleet_ssh_key_ids()
+    spec["vpc_uuid"] = resolve_nyayaflow_vpc_uuid()
+    return spec
 
 
 def extract_droplet_ipv4_set(droplet: Dict[str, Any]) -> set[str]:
@@ -979,10 +1016,11 @@ class DigitalOceanAPIClient:
     ) -> Dict[str, Any]:
         """
         Idempotently returns the existing `NAYAY` Droplet or provisions it using the exact
-        `NYAYAFLOW_NODE3_BLUEPRINT` (`blr1`, `s-2vcpu-2gb-amd`, `ubuntu-24-04-x64`, VPC `8edd299d-...`).
+        `NYAYAFLOW_NODE3_BLUEPRINT` (`blr1`, `s-2vcpu-2gb-amd`, `ubuntu-24-04-x64`) plus the SSH keys and VPC from
+        `LOCALAI_FLEET_SSH_KEY_IDS` / `LOCALAI_NYAYAFLOW_VPC_UUID`. Creation fails closed when either is missing.
         """
         require_admin(current_user)
-        spec = dict(NYAYAFLOW_NODE3_BLUEPRINT)
+        spec = build_nyayaflow_node3_blueprint()
         if blueprint:
             spec.update(blueprint)
         if not dry_run:
@@ -993,6 +1031,16 @@ class DigitalOceanAPIClient:
             )
             if existing is not None:
                 return {"ok": True, "created": False, "status": 200, "droplet": existing}
+            if not [k for k in (spec.get("ssh_keys") or []) if str(k).strip()]:
+                raise ValueError(
+                    "Refusing to create NyayaFlow Node 3: no SSH keys configured (a droplet without keys gets a root "
+                    "password by email). Set LOCALAI_FLEET_SSH_KEY_IDS (see scripts/fleet.env.example)."
+                )
+            if not str(spec.get("vpc_uuid") or "").strip():
+                raise ValueError(
+                    "Refusing to create NyayaFlow Node 3: LOCALAI_NYAYAFLOW_VPC_UUID is not set (it would land in the "
+                    "region's default VPC, away from the controller). See scripts/fleet.env.example."
+                )
             for tg in (spec.get("tags") or [NYAYAFLOW_NODE3_TAG]):
                 self.ensure_tag_exists(current_user=current_user, tag_name=str(tg))
 

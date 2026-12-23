@@ -51,6 +51,7 @@ from services.do_api_client import (
     DEFAULT_NODE1_PUBLIC_IP,
     DigitalOceanAPIClient,
     extract_droplet_public_ipv4,
+    resolve_fleet_ssh_key_ids,
 )
 from services.do_cloud_controller import get_node_role
 from services.fleet_code_deployer import (
@@ -600,7 +601,7 @@ class EphemeralGpuLease:
         api_token: str,
         node1_droplet_id: Any,
         fleet_ssh_key_path: str = "/root/.ssh/id_ed25519_klingua_fleet",
-        fleet_ssh_key_ids: Sequence[Any] = (61736052, 61313410),
+        fleet_ssh_key_ids: Optional[Sequence[Any]] = None,
         snapshot_name: str = DEFAULT_H100_SNAPSHOT_NAME,
         node1_ip: str = DEFAULT_NODE1_PUBLIC_IP,
         nyayaflow_droplet_id: Any = "",
@@ -619,7 +620,8 @@ class EphemeralGpuLease:
         self.api_token = api_token
         self.node1_droplet_id = node1_droplet_id
         self.fleet_ssh_key_path = fleet_ssh_key_path
-        self.fleet_ssh_key_ids = list(fleet_ssh_key_ids)
+        # No hardcoded default: LOCALAI_FLEET_SSH_KEY_IDS (comma separated). Empty -> provisioning refuses.
+        self.fleet_ssh_key_ids = resolve_fleet_ssh_key_ids(fleet_ssh_key_ids)
         self.snapshot_name = snapshot_name
         self.node1_ip = node1_ip
         self.nyayaflow_droplet_id = nyayaflow_droplet_id
@@ -825,7 +827,7 @@ def run_ephemeral_gpu_translation_job(
     api_token: str,
     node1_droplet_id: Any,
     fleet_ssh_key_path: str = "/root/.ssh/id_ed25519_klingua_fleet",
-    fleet_ssh_key_ids: Sequence[Any] = (61736052, 61313410),
+    fleet_ssh_key_ids: Optional[Sequence[Any]] = None,
     snapshot_name: str = DEFAULT_H100_SNAPSHOT_NAME,
     node1_ip: str = DEFAULT_NODE1_PUBLIC_IP,
     nyayaflow_droplet_id: Any = "",

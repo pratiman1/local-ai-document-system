@@ -103,8 +103,8 @@ globally routable IPv4 is committed; fixtures use RFC 5737 documentation ranges)
   the old addresses as known to attackers: keep SSH key-only (`PasswordAuthentication no`), restrict 22/8501 in the DigitalOcean Cloud
   Firewall, and consider a DigitalOcean Reserved IP so the public address can be swapped without rebuilding. Rewriting history needs a
   force-push to the public repo and is deliberately not done here.
-- Still in code and not addressed here (identifiers, not credentials, but they help target an account): the NyayaFlow VPC UUID, SSH key
-  ids and the H100 snapshot name in `services/do_api_client.py`.
+- Still in code and not addressed here (identifiers, not credentials, but they help target an account): the H100 snapshot name in
+  `services/do_api_client.py`.
 
 ## Protected controller droplet id is configuration, not code
 
@@ -117,6 +117,14 @@ The Node 1 droplet id used to be the default of `LOCALAI_NODE1_DROPLET_ID` in `w
 - The orphan watchdog prints `LOCALAI_NODE1_DROPLET_ID_not_set_or_not_numeric` and exits 2 (systemd shows the unit failed) instead of sweeping.
 - Ephemeral-GPU destroy was already fail-closed.
 Use the id of the CURRENT production controller. The old value is still in git history; treat it as public.
+
+## SSH key ids and NyayaFlow VPC are configuration, not code
+
+`LOCALAI_FLEET_SSH_KEY_IDS` (comma separated DigitalOcean key ids or fingerprints; `doctl compute ssh-key list`) and
+`LOCALAI_NYAYAFLOW_VPC_UUID` (`doctl vpcs list`) replace the literals that were in `services/`. Put them in `/etc/localai/fleet.env`
+(template: `scripts/fleet.env.example`) **before deploying**. When missing, creating an ephemeral H100 worker or NyayaFlow Node 3 is refused
+with an error naming the variable (a droplet without SSH keys gets a root password by email; Node 3 without the VPC would land away from the
+controller). Existing droplets, power on/off and the watchdog are unaffected. Old ids remain in git history; treat them as public.
 
 ## Outbound HTTP: redirects are no longer followed blindly
 
