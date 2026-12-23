@@ -9117,7 +9117,7 @@ def _render_admin_governance_tab(
                                 repo_root=PROJECT_ROOT,
                                 storage_root=_nf_storage_root,
                                 do_api_token=_pat_nf,
-                                node1_droplet_id=os.environ.get("LOCALAI_NODE1_DROPLET_ID", "625526865"),
+                                node1_droplet_id=os.environ.get("LOCALAI_NODE1_DROPLET_ID", ""),
                                 inference_secrets=_inf_nf,
                             )
                         except Exception as _nf_off_exc:
@@ -9137,7 +9137,7 @@ def _render_admin_governance_tab(
                                 repo_root=PROJECT_ROOT,
                                 storage_root=_nf_storage_root,
                                 do_api_token=_pat_nf,
-                                node1_droplet_id=os.environ.get("LOCALAI_NODE1_DROPLET_ID", "625526865"),
+                                node1_droplet_id=os.environ.get("LOCALAI_NODE1_DROPLET_ID", ""),
                                 inference_secrets=_inf_nf,
                             )
                         except Exception as _nf_on_exc:

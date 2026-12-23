@@ -136,7 +136,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
 
     # 2. Block when target ID == node1_droplet_id
     with pytest.raises(PermissionError, match="Node 1 controller ID"):
-        client.destroy_droplet_verified(current_user=ADMIN_USER, droplet_id=625526865, node1_droplet_id=625526865)
+        client.destroy_droplet_verified(current_user=ADMIN_USER, droplet_id=100000001, node1_droplet_id=100000001)
     assert delete_issued == []
 
     # 3. Block when live droplet IPv4 set contains Node 1 IP (`203.0.113.10`)
@@ -145,7 +145,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
         client.destroy_droplet_verified(
             current_user=ADMIN_USER,
             droplet_id=999111222,
-            node1_droplet_id=625526865,
+            node1_droplet_id=100000001,
             node1_ip="203.0.113.10",
         )
     assert delete_issued == []
@@ -156,7 +156,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
         client.destroy_droplet_verified(
             current_user=ADMIN_USER,
             droplet_id=999111222,
-            node1_droplet_id=625526865,
+            node1_droplet_id=100000001,
             nyayaflow_droplet_id="777888999",
             nyayaflow_server_host="10.122.0.99",
         )
@@ -168,7 +168,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
         client.destroy_droplet_verified(
             current_user=ADMIN_USER,
             droplet_id=999111222,
-            node1_droplet_id=625526865,
+            node1_droplet_id=100000001,
         )
     assert delete_issued == []
 
@@ -178,7 +178,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
         client.destroy_droplet_verified(
             current_user=ADMIN_USER,
             droplet_id=999111222,
-            node1_droplet_id=625526865,
+            node1_droplet_id=100000001,
         )
     assert delete_issued == []
 
@@ -187,7 +187,7 @@ def test_destroy_droplet_verified_enforces_all_four_hard_guards() -> None:
     res = client.destroy_droplet_verified(
         current_user=ADMIN_USER,
         droplet_id=999111222,
-        node1_droplet_id=625526865,
+        node1_droplet_id=100000001,
         node1_ip="203.0.113.10",
         nyayaflow_droplet_id="777888999",
         nyayaflow_server_host="10.122.0.99",
@@ -206,7 +206,7 @@ def test_destroy_droplet_verified_treats_404_as_idempotent_success() -> None:
     res = client.destroy_droplet_verified(
         current_user=ADMIN_USER,
         droplet_id=999111222,
-        node1_droplet_id=625526865,
+        node1_droplet_id=100000001,
     )
     assert res["ok"] is True
     assert res["status"] == 404
@@ -263,6 +263,6 @@ def test_unset_node1_ip_is_loud_but_other_guards_still_block(monkeypatch, caplog
     with caplog.at_level(logging.WARNING, logger="services.do_api_client"):
         with pytest.raises(PermissionError, match="missing required tag"):
             client.destroy_droplet_verified(
-                current_user=ADMIN_USER, droplet_id=999111222, node1_droplet_id=625526865, node1_ip="",
+                current_user=ADMIN_USER, droplet_id=999111222, node1_droplet_id=100000001, node1_ip="",
             )
     assert any("Node 1 IP check is OFF" in r.getMessage() for r in caplog.records)

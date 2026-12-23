@@ -350,7 +350,7 @@ def test_watchdog_10m_boot_grace_orphan_stall_and_wallclock_sweeps(tmp_path: Pat
     sweep = run_watchdog_sweep(
         client=client,
         ledger=ledger,
-        node1_droplet_id=625526865,
+        node1_droplet_id=100000001,
         now_utc=now,
     )
     assert sweep["ok"] is True
