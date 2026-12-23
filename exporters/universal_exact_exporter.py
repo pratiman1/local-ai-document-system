@@ -904,6 +904,43 @@ def _extract_ocr_block_regions(
     return regions
 
 
+def _split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequence[str]) -> List[str]:
+    """
+    Shares translated page text across regions in reading order, in proportion to how much source text
+    each region held, so no small region is crammed with text (and shrunk) while a large one stays empty.
+    Splits only between sentences. Returns one string per region ("" when there are too few sentences).
+    """
+    units: List[Tuple[int, str]] = []
+    for p_idx, para in enumerate(paragraphs):
+        units.extend((p_idx, s.strip()) for s in re.split(r"(?<=[.!?।॥])\s+", para) if s.strip())
+    count = len(region_sources)
+    weights = [max(1, len(t.strip())) for t in region_sources]
+    total_weight = float(sum(weights))
+    total_chars = float(sum(len(u) for _, u in units))
+    out: List[str] = []
+    taken = 0
+    used_chars = 0
+    cum_weight = 0
+    for r_idx, weight in enumerate(weights):
+        cum_weight += weight
+        target = total_chars * cum_weight / total_weight
+        keep_back = count - r_idx - 1
+        chunk = ""
+        last_para = -1
+        while taken < len(units):
+            p_idx, unit = units[taken]
+            is_last = r_idx == count - 1
+            # Take at least one sentence, then stop once the next one sits mostly past this region's share.
+            if chunk and not is_last and (used_chars + len(unit) / 2.0 > target or len(units) - taken <= keep_back):
+                break
+            chunk += ("" if not chunk else ("\n" if p_idx != last_para else " ")) + unit
+            last_para = p_idx
+            used_chars += len(unit)
+            taken += 1
+        out.append(chunk)
+    return out
+
+
 # ------------------------------------------------------------------
 # 2. Digital & Scanned PDF Exact Copy Exporter
 # ------------------------------------------------------------------
@@ -1247,26 +1284,12 @@ def export_exact_pdf_copy(
                     lines_alt = [pr.strip() for pr in page_txt.splitlines() if pr.strip()]
                     if len(lines_alt) > len(paras):
                         paras = lines_alt
-                if len(paras) < len(regs) and page_txt.strip():
-                    # Distribute sentences proportionally so trailing regions NEVER stay empty/English
-                    sents = [s.strip() for s in re.split(r"(?<=[.!?।॥])\s+", page_txt.strip()) if s.strip()]
-                    if len(sents) >= len(regs):
-                        chunk = max(1, len(sents) // len(regs))
-                        paras = [
-                            " ".join(sents[i * chunk : (i + 1) * chunk if i < len(regs) - 1 else len(sents)])
-                            for i in range(len(regs))
-                        ]
+                if len(paras) != len(regs):
+                    paras = _split_text_by_region_size(paras, [str(r.get("text") or "") for r in regs])
                 for r_idx, reg in enumerate(regs):
                     rid = str(reg["region_id"])
-                    if rid not in missing_rids:
-                        continue
-                    if r_idx < len(paras):
+                    if rid in missing_rids:
                         region_map[rid] = paras[r_idx]
-                    else:
-                        region_map[rid] = ""
-                last_id = str(regs[-1]["region_id"])
-                if len(paras) > len(regs) and last_id in missing_rids:
-                    region_map[last_id] = "\n".join(paras[len(regs) - 1 :])
 
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
