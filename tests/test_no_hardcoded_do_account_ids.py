@@ -24,7 +24,7 @@ from services.do_api_client import (
 ROOT = Path(__file__).resolve().parent.parent
 ADMIN = type("Admin", (), {"user_id": "usr_admin", "username": "admin", "role": "admin", "tenant_id": "t1"})()
 # Built at runtime so this file does not contain the literals it forbids.
-OLD_LITERALS = ["".join(["6173", "6052"]), "".join(["6131", "3410"]), "".join(["8edd299d", "-4543"])]
+OLD_LITERALS = ["".join(["6173", "6052"]), "".join(["6131", "3410"]), "".join(["8edd299d", "-4543"]), "".join(["17977", "55598147"])]
 VPC = "00000000-0000-4000-8000-000000000001"
 
 

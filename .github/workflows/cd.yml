@@ -72,6 +72,22 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Render and validate fleet configuration (from repository variables)
+        id: fleet
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          LOCALAI_NODE1_DROPLET_ID: ${{ vars.LOCALAI_NODE1_DROPLET_ID }}
+          LOCALAI_NODE1_PUBLIC_IP: ${{ vars.LOCALAI_NODE1_PUBLIC_IP }}
+          LOCALAI_FLEET_SSH_KEY_IDS: ${{ vars.LOCALAI_FLEET_SSH_KEY_IDS }}
+          LOCALAI_NYAYAFLOW_VPC_UUID: ${{ vars.LOCALAI_NYAYAFLOW_VPC_UUID }}
+          LOCALAI_H100_SNAPSHOT_NAME: ${{ vars.LOCALAI_H100_SNAPSHOT_NAME }}
+          LOCALAI_NYAYAFLOW_DROPLET_ID: ${{ vars.LOCALAI_NYAYAFLOW_DROPLET_ID }}
+          LOCALAI_NYAYAFLOW_HOST: ${{ vars.LOCALAI_NYAYAFLOW_HOST }}
+        run: |
+          set -euo pipefail
+          python3 scripts/render_fleet_env.py > "$RUNNER_TEMP/fleet.env.lines"
+          echo "b64=$(base64 -w0 < "$RUNNER_TEMP/fleet.env.lines")" >> "$GITHUB_OUTPUT"
+
       - name: Deploy over SSH (exact commit, auto-rollback on failed health check)
         if: steps.check_secrets.outputs.configured == 'true'
         env:
@@ -84,6 +100,7 @@ jobs:
           DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
           TARGET_BRANCH: ${{ steps.target.outputs.branch }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
+          FLEET_ENV_B64: ${{ steps.fleet.outputs.b64 }}
         run: |
           set -euo pipefail
           mkdir -p ~/.ssh
@@ -99,5 +116,5 @@ jobs:
           fi
           ssh -i ~/.ssh/deploy_key -p "$DEPLOY_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes \
             "$DEPLOY_USER@$DEPLOY_HOST" \
-            bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" "$TARGET_SHA" \
+            env "FLEET_ENV_B64=$FLEET_ENV_B64" bash -s -- "$DEPLOY_PATH" "$TARGET_BRANCH" "$DEPLOY_SERVICE" "$TARGET_SHA" \
             < scripts/deploy_remote.sh

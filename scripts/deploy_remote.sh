@@ -68,9 +68,13 @@ git merge --ff-only "$TARGET_SHA"
 NEW_SHA="$(git rev-parse HEAD)"
 log "deploying commit: ${NEW_SHA}"
 
+FLEET_CHANGED=0
+SYNC_COPY="$(mktemp)"
+
 rollback() {
   log "ROLLBACK to ${PREV_SHA}"
   git reset --hard "$PREV_SHA"
+  if [ "$FLEET_CHANGED" = "1" ]; then SUDO="$SUDO" bash "$SYNC_COPY" --restore || true; fi
   $SUDO systemctl restart "$SERVICE" || true
   if wait_healthy; then
     log "rollback healthy on ${PREV_SHA}"
@@ -92,6 +96,20 @@ if [ -x "./venv/bin/pip" ] && [ -f requirements-server.txt ]; then
     exit 1
   fi
   rm -f "$CONSTRAINTS"
+fi
+
+# Fleet configuration (account ids) from GitHub variables -> /etc/localai/fleet.env, plus the systemd drop-in that
+# makes the service read it. FLEET_ENV_B64 is optional; without it only the drop-in is ensured.
+if [ -f scripts/sync_fleet_env.sh ]; then
+  cp scripts/sync_fleet_env.sh "$SYNC_COPY"
+  if ! SYNC_OUT="$(FLEET_ENV_B64="${FLEET_ENV_B64:-}" SUDO="$SUDO" bash "$SYNC_COPY" "$SERVICE" 2>&1)"; then
+    printf '%s\n' "$SYNC_OUT"
+    log "ERROR: fleet configuration sync failed; reverting code, service left untouched"
+    git reset --hard "$PREV_SHA"
+    exit 1
+  fi
+  printf '%s\n' "$SYNC_OUT"
+  if grep -q 'fleet-env\] updated' <<<"$SYNC_OUT"; then FLEET_CHANGED=1; fi
 fi
 
 if [ -f scripts/localai-streamlit-gpu.service ] && [ "${SYNC_UNIT:-0}" = "1" ]; then

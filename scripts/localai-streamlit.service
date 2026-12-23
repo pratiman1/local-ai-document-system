@@ -6,6 +6,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/local-ai-document-system
+# Account identifiers (droplet id, SSH key ids, VPC, snapshot name) live outside the repo; deploy keeps this file in sync
+# from GitHub variables (see docs/ONE_CLICK_DEPLOY.md). The leading "-" keeps the unit startable if it is absent.
+EnvironmentFile=-/etc/localai/fleet.env
 Environment="APP_EXECUTION_MODE=server"
 # Bind address: 0.0.0.0 keeps today's behaviour. scripts/harden_exposure.sh --close-8501 switches it to
 # 127.0.0.1 through a systemd drop-in (survives unit re-sync) once HTTPS via nginx is verified.

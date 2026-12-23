@@ -41,7 +41,9 @@ DO_API_BASE = "https://api.digitalocean.com/v2"
 
 EPHEMERAL_GPU_TAG = "klingua-ephemeral-gpu"
 EPHEMERAL_GPU_NAME_PREFIX = "klingua-ephemeral-gpu-"
-DEFAULT_H100_SNAPSHOT_NAME = "snapshots-gpu-h100x1-80gb-nyc2-1797755598147"
+# Exact name of the golden H100 droplet snapshot. Account specific, so it is configuration (fleet.env), not code.
+# Empty -> resolve_snapshot_by_name() refuses ("Snapshot exact_name must not be empty") instead of guessing.
+DEFAULT_H100_SNAPSHOT_NAME = os.environ.get("LOCALAI_H100_SNAPSHOT_NAME", "").strip()
 DEFAULT_H100_SIZE_SLUG = "gpu-h100x1-80gb"
 # Public IPv4 of the protected controller droplet. Deliberately NOT hardcoded (this repo is public):
 # set LOCALAI_NODE1_PUBLIC_IP in the service environment (see scripts/fleet.env.example).
