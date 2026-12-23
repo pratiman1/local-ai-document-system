@@ -157,7 +157,12 @@ def test_rendered_config_passes_real_nginx_syntax_check(stage: str, tmp_path: Pa
     conf = (conf.replace("/etc/letsencrypt/live/app.example.com/fullchain.pem", str(crt))
                 .replace("/etc/letsencrypt/live/app.example.com/privkey.pem", str(key))
                 .replace("/var/log/nginx/localai.access.log", str(tmp_path / "access.log"))
-                .replace("root /var/www/html;", f"root {tmp_path};"))
+                .replace("root /var/www/html;", f"root {tmp_path};")
+                # `nginx -t` really binds its listeners; an unprivileged user (CI, laptops) cannot bind 80/443.
+                # Only the port numbers change, so every directive is still parsed exactly as in production.
+                .replace("listen 80;", "listen 18080;")
+                .replace("listen 443 ssl http2;", "listen 18443 ssl http2;"))
+    assert "listen 18080;" in conf and ("listen 18443 ssl http2;" in conf) == (stage == "https")
     site = tmp_path / "site.conf"
     site.write_text(conf)
     main = tmp_path / "nginx.conf"
