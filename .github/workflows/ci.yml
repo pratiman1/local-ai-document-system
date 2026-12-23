@@ -145,6 +145,7 @@ jobs:
             tests/test_ephemeral_fleet_safety.py \
             tests/test_commit_c_ephemeral_orchestrator.py \
             tests/test_exact_pdf_text_distribution.py \
+            tests/test_pdf_alignment_from_lines.py \
             tests/test_commit_d_nyayaflow_node3.py \
             tests/test_editorial_do_pipeline.py \
             tests/test_editorial_book_studio.py \

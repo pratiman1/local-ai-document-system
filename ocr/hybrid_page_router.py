@@ -149,6 +149,51 @@ def _int_color_to_rgb(color_int: int) -> Tuple[float, float, float]:
     return (round(r, 4), round(g, 4), round(b, 4))
 
 
+def _alignment_from_lines(
+    line_boxes: Sequence[Sequence[float]], *, rtl: bool = False, tol: float = 1.5
+) -> Optional[str]:
+    """Alignment shown by the line edges, or None when they do not settle it."""
+
+    def _spread(values: Sequence[float]) -> float:
+        return max(values) - min(values)
+
+    starts = [float(lb[0]) for lb in line_boxes]
+    ends = [float(lb[2]) for lb in line_boxes]
+    # The first line may be indented and the last line may stop short.
+    start_spread = _spread(starts)
+    if len(starts) > 2:
+        start_spread = min(start_spread, _spread(starts[1:]))
+    # Justified lines end exactly on the edge; ragged lines only come close.
+    if len(ends) > 2 and start_spread <= 1.0 and _spread(ends[:-1]) <= 1.0:
+        return "justify"
+    # Otherwise the steadiest of left edge, right edge and centre wins (ties: reading side).
+    mids = [(a + b) / 2.0 for a, b in zip(starts, ends)]
+    spreads = {"left": start_spread, "right": _spread(ends), "center": _spread(mids)}
+    order = ("right", "left", "center") if rtl else ("left", "right", "center")
+    best = min(order, key=lambda name: round(spreads[name], 1))
+    return best if spreads[best] <= tol else None
+
+
+def _align_single_lines_with_peers(regions: Sequence[Dict[str, Any]], tol: float = 1.5) -> None:
+    """
+    PyMuPDF often returns each line of right-aligned or centred text as its own block.
+    A one-line block that shares an edge with its neighbours takes that alignment.
+    """
+    boxes = [r["bbox"] for r in regions]
+    for region in regions:
+        if region.pop("line_count", 0) != 1:
+            continue
+        x0, _y0, x1, _y1 = region["bbox"]
+        # A neighbour with the very same extent says nothing about which edge is aligned.
+        others = [b for b in boxes if abs(b[0] - x0) > tol or abs(b[2] - x1) > tol]
+        if any(abs(b[0] - x0) <= tol for b in others):
+            region["alignment"] = "left"
+        elif any(abs(b[2] - x1) <= tol for b in others):
+            region["alignment"] = "right"
+        elif any(abs((b[0] + b[2]) - (x0 + x1)) <= 2 * tol for b in others):
+            region["alignment"] = "center"
+
+
 def infer_block_alignment(
     bbox: Tuple[float, float, float, float],
     page_w: float,
@@ -167,17 +212,12 @@ def infer_block_alignment(
     block_w = max(1.0, x1 - x0)
     width_ratio = block_w / pw
 
-    # 1. Multi-line justify detection: non-final lines reach both left & right edges of block
-    if line_boxes and len(line_boxes) >= 2 and width_ratio >= 0.42:
-        non_last = line_boxes[:-1]
-        if len(non_last) >= 1:
-            aligned_both = sum(
-                1
-                for lb in non_last
-                if abs(float(lb[0]) - x0) <= 10.0 and abs(float(lb[2]) - x1) <= 12.0
-            )
-            if aligned_both / float(len(non_last)) >= 0.75:
-                return "justify"
+    # 1. Two or more lines: the line edges show the alignment directly, wherever
+    # the block sits on the page (a right-hand column is usually left-aligned).
+    if line_boxes and len(line_boxes) >= 2:
+        from_lines = _alignment_from_lines(line_boxes, rtl=rtl)
+        if from_lines:
+            return from_lines
 
     # 2. Centered block: symmetric margins on a narrower-than-full-width block
     if width_ratio < 0.78 and abs(left_margin - right_margin) <= max(18.0, pw * 0.04):
@@ -190,8 +230,12 @@ def infer_block_alignment(
     return "right" if rtl else "left"
 
 
-def _infer_alignment(bbox: Tuple[float, float, float, float], page_w: float) -> str:
-    return infer_block_alignment(bbox, page_w)
+def _infer_alignment(
+    bbox: Tuple[float, float, float, float],
+    page_w: float,
+    line_boxes: Optional[Sequence[Sequence[float]]] = None,
+) -> str:
+    return infer_block_alignment(bbox, page_w, line_boxes=line_boxes)
 
 
 def _extract_graphic_obstacles(page: pymupdf.Page) -> List[Dict[str, Any]]:
@@ -298,7 +342,8 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
         avg_fs = round(sum(font_sizes) / max(1, len(font_sizes)), 2) if font_sizes else 11.0
         primary_color = colors[0] if colors else (0.0, 0.0, 0.0)
-        align = _infer_alignment((bbox[0], bbox[1], bbox[2], bbox[3]), page_w)
+        line_boxes = [ln["bbox"] for ln in lines if any(sp.get("text", "").strip() for sp in ln.get("spans", []))]
+        align = _infer_alignment((bbox[0], bbox[1], bbox[2], bbox[3]), page_w, line_boxes)
 
         # Paragraph-aware structure: unwrap visual line wraps, keep first-line indents & spacing
         try:
@@ -338,7 +383,10 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "bold": is_bold,
             "color_rgb": list(primary_color),
             "alignment": align,
+            "line_count": len(line_boxes),
         })
+
+    _align_single_lines_with_peers(text_regions)
 
     # Step 4 (Bullet-Block Integrity): merge detached bullet-only glyphs (`•`, `●`, `▪`, `–`, `-`)
     # with the immediately adjacent text block on the same baseline so bullets NEVER detach!
