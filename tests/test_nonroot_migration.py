@@ -153,6 +153,12 @@ def test_sudoers_template_is_narrow():
     assert "__HELPER__" in text and "restart __SERVICE__" in text
 
 
+def test_deploy_user_may_restart_the_health_sidecar():
+    """The deploy script ignores a failed sidecar restart, so a missing rule would leave it on old code silently."""
+    assert "$SUDO systemctl try-restart localai-health" in (REPO / "scripts" / "deploy_remote.sh").read_text()
+    assert "__SYSTEMCTL__ try-restart localai-health," in SUDOERS_TMPL.read_text()
+
+
 def test_harden_is_reversible(box):
     assert box.run("apply", "--yes").returncode == 0
     assert box.run("harden").returncode == 0

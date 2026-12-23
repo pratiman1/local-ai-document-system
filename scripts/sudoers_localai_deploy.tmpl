@@ -1,11 +1,12 @@
 # /etc/sudoers.d/localai-deploy  (installed and validated with visudo -cf by scripts/migrate_to_nonroot.sh)
-# The non-root service user may run ONLY these exact commands as root: restart its own service, the
-# helper that merges /etc/localai/fleet.env, and Ollama lifecycle control. Nothing else.
+# The non-root service user may run ONLY these exact commands as root: restart its own service and the
+# health sidecar, the helper that merges /etc/localai/fleet.env, and Ollama lifecycle control. Nothing else.
 # __APP_USER__ / __SERVICE__ / __SYSTEMCTL__ / __JOURNALCTL__ / __HELPER__ are filled in by the migration script.
 Defaults:__APP_USER__ env_keep += "FLEET_ENV_B64"
 __APP_USER__ ALL=(root) NOPASSWD: __SYSTEMCTL__ restart __SERVICE__, \
     __SYSTEMCTL__ is-active --quiet __SERVICE__, \
     __SYSTEMCTL__ list-unit-files --type=service --no-legend --no-pager, \
+    __SYSTEMCTL__ try-restart localai-health, \
     __SYSTEMCTL__ daemon-reload, \
     __JOURNALCTL__ -u __SERVICE__ -n 40 --no-pager, \
     __HELPER__ __SERVICE__, \
