@@ -53,7 +53,7 @@ from services.do_api_client import (
     extract_droplet_public_ipv4,
     resolve_fleet_ssh_key_ids,
 )
-from services.do_cloud_controller import get_node_role
+from services.do_cloud_controller import DO_ALLOWED_REGIONS, get_node_role
 from services.fleet_code_deployer import (
     build_remote_python_exec_arg,
     build_ssh_base_argv,
@@ -583,6 +583,18 @@ def rescue_worker_checkpoints_over_ssh(
         return {"ok": False, "rescued_files": [], "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _candidate_regions(snapshot_regions: Sequence[Any]) -> List[str]:
+    """Regions holding the snapshot that the fleet client accepts, with nyc2 (the home region) first."""
+    usable = [str(r) for r in snapshot_regions if str(r) in DO_ALLOWED_REGIONS]
+    if not usable:
+        return [str(snapshot_regions[0])]
+    return sorted(usable, key=lambda r: r != "nyc2")
+
+
+def _is_size_unavailable(create_res: Dict[str, Any]) -> bool:
+    return create_res.get("status") == 422 and "not available in this region" in str(create_res.get("error") or "").lower()
+
+
 class EphemeralGpuLease:
     """
     Commit 3: Shared Multi-Book H100 Session Lease.
@@ -663,7 +675,8 @@ class EphemeralGpuLease:
         snap = self.client.resolve_snapshot_by_name(current_user=self.admin_actor, exact_name=self.snapshot_name)
         snap_id = str(snap["id"])
         snap_regions = list(snap.get("regions") or ["nyc2"])
-        target_region = "nyc2" if "nyc2" in snap_regions else str(snap_regions[0])
+        regions = _candidate_regions(snap_regions)
+        target_region = regions[0]
 
         self.run_ledger.create_run(
             run_id=self.run_id,
@@ -687,17 +700,31 @@ class EphemeralGpuLease:
                 "message": f"Provisioning ephemeral H100 80GB worker from snapshot {snap_id} ({target_region})...",
             })
 
-        create_res = self.client.create_ephemeral_gpu_droplet(
-            current_user=self.admin_actor,
-            name=self.droplet_name,
-            snapshot_id=snap_id,
-            ssh_keys=list(self.fleet_ssh_key_ids),
-            region=target_region,
-            size_slug=DEFAULT_H100_SIZE_SLUG,
-        )
+        for idx, target_region in enumerate(regions):
+            create_res = self.client.create_ephemeral_gpu_droplet(
+                current_user=self.admin_actor,
+                name=self.droplet_name,
+                snapshot_id=snap_id,
+                ssh_keys=list(self.fleet_ssh_key_ids),
+                region=target_region,
+                size_slug=DEFAULT_H100_SIZE_SLUG,
+            )
+            # Only a clean "no capacity here" refusal is retried: nothing was created, so nothing can leak.
+            if create_res.get("ok") or not _is_size_unavailable(create_res) or idx + 1 == len(regions):
+                break
+            if self.progress_cb:
+                self.progress_cb({
+                    "fraction": 0.02,
+                    "stage_num": 1,
+                    "completed_pages": 0,
+                    "total_pages": self.total_pages_hint,
+                    "message": f"No H100 free in {target_region}; trying {regions[idx + 1]}...",
+                })
         if not create_res.get("ok"):
             self.run_ledger.update_run(self.run_id, status="failed_create", incident_note=str(create_res.get("error") or ""))
-            raise RuntimeError(f"Failed to provision ephemeral H100 droplet: {create_res}")
+            raise RuntimeError(
+                f"Failed to provision ephemeral H100 droplet (regions tried: {', '.join(regions[:idx + 1])}): {create_res}"
+            )
 
         self.droplet_id = int(((create_res.get("data") or {}).get("droplet") or {}).get("id") or 0)
         if not self.droplet_id:
