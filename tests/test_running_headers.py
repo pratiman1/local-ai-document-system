@@ -212,3 +212,13 @@ def test_header_and_first_title_of_a_contents_page_are_told_apart(saved_header, 
         words = out[3].get_text("text", clip=pymupdf.Rect(0, HEADER_TOP - 5, 612, HEADER_TOP + 20)).split()
         assert words == drawn_header.split()
         assert out[3].get_text().count("अध्याय") == 6
+
+
+def test_title_that_repeats_the_header_and_was_translated_once_stays_with_the_title():
+    layout = {"page_number": 9, "text_regions": [
+        {"region_id": "h", "text": "Lamps", "bbox": [60, 40, 90, 50], "font_size": 9.0},
+        {"region_id": "t", "text": "Lamps", "bbox": [60, 90, 120, 108], "font_size": 18.0},
+        {"region_id": "b", "text": OPEN + " " + REST + ".", "bbox": [60, 130, 380, 200], "font_size": 11.0},
+    ]}  # fmt: skip
+    shares = _share_page_text(f"दीपक\n\n{SENTENCE} {SENTENCE}", layout, {"h": "top"}, {}, {})
+    assert shares["h"] == shares["t"] == "दीपक"

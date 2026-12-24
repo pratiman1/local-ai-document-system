@@ -3,7 +3,7 @@
 import pymupdf
 import pytest
 
-from exporters.book_navigation import translated_outline
+from exporters.book_navigation import fill_known_titles, translated_outline
 from exporters.universal_exact_exporter import _is_contents_page, export_exact_pdf_copy
 
 CHAPTERS = [("The River Towns", "नदी के नगर"), ("Salt and Silver", "नमक और चाँदी"), ("The Long Road", "लंबा रास्ता"),
@@ -138,3 +138,22 @@ def test_bookmarks_that_are_printed_nowhere_are_translated_or_reported():
         toc, layout, words, standard_titles=standard, translate=lambda texts: ["पिछला आवरण" for _ in texts]
     )
     assert outline[1][1] == "पिछला आवरण" and left == []
+
+
+def test_heading_without_a_translation_takes_the_wording_of_the_contents():
+    contents = {
+        "page_number": 1,
+        "text_regions": [
+            {"region_id": "c", "bbox": [60, 80, 300, 200], "text": "Reading rooms 5\nThe tower 9", "font_size": 11.0}
+        ],
+    }
+    page = {
+        "page_number": 5,
+        "text_regions": [
+            {"region_id": "h", "bbox": [60, 80, 200, 95], "text": "2. The Tower", "font_size": 16.0},
+            {"region_id": "code", "bbox": [60, 120, 200, 135], "text": "QA76.9", "font_size": 11.0},
+        ],
+    }
+    texts = {"c": "वाचनालय कक्ष 5\nमीनार 9", "h": "", "code": ""}
+    fill_known_titles([contents, page], texts, lambda layout: layout is contents)
+    assert texts["h"] == "2. मीनार" and texts["code"] == ""

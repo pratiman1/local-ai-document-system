@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
@@ -116,6 +117,34 @@ def translated_outline(
                 outline[at][1] = " ".join(str(text).split())
     left = [str(toc[at][1]) for at in open_entries if outline[at][1] == toc[at][1]]
     return outline, left
+
+
+def fill_known_titles(
+    page_layouts: Sequence[Dict[str, Any]], region_map: Dict[str, str], is_contents_page: Callable[[Dict[str, Any]], bool]
+) -> None:
+    """Gives headings without a translation the one that the same words have in the contents or on another page."""
+    known: Dict[str, Counter] = {}
+    for layout in page_layouts:
+        contents = is_contents_page(layout)
+        for source, translation, _ in _pairs_of_page(layout, region_map):
+            pairs = [(source, translation)]
+            if contents and len(source.splitlines()) == len(translation.splitlines()):
+                pairs = [
+                    (_ROW.match(a).group(2), _ROW.match(b).group(2))
+                    for a, b in zip(source.splitlines(), translation.splitlines())
+                ]
+            for title, wording in pairs:
+                words, translated = _split_numbering(title)[1], _split_numbering(wording)[1]
+                if len(_key(words)) >= 4 and translated.strip() and _key(translated) != _key(words):
+                    known.setdefault(_key(words), Counter())[" ".join(translated.split())] += 1
+    for layout in page_layouts:
+        for region in layout.get("text_regions", []):
+            source = str(region.get("text") or "").strip()
+            if region_map.get(str(region["region_id"]), "").strip() or len(source) > _MAX_HEADING:
+                continue
+            numbering, words = _split_numbering(source)
+            if _key(words) in known and not region.get("is_index"):
+                region_map[str(region["region_id"])] = f"{numbering}{known[_key(words)].most_common(1)[0][0]}"
 
 
 def match_titles_to_headings(

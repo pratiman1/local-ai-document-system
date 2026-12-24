@@ -422,8 +422,15 @@ class BlockPreparer:
             is_margin_box = False
             if rect.width < 140.0:
                 # Left margin on even pages (x0 < 155) or Right margin on odd pages (x0 > 350)
-                if (rect.x0 < 155.0 and rect.x1 < 165.0) or (rect.x0 > 350.0):
-                    is_margin_box = True
+                in_margin = (rect.x0 < 155.0 and rect.x1 < 165.0) or rect.x0 > 350.0
+                # A short heading is just as narrow, but nothing is printed beside it.
+                is_margin_box = in_margin and any(
+                    other["bbox"][1] < rect.y1 - 2.0
+                    and other["bbox"][3] > rect.y0 + 2.0
+                    and (other["bbox"][0] >= rect.x1 or other["bbox"][2] <= rect.x0)
+                    for other in raw_blocks
+                    if other.get("lines")
+                )
 
             if is_margin_box:
                 sidebox_bodies.append((raw_text, rect, avg_fs, is_bold))

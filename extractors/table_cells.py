@@ -61,6 +61,10 @@ def _middle(cell: Cell) -> float:
     return (_left(cell) + _right(cell)) / 2.0
 
 
+def _height(line: Line) -> float:
+    return line["bbox"][3] - line["bbox"][1]
+
+
 def _cells(lines: Sequence[Line]) -> List[Cell]:
     """The lines by column, from left to right. The lines of one cell stand above each other."""
     columns: List[Cell] = []
@@ -149,13 +153,15 @@ def _split_block(source: int, block: Dict[str, Any]) -> List[_Piece]:
             if len(previous.cells) == 1:
                 previous.cells[0].extend(row)
                 continue
-            # The rest of a wrapped cell. A line in the first column begins a row of its own.
+            # The rest of a wrapped cell. A line in the first column begins a row of its own, unless it starts with
+            # a small letter: then a label is printed in two lines.
             above = [
                 i
                 for i, cell in enumerate(previous.cells)
                 if row_cells[0][0]["bbox"][0] < _right(cell) and _right(row_cells[0]) > _left(cell)
             ]
-            if len(above) == 1 and above[0] > 0:
+            runs_on = _text(row[0])[:1].islower() and row[0]["bbox"][1] - previous.bottom < 0.6 * _height(row[0])
+            if len(above) == 1 and (above[0] > 0 or runs_on):
                 previous.cells[above[0]].extend(row)
                 continue
         pieces.append(_Piece(source, row_cells))
@@ -228,6 +234,10 @@ def _is_word(text: str) -> bool:
 def _is_table(rows: Sequence[_Piece], columns: Sequence[_Column]) -> bool:
     """Tells a table from a list, a contents page, an index and text set in columns."""
     texts = [[_cell_text(cell).strip() for cell in row.cells] for row in rows]
+    # A first column of serial numbers says nothing about the kind of the table.
+    serial = [row.columns[0] == 0 and bool(_LIST_MARKER.fullmatch(text[0])) for row, text in zip(rows, texts)]
+    if len(columns) >= 4 and sum(serial) >= 0.5 * len(rows):
+        texts = [row[1:] if first and len(row) > 1 else row for row, first in zip(texts, serial)]
     entries = [text for row in texts for text in row if _is_word(text)]
     if sum(bool(_INDEX_ENTRY.fullmatch(text)) for text in entries) >= 0.5 * max(1, len(entries)):
         return False
@@ -313,10 +323,30 @@ def _complete(table: List[_Piece], columns: Sequence[_Column], pieces: Sequence[
     return sorted(rows, key=lambda p: p.top)
 
 
+def _without_page_header(group: List[_Piece], pieces: Sequence[_Piece]) -> List[_Piece]:
+    """
+    Rows without the running header or footer. With the page number beside it, it looks like a row of two cells
+    that stands a little apart from the others.
+    """
+    rows = sorted(group, key=lambda p: p.top)
+    if len(rows) <= _MIN_ROWS:
+        return rows
+    gaps = [below.top - above.bottom for above, below in zip(rows, rows[1:])]
+    usual, height = median(gaps), median(_height(ln) for p in rows for ln in p.lines)
+
+    def is_edge(row: _Piece, gap: float) -> bool:
+        numbered = any(re.fullmatch(r"\d{1,4}", _cell_text(cell).strip()) for cell in row.cells)
+        return len(row.cells) == 2 and numbered and gap > usual + 0.5 * height
+
+    first = is_edge(rows[0], gaps[0]) and rows[0].top <= min(p.top for p in pieces) + 1.0
+    last = is_edge(rows[-1], gaps[-1]) and rows[-1].bottom >= max(p.bottom for p in pieces) - 1.0
+    return rows[first : len(rows) - last]
+
+
 def _find_tables(pieces: Sequence[_Piece]) -> List[Tuple[List[_Piece], List[_Column]]]:
     tables = []
     taken: Set[int] = set()
-    for group in _groups(pieces):
+    for group in (_without_page_header(g, pieces) for g in _groups(pieces)):
         columns = _find_columns(group)
         rows = [row for row in group if id(row) not in taken and columns and _place_cells(row, columns)]
         if len(rows) < _MIN_ROWS or not _is_table(rows, columns):
