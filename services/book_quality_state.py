@@ -24,8 +24,8 @@ NOT_PROOFREAD = "not_proofread"
 # What the AI passes record on a page. Copy these when a page is rebuilt, or its state is lost.
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
-    "proofread_corrections", "proofread_missing_text", "naturalness", "pdf_problem", "readability_score", "readability_grade",
-    "readability_flags",
+    "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
+    "readability_score", "readability_grade", "readability_flags",
 )
 
 # The most an open page can contribute to the book score, whatever its text looks like.
@@ -61,13 +61,15 @@ def mark_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = "polished"
     page.pop("needs_manual_review", None)
     page.pop("manual_review_reason", None)
-    for key in ("proofread_status", "proofread_corrections", "proofread_missing_text", "naturalness"):
+    for key in ("proofread_status", "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem"):
         page.pop(key, None)
 
 
 def mark_proofread(page: Dict[str, Any], result: "ProofreadResult") -> None:
     """Records the proofreading of a page that was just polished."""
     page["proofread_status"] = "proofread" if result.done else NOT_PROOFREAD
+    if not result.done and result.reason:
+        page["proofread_problem"] = result.reason
     if result.corrections:
         page["proofread_corrections"] = result.corrections
     if result.naturalness is not None:

@@ -783,7 +783,11 @@ def run_literary_copy_editor_pass(
     breaker_lock = threading.Lock()
     breaker = {"answered": False, "failures": 0, "reason": ""}
 
-    def _polish_one_chunk(task_item: Tuple[int, int, str, str, str]) -> Tuple[int, int, Optional[str], str]:
+    number_problems: Dict[int, str] = {}
+
+    def _polish_one_chunk(
+        task_item: Tuple[int, int, str, str, str], number_problem: str = ""
+    ) -> Tuple[int, int, Optional[str], str]:
         p_idx, c_idx, src_chunk, tgt_chunk, prev_tail_c = task_item
         prompt_parts: List[str] = []
         if prev_tail_c:
@@ -800,6 +804,12 @@ def run_literary_copy_editor_pass(
                 prompt_parts.append(f"<terms>\n{listed}\n</terms>")
         if tgt_chunk.strip() or not is_pub_trans:
             prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
+        if number_problem:
+            prompt_parts.append(
+                f"<rejected_attempt>\nAn earlier translation of this page failed the number check. {number_problem}. "
+                "Translate the page again. Keep each number that <source_text> writes in digits in digits, and add no other digits.\n"
+                "</rejected_attempt>"
+            )
         user_prompt = "\n\n".join(prompt_parts)
 
         with breaker_lock:
@@ -844,7 +854,7 @@ def run_literary_copy_editor_pass(
             return p_idx, c_idx, None, (last_reason or "llm_empty_response")
 
         cleaned_cand = re.sub(
-            r"<(previous_page_ending|next_page_beginning|terms)>[\s\S]*?</\1>", "", cand
+            r"<(previous_page_ending|next_page_beginning|terms|rejected_attempt)>[\s\S]*?</\1>", "", cand
         )
         cleaned_cand = re.sub(r"<source_text>[\s\S]*?</source_text>", "", cleaned_cand)
         cleaned_cand = re.sub(r"</?(?:page_to_polish|draft_translation)>", "", cleaned_cand).strip()
@@ -871,10 +881,10 @@ def run_literary_copy_editor_pass(
             # In publisher_transcreation mode allow natural human sentence merging/splitting
             # and restoring numbers from precleaned English `<source_text>`; reject dropped or
             # invented numbers, safety failures, and word-count ratio outside [0.55, 2.0].
-            c_num_bad = any(
-                ("Number mismatch" in f or "Unmatched new numbers" in f)
-                for f in c_safety.get("flags", [])
-            )
+            number_flags = [
+                f for f in c_safety.get("flags", []) if "Number mismatch" in f or "Unmatched new numbers" in f
+            ]
+            c_num_bad = bool(number_flags)
             base_wc = max(1, len((src_chunk or tgt_chunk).split()))
             cand_wc = len(cleaned_cand.split())
             cov_ratio = cand_wc / float(base_wc)
@@ -883,6 +893,10 @@ def run_literary_copy_editor_pass(
                 return p_idx, c_idx, "__SAFETY_REJECTED__", "wrong_script"
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, ""
+            if c_num_bad and not c_cov_bad:
+                if not number_problem:
+                    return _polish_one_chunk(task_item, "; ".join(number_flags))
+                number_problems[p_idx] = "; ".join(number_flags)
             rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
             return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
 
@@ -1015,6 +1029,8 @@ def run_literary_copy_editor_pass(
                 p_copy["needs_manual_review"] = True
                 p_copy["manual_review_reason"] = rsn_txt
                 p_copy["polish_status"] = "partly_polished" if acc_txt else "not_polished"
+                if i in number_problems:
+                    p_copy["number_problem"] = number_problems[i]
                 manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             elif acc_txt:
                 mark_polished(p_copy)
