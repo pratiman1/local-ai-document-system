@@ -447,7 +447,10 @@ class GlossaryManager:
         self,
         glossaries_dir: Optional[Path] = None,
         domain_profile: Optional[str] = None,
+        extra_terms: Optional[Dict[str, str]] = None,
     ):
+        # Book-specific terms for the job's language pair; they win over the shared files.
+        self.extra_terms = dict(extra_terms or {})
         self.glossaries_dir = glossaries_dir or GLOSSARIES_DIR
         # Default to hospitality when instantiated directly for backward compatibility
         # with existing hospitality callers/tests; translation_pipeline passes explicit
@@ -600,6 +603,10 @@ class GlossaryManager:
             except Exception as _sup_exc:
                 from services.runtime_incident_store import record_runtime_incident as _rec_inc
                 _rec_inc("translation.indic_text_processor", "line_599", _sup_exc, severity="debug")
+
+        glossary_dict.update(self.extra_terms)
+        for term in self.extra_terms:
+            oblique_dict.pop(term, None)
 
         self._oblique_cache[cache_key] = oblique_dict
         self._cache[cache_key] = glossary_dict
