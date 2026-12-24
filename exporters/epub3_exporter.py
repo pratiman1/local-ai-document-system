@@ -82,8 +82,9 @@ def build_epub3_bytes(
     segments: Sequence[Dict[str, Any]],
     *,
     title: str = "KLINGUA AI Translated Book",
-    author: str = "KLINGUA AI",
+    author: str = "",
     language: str = "hi",
+    contents_title: str = "Table of Contents",
     bilingual: bool = False,
     original_css: str = "",
     transparency_card: Optional[Dict[str, Any]] = None,
@@ -254,7 +255,7 @@ div.transparency-card {{
 </head>
 <body>
   <nav epub:type="toc" id="toc">
-    <h1>Table of Contents</h1>
+    <h1>{_clean_xml_text(contents_title)}</h1>
     <ol>
       {"".join(nav_links)}
     </ol>
@@ -270,7 +271,7 @@ div.transparency-card {{
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="bookid">{_clean_xml_text(book_uuid)}</dc:identifier>
     <dc:title>{_clean_xml_text(title)}</dc:title>
-    <dc:creator>{_clean_xml_text(author)}</dc:creator>
+    {f"<dc:creator>{_clean_xml_text(author)}</dc:creator>" if author else ""}
     <dc:language>{_clean_xml_text(language)}</dc:language>
     <meta property="dcterms:modified">{modified_iso}</meta>
   </metadata>

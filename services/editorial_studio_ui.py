@@ -28,9 +28,13 @@ from typing import Any, Callable, Dict, List, Optional
 
 import streamlit as st
 
+from exporters.book_navigation import language_tag
+from exporters.edition_details import add_edition_to_epub
 from exporters.epub3_exporter import build_epub3_bytes, validate_epub_bytes
 from exporters.format_writers import render_structured_document
+from exporters.universal_exact_exporter import standard_heading
 from services.book_quality_benchmark import run_book_deliverable_benchmark
+from services.edition_store import Edition, EditionStore
 from services.editorial_studio import (
     CHAPTER_STYLES,
     EDITORIAL_BENCHMARK_TARGETS,
@@ -1316,6 +1320,21 @@ def render_editorial_book_studio(
         ordered = export_ordered_segments(segments)
         book_title = st.session_state["editorial_book_title"]
         orig_css = st.session_state["editorial_original_css"]
+        # The human editor is named on the transparency card. The author is who wrote the book.
+        edition = Edition()
+        if _tenant_ctx is not None and storage_manager is not None:
+            edition = EditionStore(storage_manager.base_dir / "book_editions.db").load(
+                tenant_id=_tenant_ctx.tenant_id, book_context=_book["context"], language=default_target_lang
+            )
+        epub_details = {
+            "author": edition.author,
+            "language": language_tag(default_target_lang),
+            "contents_title": standard_heading("contents", default_target_lang) or "Table of Contents",
+        }
+
+        def with_edition(epub: bytes) -> bytes:
+            return epub if edition.faults() else add_edition_to_epub(epub, edition, language=default_target_lang)
+
         pages_payload = [
             {
                 "page_number": idx + 1,
@@ -1328,7 +1347,7 @@ def render_editorial_book_studio(
         # ---- Inline Universal Format Selector & Output Viewer ----
         st.markdown("##### 👁️ Inspect Final Output Before Download / Publish (Universal Standards)")
         fmt_options = {
-            "pdf": "📄 PDF (Print-Ready HarfBuzz / Noto Fonts)",
+            "pdf": "📄 PDF (for reading and checking)",
             "epub": "📚 EPUB 3 (IDPF-Validated + Embedded Noto Fonts)",
             "bilingual_epub": "🌐 Bilingual EPUB 3 (Source + Human Translation)",
             "docx": "📝 Word Document (.docx · OOXML Standards)",
@@ -1348,7 +1367,7 @@ def render_editorial_book_studio(
         fp = hashlib.sha1(
             "\n".join(f"{s['id']}:{s.get('target') or ''}" for s in ordered).encode("utf-8", errors="replace")
         ).hexdigest()[:12]
-        ckey = f"{book_title}|{default_target_lang}|{sel_fmt}|{fp}"
+        ckey = f"{book_title}|{default_target_lang}|{sel_fmt}|{fp}|{edition}"
         cart = st.session_state.get("_ed_pub_viewer_art")
         if not isinstance(cart, dict) or cart.get("ckey") != ckey:
             from services.file_naming import build_standard_output_filename
@@ -1356,10 +1375,10 @@ def render_editorial_book_studio(
             _ed_stage = "HUMAN-CERTIFIED" if pipe_state["benchmark_passed"] else "PROOFREAD"
             with st.spinner(f"Building standards-compliant {sel_fmt.upper()} output..."):
                 if sel_fmt == "epub":
-                    b_bytes = build_epub3_bytes(
-                        ordered, title=book_title, author=card["editor_name"],
+                    b_bytes = with_edition(build_epub3_bytes(
+                        ordered, title=book_title, **epub_details,
                         bilingual=False, original_css=orig_css, transparency_card=card,
-                    )
+                    ))
                     val = validate_epub_bytes(b_bytes)
                     ep_fname = build_standard_output_filename(
                         book_title, source_lang=_source_lang, target_lang=default_target_lang,
@@ -1371,7 +1390,7 @@ def render_editorial_book_studio(
                     }
                 elif sel_fmt == "bilingual_epub":
                     b_bytes = build_epub3_bytes(
-                        ordered, title=f"{book_title} (Bilingual)", author=card["editor_name"],
+                        ordered, title=f"{book_title} (Bilingual)", **epub_details,
                         bilingual=True, original_css=orig_css, transparency_card=card,
                     )
                     val = validate_epub_bytes(b_bytes)
@@ -1466,10 +1485,10 @@ def render_editorial_book_studio(
                         from services.tenant_context import tenant_job_scope
 
                         clean_bk = sanitize_stem(book_title or "klingua_book")
-                        epub_pub = build_epub3_bytes(
-                            ordered, title=book_title, author=card["editor_name"],
+                        epub_pub = with_edition(build_epub3_bytes(
+                            ordered, title=book_title, **epub_details,
                             bilingual=False, original_css=orig_css, transparency_card=card,
-                        )
+                        ))
                         ep_std_name = build_standard_output_filename(
                             book_title, source_lang=_source_lang, target_lang=default_target_lang,
                             stage="EPUB3-FINAL", ext="epub",

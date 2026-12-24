@@ -402,6 +402,11 @@ _STANDARD_HEADINGS: Dict[str, Dict[str, str]] = {
 }
 
 
+def standard_heading(name: str, target_lang: str) -> str:
+    """The usual translation of a heading such as "contents", or nothing for a language without one."""
+    return _STANDARD_HEADINGS.get(target_lang, {}).get(name, "")
+
+
 _PAGE_MARKER_RE = re.compile(r"[\[(]?(?:\d{1,4}|[ivxl]{1,7}|[IVXL]{1,7})[\])]?\.?")
 
 

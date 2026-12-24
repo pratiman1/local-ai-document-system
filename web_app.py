@@ -10839,6 +10839,7 @@ def _render_predownload_viewer_and_hitl(
     exact_pdf_mode: bool = False,
     on_accept_rebuild: Optional[Callable[[List[Dict[str, Any]], Dict[str, Any]], None]] = None,
     save_validated_cb: Optional[Callable[[bytes, str], str]] = None,
+    edition_of: Optional[Tuple[str, str, Path]] = None,
 ) -> None:
     """
     Reusable Pre-Download Output Viewer + Human-in-the-Loop (HITL) Prompt Correction panel.
@@ -11223,6 +11224,20 @@ def _render_predownload_viewer_and_hitl(
         "ℹ️ **What these two buttons do:** **Download** saves the file directly to your device; "
         "**Save Validated Copy to Book Library** archives this reviewed version permanently in your Book Library shelf."
     )
+    if edition_of is not None:
+        from services.edition_ui import render_edition_panel
+
+        tenant_id, book_context, storage_dir = edition_of
+        render_edition_panel(
+            st,
+            file_bytes=file_bytes,
+            filename=filename,
+            tenant_id=tenant_id,
+            book_context=sanitize_stem(book_context),
+            language=target_lang,
+            storage_dir=storage_dir,
+            key=key_prefix,
+        )
 
 
 def _pages_list_has_truncation(pages: Optional[Sequence[Dict[str, Any]]]) -> bool:
@@ -14650,6 +14665,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 pages=_s3_lang_bundle.get("pages"),
                                 source_pdf_path=_s3_lang_bundle.get("input_pdf_path"),
                                 exact_pdf_mode=(_s3_art.get("format_ext") == ".pdf"),
+                                edition_of=(current_user.tenant_id, str(multi_bundle.get("book_context") or multi_bundle.get("doc_stem") or ""), storage_manager.base_dir),
                                 on_accept_rebuild=_on_s3_rebuild,
                             )
                         else:
@@ -15170,6 +15186,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 pages=_mb_lang.get("pages") if _mb_lang else None,
                                 source_pdf_path=_mb_lang.get("input_pdf_path") if _mb_lang else None,
                                 exact_pdf_mode=(pv_fk in ("precision_layout_pdf", "exact_pdf")),
+                                edition_of=(current_user.tenant_id, str((multi_bundle or {}).get("book_context") or ""), storage_manager.base_dir),
                                 on_accept_rebuild=_on_s4_rebuild,
                             )
 
@@ -15556,6 +15573,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 pages=pv_pages,
                                 on_accept_rebuild=_on_lib_rebuild,
                                 save_validated_cb=_save_lib_validated,
+                                edition_of=(current_user.tenant_id, _pv_book_name, storage_manager.base_dir),
                             )
                         except Exception as pv_exc:
                             st.error(f"Preview failed: {sanitize_error_message(pv_exc)}")
