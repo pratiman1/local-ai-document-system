@@ -22,6 +22,7 @@ import re
 import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+from extractors.index_pages import read_index_page, without_index_lines
 from extractors.table_cells import TABLE_PLACE, TABLE_ROW, split_table_rows
 from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, JOINED_TYPE, OWN_TEXT
 
@@ -32,7 +33,7 @@ SIDEBOX_LABELS = {
 
 
 # Raised when saved units can no longer be read as they are, so that they are built again.
-UNIT_FORMAT = 4
+UNIT_FORMAT = 5
 
 
 @dataclass
@@ -292,7 +293,11 @@ class BlockPreparer:
         height = p_rect.height
 
         raw_dict = page.get_text("dict")
-        raw_blocks = split_table_rows([b for b in raw_dict.get("blocks", []) if b.get("type") == 0])
+        text_blocks = [b for b in raw_dict.get("blocks", []) if b.get("type") == 0]
+        index = read_index_page(raw_dict)
+        if index:
+            text_blocks = without_index_lines(text_blocks, index)
+        raw_blocks = split_table_rows(text_blocks)
 
         prepared_blocks: List[PreparedBlock] = []
         order = 1
@@ -881,6 +886,20 @@ class BlockPreparer:
                         ))
                         order += 1
 
+        # Each entry of an index is translated by itself, so that the export can sort the entries.
+        for entry in index.entries if index else []:
+            prepared_blocks.append(PreparedBlock(
+                type="index_entry",
+                text=clean_block_text(entry.text),
+                page=page_number,
+                bbox=list(entry.bbox),
+                font_size=index.font_size,
+                is_bold=False,
+                order=order,
+                is_translatable=not entry.is_letter,
+            ))
+            order += 1
+
         # Append paired side-boxes (kept cleanly isolated from paragraphs)
         for sb in paired_sideboxes:
             sb.order = order
@@ -1054,7 +1073,7 @@ def _mark_running_headers(doc_blocks: Dict[int, List[PreparedBlock]]) -> None:
         if len(worded) < 2:
             continue
         top, bottom = min(b.bbox[1] for b in worded), max(b.bbox[3] for b in worded)
-        for b in (b for b in worded if b.type != "table_cell"):
+        for b in (b for b in worded if b.type not in ("table_cell", "index_entry")):
             one_line = b.bbox[3] - b.bbox[1] <= 2.0 * b.font_size and len(b.text) <= 90
             if not one_line or b.text.rstrip()[-1:] in ".!?;,":
                 continue
@@ -1110,6 +1129,7 @@ def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_p
     `translation.page_joins` later gives the second page its part back, at the place of the emptied block.
     """
     not_body = ("header", "footer", "page_number", "side_box", "side_box_label")
+    own_units = ("table_cell", "index_entry")
     for p_num in range(1, total_pages):
         last = next(
             (b for b in reversed(doc_blocks.get(p_num, [])) if b.is_translatable and b.type not in not_body), None
@@ -1117,7 +1137,7 @@ def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_p
         following = next(
             (b for b in doc_blocks.get(p_num + 1, []) if b.is_translatable and b.type not in not_body), None
         )
-        if last is None or following is None or following.type in ("heading", "table_cell") or last.type == "table_cell":
+        if last is None or following is None or following.type in ("heading", *own_units) or last.type in own_units:
             continue
         last_text, next_text = last.text.strip(), following.text.strip()
         ends_mid_sentence = bool(re.search(r"[a-zA-Z0-9,\s\-]$", last_text))

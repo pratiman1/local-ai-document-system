@@ -52,6 +52,7 @@ from exporters.layout_math import (
     is_rtl_language,
     reconstruct_pdf_deterministic,
 )
+from exporters.index_order import sort_index
 from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -351,6 +352,50 @@ _STANDARD_HEADINGS: Dict[str, Dict[str, str]] = {
         "contents": "பொருளடக்கம்", "preface": "முன்னுரை", "foreword": "அணிந்துரை",
         "introduction": "அறிமுகம்", "index": "சொல்லடைவு", "bibliography": "நூற்பட்டியல்",
         "appendix": "பின்னிணைப்பு", "glossary": "சொற்களஞ்சியம்",
+    },
+    "mar": {
+        "contents": "अनुक्रमणिका", "preface": "प्रस्तावना", "introduction": "परिचय", "index": "शब्दसूची",
+        "bibliography": "संदर्भसूची", "appendix": "परिशिष्ट", "glossary": "शब्दसंग्रह",
+    },
+    "nep": {
+        "contents": "विषयसूची", "preface": "भूमिका", "introduction": "परिचय", "index": "अनुक्रमणिका",
+        "bibliography": "सन्दर्भसूची", "appendix": "परिशिष्ट", "glossary": "शब्दावली",
+    },
+    "ben": {
+        "contents": "সূচিপত্র", "preface": "মুখবন্ধ", "introduction": "ভূমিকা", "index": "নির্ঘণ্ট",
+        "bibliography": "গ্রন্থপঞ্জি", "appendix": "পরিশিষ্ট", "glossary": "শব্দকোষ",
+    },
+    "asm": {
+        "contents": "সূচীপত্ৰ", "preface": "পাতনি", "introduction": "পৰিচয়", "index": "নিৰ্ঘণ্ট",
+        "bibliography": "গ্ৰন্থপঞ্জী", "appendix": "পৰিশিষ্ট", "glossary": "শব্দকোষ",
+    },
+    "guj": {
+        "contents": "અનુક્રમણિકા", "preface": "પ્રસ્તાવના", "introduction": "પરિચય", "index": "શબ્દસૂચિ",
+        "bibliography": "સંદર્ભસૂચિ", "appendix": "પરિશિષ્ટ", "glossary": "શબ્દસંગ્રહ",
+    },
+    "pan": {
+        "contents": "ਤਤਕਰਾ", "preface": "ਮੁਖਬੰਧ", "introduction": "ਜਾਣ-ਪਛਾਣ", "index": "ਸ਼ਬਦ-ਸੂਚੀ",
+        "bibliography": "ਪੁਸਤਕ-ਸੂਚੀ", "appendix": "ਅੰਤਿਕਾ", "glossary": "ਸ਼ਬਦਾਵਲੀ",
+    },
+    "ori": {
+        "contents": "ସୂଚୀପତ୍ର", "preface": "ମୁଖବନ୍ଧ", "introduction": "ପରିଚୟ", "index": "ଶବ୍ଦସୂଚୀ",
+        "bibliography": "ଗ୍ରନ୍ଥସୂଚୀ", "appendix": "ପରିଶିଷ୍ଟ", "glossary": "ଶବ୍ଦକୋଷ",
+    },
+    "tel": {
+        "contents": "విషయసూచిక", "preface": "ముందుమాట", "introduction": "పరిచయం", "index": "పదసూచిక",
+        "bibliography": "గ్రంథసూచిక", "appendix": "అనుబంధం", "glossary": "పదకోశం",
+    },
+    "kan": {
+        "contents": "ಪರಿವಿಡಿ", "preface": "ಮುನ್ನುಡಿ", "introduction": "ಪರಿಚಯ", "index": "ಪದಸೂಚಿ",
+        "bibliography": "ಗ್ರಂಥಸೂಚಿ", "appendix": "ಅನುಬಂಧ", "glossary": "ಪದಕೋಶ",
+    },
+    "mal": {
+        "contents": "ഉള്ളടക്കം", "preface": "ആമുഖം", "introduction": "അവതാരിക", "index": "പദസൂചി",
+        "bibliography": "ഗ്രന്ഥസൂചി", "appendix": "അനുബന്ധം", "glossary": "പദാവലി",
+    },
+    "urd": {
+        "contents": "فہرست", "preface": "پیش لفظ", "introduction": "تعارف", "index": "اشاریہ",
+        "bibliography": "کتابیات", "appendix": "ضمیمہ", "glossary": "فرہنگ",
     },
 }
 
@@ -1578,6 +1623,39 @@ def export_exact_pdf_copy(
 
     # Build 1-to-1 region translation map
     region_map: Dict[str, str] = dict(translated_regions or {})
+
+    def _translate_index_entries(entries: List[str]) -> List[str]:
+        return _translate_unique_texts(
+            entries,
+            translate_texts_fn,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            domain=domain,
+            tenant_id=tenant_id,
+            tm_cache=tm_cache,
+            cancel_check=cancel_check,
+            pause_wait=pause_wait,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    unsorted_index_pages: List[int] = []
+    if source_lang != target_lang and (text_by_page or translate_texts_fn is not None):
+        with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as index_doc:
+            sorted_index = sort_index(
+                index_doc,
+                text_by_page,
+                page_layouts,
+                target_lang,
+                translate=_translate_index_entries if translate_texts_fn is not None else None,
+            )
+        unsorted_index_pages = sorted_index.unsorted_pages
+        region_map.update(sorted_index.texts)
+        page_layouts = [
+            {**pl, "text_regions": sorted_index.regions.get(int(pl["page_number"]), pl.get("text_regions", []))}
+            for pl in page_layouts
+        ]
+        for p_num, other_text in sorted_index.other_text.items():
+            text_by_page[p_num] = other_text
     if translate_texts_fn is not None:
         # One paragraph = one translation unit (regions hold one paragraph per "\n"), so the
         # model never receives sentences cut at visual line wraps.
@@ -1717,6 +1795,15 @@ def export_exact_pdf_copy(
                 for rid in missing_rids:
                     region_map[rid] = shares[rid]
 
+    # A lone title above a contents page or an index is often taken for a running header, which is not translated.
+    if source_lang == "eng" and region_map:
+        for pl in page_layouts:
+            for reg in pl.get("text_regions", []):
+                rid = str(reg["region_id"])
+                title = _STANDARD_HEADINGS.get(target_lang, {}).get(_header_text(reg).strip().casefold())
+                if title and not region_map.get(rid, "").strip():
+                    region_map[rid] = title
+
     # Page numbers and list markers need no translation, and their boxes are often too narrow to redraw
     # them in, so they are left exactly as printed.
     for pl in page_layouts:
@@ -1844,8 +1931,15 @@ def export_exact_pdf_copy(
         from services.runtime_incident_store import record_runtime_incident as _rec_inc
         _rec_inc("exporters.universal_exact_exporter", "line_837", _sup_exc, severity="debug")
 
+    # Index entries move from page to page, so each of those pages is held against its new entries.
+    expected_text = dict(text_by_page)
+    for pl in page_layouts:
+        moved = [region_map[str(r["region_id"])] for r in pl.get("text_regions", []) if r.get("is_index")]
+        if moved:
+            p_num = int(pl["page_number"])
+            expected_text[p_num] = "\n".join([text_by_page.get(p_num, ""), *moved])
     missing_text_pages = find_pages_missing_text(
-        final_pdf_bytes, text_by_page, target_lang, skip_pages=already_translated_photo_pages
+        final_pdf_bytes, expected_text, target_lang, skip_pages=already_translated_photo_pages
     )
     if missing_text_pages:
         pg_csv = ", ".join(str(p) for p in missing_text_pages)
@@ -1867,6 +1961,13 @@ def export_exact_pdf_copy(
         pg_csv = ", ".join(str(p) for p in very_small_type_pages)
         truncation_warning = (
             f"{truncation_warning} ⚠️ Some text on page(s) {pg_csv} only fits in very small type. Please check it."
+        ).strip()
+
+    if unsorted_index_pages:
+        pg_csv = ", ".join(str(p) for p in unsorted_index_pages)
+        truncation_warning = (
+            f"{truncation_warning} ⚠️ The index on page(s) {pg_csv} is still in the order of the source language, "
+            "because some of its entries have no translation or do not fit."
         ).strip()
 
     from translation.script_guard import audit_pdf_target_script
@@ -1891,6 +1992,7 @@ def export_exact_pdf_copy(
         "truncated_pages": truncated_pages_sorted,
         "missing_text_pages": missing_text_pages,
         "very_small_type_pages": very_small_type_pages,
+        "unsorted_index_pages": unsorted_index_pages,
         "truncation_warning": truncation_warning,
     }
 

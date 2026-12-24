@@ -192,7 +192,7 @@ def test_heading_at_the_start_of_the_text_is_not_taken_for_the_header():
     assert _export([HEADER] * 4, texts) == [HEADER_HI] * 4
 
 
-@pytest.mark.parametrize("saved_header, drawn_header", [("", "Contents"), ("विषय सूची\n\n", "विषय सूची")])
+@pytest.mark.parametrize("saved_header, drawn_header", [("", "विषय-सूची"), ("विषय सूची\n\n", "विषय सूची")])
 def test_header_and_first_title_of_a_contents_page_are_told_apart(saved_header, drawn_header):
     doc = pymupdf.open(stream=_book([HEADER] * 3), filetype="pdf")
     page = doc.new_page(width=612, height=792)
