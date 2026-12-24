@@ -30,9 +30,11 @@ def server_ready(monkeypatch):
 # ---- cost, time and quality ----
 
 
-def test_a_small_batch_cannot_use_the_h100_because_starting_it_uses_up_the_limit(server_ready):
+def test_a_small_batch_can_be_chosen_and_says_that_it_costs_more_than_the_limit(server_ready):
     choice = h100_choice([400], ["hin"], all_pdf=True)
-    assert choice.limit_inr == 50 and "Too few pages" in choice.blocked
+    assert choice.limit_inr == 50 and not choice.blocked and choice.over_limit
+    # enough for the server to start and load its model
+    assert choice.max_inr >= batch_book_run._H100_INR_PER_HOUR * 1.5
 
 
 def test_a_large_batch_can_use_it_and_shows_cost_time_and_quality(server_ready):
@@ -44,8 +46,8 @@ def test_a_large_batch_can_use_it_and_shows_cost_time_and_quality(server_ready):
 
 def test_the_smallest_batch_named_on_the_screen_is_really_accepted(server_ready):
     pages = batch_book_run._smallest_batch()
-    assert not h100_choice([pages], ["hin"], all_pdf=True).blocked
-    assert h100_choice([pages - 200], ["hin"], all_pdf=True).blocked
+    assert not h100_choice([pages], ["hin"], all_pdf=True).over_limit
+    assert h100_choice([pages - 200], ["hin"], all_pdf=True).over_limit
 
 
 def test_other_file_types_and_a_missing_setup_are_explained(monkeypatch):
@@ -69,7 +71,8 @@ def test_the_screen_starts_on_cloud_ai_and_lets_the_user_pick_the_h100(server_re
     assert app.markdown[0].value == "chosen: h100"
 
 
-def test_an_h100_choice_does_not_survive_a_change_to_a_small_book(server_ready):
+def test_an_h100_choice_does_not_survive_when_no_h100_is_set_up(monkeypatch):
+    monkeypatch.setattr(batch_book_run, "h100_server_ready", lambda: False)
     app = AppTest.from_function(_screen, args=([10],))
     app.session_state["k"] = "h100"
     app.run()
@@ -215,3 +218,15 @@ def test_without_a_free_server_the_books_are_finished_in_cloud_ai(job, monkeypat
 def test_the_same_batch_cannot_run_twice_at_once(job):
     with job.batch.only_run(), pytest.raises(RuntimeError, match="already running"):
         job.run()
+
+
+def test_the_server_share_does_not_use_up_the_cloud_limit_of_a_chosen_small_book(tmp_path):
+    from services.batch_book_pipeline import BookBatch
+
+    batch = BookBatch.for_books(tmp_path, [("a.pdf", b"%PDF-1.4")], source_lang="eng", languages=["hin"])
+    book = batch.books[0]
+    batch.save_translation(book, "hin", [], 3.0)
+    batch.add_cost(book, "hin", 200.0)
+    batch.save_translation(book, "hin", [], 204.0)
+    saved = batch.translation(book, "hin")
+    assert saved["cost_inr"] == 204.0 and saved["server_inr"] == 200.0

@@ -194,7 +194,9 @@ class BookBatch:
         return saved or {"pages": (self.source(book) or {}).get("pages") or [], "cost_inr": 0.0}
 
     def save_translation(self, book: Book, lang: str, pages: List[Dict[str, Any]], cost_inr: float) -> None:
-        _write_json(self._text_path(book, lang), {"pages": pages, "cost_inr": round(cost_inr, 4)})
+        path = self._text_path(book, lang)
+        server_inr = float((_read_json(path) or {}).get("server_inr") or 0.0)
+        _write_json(path, {"pages": pages, "cost_inr": round(cost_inr, 4), "server_inr": server_inr})
 
     def guide_path(self, book: Book, lang: str) -> Path:
         """Where the style guide of a book in one language is kept (see `book_style_guide`)."""
@@ -204,6 +206,10 @@ class BookBatch:
         with self._cost_lock:
             saved = self.translation(book, lang)
             self.save_translation(book, lang, saved["pages"], saved["cost_inr"] + inr)
+            path = self._text_path(book, lang)
+            data = _read_json(path)
+            data["server_inr"] = round(data["server_inr"] + inr, 4)
+            _write_json(path, data)
 
 
 # ---- page and book state ----
@@ -349,12 +355,13 @@ def _open_pairs(batch: BookBatch) -> List[Pair]:
 
 
 def translate_all(
-    batch: BookBatch, model: Any, say: SayFn = print, on_total: Callable[[int], None] = lambda _pages: None
+    batch: BookBatch, model: Any, say: SayFn = print, on_total: Callable[[int], None] = lambda _pages: None,
+    cheaper_only: bool = True,
 ) -> None:
     """
     Translates and proofreads every open page on `model` (a `HostedModel`). A second round gives rejected
     pages another try. The cost of the server is shared among the books by the pages it worked on.
-    The server is given up when it turns out to cost more for each page than cloud AI.
+    With `cheaper_only`, the server is given up when it turns out to cost more for each page than cloud AI.
     """
     worked: Dict[Pair, int] = {}
     lock, started, inr_before = threading.Lock(), time.monotonic(), model.spent_inr
@@ -371,7 +378,7 @@ def translate_all(
                 total = sum(worked.values())
             minutes = max(1e-6, (time.monotonic() - started) / 60)
             price = (model.spent_inr - inr_before) * 1000 / max(1, words[0])
-            if minutes >= _SPEED_CHECK_AFTER_MINUTES and price > CLOUD_INR_PER_1000_WORDS:
+            if cheaper_only and minutes >= _SPEED_CHECK_AFTER_MINUTES and price > CLOUD_INR_PER_1000_WORDS:
                 model.stop(f"at Rs {price:.2f} per 1000 words the server costs more than cloud AI")
             on_total(total)
             say(f"{total} pages done, {total / minutes:.0f} a minute, server cost Rs {model.spent_inr:.0f}.")
@@ -403,12 +410,14 @@ def finish_in_cloud(
     say: SayFn = print,
     check_cancelled: Optional[Callable[[], None]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    server_is_extra: bool = False,
 ) -> None:
     """Low-cost cloud AI translates pages that are still open, then the stronger model redoes rejected ones."""
 
     def work(pair: Pair) -> None:
         saved = batch.translation(*pair)
-        left_inr = limit_inr_for_pages(len(saved["pages"])) - float(saved["cost_inr"])
+        spent = float(saved["cost_inr"]) - (float(saved.get("server_inr") or 0.0) if server_is_extra else 0.0)
+        left_inr = limit_inr_for_pages(len(saved["pages"])) - spent
         if left_inr <= 0:
             say(f"{pair[0].filename} ({pair[1]}) has used its cost limit. Its open pages need a person.")
             return
