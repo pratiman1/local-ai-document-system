@@ -17,8 +17,9 @@ from typing import Dict
 
 from services.runtime_incident_store import record_runtime_incident
 
-# Devanagari (without the danda punctuation) and Tamil: a match must not sit inside a longer word.
-_WORD_CHARS = "\u0900-\u0963\u0966-\u097f\u0b80-\u0bff"
+# A match must not sit inside a longer word. Python does not count the vowel signs of the Indian scripts
+# (without the danda punctuation), Arabic vowel marks and joiners as letters, so they are listed.
+_WORD_CHARS = "\\w\u0900-\u0963\u0966-\u0dff\u0610-\u061a\u064b-\u065f\u0670\u200c\u200d"
 
 
 def load_term_variants(path: Path) -> Dict[str, Dict[str, str]]:

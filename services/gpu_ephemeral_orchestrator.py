@@ -902,6 +902,7 @@ def run_ephemeral_gpu_translation_job(
     ledger: Optional[GpuFleetRunLedger] = None,
     do_client: Optional[DigitalOceanAPIClient] = None,
     existing_lease: Optional[EphemeralGpuLease] = None,
+    approved_terms: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """
     Full unattended Ephemeral H100 Burst (single-book or warm multi-book shared lease):
@@ -947,6 +948,8 @@ def run_ephemeral_gpu_translation_job(
             "translate_images": bool(translate_images),
             "selected_model_id": selected_model_id,
             "page_number_map": dict(page_number_map or {}),
+            # Glossary of the book by language, as approved by its editors.
+            "approved_terms": dict(approved_terms or {}),
         }
         # Optional preferred words: storage/tenants/<tenant>/glossaries/<file name stem>.json
         spec_payload["term_variants"] = load_term_variants(

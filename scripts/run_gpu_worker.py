@@ -833,6 +833,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     source_lang=source_lang,
                     target_lang=tgt_lang,
                     translate_terms_fn=_glossary_translate_fn,
+                    user_overrides=(spec.get("approved_terms") or {}).get(tgt_lang),
                     max_entities=40,
                 )
                 _lang_entity_mem = ConsistencyMemory(

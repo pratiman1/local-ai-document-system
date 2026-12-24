@@ -23,7 +23,10 @@ from __future__ import annotations
 import copy
 import re
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, MutableMapping, Optional, Sequence, Tuple
+
+from services.correction_terms import MACHINE_TARGET
+from services.storage_manager import sanitize_stem
 
 GENRE_TEMPERATURES: Dict[str, float] = {
     "Fiction": 0.55,
@@ -95,6 +98,44 @@ def get_genre_temperature(genre: str) -> float:
 # Step 1: Paragraph Segmentation & Strict Source-Order Lock
 # ------------------------------------------------------------------
 
+_PAIRINGS = ((1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (2, 2), (1, 4), (4, 1))
+
+
+def pair_paragraphs(sources: Sequence[str], targets: Sequence[str]) -> List[Tuple[str, str]]:
+    """
+    Puts each source paragraph beside its translation. When the two texts are divided differently, neighbouring
+    paragraphs are joined where their lengths fit best, so that no text is left out.
+    """
+    if not targets:
+        return [(source, "") for source in sources]
+    if len(sources) == len(targets):
+        return list(zip(sources, targets))
+    scale = sum(map(len, targets)) / max(1, sum(map(len, sources)))
+    best: Dict[Tuple[int, int], Tuple[float, Tuple[int, int]]] = {(0, 0): (0.0, (0, 0))}
+    for i in range(len(sources) + 1):
+        for j in range(len(targets) + 1):
+            if (i, j) not in best:
+                continue
+            for a, b in _PAIRINGS:
+                if i + a > len(sources) or j + b > len(targets):
+                    continue
+                expected = scale * sum(map(len, sources[i : i + a]))
+                actual = sum(map(len, targets[j : j + b]))
+                cost = best[i, j][0] + (actual - expected) ** 2 / (expected + actual + 1.0) + 3.0 * (a + b - 2)
+                if cost < best.get((i + a, j + b), (float("inf"), (0, 0)))[0]:
+                    best[i + a, j + b] = (cost, (a, b))
+    at = (len(sources), len(targets))
+    if at not in best:
+        return [("\n\n".join(sources), "\n\n".join(targets))]
+    pairs = []
+    while at != (0, 0):
+        a, b = best[at][1]
+        i, j = at[0] - a, at[1] - b
+        pairs.append(("\n\n".join(sources[i : i + a]), "\n\n".join(targets[j : j + b])))
+        at = (i, j)
+    return pairs[::-1]
+
+
 def segment_chapters_to_records(chapters: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Splits chapters by paragraph and assigns immutable IDs (`ch01_p001`, `ch01_p002`, ...).
@@ -112,8 +153,7 @@ def segment_chapters_to_records(chapters: Sequence[Dict[str, Any]]) -> List[Dict
             src_paras = [raw_src]
         tgt_paras = [p.strip() for p in re.split(r"\n\s*\n+", raw_tgt) if p.strip()] if raw_tgt else []
 
-        for p_idx, src_p in enumerate(src_paras, start=1):
-            tgt_p = tgt_paras[p_idx - 1] if (len(tgt_paras) == len(src_paras)) else ""
+        for p_idx, (src_p, tgt_p) in enumerate(pair_paragraphs(src_paras, tgt_paras), start=1):
             seg_id = f"ch{ch_num:02d}_p{p_idx:03d}"
             segments.append({
                 "id": seg_id,
@@ -150,6 +190,32 @@ def build_chapters_from_bundle(bundle: Optional[Dict[str, Any]]) -> List[Dict[st
             "translated_text": tgt,
         })
     return chapters
+
+
+def studio_book(context: str, *, source_lang: str = "", target_lang: str = "") -> Dict[str, str]:
+    """The name under which the glossary of a book is kept, the same as for its translation, and its languages."""
+    return {
+        "context": sanitize_stem(context, default="my_book"),
+        "source_lang": (source_lang or "eng").strip().lower(),
+        "target_lang": (target_lang or "").strip().lower(),
+    }
+
+
+def open_bundle_in_studio(state: MutableMapping[str, Any], bundle: Dict[str, Any]) -> None:
+    """Puts a translated book into the Editorial Studio, in place of the one that is open."""
+    name = str(bundle.get("book_context") or bundle.get("original_filename") or "KLINGUA AI Book")
+    context = str(bundle.get("book_context") or re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name))
+    chapters = build_chapters_from_bundle(bundle)
+    state["segments"] = segment_chapters_to_records(chapters)
+    state["editorial_book_title"] = name
+    state["editorial_book"] = studio_book(
+        context,
+        source_lang=str(bundle.get("source_lang") or ""),
+        target_lang=str(bundle.get("target_lang") or ""),
+    )
+    state["editorial_glossary"] = []
+    state["editorial_chapter_reviews"] = {ch["chapter"]: {"read_aloud": False, "notes": ""} for ch in chapters}
+    state["editorial_benchmark_report"] = None
 
 
 def export_ordered_segments(segments: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -347,6 +413,8 @@ def apply_human_edit(
     old_t = str(seg.get("target") or "")
     clean_new = str(new_target or "")
     if clean_new != old_t:
+        # What the editor started from shows later which words were corrected.
+        seg.setdefault(MACHINE_TARGET, old_t)
         seg["target"] = clean_new
         seg["edited"] = True
         if editor_name.strip():
@@ -644,6 +712,7 @@ def save_editorial_draft_snapshot(
     genre: str,
     editor_name: str,
     original_css: str = "",
+    book: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Atomically persists Editorial Studio state to disk so F5 refresh never loses work."""
     import json
@@ -661,6 +730,8 @@ def save_editorial_draft_snapshot(
         "genre": str(genre or "Fiction"),
         "editor_name": str(editor_name or ""),
         "original_css": str(original_css or ""),
+        # The name its glossary is kept under, and its languages.
+        "book": dict(book or {}),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     tmp = p.parent / f".{p.name}.{os.getpid()}.tmp"
