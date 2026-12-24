@@ -24,12 +24,14 @@ from services.book_cost_budget import BUDGET_REACHED, BookBudget, book_budget_sc
 from services.book_quality_state import page_state
 from services.budget_book_translator import (
     CloudTranslationUnavailable,
+    local_draft_limit,
     restore_cloud_page_states,
     translate_book_within_budget,
 )
 from services.runtime_secrets import RuntimeSecretsService
 from services.storage_manager import StorageManager
 from services.tenant_context import create_verified_context_issuer
+from translation.quality_checker import looks_truncated, without_added_ellipsis
 
 SOURCE = "In 1995 the girls went to the old school. They read many books there."
 GOOD = "1995 में लड़कियाँ पुराने स्कूल गईं। उन्होंने वहाँ कई किताबें पढ़ीं।"
@@ -320,3 +322,61 @@ def test_the_app_prints_the_cloud_text_without_the_h100_or_the_local_model(monke
 def test_the_app_says_why_when_the_cloud_does_not_answer(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="HTTP 402.*No H100 was started"):
         _run_app(monkeypatch, tmp_path, lambda _payload: (None, "cloud AI: DO Inference HTTP 402"))
+
+
+def test_a_doubtful_cloud_page_is_kept_for_review_and_not_redone_by_the_local_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(web_app, "looks_truncated", lambda text, _source=None: text == APP_TARGETS[1])
+    result, translator = _run_app(monkeypatch, tmp_path, _app_answer)
+    pages = result["languages"]["hin"]["pages"]
+    assert translator.calls == 0
+    assert [p["translated_text"] for p in pages] == APP_TARGETS
+    assert [page_state(p) for p in pages] == ["ok", "needs_review", "ok", "ok"]
+
+
+def test_the_book_is_finished_when_the_local_model_runs_out_of_time(monkeypatch, tmp_path):
+    def slow_job(*, pages, cancel_check, **_kwargs):
+        assert [p["page_number"] for p in pages] == [2], "only the page without a cloud text"
+        return {"translated_pages": [], "was_cancelled": cancel_check()}
+
+    def no_answer_for_page_two(payload):
+        answer = _app_answer(payload)
+        return (None, "empty_response") if answer[0] == APP_TARGETS[1] else answer
+
+    monkeypatch.setattr(web_app, "local_draft_limit", lambda user_cancelled: local_draft_limit(user_cancelled, minutes=-1))
+    monkeypatch.setattr(web_app, "run_translation_job", slow_job)
+    result, _translator = _run_app(monkeypatch, tmp_path, no_answer_for_page_two)
+    assert [page_state(p) for p in result["languages"]["hin"]["pages"]] == ["ok", "needs_review", "ok", "ok"]
+
+
+def test_the_local_time_limit_also_obeys_the_stop_button():
+    assert not local_draft_limit(None)()
+    assert not local_draft_limit(lambda: False)()
+    assert local_draft_limit(lambda: True)()
+    assert local_draft_limit(None, minutes=-1)()
+
+
+def test_a_page_that_stops_mid_sentence_does_not_keep_the_dots_the_model_added():
+    unfinished = "They read many books there and then the teacher, who"
+    good = "उन्होंने वहाँ कई किताबें पढ़ीं और फिर शिक्षिका, जो"
+    for dots in (" …", "…", "..."):
+        assert without_added_ellipsis(good + dots, unfinished) == good
+        assert not looks_truncated(without_added_ellipsis(good + dots, unfinished), unfinished)
+    # A finished page, a much shorter text and a mark that is in the book itself stay as they are.
+    assert without_added_ellipsis(good + " …", unfinished + " left.") == good + " …"
+    assert without_added_ellipsis("उन्होंने …", unfinished) == "उन्होंने …"
+    assert without_added_ellipsis(good + " …", unfinished + " …") == good + " …"
+
+
+def test_added_dots_neither_reach_the_book_nor_send_the_page_to_review(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys.modules[__name__], "APP_SOURCES", [s.rstrip(".") for s in APP_SOURCES])
+    plain = [t.rstrip("।") for t in APP_TARGETS]
+
+    def dotted(payload):
+        text, reason = _app_answer(payload)
+        return (text.rstrip("।") + " …", reason) if text in APP_TARGETS else (text, reason)
+
+    result, translator = _run_app(monkeypatch, tmp_path, dotted)
+    pages = result["languages"]["hin"]["pages"]
+    assert translator.calls == 0
+    assert [p["translated_text"] for p in pages] == plain
+    assert all(page_state(p) == "ok" for p in pages)

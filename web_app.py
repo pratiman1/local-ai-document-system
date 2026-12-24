@@ -32,7 +32,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 # Ensure project root is importable regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -136,6 +136,7 @@ from services.budget_book_translator import (
     CLOUD_SUMMARY_KEYS,
     CloudTranslationUnavailable,
     cloud_translation_ready,
+    local_draft_limit,
     restore_cloud_page_states,
     summarize_translated_pages,
     translate_book_within_budget,
@@ -349,7 +350,7 @@ from translation.batch_optimizer import (
     normalize_segment_text,
 )
 from translation.domain_profiles import DEFAULT_DOMAIN_PROFILE, VALID_DOMAIN_PROFILES
-from translation.quality_checker import looks_truncated
+from translation.quality_checker import looks_truncated, without_added_ellipsis
 from translation.translation_pipeline import TranslationJobError, run_translation_job
 from translation.translator_factory import get_translator
 
@@ -2672,6 +2673,10 @@ def run_multilang_processing_stages(
                     dup_pnum_to_key: Dict[int, str] = {}
                     pnum_to_tm_key: Dict[int, str] = {}
 
+                    source_by_pnum = {
+                        int(p.get("page_number", i)): str(p.get("cleaned_text") or p.get("text") or "")
+                        for i, p in enumerate(pages_copy, start=1)
+                    }
                     precomp_for_lang: Dict[int, str] = {}
                     if isinstance(precompleted_pages_by_lang, dict):
                         _raw_pre = precompleted_pages_by_lang.get(tgt_lang) or {}
@@ -2681,7 +2686,9 @@ def run_multilang_processing_stages(
                                     _pnum_i = int(_pk)
                                     _ptxt_s = str(_pv or "").strip()
                                     if _pnum_i > 0 and _ptxt_s:
-                                        precomp_for_lang[_pnum_i] = _ptxt_s
+                                        precomp_for_lang[_pnum_i] = without_added_ellipsis(
+                                            _ptxt_s, source_by_pnum.get(_pnum_i, "")
+                                        )
                                 except Exception:
                                     continue
 
@@ -2694,9 +2701,14 @@ def run_multilang_processing_stages(
                         )
                         for _cp in cloud_result["pages"]:
                             if str(_cp.get("translated_text") or "").strip():
-                                precomp_for_lang[int(_cp["page_number"])] = str(_cp["translated_text"]).strip()
+                                _cp_num = int(_cp["page_number"])
+                                _cp["translated_text"] = without_added_ellipsis(
+                                    str(_cp["translated_text"]).strip(), source_by_pnum.get(_cp_num, "")
+                                )
+                                precomp_for_lang[_cp_num] = _cp["translated_text"]
 
                     poisoned_stage2_tm_keys: List[str] = []
+                    rejected_cloud_pages: Set[int] = set()
                     for p_idx_c, pg_item in enumerate(pages_copy, start=1):
                         pn_c = int(pg_item.get("page_number", p_idx_c))
                         src_raw = str(pg_item.get("cleaned_text") or pg_item.get("text") or "").strip()
@@ -2717,11 +2729,15 @@ def run_multilang_processing_stages(
                             text=normalize_segment_text(src_raw),
                         )
                         pnum_to_tm_key[pn_c] = t_key
-                        if (
-                            pn_c in precomp_for_lang
-                            and _text_matches_target_script(precomp_for_lang[pn_c], tgt_lang)
-                            and not looks_truncated(precomp_for_lang[pn_c], src_raw)
-                        ):
+                        ready_text = precomp_for_lang.get(pn_c, "")
+                        ready_text_is_clean = _text_matches_target_script(ready_text, tgt_lang) and not looks_truncated(
+                            ready_text, src_raw
+                        )
+                        # A paid cloud page that fails the check is kept for review. The small model on this
+                        # server would need many minutes for a worse text.
+                        if ready_text and (ready_text_is_clean or cloud_result is not None):
+                            if not ready_text_is_clean:
+                                rejected_cloud_pages.add(pn_c)
                             tm_cache_hits += 1
                             cached_by_pnum[pn_c] = {
                                 **pg_item,
@@ -2773,6 +2789,7 @@ def run_multilang_processing_stages(
 
                     inferred_by_pnum: Dict[int, Dict[str, Any]] = {}
                     if uncached_pages:
+                        user_cancelled = controller.is_cancelled_fn if controller is not None else None
                         try:
                             with indictrans2_inference_slot(
                                 job_id=lang_job_id,
@@ -2793,7 +2810,11 @@ def run_multilang_processing_stages(
                                     tenant_context=lang_ctx,
                                     storage_manager=storage_manager,
                                     progress_cb=_trans_prog_uncached,
-                                    cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                                    cancel_check=(
+                                        local_draft_limit(user_cancelled)
+                                        if cloud_result is not None
+                                        else user_cancelled
+                                    ),
                                     pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
                                 )
                         except Exception as _local_exc:
@@ -2803,7 +2824,8 @@ def run_multilang_processing_stages(
                             from services.runtime_incident_store import record_runtime_incident as _rec_lt
                             _rec_lt("web_app", "local_draft_for_failed_cloud_pages", _local_exc, severity="warning")
                             trans_res = {}
-                        if trans_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
+                        stopped_early = bool(trans_res.get("was_cancelled")) and cloud_result is None
+                        if stopped_early or (controller is not None and controller.is_cancelled):
                             raise JobCancelledByUser("Conversion stopped by user during Stage 2 Translation.")
                         new_tm_pairs: List[Tuple[str, str]] = []
                         for tp in trans_res.get("translated_pages", []):
@@ -2862,7 +2884,9 @@ def run_multilang_processing_stages(
                         translated_pages.append(tp_final)
 
                     if cloud_result is not None:
-                        restore_cloud_page_states(translated_pages, cloud_result["pages"])
+                        restore_cloud_page_states(
+                            translated_pages, cloud_result["pages"], rejected=rejected_cloud_pages
+                        )
 
                     # Stage 3 of 5: Grammar Check — Parallel Safety-Gated Pass + Live Diffs (50% -> 75% of lang_span)
                     stage_profiler.switch_stage("polish")
@@ -12342,6 +12366,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             for _k, _v in _cmap.items():
                                 _v_tr = str(_v.get("translated_text") or "").strip() if isinstance(_v, dict) else str(_v or "").strip()
                                 _v_sr = str(_v.get("original_text") or "").strip() if isinstance(_v, dict) else ""
+                                _v_tr = without_added_ellipsis(_v_tr, _v_sr)
                                 if (
                                     _v_tr
                                     and _text_matches_target_script(_v_tr, _clg_s)
@@ -12366,6 +12391,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     _ppn = int(_pp.get("page_number") or 0)
                                     _ptx = str(_pp.get("translated_text") or "").strip()
                                     _psr = str(_pp.get("original_text") or "").strip()
+                                    _ptx = without_added_ellipsis(_ptx, _psr)
                                     if (
                                         _ppn > 0
                                         and _ptx
@@ -12393,6 +12419,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         _ppn = int(_pp.get("page_number") or 0)
                                         _ptx = str(_pp.get("translated_text") or "").strip()
                                         _psr = str(_pp.get("original_text") or "").strip()
+                                        _ptx = without_added_ellipsis(_ptx, _psr)
                                         if (
                                             _ppn > 0
                                             and _ptx
@@ -12413,6 +12440,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 if isinstance(_dp, dict):
                                     _dtx = str(_dp.get("translated_text") or "").strip()
                                     _dsr = str(_dp.get("original_text") or "").strip()
+                                    _dtx = without_added_ellipsis(_dtx, _dsr)
                                     if (
                                         _dtx
                                         and _text_matches_target_script(_dtx, _lg_key)

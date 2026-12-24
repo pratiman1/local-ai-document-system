@@ -16,6 +16,7 @@ Pages that could not be translated, checked or paid for stay open for a person t
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 from services.ai_model_catalog import BUDGET_TRANSLATION_MODEL
@@ -46,6 +47,7 @@ from services.publishing_pipeline import (
 BATCH_PAGES = 30
 _REPAIR_BATCH_PAGES = 6
 GOOD_PAGE_SCORE = 88
+LOCAL_DRAFT_MINUTES = 10
 GOOD_NATURALNESS = 4
 # From this size on, one request to the stronger model is a small part of the limit.
 _STRONG_GUIDE_PAGES = 200
@@ -85,8 +87,24 @@ def _service_failed(pages: Sequence[Dict[str, Any]]) -> bool:
     return bool(reasons) and all(any(sign in r for sign in _NO_ANSWER_SIGNS) for r in reasons)
 
 
-def restore_cloud_page_states(pages: Sequence[Dict[str, Any]], cloud_pages: Sequence[Dict[str, Any]]) -> None:
-    """Copies what the cloud passes recorded onto rebuilt pages. A page whose text was replaced needs review."""
+def local_draft_limit(
+    user_cancelled: Optional[Callable[[], bool]], *, minutes: float = LOCAL_DRAFT_MINUTES
+) -> Callable[[], bool]:
+    """
+    A cancel check that also stops the small model on this server when its time is up. It drafts pages that
+    cloud AI left empty, but a dense page can take it a quarter of an hour, so the rest stay open for review.
+    """
+    deadline = time.monotonic() + minutes * 60.0
+    return lambda: time.monotonic() > deadline or bool(user_cancelled is not None and user_cancelled())
+
+
+def restore_cloud_page_states(
+    pages: Sequence[Dict[str, Any]], cloud_pages: Sequence[Dict[str, Any]], *, rejected: Collection[int] = ()
+) -> None:
+    """
+    Copies what the cloud passes recorded onto rebuilt pages. A page whose text was replaced needs review,
+    and so does a page in `rejected`: its cloud text failed the script or length check.
+    """
     by_number = {_number(p, i): p for i, p in enumerate(cloud_pages)}
     for i, page in enumerate(pages):
         cloud = by_number.get(_number(page, i))
@@ -94,7 +112,7 @@ def restore_cloud_page_states(pages: Sequence[Dict[str, Any]], cloud_pages: Sequ
             continue
         page.update({k: cloud[k] for k in PAGE_STATE_KEYS if k in cloud})
         same = str(page.get("translated_text") or "").strip() == str(cloud.get("translated_text") or "").strip()
-        if not same and page_state(page) != NEEDS_REVIEW:
+        if (not same or _number(page, i) in rejected) and page_state(page) != NEEDS_REVIEW:
             page["needs_manual_review"] = True
             page["manual_review_reason"] = "cloud_text_rejected"
             page["literary_polished"] = False
