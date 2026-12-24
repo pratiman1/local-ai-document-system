@@ -96,7 +96,7 @@ def _patch_ssh_and_handoff(monkeypatch, *, fail_on_job_substr: str = ""):
             "manifest": {"page_count": 6, "files": []},
             "promoted_languages": {"hin": {}},
             "tm_merged_count": 5,
-            "gpu_stage_telemetry": {"avg_gpu_util_pct": 91.0, "stages": {"translate": 10.2}},
+            "gpu_stage_telemetry": {"overall_gpu": {"gpu_util_avg_pct": 91.0}, "stages": {"translate": {"wall_seconds": 10.2}}},
         }
 
     monkeypatch.setattr(orch, "pull_and_verify_worker_handoff", _fake_pull)
