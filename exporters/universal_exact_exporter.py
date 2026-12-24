@@ -1042,6 +1042,19 @@ def _likeness(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
+def _starts_with_heading(page_layout: Dict[str, Any], running_headers: Dict[str, str]) -> bool:
+    """Whether the text below the header begins with a short line of its own, as on the first page of a chapter."""
+    body = [
+        r
+        for r in page_layout.get("text_regions", [])
+        if str(r["region_id"]) not in running_headers and not _is_page_marker(r) and str(r.get("text") or "").strip()
+    ]
+    if not body:
+        return False
+    first = str(min(body, key=lambda r: r["bbox"][1])["text"]).strip()
+    return len(first) <= 60 and "\n" not in first and first[-1] not in ".!?:;,"
+
+
 def _learn_header_translations(
     page_layouts: Sequence[Dict[str, Any]],
     text_by_page: Dict[int, str],
@@ -1049,20 +1062,24 @@ def _learn_header_translations(
 ) -> Dict[str, str]:
     """
     One translation for each header text of a book that was saved without them. Some of its pages carry the
-    translated header as a line of their own. The line that is most like the others is taken, because single
-    pages may start with a heading instead.
+    translated header as a line of their own. The line that is most like the others is taken. Pages that start with
+    a heading count only if there are too few others, because their first line may be the heading.
     """
-    found: Dict[str, List[str]] = {}
+    found: Dict[str, List[Tuple[str, bool]]] = {}
     for layout in page_layouts:
+        has_heading = _starts_with_heading(layout, running_headers)
         blocks = _text_blocks(text_by_page.get(int(layout["page_number"]), ""), layout)
         for reg in layout.get("text_regions", []):
             edge = running_headers.get(str(reg["region_id"]))
             source = _header_text(reg)
             line = _without_page_number(_header_line(blocks, edge, source), source) if edge and blocks else ""
             if line:
-                found.setdefault(_translation_key(source), []).append(line)
+                found.setdefault(_translation_key(source), []).append((line, edge == "top" and has_heading))
     learned: Dict[str, str] = {}
-    for key, lines in found.items():
+    for key, candidates in found.items():
+        lines = [line for line, unsure in candidates if not unsure]
+        if len(lines) < 2:
+            lines = [line for line, _ in candidates]
         if len(lines) < 2:
             continue
         counts = Counter(lines)

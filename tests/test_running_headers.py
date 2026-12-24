@@ -143,6 +143,33 @@ def test_page_number_saved_with_a_header_is_not_printed_on_other_pages():
     assert _export([HEADER] * 5, texts) == [HEADER_HI] * 5
 
 
+def test_chapter_headings_do_not_outvote_the_header():
+    def layout(n: int, first: str):
+        return {"page_number": n, "text_regions": [
+            {"region_id": f"h{n}", "text": HEADER, "bbox": [300, 115, 477, 130]},
+            {"region_id": f"b{n}", "text": first, "bbox": [135, 150, 477, 170]},
+            {"region_id": f"c{n}", "text": REST, "bbox": [135, 200, 477, 300]},
+        ]}
+
+    layouts = [layout(n, "Chapter" if n <= 5 else REST) for n in range(1, 8)]
+    texts = {n: f"{'अध्याय' if n <= 5 else HEADER_HI}\n\n{SENTENCE}" for n in range(1, 8)}
+    found = _find_running_headers(layouts, set())
+    assert list(_learn_header_translations(layouts, texts, found).values()) == [HEADER_HI]
+
+
+def test_header_seen_only_beside_headings_is_still_learned():
+    layouts = [
+        {"page_number": n, "text_regions": [
+            {"region_id": f"h{n}", "text": HEADER, "bbox": [300, 115, 477, 130]},
+            {"region_id": f"b{n}", "text": "Chapter", "bbox": [135, 150, 477, 170]},
+        ]}
+        for n in (1, 2, 3)
+    ]
+    texts = {n: f"{HEADER_HI}\n\n{SENTENCE}" for n in (1, 2, 3)}
+    found = _find_running_headers(layouts, set())
+    assert list(_learn_header_translations(layouts, texts, found).values()) == [HEADER_HI]
+
+
 def test_header_and_page_number_in_one_box_keep_their_own_number():
     regions = [
         {"page_number": n, "text_regions": [
