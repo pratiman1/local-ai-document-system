@@ -5752,7 +5752,6 @@ def _render_bg_tracker_body(
                         key=f"bg_cta_switch_retry_{latest['job_id']}",
                     ):
                         st.session_state["_pending_translation_model_id"] = _best_alt["model_id"]
-                        st.session_state["sidebar_auto_select_model"] = False
                         st.session_state.pop("_preflight_selected_primary_model", None)
                         st.session_state.pop("pf_dialog_primary_model", None)
                         st.session_state["dismissed_bg_err_id"] = latest["job_id"]
@@ -10387,7 +10386,6 @@ def _render_admin_governance_tab(
             if st.button("✅ Apply Selected Model", type="primary", width="stretch", key="gov_apply_model_btn"):
                 st.session_state["gov_applied_translation_model"] = _pick_apply
                 st.session_state["_pending_selected_translation_model_id"] = _pick_apply
-                st.session_state["sidebar_auto_select_model"] = False
                 st.session_state.pop("_preflight_selected_primary_model", None)
                 st.session_state.pop("pf_dialog_primary_model", None)
                 st.session_state["gov_model_action_notice"] = (
@@ -11737,9 +11735,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             model_catalog=model_catalog,
             doc_profile=st.session_state.get("doc_profile"),
         )
+        st.session_state.setdefault("sidebar_auto_select_model", True)
         _auto_sel_on = st.toggle(
             "🤖 Auto-Select Model (Book + Server Capacity)",
-            value=True,
             key="sidebar_auto_select_model",
             help="Automatically chooses the safest, highest-quality ready model for your uploaded book and server RAM/CPU/GPU capacity.",
         )
@@ -11798,7 +11796,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     key="sidebar_switch_ready_model_btn",
                 ):
                     st.session_state["_pending_selected_translation_model_id"] = _best_r_id
-                    st.session_state["sidebar_auto_select_model"] = False
                     st.session_state.pop("_preflight_selected_primary_model", None)
                     st.session_state.pop("pf_dialog_primary_model", None)
                     st.rerun()
@@ -12064,9 +12061,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 help="Kept strictly in browser session memory; never written to disk, SQLite, or logs.",
             )
             if st.session_state.get("online_api_key"):
-                if st.button("Clear API Key from Session", key="sidebar_clear_api_key_btn"):
-                    st.session_state["online_api_key"] = ""
-                    st.rerun()
+                # A callback runs before the key field is drawn again, so it may change the field's value.
+                st.button(
+                    "Clear API Key from Session",
+                    key="sidebar_clear_api_key_btn",
+                    on_click=lambda: st.session_state.update(online_api_key=""),
+                )
         else:
             st.info("100% Offline mode: Parse/OCR, IndicTrans2 translation, grammar check, alignment, and editing suggestions run locally.")
 
@@ -16345,7 +16345,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     _resume_target_jid = str(caps.get("target_journey_job_id") or jid)
                                     if diag.get("recommended_model_id"):
                                         st.session_state["_pending_translation_model_id"] = diag["recommended_model_id"]
-                                        st.session_state["sidebar_auto_select_model"] = False
                                     if _respawn_or_resume_job(_resume_target_jid):
                                         request_tab_navigation(
                                             st.session_state,
