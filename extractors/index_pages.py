@@ -18,6 +18,8 @@ _LOCATED = re.compile(
     re.DOTALL,
 )
 _ONLY_PAGES = re.compile(r"[\d\s,;.nf\-\u2010-\u2015·]+")
+# A page header holds the title of the book or "Index" beside the page number, without a comma.
+_PAGE_HEADER = re.compile(r"\d{1,4}(?:\s+[^\d,;]+)?|[^\d,;]+\s\d{1,4}")
 _CROSS_REFERENCE = re.compile(r"\bsee(?:\s+also|\s+under)?\b", re.IGNORECASE)
 _CONTINUED = re.compile(r"\s*[\[(]\s*cont(?:inued|['’]?d)?\.?\s*[\])]\s*$", re.IGNORECASE)
 _SMALL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "under", "with"}
@@ -30,6 +32,8 @@ class IndexEntry:
     level: int = 0
     column: int = 0
     bbox: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    # The entry as it was divided into printed lines.
+    lines: List[str] = field(default_factory=list)
 
     @property
     def is_letter(self) -> bool:
@@ -81,6 +85,16 @@ def in_order(headings: Sequence[str], share: float = 0.85) -> bool:
     keys = [k for k in keys if k]
     steps = [a <= b for a, b in zip(keys, keys[1:])]
     return not steps or sum(steps) >= share * len(steps)
+
+
+def continues_entry(before: str, text: str) -> bool:
+    """Whether a line at the top of a column or page is the rest of the last entry of the one before."""
+    return bool(before.rstrip().endswith((",", ";", "-", "\u2013", "\u2014")) or _ONLY_PAGES.fullmatch(text))
+
+
+def join_entry(entry: IndexEntry, rest: IndexEntry) -> None:
+    entry.text = f"{entry.text} {rest.text}"
+    entry.lines = [*entry.lines, *rest.lines]
 
 
 def _line_text(line: Dict[str, Any]) -> str:
@@ -135,16 +149,17 @@ def _entries_of_column(lines: List[Dict[str, Any]], column: int, right: float) -
             first_word = text.split()[0]
             width = (box[2] - box[0]) * len(first_word) / max(1, len(text))
             deeper = box[0] > previous["bbox"][0] + 1.0 or box[0] > indents[-1] + 1.0
-            turned = before.endswith((",", ";", "-", "\u2013", "\u2014")) or _ONLY_PAGES.fullmatch(text)
+            turned = continues_entry(before, text) or before.split()[-1] in _SMALL_WORDS
             turned = turned or (
                 deeper and not _LOCATED.fullmatch(before) and previous["bbox"][2] + width + line["size"] * 0.3 > right
             )
             if turned and not entries[-1].is_letter:
                 entries[-1].text = f"{before} {text}"
+                entries[-1].lines.append(text)
                 entries[-1].bbox = (*entries[-1].bbox[:2], max(entries[-1].bbox[2], box[2]), box[3])
                 previous = line
                 continue
-        entries.append(IndexEntry(text, 0, column, box))
+        entries.append(IndexEntry(text, 0, column, box, [text]))
         indents.append(box[0])
         previous = line
     steps: List[float] = []
@@ -188,8 +203,10 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
         gaps = sorted(b["bbox"][3] - a["bbox"][3] for a, b in zip(own[marks[0]:marks[-1]], own[marks[0] + 1:]))
         pitch = gaps[len(gaps) // 2] if gaps else size * 1.2
         first, last = marks[0], marks[-1]
+        while first < last and _PAGE_HEADER.fullmatch(own[first]["text"]) and _gap(own, first) > 1.4 * pitch:
+            first += 1
         # A bare heading or a letter may stand above the first line with a page number.
-        while first and own[first]["bbox"][3] - own[first - 1]["bbox"][3] <= 1.6 * pitch:
+        while first and _gap(own, first - 1) <= (1.6 if len(re.findall(r"\w", own[first - 1]["text"])) == 1 else 1.3) * pitch:
             first -= 1
         while last + 1 < len(own) and own[last + 1]["bbox"][3] - own[last]["bbox"][3] <= 1.3 * pitch:
             last += 1
@@ -198,7 +215,10 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
 
     entries: List[IndexEntry] = []
     for number, (own, (left, right)) in enumerate(zip(by_column, columns)):
-        entries.extend(_entries_of_column(own, number, max(right, *(ln["bbox"][2] for ln in own))))
+        of_column = _entries_of_column(own, number, max(right, *(ln["bbox"][2] for ln in own)))
+        if entries and not entries[-1].is_letter and continues_entry(entries[-1].text, of_column[0].text):
+            join_entry(entries[-1], of_column.pop(0))
+        entries.extend(of_column)
     worded = [e for e in entries if not e.is_letter]
     with_pages = [e for e in worded if number_run(e.text)]
     supported = [e for e in worded if number_run(e.text) or _CROSS_REFERENCE.search(e.text) or e.is_continuation]
@@ -236,6 +256,10 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
         spaced=_has_spaced_letters(by_column, sorted(pitches)[len(pitches) // 2]),
         lines=[part for ln in taken for part in ln["parts"]],
     )
+
+
+def _gap(lines: Sequence[Dict[str, Any]], at: int) -> float:
+    return lines[at + 1]["bbox"][3] - lines[at]["bbox"][3]
 
 
 def _has_spaced_letters(columns: Sequence[Sequence[Dict[str, Any]]], pitch: float) -> bool:

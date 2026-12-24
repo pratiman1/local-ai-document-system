@@ -11,13 +11,23 @@ import html as html_lib
 import re
 import unicodedata
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
 from exporters.layout_math import NASTALIQ_LINE_HEIGHT, _htmlbox_font, is_rtl_language
-from extractors.index_pages import IndexEntry, IndexPage, heading_of, in_order, number_run, read_index_page, sort_words
+from exporters.index_matching import IndexMatch, match_index, settle_with_translation
+from extractors.index_pages import (
+    IndexEntry,
+    IndexPage,
+    continues_entry,
+    heading_of,
+    in_order,
+    join_entry,
+    number_run,
+    read_index_page,
+    sort_words,
+)
 
 # Letters in dictionary order, from the Unicode CLDR collation of each language.
 _ALPHABETS = {
@@ -41,6 +51,8 @@ _INDIC_BLOCKS = range(0x0900, 0x0D80, 0x80)
 _SPACE, _NASAL, _DIGIT, _LETTER, _SIGN, _VIRAMA, _FOREIGN = range(7)
 
 SMALLEST_INDEX_TYPE = 5.0
+# With more entries than this without a translation, the index is not put into a new order.
+_UNTRANSLATED_SHARE = 0.1
 _LEVEL_INDENT, _TURNOVER = 1.0, 2.0
 
 
@@ -90,45 +102,6 @@ def collation_key(text: str, target_lang: str) -> Tuple[Any, ...]:
 def first_letter(text: str) -> str:
     """The letter an entry stands under, without vowel signs."""
     return next((c.upper() for c in _letters(text) if c.isalpha() and not unicodedata.category(c).startswith("M")), "")
-
-
-def _separate_lines(page_text: str) -> List[str]:
-    """One line for each entry, also where a translation runs several entries together."""
-    lines: List[str] = []
-    for line in page_text.splitlines():
-        parts = re.split(r"(?<=\d)[.;]?\s+(?=[^\W\d_])", line.strip())
-        lines.extend(part.strip() for part in parts if part.strip())
-    return lines
-
-
-def match_translations(entries: Sequence[IndexEntry], page_text: str) -> Tuple[List[str], str]:
-    """
-    The translation of each entry, found by its page numbers, and the text of the page that belongs to none.
-    "" stands for an entry without a translation.
-    """
-
-    def pair(lines: List[str]) -> Tuple[List[str], List[str]]:
-        found, left = [""] * len(entries), []
-        matcher = SequenceMatcher(None, [number_run(e.text) for e in entries], [number_run(ln) for ln in lines], False)
-        for _, a0, a1, b0, b1 in matcher.get_opcodes():
-            if a1 - a0 == b1 - b0:
-                found[a0:a1] = lines[b0:b1]
-            else:
-                left.extend(lines[b0:b1])
-        return found, left
-
-    whole = [" ".join(ln.split()) for ln in page_text.splitlines() if ln.strip()]
-    found, left = pair(whole)
-    if not all(found):
-        other, other_left = pair(_separate_lines(page_text))
-        if sum(map(bool, other)) > sum(map(bool, found)):
-            found, left = other, other_left
-    for i, (entry, text) in enumerate(zip(entries, found)):
-        # The numbers of the source are right, whatever the translation did to them.
-        if text and number_run(text) != number_run(entry.text):
-            tail = entry.text[len(entry.heading) :]
-            found[i] = heading_of(text) + tail if not any(c.isalpha() for c in tail) else ""
-    return found, "\n".join(left)
 
 
 @dataclass
@@ -296,7 +269,7 @@ def _runs(pages: Dict[int, IndexPage]) -> List[Dict[int, IndexPage]]:
     runs: List[Dict[int, IndexPage]] = []
     last_heading = ""
     for number, page in sorted(pages.items()):
-        main = [sort_words(e.heading) for e in page.entries if e.level == 0 and not e.is_letter]
+        main = [sort_words(e.heading) for e in page.entries if e.level == 0 and not e.is_letter and e.heading]
         joins = bool(runs) and number - 1 in runs[-1] and (not main or main[0][:1] >= last_heading[:1])
         if joins:
             runs[-1][number] = page
@@ -323,8 +296,12 @@ class SortedIndex:
     texts: Dict[str, str] = field(default_factory=dict)
     # The text of each index page that is not part of the index, such as its title.
     other_text: Dict[int, str] = field(default_factory=dict)
-    # Pages whose index could not be sorted. They are drawn as before.
+    # Pages whose index could not be sorted. The entries are set in the order of the translated text.
     unsorted_pages: List[int] = field(default_factory=list)
+    # Pages of the source with entries that have no translation, and stand in the source language at the end.
+    untranslated_pages: List[int] = field(default_factory=list)
+    # Pages of the source with entries that share their page numbers and may have each other's translation.
+    doubtful_pages: List[int] = field(default_factory=list)
 
 
 def sort_index(
@@ -339,23 +316,30 @@ def sort_index(
     result = SortedIndex()
     layouts = {int(layout["page_number"]): layout for layout in page_layouts}
     for run in _runs(find_index_pages(doc)):
-        entries: List[IndexEntry] = []
-        texts: List[str] = []
-        other_text: Dict[int, str] = {}
+        placed: List[Tuple[int, IndexEntry]] = []
         for number, page in run.items():
-            found, other_text[number] = match_translations(page.entries, text_by_page.get(number, ""))
-            entries += page.entries
-            texts += found
+            for entry in page.entries:
+                if placed and not placed[-1][1].is_letter and entry is page.entries[0]:
+                    if continues_entry(placed[-1][1].text, entry.text):
+                        join_entry(placed[-1][1], entry)
+                        continue
+                placed.append((number, entry))
+        entries = [entry for _, entry in placed]
+        match = match_index(placed, {number: text_by_page.get(number, "") for number in run})
+        texts = match.texts
         missing = [i for i, (e, t) in enumerate(zip(entries, texts)) if not t and not (e.is_letter or e.is_continuation)]
+        if translate is not None:
+            settle_with_translation(match, placed, translate)
         if missing and translate is not None:
             for i, text in zip(missing, translate([entries[i].text for i in missing])):
                 if number_run(text) != number_run(entries[i].text):
                     text = heading_of(text) + entries[i].text[len(entries[i].heading) :]
                 texts[i] = text.strip()
             missing = [i for i in missing if not texts[i] or texts[i] == entries[i].text]
-        if missing:
-            result.unsorted_pages += sorted(run)
-            continue
+        sortable = len(missing) <= max(1, _UNTRANSLATED_SHARE * len(entries))
+        if sortable:
+            for i in missing:
+                texts[i] = entries[i].text
 
         others, kept = {}, {}
         for number, page in run.items():
@@ -366,6 +350,9 @@ def sort_index(
                 if not any(_mostly_inside(r["bbox"], box) for box in boxes)
             ]
             others[number] = [r["bbox"] for r in kept[number]]
+        if not sortable:
+            _set_unsorted(result, run, match, kept, text_by_page, target_lang)
+            continue
         grid = _grid(run, others, rtl=is_rtl_language(target_lang))
         first = next(iter(run.values()))
         nodes = _sorted_nodes(_tree(entries, texts), target_lang, always=True)
@@ -378,38 +365,87 @@ def sort_index(
             if filled is None:
                 size = round(size - 0.25, 2)
         if filled is None:
-            result.unsorted_pages += sorted(run)
+            _set_unsorted(result, run, match, kept, text_by_page, target_lang)
             continue
 
         filled = _balanced(lines, grid, filled, size, target_lang)
 
-        color = [((first.color >> shift) & 255) / 255.0 for shift in (16, 8, 0)]
+        result.untranslated_pages += sorted({placed[i][0] for i in missing})
+        result.doubtful_pages += sorted({placed[i][0] for i in match.doubtful})
         for number in run:
             result.regions[number] = kept[number]
-            result.other_text[number] = other_text[number]
+            result.other_text[number] = "\n".join(match.rest[number])
         for at, ((number, box), column) in enumerate(zip(grid, filled)):
-            region_id = f"p{number}_index{at}"
-            text = "\n".join(line.text for line in column)
-            result.texts[region_id] = text
-            result.regions[number].append(
-                {
-                    "region_id": region_id,
-                    "page_number": number,
-                    "bbox": box,
-                    "text": text,
-                    "paragraphs": [
-                        {**style, "space_before_pt": style["gap_em"] * size}
-                        for style in (paragraph_style(ln, target_lang) for ln in column)
-                    ],
-                    "font_size": size,
-                    "bold": False,
-                    "color_rgb": color,
-                    "alignment": "right" if is_rtl_language(target_lang) else "left",
-                    "line_height": _line_height(target_lang),
-                    "is_index": True,
-                }
-            )
+            _add_column(result, f"p{number}_index{at}", number, box, column, size, first.color, target_lang)
     return result
+
+
+def _add_column(
+    result: SortedIndex,
+    region_id: str,
+    number: int,
+    box: Sequence[float],
+    lines: Sequence[_Line],
+    size: float,
+    color: int,
+    target_lang: str,
+) -> None:
+    text = "\n".join(line.text for line in lines)
+    result.texts[region_id] = text
+    result.regions[number].append(
+        {
+            "region_id": region_id,
+            "page_number": number,
+            "bbox": box,
+            "text": text,
+            "paragraphs": [
+                {**style, "space_before_pt": style["gap_em"] * size}
+                for style in (paragraph_style(line, target_lang) for line in lines)
+            ],
+            "font_size": size,
+            "bold": False,
+            "color_rgb": [((color >> shift) & 255) / 255.0 for shift in (16, 8, 0)],
+            "alignment": "right" if is_rtl_language(target_lang) else "left",
+            "line_height": _line_height(target_lang),
+            "is_index": True,
+        }
+    )
+
+
+def _set_unsorted(
+    result: SortedIndex,
+    run: Dict[int, IndexPage],
+    match: IndexMatch,
+    kept: Dict[int, List[Dict[str, Any]]],
+    text_by_page: Dict[int, str],
+    target_lang: str,
+) -> None:
+    """Sets the translated entries of each page in its columns, in the order in which they were translated."""
+    result.unsorted_pages += sorted(run)
+    for number, page in run.items():
+        lines: List[_Line] = []
+        for text in text_by_page.get(number, "").splitlines():
+            text = " ".join(text.split())
+            if lines and text and continues_entry(lines[-1].text, text):
+                lines[-1].text = f"{lines[-1].text} {text}"
+            elif text:
+                lines.append(_Line(text, 0))
+        # The title and the header stand before the first entry and have regions of their own.
+        above = sum(any(c.isalpha() for c in str(r.get("text") or "")) for r in kept[number])
+        titles = []
+        while lines and len(titles) < above and not number_run(lines[0].text) and lines[0].text in match.rest[number]:
+            titles.append(lines.pop(0).text)
+        grid = _grid({number: page}, {number: [r["bbox"] for r in kept[number]]}, rtl=is_rtl_language(target_lang))
+        size, filled = page.font_size, None
+        while lines and filled is None and size >= SMALLEST_INDEX_TYPE:
+            filled = _fill(lines, grid, size, target_lang)
+            size = size if filled else round(size - 0.25, 2)
+        if filled is None:
+            continue
+        result.regions[number] = list(kept[number])
+        result.other_text[number] = "\n".join(titles)
+        for at, ((_, box), column) in enumerate(zip(grid, filled)):
+            _add_column(result, f"p{number}_index{at}", number, box, column, size, page.color, target_lang)
 
 
 def _mostly_inside(box: Sequence[float], outer: Sequence[float]) -> bool:

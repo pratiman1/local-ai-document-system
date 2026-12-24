@@ -1647,6 +1647,7 @@ def export_exact_pdf_copy(
         )
 
     unsorted_index_pages: List[int] = []
+    index_notes: List[str] = []
     if source_lang != target_lang and (text_by_page or translate_texts_fn is not None):
         with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as index_doc:
             sorted_index = sort_index(
@@ -1657,6 +1658,16 @@ def export_exact_pdf_copy(
                 translate=_translate_titles if translate_texts_fn is not None else None,
             )
         unsorted_index_pages = sorted_index.unsorted_pages
+        if sorted_index.untranslated_pages:
+            index_notes.append(
+                f"Some index entries of page(s) {', '.join(map(str, sorted_index.untranslated_pages))} have no "
+                "translation and stand in the source language."
+            )
+        if sorted_index.doubtful_pages:
+            index_notes.append(
+                f"Index entries of page(s) {', '.join(map(str, sorted_index.doubtful_pages))} that share their page "
+                "numbers may be exchanged. Please check them."
+            )
         region_map.update(sorted_index.texts)
         page_layouts = [
             {**pl, "text_regions": sorted_index.regions.get(int(pl["page_number"]), pl.get("text_regions", []))}
@@ -1998,8 +2009,11 @@ def export_exact_pdf_copy(
         pg_csv = ", ".join(str(p) for p in unsorted_index_pages)
         truncation_warning = (
             f"{truncation_warning} ⚠️ The index on page(s) {pg_csv} is still in the order of the source language, "
-            "because some of its entries have no translation or do not fit."
+            "because too many of its entries have no translation or they do not fit."
         ).strip()
+
+    for note in index_notes:
+        truncation_warning = f"{truncation_warning} ⚠️ {note}".strip()
 
     from translation.script_guard import audit_pdf_target_script
 

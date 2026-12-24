@@ -33,7 +33,7 @@ SIDEBOX_LABELS = {
 
 
 # Raised when saved units can no longer be read as they are, so that they are built again.
-UNIT_FORMAT = 5
+UNIT_FORMAT = 6
 
 
 @dataclass
