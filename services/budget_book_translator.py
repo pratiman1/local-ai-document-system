@@ -3,9 +3,10 @@ services/budget_book_translator.py
 ----------------------------------
 Publishing-quality translation of a whole book within its cost limit, without a GPU server.
 
-1. A low-cost model translates every page straight from the source.
-2. A second pass of that model proofreads every page.
-3. The money that is left pays a stronger model to redo pages, the weakest first, until it is used up.
+1. One request settles the tone of the book and the form of its names (`book_style_guide`).
+2. A low-cost model translates every page straight from the source.
+3. A second pass of that model proofreads every page and rates how natural it reads.
+4. The money that is left pays a stronger model to redo pages, the least natural first, until it is used up.
 
 Pages that could not be translated, checked or paid for stay open for a person to review.
 
@@ -14,6 +15,7 @@ Pages that could not be translated, checked or paid for stay open for a person t
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 from services.ai_model_catalog import BUDGET_TRANSLATION_MODEL
@@ -29,17 +31,23 @@ from services.book_quality_state import (
     page_state,
     summarize_book_quality,
 )
-from services.local_ai_formatter import _call_local_chat_completion_with_reason
+from services.book_style_guide import BookStyleGuide, book_style_guide
+from services.local_ai_formatter import _call_local_chat_completion_with_reason, _resolve_language_name
 from services.publishing_pipeline import (
     FRONTIER_TIMEOUT_SECONDS,
+    extract_book_bible_entities,
     page_tail,
     run_literary_copy_editor_pass,
     score_human_readability,
+    unfinished_page_continuation,
 )
 
 BATCH_PAGES = 30
 _REPAIR_BATCH_PAGES = 6
 GOOD_PAGE_SCORE = 88
+GOOD_NATURALNESS = 4
+# From this size on, one request to the stronger model is a small part of the limit.
+_STRONG_GUIDE_PAGES = 200
 _NO_ANSWER_SIGNS = ("cloud ai", "ai_provider_unavailable", "transport_error", "empty_response")
 CLOUD_SUMMARY_KEYS = (
     "proofread_pages", "proofread_corrections", "stronger_model_pages", "ai_cost_inr", "ai_cost_limit_inr",
@@ -62,6 +70,10 @@ def cloud_translation_ready() -> bool:
 
 def _number(page: Dict[str, Any], index: int) -> int:
     return int(page.get("page_number") or index + 1)
+
+
+def _naturalness(page: Dict[str, Any]) -> int:
+    return int(page.get("naturalness") or GOOD_NATURALNESS)
 
 
 def _service_failed(pages: Sequence[Dict[str, Any]]) -> bool:
@@ -125,12 +137,14 @@ def translate_book_within_budget(
     check_cancelled: Optional[Callable[[], None]] = None,
     max_workers: int = 10,
     spend_to_limit: bool = True,
+    guide_path: Optional[Path] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
     """
     Translates `pages` (`original_text`, and `translated_text` when there already is a draft).
     `finished_pages` were translated before the job was interrupted, so they are only proofread, once.
     `spend_to_limit=False` gives the stronger model only open and weak pages, not every page it can pay for.
+    `guide_path` keeps the style guide, so that a book which is continued keeps its names and is not charged twice.
     `on_pages_done(new pages, pages done so far)` is called after each batch, `check_cancelled` may raise.
     Raises `CloudTranslationUnavailable` when the first pages fail and there is no draft to keep.
     """
@@ -138,6 +152,14 @@ def translate_book_within_budget(
     previous_endings = {
         _number(p, i): page_tail(str(book[i - 1].get("original_text") or "")) if i else "" for i, p in enumerate(book)
     }
+
+    next_beginnings = {
+        _number(p, i): unfinished_page_continuation(
+            str(p.get("original_text") or ""), str(book[i + 1].get("original_text") or "")
+        )
+        for i, p in enumerate(book[:-1])
+    }
+    guide = BookStyleGuide()
 
     def run(batch: List[Dict[str, Any]], model: str) -> List[Dict[str, Any]]:
         if check_cancelled is not None:
@@ -154,14 +176,17 @@ def translate_book_within_budget(
             max_workers=max_workers,
             proofreader_model=BUDGET_TRANSLATION_MODEL,
             previous_endings=previous_endings,
+            next_beginnings=next_beginnings,
+            style=guide.style,
+            guide_terms=guide.terms,
             transport_fn=transport_fn,
         )["pages"]
 
-    def ask_proofreader(system_prompt: str, user_prompt: str) -> Tuple[Optional[str], str]:
+    def ask(system_prompt: str, user_prompt: str, model: str = BUDGET_TRANSLATION_MODEL) -> Tuple[Optional[str], str]:
         return _call_local_chat_completion_with_reason(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            model_name=BUDGET_TRANSLATION_MODEL,
+            model_name=model,
             temperature=0.0,
             timeout=FRONTIER_TIMEOUT_SECONDS,
             transport_fn=transport_fn,
@@ -181,7 +206,18 @@ def translate_book_within_budget(
     waiting = [
         i for i in range(len(book)) if i not in set(finished) and book[i].get("proofread_status") != "proofread"
     ]
+    guide_model = stronger_model if stronger_model and len(book) >= _STRONG_GUIDE_PAGES else BUDGET_TRANSLATION_MODEL
     with book_budget_scope(budget):
+        if waiting or unread:
+            guide = book_style_guide(
+                book,
+                source_name=_resolve_language_name(source_lang),
+                target_lang=target_lang,
+                ask=lambda system_prompt, user_prompt: ask(system_prompt, user_prompt, guide_model),
+                names=[e["term"] for e in extract_book_bible_entities(book, min_freq=2, max_terms=80)],
+                approved=glossary,
+                path=guide_path,
+            )
         for start in range(0, len(waiting), BATCH_PAGES):
             chosen = waiting[start : start + BATCH_PAGES]
             batch = [book[i] for i in chosen]
@@ -201,7 +237,7 @@ def translate_book_within_budget(
 
         texts = {i: (str(book[i].get("original_text") or ""), str(book[i]["translated_text"])) for i in unread}
         checked = proofread_pages(
-            texts, target_lang=target_lang, ask=ask_proofreader, glossary=glossary, max_workers=max_workers
+            texts, target_lang=target_lang, ask=ask, glossary=glossary, guide_terms=guide.terms, max_workers=max_workers
         )
         for i, proof in checked.items():
             page = book[i]
@@ -218,9 +254,18 @@ def translate_book_within_budget(
                 for i, p in enumerate(book)
                 if str(p.get("original_text") or "").strip()
                 and not p.get("is_human_locked")
-                and (spend_to_limit or page_state(p) != OK or float(p.get("readability_score", 100)) < GOOD_PAGE_SCORE)
+                and (
+                    spend_to_limit
+                    or page_state(p) != OK
+                    or _naturalness(p) < GOOD_NATURALNESS
+                    or float(p.get("readability_score", 100)) < GOOD_PAGE_SCORE
+                )
             ]
-            redo.sort(key=lambda i: (page_state(book[i]) == OK, float(book[i].get("readability_score", 100))))
+            redo.sort(
+                key=lambda i: (
+                    page_state(book[i]) == OK, _naturalness(book[i]), float(book[i].get("readability_score", 100))
+                )
+            )
             for start in range(0, len(redo), _REPAIR_BATCH_PAGES):
                 if budget.refused:
                     break
@@ -235,7 +280,8 @@ def translate_book_within_budget(
                         continue
                     # The score only finds visible faults, so between two good pages the stronger model wins.
                     enough = min(GOOD_PAGE_SCORE, float(book[i].get("readability_score", 100)))
-                    if page_state(book[i]) != OK or new["readability_score"] >= enough:
+                    as_good = new["readability_score"] >= enough and _naturalness(new) >= _naturalness(book[i])
+                    if page_state(book[i]) != OK or as_good:
                         book[i] = new
                         repaired += 1
     return {

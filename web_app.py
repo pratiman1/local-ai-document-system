@@ -2013,6 +2013,11 @@ def run_multilang_processing_stages(
         if controller is not None and not controller.wait_if_paused_or_cancelled():
             raise JobCancelledByUser("Conversion stopped by user.")
 
+    def _style_guide_path(target: str) -> Path:
+        """Next to the finished book, so that continuing or repeating it keeps the same names and tone."""
+        folder = resolve_within(storage_manager.get_tenant_root(ctx), "books", clean_book_ctx, target)
+        return folder / "style_guide.json"
+
     def _emit(
         frac: float,
         msg: str,
@@ -2233,6 +2238,7 @@ def run_multilang_processing_stages(
                             domain_profile=domain_profile,
                             glossary=_gloss_b,
                             check_cancelled=_check_ctrl,
+                            guide_path=_style_guide_path(_tl_b),
                         )
                         _pgs_b = list(_pt_res.get("pages") or _pgs_b)
                         # The worker scored the draft before this polish ran, so its summary is out of date.
@@ -2590,6 +2596,7 @@ def run_multilang_processing_stages(
                     glossary=glossary,
                     on_pages_done=_pages_done,
                     check_cancelled=_check_ctrl,
+                    guide_path=_style_guide_path(target),
                 )
             except CloudTranslationUnavailable as exc:
                 raise RuntimeError(

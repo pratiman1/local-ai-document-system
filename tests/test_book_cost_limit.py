@@ -143,7 +143,8 @@ def test_every_page_is_translated_from_the_source_by_the_low_cost_model():
         return NO_ERRORS if _is_proofreading(payload) else GOOD
 
     result = _translate(_pages(35), transport, stronger_model="", on_pages_done=lambda new, done: progress.append((len(new), done)))
-    assert {c["model"] for c in calls} == {BUDGET_TRANSLATION_MODEL} and len(calls) == 70
+    # One request for the style guide, then two for every page.
+    assert {c["model"] for c in calls} == {BUDGET_TRANSLATION_MODEL} and len(calls) == 71
     assert not any("draft_translation" in m["content"] for c in calls for m in c["messages"])
     assert result["book_quality"]["is_ready"] and result["proofread_pages"] == 35
     assert progress == [(30, 30), (5, 35)]
