@@ -124,11 +124,13 @@ def translate_book_within_budget(
     on_pages_done: Optional[Callable[[List[Dict[str, Any]], int], None]] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
     max_workers: int = 10,
+    spend_to_limit: bool = True,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
     """
     Translates `pages` (`original_text`, and `translated_text` when there already is a draft).
-    `finished_pages` were translated before the job was interrupted, so they are only proofread.
+    `finished_pages` were translated before the job was interrupted, so they are only proofread, once.
+    `spend_to_limit=False` gives the stronger model only open and weak pages, not every page it can pay for.
     `on_pages_done(new pages, pages done so far)` is called after each batch, `check_cancelled` may raise.
     Raises `CloudTranslationUnavailable` when the first pages fail and there is no draft to keep.
     """
@@ -166,8 +168,19 @@ def translate_book_within_budget(
             cloud_only=True,
         )
 
+    for page in book:
+        text = str(page.get("original_text") or "").strip()
+        if text and not any(ch.isalpha() for ch in text):
+            # Only a page number or a rule: there is nothing to translate, and the safety check would reject it.
+            page.update(translated_text=text, literary_polished=True)
+            mark_polished(page)
+            page["proofread_status"] = "proofread"
+
     finished = [i for i, p in enumerate(book) if _number(p, i) in finished_pages and p.get("translated_text")]
-    waiting = [i for i in range(len(book)) if i not in set(finished)]
+    unread = [i for i in finished if book[i].get("proofread_status") != "proofread"]
+    waiting = [
+        i for i in range(len(book)) if i not in set(finished) and book[i].get("proofread_status") != "proofread"
+    ]
     with book_budget_scope(budget):
         for start in range(0, len(waiting), BATCH_PAGES):
             chosen = waiting[start : start + BATCH_PAGES]
@@ -176,7 +189,7 @@ def translate_book_within_budget(
             for i, page in zip(chosen, done):
                 book[i] = page
             if _service_failed(done):
-                if start == 0 and not any(str(p.get("translated_text") or "").strip() for p in book):
+                if start == 0 and not any(str(book[i].get("translated_text") or "").strip() for i in finished + waiting):
                     reason = next((str(p["manual_review_reason"]) for p in done if p.get("manual_review_reason")), "")
                     raise CloudTranslationUnavailable(reason or "no usable answer")
                 # The balance or the limit ran out. More requests would fail in the same way.
@@ -186,7 +199,7 @@ def translate_book_within_budget(
             if on_pages_done is not None:
                 on_pages_done(done, len(finished) + start + len(done))
 
-        texts = {i: (str(book[i].get("original_text") or ""), str(book[i]["translated_text"])) for i in finished}
+        texts = {i: (str(book[i].get("original_text") or ""), str(book[i]["translated_text"])) for i in unread}
         checked = proofread_pages(
             texts, target_lang=target_lang, ask=ask_proofreader, glossary=glossary, max_workers=max_workers
         )
@@ -205,6 +218,7 @@ def translate_book_within_budget(
                 for i, p in enumerate(book)
                 if str(p.get("original_text") or "").strip()
                 and not p.get("is_human_locked")
+                and (spend_to_limit or page_state(p) != OK or float(p.get("readability_score", 100)) < GOOD_PAGE_SCORE)
             ]
             redo.sort(key=lambda i: (page_state(book[i]) == OK, float(book[i].get("readability_score", 100))))
             for start in range(0, len(redo), _REPAIR_BATCH_PAGES):

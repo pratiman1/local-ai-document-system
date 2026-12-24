@@ -1,0 +1,329 @@
+"""Many books in many languages: nothing may be lost, paid twice, or called ready with an open page."""
+
+import csv
+import io
+import json
+import re
+import sys
+import time
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+
+import pymupdf
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+for folder in (PROJECT_ROOT, PROJECT_ROOT / "scripts"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+import run_batch_books
+import services.batch_book_pipeline as pipeline
+import services.hosted_translation_model as hosted
+from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL
+from services.batch_book_pipeline import BookBatch, finish_in_cloud, open_pages, prepare_sources, translate_all, write_books
+from services.hosted_translation_model import HostedModel, HostedModelStopped, remote_start_script
+
+NO_ERRORS = json.dumps({"corrections": [], "missing": []})
+TEXT = "The girls went to the old school in {year}. They read many books there."
+HINDI = "लड़कियाँ {year} में पुराने स्कूल गईं। उन्होंने वहाँ कई किताबें पढ़ीं।"
+
+
+def quiet(_text):
+    pass
+
+
+def _pdf(path, years):
+    document = pymupdf.open()
+    for year in years:
+        page = document.new_page()
+        if year:
+            page.insert_textbox(pymupdf.Rect(60, 60, 540, 400), TEXT.format(year=year), fontsize=12)
+    path.write_bytes(document.tobytes())
+    return path
+
+
+def _read(path):
+    with pymupdf.open(path) as document:
+        return [{"page_number": i, "text": page.get_text()} for i, page in enumerate(document, start=1)]
+
+
+def _answer(payload):
+    if "proofreader" in payload["messages"][0]["content"]:
+        return NO_ERRORS
+    source = payload["messages"][1]["content"].split("<source_text>")[1]
+    return HINDI.format(year=re.search(r"\d{4}", source).group())
+
+
+class _Model:
+    """Stands in for the model on the H100."""
+
+    def __init__(self, answer=_answer, inr=10.0):
+        self.answer, self.spent_inr, self.stop_reason, self.asked = answer, inr, "", []
+
+    def stop(self, reason):
+        self.stop_reason = reason
+
+    def ask(self, payload):
+        if self.stop_reason:
+            raise HostedModelStopped(self.stop_reason)
+        self.asked.append(payload)
+        return self.answer(payload)
+
+
+@pytest.fixture
+def batch(tmp_path):
+    files = [_pdf(tmp_path / "a.pdf", [1901, 1902, 0]), _pdf(tmp_path / "b.pdf", [1911])]
+    result = BookBatch.open(tmp_path / "batches", "test", files=files, source_lang="eng", languages=["hin", "mar"])
+    prepare_sources(result, _read, quiet)
+    return result
+
+
+def _render(_source, _name, pages, _lang):
+    return b"%PDF " + " ".join(p["translated_text"] for p in pages).encode()
+
+
+def _statuses(batch):
+    rows = write_books(batch, _render, quiet)
+    return {(r["book"], r["language"]): r["status"] for r in rows}
+
+
+def test_every_book_is_finished_in_every_language(batch):
+    model = _Model()
+    translate_all(batch, model, quiet)
+    assert set(_statuses(batch).values()) == {"ready"} and len(_statuses(batch)) == 4
+    assert len(model.asked) == 2 * 2 * 3  # translated and proofread: 3 pages with text, 2 languages
+    # The server's cost is shared by pages worked on: 3 pages of book a and 1 of book b.
+    costs = {(b.filename, lang): batch.translation(b, lang)["cost_inr"] for b, lang in batch.pairs()}
+    assert sum(costs.values()) == pytest.approx(10, abs=0.01)
+    assert costs["a.pdf", "hin"] > costs["b.pdf", "hin"] > 0
+
+
+def test_running_again_asks_nothing_and_a_new_language_only_adds_its_own_pages(batch, tmp_path):
+    translate_all(batch, _Model(), quiet)
+    again = _Model()
+    translate_all(batch, again, quiet)
+    assert not again.asked
+    bigger = BookBatch.open(tmp_path / "batches", "test", files=[], source_lang="eng", languages=["guj"])
+    assert bigger.languages == ["hin", "mar", "guj"] and len(bigger.books) == 2
+    translate_all(bigger, again, quiet)
+    assert len(again.asked) == 2 * 3
+
+
+def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path):
+    years = list(range(1900, 1970))
+    batch = BookBatch.open(
+        tmp_path / "x", "long", files=[_pdf(tmp_path / "long.pdf", years)], source_lang="eng", languages=["hin"]
+    )
+    prepare_sources(batch, _read, quiet)
+    model = _Model()
+
+    def answer(payload):
+        if len(model.asked) > 80:  # after the first 30 pages were translated and proofread
+            model.stop("the money for the server is used up")
+            raise HostedModelStopped(model.stop_reason)
+        return _answer(payload)
+
+    model.answer = answer
+    translate_all(batch, model, quiet)
+    left = open_pages(batch.translation(batch.books[0], "hin")["pages"])
+    assert 0 < len(left) <= 40 and set(_statuses(batch).values()) == {"needs review"}
+
+    rest = _Model()
+    translate_all(batch, rest, quiet)
+    assert set(_statuses(batch).values()) == {"ready"}
+    assert len(rest.asked) <= 2 * len(left)
+
+
+def test_a_page_that_the_model_gets_wrong_goes_to_the_stronger_cloud_model(batch):
+    def wrong_year(payload):
+        return _answer(payload).replace("1902", "1920")
+
+    translate_all(batch, _Model(wrong_year, inr=0.1), quiet)
+    assert _statuses(batch)["a.pdf", "hin"] == "needs review" and _statuses(batch)["b.pdf", "hin"] == "ready"
+    strong = []
+
+    def cloud(payload):
+        if payload["model"] != DEFAULT_FRONTIER_LITERARY_MODEL:
+            return wrong_year(payload)
+        strong.append(payload)
+        return _answer(payload)
+
+    finish_in_cloud(batch, stronger_model=DEFAULT_FRONTIER_LITERARY_MODEL, say=quiet, transport_fn=cloud)
+    assert len(strong) == 2  # one page in two languages
+    assert set(_statuses(batch).values()) == {"ready"}
+
+
+def test_a_book_never_costs_more_than_its_limit(batch):
+    translate_all(batch, _Model(lambda p: _answer(p).replace("1902", "1920"), inr=100.0), quiet)
+    asked = []
+    finish_in_cloud(batch, stronger_model="m", say=quiet, transport_fn=lambda p: asked.append(p) or _answer(p))
+    assert not asked
+
+
+def test_a_page_with_only_a_number_does_not_keep_a_book_open(tmp_path):
+    batch = BookBatch.open(
+        tmp_path / "x", "n", files=[_pdf(tmp_path / "n.pdf", [1950])], source_lang="eng", languages=["hin"]
+    )
+    prepare_sources(batch, lambda path: [*_read(path), {"page_number": 2, "text": "42"}], quiet)
+    translate_all(batch, _Model(), quiet)
+    assert set(_statuses(batch).values()) == {"ready"}
+
+
+def test_a_book_with_an_open_page_is_never_called_ready(batch):
+    translate_all(batch, _Model(lambda p: _answer(p).replace("1902", "1920")), quiet)
+    write_books(batch, _render, quiet)
+    output = batch.root / "output"
+    assert [p.name[:1] for p in (output / "ready").iterdir()] == ["b", "b"]
+    assert [p.name[:1] for p in (output / "needs_review").iterdir()] == ["a", "a"]
+    with open(output / "report.csv", encoding="utf-8-sig") as table:
+        rows = list(csv.DictReader(table))
+    assert len(rows) == 4 and {r["open_pages"] for r in rows if r["book"] == "a.pdf"} == {"2"}
+
+
+def test_a_book_that_cannot_be_read_is_reported_and_does_not_stop_the_others(tmp_path):
+    broken = tmp_path / "broken.pdf"
+    broken.write_bytes(b"%PDF-1.7 nothing here")
+    files = [broken, _pdf(tmp_path / "empty.pdf", [0]), _pdf(tmp_path / "good.pdf", [1950])]
+    batch = BookBatch.open(tmp_path / "x", "mixed", files=files, source_lang="eng", languages=["hin"])
+    prepare_sources(batch, _read, quiet)
+    translate_all(batch, _Model(), quiet)
+    rows = {r["book"]: r for r in write_books(batch, _render, quiet)}
+    assert rows["good.pdf"]["status"] == "ready"
+    assert rows["broken.pdf"]["status"] == rows["empty.pdf"]["status"] == "not translated"
+    assert rows["broken.pdf"]["problem"] and rows["empty.pdf"]["problem"]
+
+
+def test_a_server_that_costs_more_than_cloud_ai_is_given_up(batch, monkeypatch):
+    monkeypatch.setattr(pipeline, "_SPEED_CHECK_AFTER_MINUTES", 0)
+    model = _Model()
+
+    def answer(payload):
+        model.spent_inr += 100
+        return _answer(payload)
+
+    model.answer = answer
+    translate_all(batch, model, quiet)
+    assert "more than cloud AI" in model.stop_reason
+
+
+# ---- the model on the server ----
+
+
+@pytest.fixture
+def endpoint(monkeypatch):
+    """Answers like the model on the server; `replies` holds what it sends next. The suite forbids sockets."""
+    replies, seen = [], []
+
+    def answer(request, timeout):
+        seen.append(json.loads(request.data))
+        status, text, finish = replies.pop(0)
+        if status != 200:
+            raise urllib.error.HTTPError(request.full_url, status, "busy", {}, None)
+        choice = {"message": {"content": text}, "finish_reason": finish}
+        return io.BytesIO(json.dumps({"choices": [choice], "usage": {"completion_tokens": 7}}).encode())
+
+    monkeypatch.setattr(hosted, "urlopen_no_redirect", answer)
+    return SimpleNamespace(url="http://127.0.0.1:1/v1", replies=replies, seen=seen)
+
+
+def _hosted(endpoint, max_usd=100.0, hours=0.0):
+    ledger = SimpleNamespace(update_run=lambda *_a, **_k: None)
+    lease = SimpleNamespace(t_burst0=time.monotonic() - hours * 3600, run_ledger=ledger, run_id="r", ssh_base=["ssh", "x"])
+    model = HostedModel(lease, max_usd=max_usd)
+    model.base_url = endpoint.url
+    model._closed.wait = lambda _seconds: model._closed.is_set()
+    return model
+
+
+PAYLOAD = {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 10}
+
+
+def test_a_busy_server_is_asked_again_and_a_cut_off_reply_is_an_error(endpoint):
+    model = _hosted(endpoint)
+    endpoint.replies += [(503, "", "stop"), (200, "ठीक", "stop"), (200, "ठी", "length")]
+    assert model.ask(PAYLOAD) == "ठीक"
+    assert endpoint.seen[0]["max_tokens"] > 1000 and model.output_tokens == 7
+    with pytest.raises(ValueError, match="cut off"):
+        model.ask(PAYLOAD)
+
+
+def test_no_request_is_sent_after_the_money_is_used_up(endpoint, monkeypatch):
+    model = _hosted(endpoint, max_usd=4.0, hours=1.0)
+    model._watch(1)
+    assert "money" in model.stop_reason
+    with pytest.raises(HostedModelStopped):
+        model.ask(PAYLOAD)
+    assert not endpoint.seen
+
+
+def test_a_model_that_stops_answering_is_given_up(endpoint):
+    model = _hosted(endpoint)
+    model._waiting, model._last_answer = 1, time.monotonic() - hosted._STALL_TIMEOUT_S - 1
+    model._watch(1)
+    assert "stopped answering" in model.stop_reason
+
+
+def test_the_model_is_not_reachable_from_the_internet():
+    script = remote_start_script()
+    compile(script, "remote", "exec")
+    assert "--host 127.0.0.1" in script and "0.0.0.0" not in script
+
+
+# ---- the command ----
+
+
+@pytest.fixture
+def command(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAI_STORAGE_ROOT", str(tmp_path / "storage"))
+    books = tmp_path / "books"
+    books.mkdir()
+    _pdf(books / "a.pdf", [1901, 1902])
+    return ["--input", str(books), "--batch", "cli", "--languages", "hin"]
+
+
+def test_the_command_spends_nothing_unless_told_to(command, monkeypatch, capsys):
+    monkeypatch.setattr(run_batch_books, "rent_h100", lambda *_a, **_k: pytest.fail("rented a server"))
+    monkeypatch.setattr(run_batch_books, "finish_in_cloud", lambda *_a, **_k: pytest.fail("used cloud AI"))
+    assert run_batch_books.main(command) == 0
+    assert "Nothing was spent" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        run_batch_books.main([*command, "--rent-h100"])
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_the_server_is_released_before_the_cloud_and_the_pdfs(command, monkeypatch, tmp_path, breaks):
+    events = []
+
+    class Rented:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            events.append(f"{self.name} on")
+            return _Model()
+
+        def __exit__(self, *_exc):
+            events.append(f"{self.name} off")
+
+    def translate(batch, model, say):
+        if breaks:
+            raise RuntimeError("connection lost")
+        translate_all(batch, model, say)
+
+    monkeypatch.setattr(run_batch_books, "cloud_translation_ready", lambda: True)
+    monkeypatch.setattr(run_batch_books, "rent_h100", lambda *_a, **_k: Rented("server"))
+    monkeypatch.setattr(run_batch_books, "HostedModel", lambda *_a, **_k: Rented("model"))
+    monkeypatch.setattr(run_batch_books, "translate_all", translate)
+    monkeypatch.setattr(run_batch_books, "finish_in_cloud", lambda *_a, **_k: events.append("cloud"))
+    code = run_batch_books.main([*command, "--rent-h100", "--max-server-inr", "100"])
+    released = ["server on", "model on", "model off", "server off"]
+    if breaks:
+        assert code == 1 and events == released
+        return
+    assert code == 0 and events == [*released, "cloud"]
+    [printed] = (tmp_path / "storage" / "batches" / "cli" / "output" / "ready").iterdir()
+    with pymupdf.open(printed) as document:
+        text = "".join(page.get_text() for page in document)
+    assert len(text) > 40 and "old school" not in text

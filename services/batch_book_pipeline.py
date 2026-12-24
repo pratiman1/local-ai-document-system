@@ -1,0 +1,420 @@
+"""
+services/batch_book_pipeline.py
+-------------------------------
+Translates many books into many languages in one run, for example 100 books into 10 languages.
+
+The work is split so that a rented GPU server is never idle:
+
+1. `prepare_sources`   reads every book before any server is rented.
+2. `translate_all`     keeps many book and language pairs in flight, on the hosted model or cloud AI.
+3. `finish_in_cloud`   after the server is gone: remaining and rejected pages go to cloud AI, each
+                       book within its share of the cost limit.
+4. `write_books`       makes the PDFs. A book goes to `ready` only when every page passed every check.
+                       Any other book goes to `needs_review`, and the report names its open pages.
+
+Everything is saved after each step and each group of pages. Running the same batch again continues
+where it stopped and never pays twice for a finished page.
+
+100% pure-Python: zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import csv
+import hashlib
+import io
+import json
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from config.languages import SUPPORTED_LANGUAGES
+from services.book_cost_budget import BookBudget, limit_inr_for_pages
+from services.book_quality_state import OK, page_state, summarize_book_quality
+from services.budget_book_translator import CloudTranslationUnavailable, translate_book_within_budget
+from services.hosted_translation_model import PARALLEL_REQUESTS
+from services.publishing_pipeline import (
+    clean_ocr_and_deduplicate_pages,
+    extract_book_bible_entities,
+    format_book_bible_prompt_block,
+)
+from services.storage_manager import atomic_write_bytes, sanitize_stem
+
+BOOK_TYPES = (".pdf",)
+REQUESTS_PER_BOOK = 16
+# Some requests wait for the last page of a group, so more books are open than the server needs.
+_PARALLEL_BOOKS = PARALLEL_REQUESTS // REQUESTS_PER_BOOK * 3 // 2
+_CLOUD_PARALLEL_BOOKS = 4
+_ROUNDS = 2
+# What the low-cost cloud model costs for translating and proofreading (estimate, December 2026).
+CLOUD_INR_PER_1000_WORDS = 0.33
+# The first pages of every book arrive late, so the speed is only judged after this time.
+_SPEED_CHECK_AFTER_MINUTES = 40
+_BATCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,60}$")
+
+SayFn = Callable[[str], None]
+Pair = Tuple["Book", str]
+
+
+@dataclass(frozen=True)
+class Book:
+    book_id: str
+    filename: str
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(path, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+class BookBatch:
+    """The files of one batch: sources, page texts, translations and finished books."""
+
+    def __init__(self, root: Path, source_lang: str, languages: Sequence[str], books: Sequence[Book]) -> None:
+        self.root = root
+        self.source_lang = source_lang
+        self.languages = list(languages)
+        self.books = list(books)
+        self._cost_lock = threading.Lock()
+
+    @classmethod
+    def open(
+        cls, batches_root: Path, name: str, *, files: Sequence[Path], source_lang: str, languages: Sequence[str]
+    ) -> "BookBatch":
+        """Creates the batch, or continues it. New files and languages are added to an existing batch."""
+        if not _BATCH_NAME_RE.match(name):
+            raise ValueError("The batch name may only contain letters, digits, '-' and '_'.")
+        unknown = [lang for lang in (source_lang, *languages) if lang not in SUPPORTED_LANGUAGES]
+        if unknown:
+            raise ValueError(f"Unknown language code: {', '.join(unknown)}")
+        root = Path(batches_root) / name
+        saved = _read_json(root / "batch.json") or {"source_lang": source_lang, "languages": [], "books": []}
+        if saved["source_lang"] != source_lang:
+            raise ValueError(f"Batch {name} translates from {saved['source_lang']}, not from {source_lang}.")
+        books = {b["book_id"]: Book(**b) for b in saved["books"]}
+        for file in files:
+            if file.suffix.lower() not in BOOK_TYPES:
+                raise ValueError(f"{file.name}: only PDF books can be translated in a batch.")
+            content = file.read_bytes()
+            book_id = hashlib.sha256(content).hexdigest()[:16]
+            if book_id not in books:
+                target = root / "books" / book_id / "source.pdf"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(target, content)
+                books[book_id] = Book(book_id, file.name)
+        merged = list(dict.fromkeys([*saved["languages"], *(lang for lang in languages if lang != source_lang)]))
+        if not books or not merged:
+            raise ValueError("A batch needs at least one book and one target language.")
+        batch = cls(root, source_lang, merged, list(books.values()))
+        _write_json(
+            root / "batch.json",
+            {"source_lang": source_lang, "languages": merged, "books": [vars(b) for b in batch.books]},
+        )
+        return batch
+
+    def source_path(self, book: Book) -> Path:
+        return self.root / "books" / book.book_id / "source.pdf"
+
+    def _text_path(self, book: Book, lang: str) -> Path:
+        return self.root / "books" / book.book_id / f"{lang}.json"
+
+    def source(self, book: Book) -> Optional[Dict[str, Any]]:
+        return _read_json(self.root / "books" / book.book_id / "source.json")
+
+    def save_source(self, book: Book, source: Dict[str, Any]) -> None:
+        _write_json(self.root / "books" / book.book_id / "source.json", source)
+
+    def pairs(self) -> List[Pair]:
+        """Every readable book in every language, the longest books first so that no long book runs last alone."""
+        sizes = {b.book_id: len((self.source(b) or {}).get("pages") or []) for b in self.books}
+        readable = sorted((b for b in self.books if sizes[b.book_id]), key=lambda b: -sizes[b.book_id])
+        return [(book, lang) for book in readable for lang in self.languages]
+
+    def translation(self, book: Book, lang: str) -> Dict[str, Any]:
+        """`{"pages": [...], "cost_inr": x}`: saved progress, or the untranslated pages."""
+        saved = _read_json(self._text_path(book, lang))
+        return saved or {"pages": (self.source(book) or {}).get("pages") or [], "cost_inr": 0.0}
+
+    def save_translation(self, book: Book, lang: str, pages: List[Dict[str, Any]], cost_inr: float) -> None:
+        _write_json(self._text_path(book, lang), {"pages": pages, "cost_inr": round(cost_inr, 4)})
+
+    def add_cost(self, book: Book, lang: str, inr: float) -> None:
+        with self._cost_lock:
+            saved = self.translation(book, lang)
+            self.save_translation(book, lang, saved["pages"], saved["cost_inr"] + inr)
+
+
+# ---- page and book state ----
+
+
+def _is_done(page: Dict[str, Any]) -> bool:
+    """True when the page needs no more work: it has no text, or its translation passed every check."""
+    if not str(page.get("original_text") or "").strip():
+        return True
+    return (
+        bool(str(page.get("translated_text") or "").strip())
+        and bool(page.get("literary_polished"))
+        and page.get("proofread_status") == "proofread"
+        and page_state(page) == OK
+    )
+
+
+def open_pages(pages: Sequence[Dict[str, Any]]) -> List[int]:
+    return [int(p["page_number"]) for p in pages if not _is_done(p)]
+
+
+# ---- 1. sources ----
+
+
+def prepare_sources(batch: BookBatch, read_pages: Callable[[Path], List[Dict[str, Any]]], say: SayFn = print) -> None:
+    """Reads the text of every book once. A book that cannot be read is reported, not dropped."""
+    for number, book in enumerate(batch.books, start=1):
+        saved = batch.source(book)
+        if saved and saved["pages"]:
+            continue
+        try:
+            pages = clean_ocr_and_deduplicate_pages(read_pages(batch.source_path(book)))["pages"]
+            texts = [str(p.get("cleaned_text") or p.get("text") or "").strip() for p in pages]
+            if not any(texts):
+                raise ValueError("no text was found in it")
+            source = {
+                "pages": [
+                    {"page_number": int(p.get("page_number") or i), "original_text": text, "translated_text": ""}
+                    for i, (p, text) in enumerate(zip(pages, texts), start=1)
+                ],
+                "book_bible": format_book_bible_prompt_block(
+                    extract_book_bible_entities(pages, min_freq=2, max_terms=40)
+                ),
+                "error": "",
+            }
+            say(f"Read book {number} of {len(batch.books)}: {book.filename}, {len(texts)} pages.")
+        except Exception as exc:
+            source = {"pages": [], "book_bible": "", "error": f"{type(exc).__name__}: {exc}"[:300]}
+            say(f"Could not read {book.filename}: {source['error']}")
+        batch.save_source(book, source)
+
+
+@dataclass(frozen=True)
+class WorkLeft:
+    pages: int
+    words: int
+
+
+def work_left(batch: BookBatch) -> WorkLeft:
+    left = [p for book, lang in batch.pairs() for p in batch.translation(book, lang)["pages"] if not _is_done(p)]
+    return WorkLeft(len(left), sum(len(p["original_text"].split()) for p in left))
+
+
+# ---- 2. translation ----
+
+
+def _translate_pair(
+    batch: BookBatch,
+    pair: Pair,
+    *,
+    budget: BookBudget,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]],
+    stronger_model: str = "",
+    spend_to_limit: bool = False,
+    on_pages: Callable[[List[Dict[str, Any]]], None] = lambda _pages: None,
+) -> None:
+    book, lang = pair
+    saved = batch.translation(book, lang)
+    pages, cost_before = [dict(p) for p in saved["pages"]], float(saved["cost_inr"])
+    index = {p["page_number"]: i for i, p in enumerate(pages)}
+    finished = {p["page_number"] for p in pages if _is_done(p)}
+    drafts = {n: pages[i] for n, i in index.items() if n not in finished and pages[i].get("translated_text")}
+
+    def keep(new_pages: Sequence[Dict[str, Any]]) -> None:
+        for page in new_pages:
+            number = page["page_number"]
+            # A failed new attempt must not erase text that a reviewer can still use.
+            old = drafts.get(number)
+            pages[index[number]] = old if old and not str(page.get("translated_text") or "").strip() else page
+        batch.save_translation(book, lang, pages, cost_before + budget.spent_inr)
+
+    def pages_done(new_pages: List[Dict[str, Any]], _done: int) -> None:
+        keep(new_pages)
+        on_pages(new_pages)
+
+    # Rejected pages start again from the source, so that a bad draft is not copied.
+    fresh = [
+        p if p["page_number"] in finished
+        else {"page_number": p["page_number"], "original_text": p["original_text"], "translated_text": ""}
+        for p in pages
+    ]
+    try:
+        result = translate_book_within_budget(
+            fresh,
+            source_lang=batch.source_lang,
+            target_lang=lang,
+            budget=budget,
+            stronger_model=stronger_model,
+            spend_to_limit=spend_to_limit,
+            book_bible_block=str((batch.source(book) or {}).get("book_bible") or ""),
+            finished_pages=finished,
+            on_pages_done=pages_done,
+            max_workers=REQUESTS_PER_BOOK,
+            transport_fn=transport_fn,
+        )
+    except CloudTranslationUnavailable:
+        batch.save_translation(book, lang, pages, cost_before + budget.spent_inr)
+        raise
+    keep(result["pages"])
+
+
+def _run_pairs(pairs: Sequence[Pair], work: Callable[[Pair], None], parallel: int, say: SayFn) -> None:
+    """One failing book must not stop the others: it is reported and stays open."""
+
+    def guarded(pair: Pair) -> None:
+        try:
+            work(pair)
+        except Exception as exc:
+            say(f"{pair[0].filename} ({pair[1]}) stopped: {type(exc).__name__}: {str(exc)[:200]}")
+
+    with ThreadPoolExecutor(max_workers=max(1, parallel), thread_name_prefix="batch-book") as pool:
+        for future in [pool.submit(contextvars.copy_context().run, guarded, pair) for pair in pairs]:
+            future.result()
+
+
+def _open_pairs(batch: BookBatch) -> List[Pair]:
+    return [pair for pair in batch.pairs() if open_pages(batch.translation(*pair)["pages"])]
+
+
+def translate_all(batch: BookBatch, model: Any, say: SayFn = print) -> None:
+    """
+    Translates and proofreads every open page on `model` (a `HostedModel`). A second round gives rejected
+    pages another try. The cost of the server is shared among the books by the pages it worked on.
+    The server is given up when it turns out to cost more for each page than cloud AI.
+    """
+    worked: Dict[Pair, int] = {}
+    lock, started, inr_before = threading.Lock(), time.monotonic(), model.spent_inr
+    words = [0]
+
+    def work(pair: Pair) -> None:
+        if model.stop_reason:
+            return
+
+        def on_pages(new_pages: List[Dict[str, Any]]) -> None:
+            with lock:
+                worked[pair] = worked.get(pair, 0) + len(new_pages)
+                words[0] += sum(len(p["original_text"].split()) for p in new_pages)
+                total = sum(worked.values())
+            minutes = max(1e-6, (time.monotonic() - started) / 60)
+            price = (model.spent_inr - inr_before) * 1000 / max(1, words[0])
+            if minutes >= _SPEED_CHECK_AFTER_MINUTES and price > CLOUD_INR_PER_1000_WORDS:
+                model.stop(f"at Rs {price:.2f} per 1000 words the server costs more than cloud AI")
+            say(f"{total} pages done, {total / minutes:.0f} a minute, server cost Rs {model.spent_inr:.0f}.")
+
+        # The server is paid by the hour, so its requests need no budget of their own.
+        _translate_pair(batch, pair, budget=BookBudget(0.0), transport_fn=model.ask, on_pages=on_pages)
+
+    try:
+        for _ in range(_ROUNDS):
+            pairs = _open_pairs(batch)
+            if pairs and not model.stop_reason:
+                _run_pairs(pairs, work, _PARALLEL_BOOKS, say)
+    finally:
+        total = sum(worked.values())
+        for pair, count in worked.items():
+            batch.add_cost(*pair, model.spent_inr * count / total)
+    if model.stop_reason:
+        say(f"The server stopped early: {model.stop_reason}. Finished pages are saved.")
+
+
+# ---- 3. cloud AI ----
+
+
+def finish_in_cloud(
+    batch: BookBatch,
+    *,
+    stronger_model: str,
+    spend_to_limit: bool = False,
+    say: SayFn = print,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> None:
+    """Low-cost cloud AI translates pages that are still open, then the stronger model redoes rejected ones."""
+
+    def work(pair: Pair) -> None:
+        saved = batch.translation(*pair)
+        left_inr = limit_inr_for_pages(len(saved["pages"])) - float(saved["cost_inr"])
+        if left_inr <= 0:
+            say(f"{pair[0].filename} ({pair[1]}) has used its cost limit. Its open pages need a person.")
+            return
+        _translate_pair(
+            batch,
+            pair,
+            budget=BookBudget.for_inr(left_inr),
+            transport_fn=transport_fn,
+            stronger_model=stronger_model,
+            spend_to_limit=spend_to_limit,
+        )
+
+    _run_pairs(batch.pairs() if spend_to_limit else _open_pairs(batch), work, _CLOUD_PARALLEL_BOOKS, say)
+
+
+# ---- 4. finished books ----
+
+
+def write_books(
+    batch: BookBatch, render: Callable[[Path, str, List[Dict[str, Any]], str], bytes], say: SayFn = print
+) -> List[Dict[str, Any]]:
+    """
+    Writes one PDF for each book and language and `report.csv`, which has a row for every pair.
+    `render(source_pdf, filename, pages, language)` returns the PDF.
+    """
+    output = batch.root / "output"
+    rows: List[Dict[str, Any]] = []
+    for book in batch.books:
+        source = batch.source(book) or {"pages": [], "error": "not read yet"}
+        for lang in batch.languages:
+            saved = batch.translation(book, lang)
+            pages = saved["pages"]
+            waiting = open_pages(pages)
+            problem = source["error"]
+            # The id keeps two books with the same file name apart.
+            leaf = f"{sanitize_stem(Path(book.filename).stem)}_{book.book_id[:6]}_{lang}.pdf"
+            for folder in ("ready", "needs_review"):
+                (output / folder / leaf).unlink(missing_ok=True)
+            status = "not translated"
+            if pages and not problem and any(p.get("translated_text") for p in pages):
+                try:
+                    content = render(batch.source_path(book), book.filename, pages, lang)
+                    if not content.startswith(b"%PDF"):
+                        raise ValueError("the result is not a PDF")
+                    status = "needs review" if waiting else "ready"
+                    target = output / status.replace(" ", "_") / leaf
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_bytes(target, content)
+                except Exception as exc:
+                    status, problem = "not printed", f"{type(exc).__name__}: {exc}"[:300]
+            rows.append(
+                {
+                    "book": book.filename,
+                    "language": lang,
+                    "status": status,
+                    "pages": len(pages),
+                    "open_pages": " ".join(map(str, waiting)),
+                    "score": summarize_book_quality(pages)["book_score"] if pages else 0,
+                    "cost_inr": round(float(saved["cost_inr"]), 2),
+                    "problem": problem,
+                }
+            )
+    table = io.StringIO()
+    writer = csv.DictWriter(table, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+    output.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(output / "report.csv", table.getvalue().encode("utf-8-sig"))
+    ready = sum(r["status"] == "ready" for r in rows)
+    say(f"{ready} of {len(rows)} books are ready. The rest are listed with their open pages in {output / 'report.csv'}.")
+    return rows
