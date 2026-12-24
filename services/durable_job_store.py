@@ -322,7 +322,10 @@ class DurableJobStore:
                     # Never return, resume, or overwrite a job that belongs to someone else.
                     raise JobOwnershipError("job_id already exists and belongs to a different owner.")
                 ex_status = str(existing_by_id["status"] or "").upper()
-                if ex_status in ("RUNNING", "QUEUED", "RESUMING"):
+                # RESUMING is not guarded: recovery actions set it just before asking for a worker,
+                # so treating it as already running left every retried job without one.
+                # A second request finds the job QUEUED or RUNNING and is still ignored.
+                if ex_status in ("RUNNING", "QUEUED"):
                     return self._row_to_dict(existing_by_id), False
                 try:
                     prev_ckpt = json.loads(existing_by_id["checkpoint_json"] or "{}")
