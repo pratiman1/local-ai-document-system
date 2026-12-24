@@ -925,15 +925,21 @@ class AuthDatabase:
     ) -> str:
         clean_job = validate_identifier(job_id, "job_id")
         with self._connect() as conn:
-            conn.execute(
+            # A retry reuses its job id: reopen that row, but only for the same tenant and user.
+            cursor = conn.execute(
                 """
                 INSERT INTO jobs (
                     id, tenant_id, user_id, document_id, original_filename,
                     source_lang, target_lang, mode, domain_profile, status, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+                ON CONFLICT(id) DO UPDATE SET status = 'running', error_message = NULL, finished_at = NULL,
+                    target_lang = excluded.target_lang, mode = excluded.mode
+                WHERE jobs.tenant_id = excluded.tenant_id AND jobs.user_id = excluded.user_id
                 """,
                 (clean_job, tenant_id, user_id, document_id, original_filename[:255], source_lang, target_lang, mode, domain_profile, _iso_now()),
             )
+            if cursor.rowcount == 0:
+                raise sqlite3.IntegrityError("job id belongs to another user")
         self.log_event(
             tenant_id=tenant_id,
             user_id=user_id,
