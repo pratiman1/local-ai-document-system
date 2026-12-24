@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
+from exporters.hyphenation import with_break_points
+
 _SCRIPT_FONT_CACHE: Dict[str, Optional[str]] = {}
 
 _SCRIPT_FONT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
@@ -1235,6 +1237,7 @@ def _render_region_as_html_paragraphs(
     target_lang: str,
     alignment: str,
     s_min: float = 6.0,
+    line_height: Optional[float] = None,
 ) -> bool:
     """
     Draws a whole region as real HTML paragraphs via HarfBuzz-shaped `insert_htmlbox`, preserving
@@ -1270,11 +1273,17 @@ def _render_region_as_html_paragraphs(
         align_css = "right"
     align_css = _css_align_for_direction(align_css, rtl)
     faces, family, archive = _htmlbox_font(target_lang)
-    line_h = NASTALIQ_LINE_HEIGHT if archive else get_script_line_height(target_lang)
+    line_h = line_height or (NASTALIQ_LINE_HEIGHT if archive else get_script_line_height(target_lang))
     parts: List[str] = []
+    same_paragraphs = bool(source_paragraphs) and len(source_paragraphs or []) == len(paras)
     for i, ptxt in enumerate(paras):
         ind = indents[i] if i < len(indents) else 0.0
-        style = f"text-indent:{ind * fs:.2f}pt;margin:{(spacing_pt[i] if i else 0.0):.2f}pt 0 0 0;"
+        side = float(source_paragraphs[i].get("left_indent_em", 0.0)) * fs if same_paragraphs else 0.0
+        right, left = (side, 0.0) if rtl else (0.0, side)
+        above = spacing_pt[i] if i else 0.0
+        style = f"text-indent:{ind * fs:.2f}pt;margin:{above:.2f}pt {right:.2f}pt 0 {left:.2f}pt;"
+        if align_css == "justify":
+            ptxt = with_break_points(ptxt, target_lang, (float(bbox[2]) - float(bbox[0])) / fs)
         parts.append(f'<p style="{style}">{html_lib.escape(ptxt)}</p>')
     css = (
         f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
@@ -1501,6 +1510,61 @@ def _free_bottom(
     return max(y1, floor)
 
 
+def _room_beside(
+    page: pymupdf.Page,
+    region: Dict[str, Any],
+    regions: Sequence[Dict[str, Any]],
+    obstacles: Sequence[Dict[str, Any]],
+    rtl: bool,
+) -> Tuple[float, float]:
+    """
+    Left and right edge that a line standing by itself may use, such as a title or a running header. Its box is
+    only as wide as the source words, so a longer translation would otherwise be set in smaller type.
+    """
+    x0, y0, x1, y1 = [float(v) for v in region["bbox"][:4]]
+    size = float(region.get("font_size", 11.0))
+    if region.get("is_index") or "table_row" in region or y1 - y0 > 1.9 * size:
+        return x0, x1
+    texts = [r["bbox"] for r in regions]
+    left, right = min(float(b[0]) for b in texts), max(float(b[2]) for b in texts)
+    for box in [*texts, *(o["bbox"] for o in obstacles if o.get("bbox")), *(d["rect"] for d in page.get_drawings())]:
+        bx0, by0, bx1, by1 = [float(v) for v in tuple(box)[:4]]
+        if by1 <= y0 + 1.0 or by0 >= y1 - 1.0 or by1 - by0 < 1.0:
+            continue
+        if bx0 >= x1 - 1.0:
+            right = min(right, bx0 - size)
+        elif bx1 <= x0 + 1.0:
+            left = max(left, bx1 + size)
+        elif bx0 <= x0 and bx1 >= x1 and (bx0 < x0 or bx1 > x1):  # a box around the line
+            left, right = max(left, bx0 + 2.0), min(right, bx1 - 2.0)
+    left, right = min(left, x0), max(right, x1)
+    alignment = str(region.get("alignment", "left"))
+    if alignment == "center":
+        room = min(x0 - left, right - x1)
+        return x0 - room, x1 + room
+    if alignment == "right" or rtl:
+        return left, x1
+    return x0, right
+
+
+def _without_printed_text(bbox: RectTuple, printed_text: Sequence[Sequence[float]]) -> RectTuple:
+    """
+    The area to erase for a region. In closely set lines the boxes overlap by a point or two, and erasing one
+    line would take the figures or the formula above or below it along, which are not drawn again.
+    """
+    x0, y0, x1, y1 = (float(v) for v in bbox)
+    top, bottom = y0, y1
+    for ox0, oy0, ox1, oy1 in (map(float, box[:4]) for box in printed_text):
+        overlap = min(y1, oy1) - max(y0, oy0)
+        if min(x1, ox1) <= max(x0, ox0) or not 0.0 < overlap < 0.4 * min(y1 - y0, oy1 - oy0):
+            continue
+        if oy0 > y0:
+            bottom = min(bottom, oy0 - 0.1)
+        else:
+            top = max(top, oy1 + 0.1)
+    return (x0, top, x1, bottom) if bottom - top > 0.2 * (y1 - y0) else (x0, y0, x1, y1)
+
+
 def _reconstruct_pages_on_doc(
     doc: Any,
     layout_by_page: Dict[int, Dict[str, Any]],
@@ -1542,10 +1606,17 @@ def _reconstruct_pages_on_doc(
         # background-RGB fill ONLY for rasterized OCR text regions.
         # NEVER redact or white-out a region if we have NO non-empty replacement text for it!
         has_vector_redactions = False
+        printed_text = [
+            r["bbox"]
+            for r in ordered_regions
+            if not r.get("is_index")
+            and not str(translated_texts_by_region.get(str(r.get("region_id", "")), r.get("text", "")) or "").strip()
+        ] + [obs["bbox"] for obs in obstacles if obs.get("kind") == "formula"]
         for reg in ordered_regions:
             rid = str(reg.get("region_id", ""))
             _rep_txt_chk = str(translated_texts_by_region.get(rid, reg.get("text", "")) or "").strip()
-            if not _rep_txt_chk:
+            # A sorted index may leave its last column empty, but the old entries go there too.
+            if not _rep_txt_chk and not reg.get("is_index"):
                 continue
             bbox = _as_rect(reg["bbox"])
             bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
@@ -1562,7 +1633,7 @@ def _reconstruct_pages_on_doc(
                 # True text-only redaction never touches images or vector art, so redact full text bbox
                 # cleanly even when text sits on top of a colored banner, table cell, or photo!
                 try:
-                    page.add_redact_annot(pymupdf.Rect(*bbox), fill=False)
+                    page.add_redact_annot(pymupdf.Rect(*_without_printed_text(bbox, printed_text)), fill=False)
                     has_vector_redactions = True
                 except Exception:
                     for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
@@ -1624,9 +1695,12 @@ def _reconstruct_pages_on_doc(
                 # space below (up to double the height, at least two lines) before shrinking the type.
                 extra = max(rb[3] - rb[1], 3.0 * float(reg.get("font_size", 11.0)))
                 roomy_y1 = min(_free_bottom(page, reg, ordered_regions, obstacles), rb[3] + extra)
+                if reg.get("is_index"):  # already divided into columns that fit
+                    roomy_y1 = rb[3]
+                wide_x0, wide_x1 = _room_beside(page, reg, ordered_regions, obstacles, rtl)
                 if _render_region_as_html_paragraphs(
                     page,
-                    [rb[0], rb[1], rb[2], roomy_y1],
+                    [wide_x0, rb[1], wide_x1, roomy_y1],
                     t_text,
                     source_paragraphs=src_paras,
                     font_size=float(reg.get("font_size", 11.0)),
@@ -1634,7 +1708,8 @@ def _reconstruct_pages_on_doc(
                     color_rgb=reg.get("color_rgb", [0.0, 0.0, 0.0]),
                     target_lang=target_lang,
                     alignment=str(reg.get("alignment", "left")),
-                    s_min=s_min,
+                    s_min=min(s_min, 0.95 * float(reg["font_size"])) if reg.get("is_index") else s_min,
+                    line_height=reg.get("line_height"),
                 ):
                     paragraph_mode_regions += 1
                     continue

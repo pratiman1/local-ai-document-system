@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
-from extractors.table_cells import ROW_CELLS, TABLE_ROW, split_table_rows
+from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
 from ocr.paragraph_structure import extract_paragraphs
 
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
@@ -441,7 +441,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "alignment": align,
             "line_count": len(line_boxes),
             # Rows with one cell are handled like any other paragraph.
-            **({TABLE_ROW: blk[TABLE_ROW], "alignment": "left"} if blk.get(ROW_CELLS, 0) >= 2 else {}),
+            **({TABLE_ROW: blk[TABLE_ROW], "alignment": blk[CELL_ALIGNMENT]} if blk.get(ROW_CELLS, 0) >= 2 else {}),
         })
 
     _align_single_lines_with_peers(text_regions)

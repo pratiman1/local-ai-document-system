@@ -38,9 +38,9 @@ def run_automated_backup(
     backup_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
-    # 1. Always take consistent local SQLite backups of app DB & NyayaFlow DB
+    # 1. Always take consistent local SQLite backups of the app, NyayaFlow, glossaries and edition details
     snapped: list[str] = []
-    for db_name in ("localai_app.db", "nyayaflow.db"):
+    for db_name in ("localai_app.db", "nyayaflow.db", "book_terminology.db", "book_editions.db"):
         src_db = eff_storage / db_name
         if src_db.is_file():
             dst_db = backup_dir / f"{src_db.stem}_{ts}.db"
@@ -54,7 +54,7 @@ def run_automated_backup(
                 src_conn.close()
 
     # Keep only the 7 most recent local snapshots per DB to bound disk usage
-    for db_stem in ("localai_app", "nyayaflow"):
+    for db_stem in ("localai_app", "nyayaflow", "book_terminology", "book_editions"):
         old_files = sorted(backup_dir.glob(f"{db_stem}_*.db"), reverse=True)[7:]
         for old_f in old_files:
             try:

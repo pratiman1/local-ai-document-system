@@ -5,17 +5,23 @@ Tenant-isolated, language-keyed SQLite WAL Terminology & Glossary Manager for KL
 
 One book can hold independent approved glossaries per `(source_lang, target_lang)` pair
 (`eng->hin`, `eng->tel`, `eng->tam`, `eng->urd`, etc.), feeding Pass 1, Pass 2, and QA.
+Editions of one work share their terms: a new edition is recognised by its text, whatever its file is called.
 
 100% pure-Python — zero PySide6 and zero `streamlit` imports.
 """
 
 from __future__ import annotations
 
+import hashlib
+import heapq
+import json
 import logging
+import re
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from config.language_profiles import get_language_profile, normalize_lang_code
 
@@ -38,6 +44,28 @@ def _utc_now_iso() -> str:
 
 def _norm_term(term: str) -> str:
     return " ".join((term or "").strip().lower().split())
+
+
+# A sketch holds the smallest hashes of all word sequences of a book, so two books can be compared without
+# keeping their text (bottom-k sketch, Broder 1997).
+_SKETCH_SIZE, _SKETCH_WORDS, _MIN_SKETCH = 256, 5, 128
+# Two books on one subject share next to nothing; an edition with a fifth of its text rewritten shares more than half.
+_SAME_WORK = 0.25
+
+
+def _sketch(text: str) -> List[int]:
+    words = re.sub(r"[^\w\s]", "", (text or "").lower()).split()
+    sequences = {" ".join(words[i : i + _SKETCH_WORDS]) for i in range(len(words) - _SKETCH_WORDS + 1)}
+    hashes = {int.from_bytes(hashlib.blake2b(q.encode(), digest_size=7).digest(), "big") for q in sequences}
+    return heapq.nsmallest(_SKETCH_SIZE, hashes) if len(hashes) >= _MIN_SKETCH else []
+
+
+def _likeness(a: List[int], b: List[int]) -> float:
+    if not a or not b:
+        return 0.0
+    union = heapq.nsmallest(min(len(a), len(b)), set(a) | set(b))
+    both = set(a) & set(b)
+    return sum(h in both for h in union) / len(union)
 
 
 class TerminologyStore:
@@ -83,6 +111,167 @@ class TerminologyStore:
                 CREATE INDEX IF NOT EXISTS idx_book_terminology_lookup
                 ON book_terminology(tenant_id, book_context, source_lang, target_lang, is_approved)
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS book_works (
+                    tenant_id TEXT NOT NULL,
+                    book_context TEXT NOT NULL,
+                    work_id TEXT NOT NULL,
+                    chosen_by_person INTEGER NOT NULL DEFAULT 0,
+                    sketch TEXT NOT NULL DEFAULT '[]',
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, book_context)
+                )
+                """
+            )
+
+    # ---- Editions of one work ----
+
+    def _save_work(
+        self, conn: sqlite3.Connection, tenant: str, book: str, work_id: str, sketch: str, by_person: bool
+    ) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO book_works VALUES (?, ?, ?, ?, ?, ?)",
+            (tenant, book, work_id, int(by_person), sketch, _utc_now_iso()),
+        )
+
+    def remember_book(self, *, tenant_id: str, book_context: str, source_text: str) -> List[str]:
+        """
+        Notes what the book says and joins it to an earlier edition with mostly the same text. Returns the
+        other editions. A choice a person made with `link_edition` or `unlink_edition` stays.
+        """
+        tenant, book = str(tenant_id).strip(), str(book_context or "default").strip()
+        sketch = _sketch(source_text)
+        if sketch:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT * FROM book_works WHERE tenant_id=?", (tenant,)).fetchall()
+                own = next((r for r in rows if r["book_context"] == book), None)
+                work_id = own["work_id"] if own else uuid.uuid4().hex
+                if not (own and own["chosen_by_person"]):
+                    others = [
+                        (_likeness(sketch, json.loads(r["sketch"])), r["updated_at_utc"], r["work_id"])
+                        for r in rows
+                        if r["book_context"] != book
+                    ]
+                    best = max(others, default=(0.0, "", ""))
+                    work_id = best[2] if best[0] >= _SAME_WORK else work_id
+                self._save_work(conn, tenant, book, work_id, json.dumps(sketch), bool(own and own["chosen_by_person"]))
+        return self.other_editions(tenant_id=tenant, book_context=book)
+
+    def link_edition(self, *, tenant_id: str, book_context: str, earlier_book: str) -> None:
+        """A person says that both are editions of one work."""
+        tenant, book, earlier = str(tenant_id).strip(), str(book_context).strip(), str(earlier_book).strip()
+        with self._connect() as conn:
+            rows = {
+                r["book_context"]: r
+                for r in conn.execute("SELECT * FROM book_works WHERE tenant_id=?", (tenant,)).fetchall()
+            }
+            work_id = rows[earlier]["work_id"] if earlier in rows else uuid.uuid4().hex
+            for name in (earlier, book):
+                self._save_work(conn, tenant, name, work_id, rows[name]["sketch"] if name in rows else "[]", True)
+
+    def unlink_edition(self, *, tenant_id: str, book_context: str) -> None:
+        """A person says that this book shares no terms with the others."""
+        tenant, book = str(tenant_id).strip(), str(book_context).strip()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sketch FROM book_works WHERE tenant_id=? AND book_context=?", (tenant, book)
+            ).fetchone()
+            self._save_work(conn, tenant, book, uuid.uuid4().hex, row["sketch"] if row else "[]", True)
+
+    def other_editions(self, *, tenant_id: str, book_context: str) -> List[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT other.book_context FROM book_works AS own JOIN book_works AS other
+                ON other.tenant_id = own.tenant_id AND other.work_id = own.work_id
+                WHERE own.tenant_id=? AND own.book_context=? AND other.book_context != own.book_context
+                ORDER BY other.book_context
+                """,
+                (str(tenant_id).strip(), str(book_context or "default").strip()),
+            ).fetchall()
+        return [str(r["book_context"]) for r in rows]
+
+    def books_with_terms(self, *, tenant_id: str) -> List[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT book_context FROM book_terminology WHERE tenant_id=? ORDER BY book_context",
+                (str(tenant_id).strip(),),
+            ).fetchall()
+        return [str(r["book_context"]) for r in rows]
+
+    def inherited_terms(
+        self, *, tenant_id: str, book_context: str, source_lang: str, target_lang: str
+    ) -> List[Dict[str, Any]]:
+        """Approved terms of the other editions that this book has not decided itself, the newest of each."""
+        languages = {"source_lang": source_lang, "target_lang": target_lang}
+        own = self.list_terms(tenant_id=tenant_id, book_context=book_context, **languages)
+        decided = {str(r["source_term_norm"]) for r in own}
+        newest: Dict[str, Dict[str, Any]] = {}
+        for edition in self.other_editions(tenant_id=tenant_id, book_context=book_context):
+            for row in self.list_terms(tenant_id=tenant_id, book_context=edition, **languages):
+                key = str(row["source_term_norm"])
+                if key not in decided and row["updated_at_utc"] > newest.get(key, {}).get("updated_at_utc", ""):
+                    newest[key] = row
+        return sorted((r for r in newest.values() if r["is_approved"]), key=lambda r: str(r["source_term"]).lower())
+
+    def glossary_rows(
+        self, *, tenant_id: str, book_context: str, source_lang: str, target_lang: str
+    ) -> List[Dict[str, str]]:
+        """The approved terms in use for a book, in the form the Editorial Studio edits them."""
+        place = {
+            "tenant_id": tenant_id,
+            "book_context": book_context,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+        }
+        rows = self.list_terms(**place, approved_only=True) + self.inherited_terms(**place)
+        return [
+            {
+                "source_term": str(r["source_term"]),
+                "target_term": str(r["approved_translation"]),
+                "notes": str(r["usage_context"]),
+            }
+            for r in rows
+        ]
+
+    def save_glossary(
+        self,
+        *,
+        tenant_id: str,
+        book_context: str,
+        source_lang: str,
+        target_lang: str,
+        rows: Sequence[Dict[str, str]],
+        updated_by: str = "",
+    ) -> None:
+        """Makes `rows` the whole glossary of a book. A term that is left out is no longer used in it."""
+        place = {
+            "tenant_id": tenant_id,
+            "book_context": book_context,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+        }
+        before = {_norm_term(r["source_term"]): r for r in self.glossary_rows(**place)}
+        own = {str(r["source_term_norm"]): r for r in self.list_terms(**place)}
+        after = {_norm_term(r["source_term"]): r for r in rows}
+        dropped = [r for key, r in before.items() if key not in after]
+        for row in [*after.values(), *dropped]:
+            key = _norm_term(row["source_term"])
+            # A dropped term stays on file, so that it does not come back from another edition.
+            keep = key in after
+            if keep and before.get(key) == row:
+                continue
+            self.upsert_term(
+                **place,
+                source_term=row["source_term"],
+                approved_translation=row["target_term"],
+                transliteration=str(own[key]["transliteration"]) if key in own else "",
+                term_category=str(own[key]["term_category"]) if key in own else "General",
+                usage_context=row.get("notes", ""),
+                is_approved=keep,
+                updated_by=updated_by,
             )
 
     def upsert_term(
@@ -212,13 +401,14 @@ class TerminologyStore:
         source_lang: str,
         target_lang: str,
     ) -> Dict[str, str]:
-        rows = self.list_terms(
-            tenant_id=tenant_id,
-            book_context=book_context,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            approved_only=True,
-        )
+        """The terms of this book, and those of its other editions that it has not decided itself."""
+        place = {
+            "tenant_id": tenant_id,
+            "book_context": book_context,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+        }
+        rows = self.list_terms(**place, approved_only=True) + self.inherited_terms(**place)
         return {
             str(r["source_term"]): str(r["approved_translation"])
             for r in rows

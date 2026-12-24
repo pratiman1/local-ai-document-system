@@ -24,20 +24,23 @@ import io
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import streamlit as st
 
+from exporters.book_navigation import language_tag
+from exporters.edition_details import add_edition_to_epub
 from exporters.epub3_exporter import build_epub3_bytes, validate_epub_bytes
 from exporters.format_writers import render_structured_document
+from exporters.universal_exact_exporter import standard_heading
 from services.book_quality_benchmark import run_book_deliverable_benchmark
+from services.edition_store import Edition, EditionStore
 from services.editorial_studio import (
     CHAPTER_STYLES,
     EDITORIAL_BENCHMARK_TARGETS,
     GENRE_TEMPERATURES,
     analyze_chapter_rhythm,
     apply_human_edit,
-    build_chapters_from_bundle,
     build_transparency_card,
     compute_editorial_pipeline_state,
     compute_review_metrics,
@@ -48,16 +51,20 @@ from services.editorial_studio import (
     improve_segment_with_do_ai,
     load_editorial_draft_snapshot,
     normalize_glossary_rows,
+    open_bundle_in_studio,
     run_pre_export_qa,
     save_editorial_draft_snapshot,
     segment_chapters_to_records,
+    studio_book,
     segments_to_benchmark_bundle,
     translate_single_segment,
     verify_glossary_on_segment,
 )
+from services.correction_terms import MACHINE_TARGET, TermSuggestion, dismiss, replace_elsewhere, suggest_terms
 from services.originality_audit import run_naturalness_and_originality_audit
 from services.output_viewer import extract_structured_preview
 from services.runtime_secrets import get_runtime_secrets_service
+from services.terminology_store import get_terminology_store
 from services.thread_manager import sanitize_error_message
 
 _STAGE_ICON = {
@@ -328,6 +335,84 @@ def render_do_ai_command_bar(
     }
 
 
+def _keep_typed_corrections(segments: List[Dict[str, Any]], glossary: List[Dict[str, str]], editor: str) -> bool:
+    """
+    Moves what the editor typed into the segments, before any button of this run is handled. `shown` is the text
+    each box was filled with: a box that no longer fits its segment, for example after an AI polish, is refilled.
+    """
+    shown = st.session_state.get("ed_shown_texts")
+    if not isinstance(shown, dict) or shown.get("segments") is not segments:
+        shown = st.session_state["ed_shown_texts"] = {"segments": segments, "texts": {}}
+    texts: Dict[str, str] = shown["texts"]
+    changed = False
+    for seg in segments:
+        sid, target = seg["id"], str(seg.get("target") or "")
+        if sid in st.session_state and texts.get(sid) == target and st.session_state[sid] != target:
+            seg.update(apply_human_edit(seg, st.session_state[sid], editor_name=editor, glossary=glossary))
+            changed = True
+        elif sid in st.session_state and texts.get(sid) != target:
+            st.session_state[sid] = target
+        texts[sid] = str(seg.get("target") or "")
+    return changed
+
+
+def _render_term_suggestions(
+    suggestions: List[TermSuggestion],
+    segments: List[Dict[str, Any]],
+    *,
+    accept: Callable[[str, str], None],
+    persist: Callable[[], None],
+) -> None:
+    """Asks for each correction whether it holds for the whole book."""
+    for sug in suggestions:
+        key = hashlib.sha1(f"{sug.segment_id}|{sug.old}|{sug.new}".encode()).hexdigest()[:10]
+        with st.container(border=True):
+            st.markdown(f"📖 You changed **{sug.old}** to **{sug.new}**. Use it in the whole book?")
+            left, right = st.columns([1.6, 1.4])
+            source = left.selectbox("Source term", options=list(sug.sources), accept_new_options=True, key=f"ed_term_src_{key}")
+            spread = bool(sug.elsewhere) and right.checkbox(
+                f"Also change the paragraphs that still say it ({len(sug.elsewhere)})",
+                value=True,
+                key=f"ed_term_all_{key}",
+                help="Approved paragraphs stay as they are. Changed ones wait for your approval.",
+            )
+            yes, no = st.columns(2)
+            if yes.button("Add to glossary", type="primary", width="stretch", key=f"ed_term_yes_{key}", disabled=not source):
+                n = len(replace_elsewhere(segments, source, sug.old, sug.new)) if spread else 0
+                accept(source, sug.new)
+                dismiss(segments, sug)
+                persist()
+                st.toast(f"{source} → {sug.new} is in the glossary. {n} other paragraph(s) changed.")
+                st.rerun()
+            if no.button("Only here", width="stretch", key=f"ed_term_no_{key}"):
+                dismiss(segments, sug)
+                persist()
+                st.rerun()
+
+
+def _render_editions(terms: Any, place: Dict[str, str]) -> None:
+    """Shows which other editions share their terms with this book, and lets a person change that."""
+    tenant, book = place["tenant_id"], place["book_context"]
+    editions = terms.other_editions(tenant_id=tenant, book_context=book)
+    if editions:
+        inherited = len(terms.inherited_terms(**place))
+        left, right = st.columns([3, 1.2])
+        left.caption(f"Shares its glossary with: {', '.join(editions)} ({inherited} term(s) taken over).")
+        if right.button("Not the same book", width="stretch", key="ed_edition_unlink"):
+            terms.unlink_edition(tenant_id=tenant, book_context=book)
+            st.rerun()
+        return
+    others = [name for name in terms.books_with_terms(tenant_id=tenant) if name != book]
+    if others:
+        left, right = st.columns([3, 1.2], vertical_alignment="bottom")
+        earlier = left.selectbox(
+            "Earlier edition of this book", options=others, index=None, placeholder="None", key="ed_edition_pick"
+        )
+        if right.button("Use its glossary", width="stretch", key="ed_edition_link", disabled=not earlier):
+            terms.link_edition(tenant_id=tenant, book_context=book, earlier_book=earlier)
+            st.rerun()
+
+
 def render_editorial_book_studio(
     *,
     current_user: Any,
@@ -382,6 +467,7 @@ def render_editorial_book_studio(
 
     # Initialize persistent session state
     st.session_state.setdefault("segments", [])
+    st.session_state.setdefault("editorial_book", {})
     st.session_state.setdefault("editorial_book_title", "KLINGUA AI Book")
     st.session_state.setdefault("editorial_original_css", "")
     st.session_state.setdefault("editorial_author_voice", "Clear, natural literary human voice")
@@ -411,9 +497,62 @@ def render_editorial_book_studio(
                     genre=st.session_state["editorial_genre"],
                     editor_name=st.session_state["editorial_editor_name"],
                     original_css=st.session_state["editorial_original_css"],
+                    book=st.session_state["editorial_book"],
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                st.error(f"Your work could not be saved: {sanitize_error_message(exc)}")
+
+    # The languages belong to the book, whatever is chosen on the translation screen by now.
+    _book = st.session_state["editorial_book"] or studio_book(st.session_state["editorial_book_title"])
+    default_target_lang = _book.get("target_lang") or default_target_lang
+    _source_lang = _book.get("source_lang") or "eng"
+    # One glossary for the Studio, the translation and the QA panel.
+    _terms: Optional[Any] = None
+    _term_place: Dict[str, str] = {}
+    if _tenant_ctx is not None and storage_manager is not None:
+        _terms = get_terminology_store(storage_manager.base_dir / "book_terminology.db")
+        _term_place = {
+            "tenant_id": str(_tenant_ctx.tenant_id),
+            "book_context": _book["context"],
+            "source_lang": _source_lang,
+            "target_lang": default_target_lang,
+        }
+        if st.session_state["segments"]:
+            st.session_state["editorial_glossary"] = normalize_glossary_rows(_terms.glossary_rows(**_term_place))
+
+    def _save_glossary(rows: List[Dict[str, str]]) -> None:
+        locked = normalize_glossary_rows(rows)
+        if _terms is not None:
+            _terms.save_glossary(**_term_place, rows=locked, updated_by=st.session_state["editorial_editor_name"] or "Editor")
+        if _rag_engine is not None and _tenant_ctx is not None and locked:
+            _rag_engine.add_glossary_entries(
+                tenant_id=str(_tenant_ctx.tenant_id),
+                book_context=_book["context"],
+                entries=[(g["source_term"], g["target_term"]) for g in locked],
+                target_lang=default_target_lang,
+            )
+        st.session_state["editorial_glossary"] = locked
+        for seg in st.session_state["segments"]:
+            was_failed = seg.get("status") == "failed"
+            if not verify_glossary_on_segment(seg, locked) and was_failed:
+                seg["status"] = "edited" if seg.get("edited") else "translated"
+        st.session_state["editorial_benchmark_report"] = None
+
+    def _add_term(source: str, target: str) -> None:
+        others = [g for g in st.session_state["editorial_glossary"] if g["source_term"].lower() != source.strip().lower()]
+        _save_glossary([{"source_term": source, "target_term": target, "notes": ""}, *others])
+
+    def _suggestions(segments: List[Dict[str, Any]], only: str = "") -> List[TermSuggestion]:
+        known = {g["source_term"]: g["target_term"] for g in st.session_state["editorial_glossary"]}
+        return suggest_terms(segments, known, only=only)
+
+    if _keep_typed_corrections(
+        st.session_state["segments"],
+        st.session_state["editorial_glossary"],
+        st.session_state["editorial_editor_name"] or "Editor",
+    ):
+        st.session_state["editorial_benchmark_report"] = None
+        _persist_draft()
 
     # User-Controlled DO AI Run Scope (controls exact pre-run cost estimate)
     _all_segs = list(st.session_state.get("segments") or [])
@@ -495,6 +634,8 @@ def render_editorial_book_studio(
                     st.session_state["segments"] = []
                     st.session_state["editorial_book_title"] = "KLINGUA AI Book"
                     st.session_state["editorial_loaded_sig"] = ""
+                    st.session_state["editorial_book"] = {}
+                    st.session_state["editorial_glossary"] = []
                     st.session_state["editorial_benchmark_report"] = None
                     st.session_state["ed_active_stage"] = "setup"
                     st.rerun()
@@ -548,6 +689,9 @@ def render_editorial_book_studio(
                         if _saved_draft_snap.get("editor_name"):
                             st.session_state["editorial_editor_name"] = _saved_draft_snap["editor_name"]
                         st.session_state["editorial_original_css"] = _saved_draft_snap.get("original_css") or ""
+                        st.session_state["editorial_book"] = _saved_draft_snap.get("book") or studio_book(
+                            Path(st.session_state["editorial_book_title"]).stem, target_lang=default_target_lang
+                        )
                         st.rerun()
         s1a, s1b = st.columns([1.4, 1.6])
         with s1a:
@@ -560,15 +704,7 @@ def render_editorial_book_studio(
                         width="stretch",
                         key="ed_sync_active_btn",
                     ):
-                        chapters = build_chapters_from_bundle(active_bundle)
-                        st.session_state["segments"] = segment_chapters_to_records(chapters)
-                        st.session_state["editorial_book_title"] = (
-                            active_bundle.get("original_filename") or active_bundle.get("book_context") or "KLINGUA AI Book"
-                        )
-                        st.session_state["editorial_chapter_reviews"] = {
-                            ch["chapter"]: {"read_aloud": False, "notes": ""} for ch in chapters
-                        }
-                        st.session_state["editorial_benchmark_report"] = None
+                        open_bundle_in_studio(st.session_state, active_bundle)
                         _persist_draft()
                         st.rerun()
 
@@ -583,6 +719,9 @@ def render_editorial_book_studio(
                         st.session_state["segments"] = segment_chapters_to_records(chapters)
                         st.session_state["editorial_book_title"] = Path(up_book.name).stem
                         st.session_state["editorial_original_css"] = orig_css
+                        st.session_state["editorial_book"] = studio_book(
+                            Path(up_book.name).stem, target_lang=default_target_lang
+                        )
                         st.session_state["editorial_chapter_reviews"] = {
                             ch["chapter"]: {"read_aloud": False, "notes": ""} for ch in chapters
                         }
@@ -779,18 +918,17 @@ def render_editorial_book_studio(
                     st.markdown(seg.get("source", ""))
                 with col_r:
                     st.caption("Human-Grade Translation (Editable)")
-                    new_val = st.text_area(
+                    # What is typed here is taken over by `_keep_typed_corrections` at the start of the next run.
+                    if sid not in st.session_state:
+                        st.session_state[sid] = str(seg.get("target") or "")
+                    st.text_area(
                         f"Translation {sid}",
-                        value=str(seg.get("target") or ""),
                         key=sid,
                         label_visibility="collapsed",
                         height=110,
                     )
-                    if new_val != str(seg.get("target") or ""):
-                        apply_human_edit(seg, new_val, editor_name=st.session_state["editorial_editor_name"] or "Editor")
-                        verify_glossary_on_segment(seg, glossary)
-                        st.session_state["editorial_benchmark_report"] = None
-                        _persist_draft()
+                if seg.get(MACHINE_TARGET):
+                    _render_term_suggestions(_suggestions(segments, sid), segments, accept=_add_term, persist=_persist_draft)
 
         st.divider()
         if st.button("➡️ Next Stage: 3. Glossary & RAG Consistency", type="primary", key="ed_s2_next"):
@@ -804,12 +942,21 @@ def render_editorial_book_studio(
         st.markdown("#### 3. Locked Book Glossary & Offline RAG Consistency")
         st.caption("Lock each key term 1-to-1 so DigitalOcean AI and human editors keep terminology 100% uniform across chapters.")
 
+        if _terms is not None:
+            _render_editions(_terms, _term_place)
+        open_suggestions = _suggestions(segments)
+        if open_suggestions:
+            st.markdown("**Terms from your corrections**")
+            _render_term_suggestions(open_suggestions, segments, accept=_add_term, persist=_persist_draft)
+
         seed_rows = glossary or [{"source_term": "", "target_term": "", "notes": ""}]
+        # A new key for new terms: the table keeps the changes of the user by row number.
+        seed_key = hashlib.sha1(repr(seed_rows).encode()).hexdigest()[:10]
         edited_df = st.data_editor(
             seed_rows,
             num_rows="dynamic",
             width="stretch",
-            key="ed_glossary_editor_v2",
+            key=f"ed_glossary_editor_{seed_key}",
             column_config={
                 "source_term": st.column_config.TextColumn("Source Term"),
                 "target_term": st.column_config.TextColumn("Locked Translation"),
@@ -820,46 +967,28 @@ def render_editorial_book_studio(
         g1, g2, g3 = st.columns([1.4, 1.5, 1.5])
         with g1:
             if st.button("💾 Save & Verify Glossary", type="primary", width="stretch", key="ed_save_gl_v2"):
-                rows = edited_df.to_dict("records") if hasattr(edited_df, "to_dict") else list(edited_df)
-                locked = normalize_glossary_rows(rows)
-                st.session_state["editorial_glossary"] = locked
-                if _rag_engine is not None and _tenant_ctx is not None and locked:
-                    try:
-                        _rag_engine.add_glossary_entries(
-                            tenant_id=str(_tenant_ctx.tenant_id),
-                            book_context=st.session_state["editorial_book_title"],
-                            entries=[(g["source_term"], g["target_term"]) for g in locked],
-                            target_lang=default_target_lang,
-                        )
-                    except Exception:
-                        pass
-                fail_n = 0
-                for seg in segments:
-                    if verify_glossary_on_segment(seg, locked):
-                        fail_n += 1
-                    elif seg.get("status") == "failed":
-                        seg["status"] = "translated"
-                st.session_state["editorial_benchmark_report"] = None
+                _save_glossary(edited_df.to_dict("records") if hasattr(edited_df, "to_dict") else list(edited_df))
                 _persist_draft()
-                if fail_n:
-                    st.error(f"{fail_n} segment(s) failed locked glossary terms.")
-                else:
-                    st.success(f"Saved {len(locked)} locked term(s) — 0 glossary mismatches!")
+                st.toast(f"Saved {len(st.session_state['editorial_glossary'])} locked term(s).")
                 st.rerun()
 
         with g2:
             if _rag_engine is not None and _tenant_ctx is not None:
                 if st.button("📥 Pull Glossary from Offline Book RAG", width="stretch", key="ed_pull_rag_gl_v2"):
                     try:
-                        rag_terms = _rag_engine.list_glossary_entries(
-                            tenant_id=str(_tenant_ctx.tenant_id),
-                            book_context=st.session_state["editorial_book_title"],
+                        rag_terms = _rag_engine.list_glossary(
+                            str(_tenant_ctx.tenant_id),
+                            book_context=_book["context"],
+                            target_lang=default_target_lang,
+                            limit=500,
                         )
-                        merged = list(glossary) + [
-                            {"source_term": r["source_term"], "target_term": r["target_term"], "notes": "From Offline Book RAG"}
-                            for r in (rag_terms or [])
-                        ]
-                        st.session_state["editorial_glossary"] = normalize_glossary_rows(merged)
+                        _save_glossary(
+                            list(glossary)
+                            + [
+                                {"source_term": r["source_term"], "target_term": r["target_term"], "notes": "From Offline Book RAG"}
+                                for r in rag_terms
+                            ]
+                        )
                         st.rerun()
                     except Exception as exc:
                         st.error(f"RAG load failed: {sanitize_error_message(exc)}")
@@ -975,7 +1104,7 @@ def render_editorial_book_studio(
         m1, m2, m3 = st.columns(3)
         m1.metric("Edited / Polished %", f"{metrics['edit_percentage']}%")
         m2.metric("Edited Segments", f"{metrics['edited_segments']} / {metrics['total_segments']}")
-        m3.metric("Chapters Read Aloud", f"{metrics['read_aloud_count']} / {metrics['total_chapters']}")
+        m3.metric("Chapters Read Aloud", f"{metrics['chapters_read_aloud']} / {len(metrics['chapters'])}")
 
         for ch in sorted({int(s.get("chapter", 1)) for s in segments}):
             rev = chapter_reviews.setdefault(ch, {"read_aloud": False, "notes": ""})
@@ -1191,6 +1320,21 @@ def render_editorial_book_studio(
         ordered = export_ordered_segments(segments)
         book_title = st.session_state["editorial_book_title"]
         orig_css = st.session_state["editorial_original_css"]
+        # The human editor is named on the transparency card. The author is who wrote the book.
+        edition = Edition()
+        if _tenant_ctx is not None and storage_manager is not None:
+            edition = EditionStore(storage_manager.base_dir / "book_editions.db").load(
+                tenant_id=_tenant_ctx.tenant_id, book_context=_book["context"], language=default_target_lang
+            )
+        epub_details = {
+            "author": edition.author,
+            "language": language_tag(default_target_lang),
+            "contents_title": standard_heading("contents", default_target_lang) or "Table of Contents",
+        }
+
+        def with_edition(epub: bytes) -> bytes:
+            return epub if edition.faults() else add_edition_to_epub(epub, edition, language=default_target_lang)
+
         pages_payload = [
             {
                 "page_number": idx + 1,
@@ -1203,7 +1347,7 @@ def render_editorial_book_studio(
         # ---- Inline Universal Format Selector & Output Viewer ----
         st.markdown("##### 👁️ Inspect Final Output Before Download / Publish (Universal Standards)")
         fmt_options = {
-            "pdf": "📄 PDF (Print-Ready HarfBuzz / Noto Fonts)",
+            "pdf": "📄 PDF (for reading and checking)",
             "epub": "📚 EPUB 3 (IDPF-Validated + Embedded Noto Fonts)",
             "bilingual_epub": "🌐 Bilingual EPUB 3 (Source + Human Translation)",
             "docx": "📝 Word Document (.docx · OOXML Standards)",
@@ -1221,9 +1365,9 @@ def render_editorial_book_studio(
 
         # Build artifact bytes (cached by content fingerprint + format)
         fp = hashlib.sha1(
-            "".join(f"{s['id']}:{len(str(s.get('target', '')))}" for s in ordered).encode("utf-8", errors="replace")
+            "\n".join(f"{s['id']}:{s.get('target') or ''}" for s in ordered).encode("utf-8", errors="replace")
         ).hexdigest()[:12]
-        ckey = f"{book_title}|{default_target_lang}|{sel_fmt}|{fp}"
+        ckey = f"{book_title}|{default_target_lang}|{sel_fmt}|{fp}|{edition}"
         cart = st.session_state.get("_ed_pub_viewer_art")
         if not isinstance(cart, dict) or cart.get("ckey") != ckey:
             from services.file_naming import build_standard_output_filename
@@ -1231,13 +1375,13 @@ def render_editorial_book_studio(
             _ed_stage = "HUMAN-CERTIFIED" if pipe_state["benchmark_passed"] else "PROOFREAD"
             with st.spinner(f"Building standards-compliant {sel_fmt.upper()} output..."):
                 if sel_fmt == "epub":
-                    b_bytes = build_epub3_bytes(
-                        ordered, title=book_title, author=card["editor_name"],
+                    b_bytes = with_edition(build_epub3_bytes(
+                        ordered, title=book_title, **epub_details,
                         bilingual=False, original_css=orig_css, transparency_card=card,
-                    )
+                    ))
                     val = validate_epub_bytes(b_bytes)
                     ep_fname = build_standard_output_filename(
-                        book_title, source_lang="eng", target_lang=default_target_lang,
+                        book_title, source_lang=_source_lang, target_lang=default_target_lang,
                         stage="EPUB3-FINAL", ext="epub",
                     )
                     cart = {
@@ -1246,12 +1390,12 @@ def render_editorial_book_studio(
                     }
                 elif sel_fmt == "bilingual_epub":
                     b_bytes = build_epub3_bytes(
-                        ordered, title=f"{book_title} (Bilingual)", author=card["editor_name"],
+                        ordered, title=f"{book_title} (Bilingual)", **epub_details,
                         bilingual=True, original_css=orig_css, transparency_card=card,
                     )
                     val = validate_epub_bytes(b_bytes)
                     bi_fname = build_standard_output_filename(
-                        book_title, source_lang="eng", target_lang=default_target_lang,
+                        book_title, source_lang=_source_lang, target_lang=default_target_lang,
                         stage="BILINGUAL-EPUB3", ext="epub",
                     )
                     cart = {
@@ -1341,12 +1485,12 @@ def render_editorial_book_studio(
                         from services.tenant_context import tenant_job_scope
 
                         clean_bk = sanitize_stem(book_title or "klingua_book")
-                        epub_pub = build_epub3_bytes(
-                            ordered, title=book_title, author=card["editor_name"],
+                        epub_pub = with_edition(build_epub3_bytes(
+                            ordered, title=book_title, **epub_details,
                             bilingual=False, original_css=orig_css, transparency_card=card,
-                        )
+                        ))
                         ep_std_name = build_standard_output_filename(
-                            book_title, source_lang="eng", target_lang=default_target_lang,
+                            book_title, source_lang=_source_lang, target_lang=default_target_lang,
                             stage="EPUB3-FINAL", ext="epub",
                         )
                         with tenant_job_scope(_tenant_ctx):

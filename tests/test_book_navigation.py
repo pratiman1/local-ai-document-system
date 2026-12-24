@@ -1,0 +1,95 @@
+"""Bookmarks, links, page labels and the contents page must lead to the translated headings."""
+
+import pymupdf
+import pytest
+
+from exporters.book_navigation import translated_outline
+from exporters.universal_exact_exporter import export_exact_pdf_copy
+
+CHAPTERS = [("The River Towns", "नदी के नगर"), ("Salt and Silver", "नमक और चाँदी"), ("The Long Road", "लंबा रास्ता"),
+            ("Bread for the Army", "सेना की रोटी"), ("A Year of Drought", "सूखे का साल")]
+PROSE = "The town grew along the river in those years, and by then it had a market. " * 4
+PROSE_HI = "उन वर्षों में नगर नदी के किनारे बढ़ा और तब तक वहाँ बाज़ार बन चुका था। " * 4
+
+
+def _book(pages):
+    doc = pymupdf.open()
+    contents = doc.new_page(width=432, height=648)
+    contents.insert_text((180, 70), "Contents", fontsize=16)
+    toc = [[1, "Contents", 1]]
+    for i, (title, _) in enumerate(CHAPTERS):
+        contents.insert_text((54, 120 + 24 * i), title, fontsize=11)
+        contents.insert_text((360, 120 + 24 * i), str(i + 2), fontsize=11)
+    for i in range(pages - 1):
+        page = doc.new_page(width=432, height=648)
+        if i < len(CHAPTERS):
+            page.insert_text((54, 90), CHAPTERS[i][0], fontsize=18)
+            toc.append([1, f"{i + 1}. {CHAPTERS[i][0].upper()}", i + 2])
+        page.insert_textbox((54, 130, 378, 400), PROSE, fontsize=10, align=3)
+    contents = doc[0]
+    for i in range(len(CHAPTERS)):
+        target = {"kind": pymupdf.LINK_GOTO, "page": i + 1, "to": pymupdf.Point(0, 60)}
+        contents.insert_link({**target, "from": pymupdf.Rect(54, 108 + 24 * i, 378, 124 + 24 * i)})
+    doc.set_toc(toc)
+    doc.set_page_labels([{"startpage": 0, "prefix": "", "style": "r", "firstpagenum": 1},
+                         {"startpage": 1, "prefix": "", "style": "D", "firstpagenum": 1}])
+    return doc
+
+
+def _saved_pages(pages, contents_titles):
+    rows = "\n\n".join(f"{title} {i + 2}" for i, title in enumerate(contents_titles))
+    saved = [{"page_number": 1, "translated_text": f"विषय-सूची\n\n{rows}"}]
+    for i in range(pages - 1):
+        heading = f"{CHAPTERS[i][1]}\n\n" if i < len(CHAPTERS) else ""
+        saved.append({"page_number": i + 2, "translated_text": heading + PROSE_HI})
+    return saved
+
+
+# Books of 16 pages and more are put together from parts.
+@pytest.mark.parametrize("pages", [6, 20])
+def test_reader_finds_the_way_in_the_translated_book(pages, monkeypatch):
+    monkeypatch.setenv("LOCALAI_PARALLEL_PDF_WORKERS", "2")
+    source = _book(pages)
+
+    result = export_exact_pdf_copy(
+        source.tobytes(), translated_pages=_saved_pages(pages, [hi for _, hi in CHAPTERS]), target_lang="hin"
+    )
+
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        assert out.get_toc() == [
+            [1, "विषय-सूची", 1], *([1, f"{i + 1}. {hi}", i + 2] for i, (_, hi) in enumerate(CHAPTERS))
+        ]
+        assert [link["page"] for link in out[0].get_links()] == [1, 2, 3, 4, 5]
+        assert [out[n].get_label() for n in range(3)] == ["i", "1", "2"]
+        assert out.language == "hi"
+    assert result["untranslated_bookmarks"] == []
+
+
+def test_contents_page_uses_the_words_of_the_headings():
+    other_words = ["नदी वाले शहर", "नमक तथा चाँदी", "लंबी सड़क", "सेना के लिए रोटी", "अकाल का एक साल"]
+
+    result = export_exact_pdf_copy(_book(6).tobytes(), translated_pages=_saved_pages(6, other_words), target_lang="hin")
+
+    drawn = result["translated_regions"]
+    assert [text for text in drawn.values() if text in other_words] == []
+    assert all(list(drawn.values()).count(hi) == 2 for _, hi in CHAPTERS)
+    assert result["missing_text_pages"] == []
+
+
+def test_bookmarks_that_are_printed_nowhere_are_translated_or_reported():
+    layout = [{"page_number": 1, "text_regions": [
+        {"region_id": "a", "bbox": [50, 50, 90, 60], "text": "Chapter 3", "font_size": 12},
+        {"region_id": "b", "bbox": [50, 80, 90, 90], "text": "Rivers", "font_size": 18},
+    ]}]
+    words = {"a": "अध्याय 3", "b": "नदियाँ"}
+    toc = [[1, "Chapter 3: Rivers", 1], [1, "Back cover", 1], [1, "Index", 1]]
+    standard = {"index": "अनुक्रमणिका"}
+
+    outline, left = translated_outline(toc, layout, words, standard_titles=standard)
+    assert [entry[1] for entry in outline] == ["अध्याय 3: नदियाँ", "Back cover", "अनुक्रमणिका"]
+    assert left == ["Back cover"]
+
+    outline, left = translated_outline(
+        toc, layout, words, standard_titles=standard, translate=lambda texts: ["पिछला आवरण" for _ in texts]
+    )
+    assert outline[1][1] == "पिछला आवरण" and left == []

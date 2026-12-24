@@ -2161,6 +2161,19 @@ def run_multilang_processing_stages(
                     total=int(p_info.get("total_pages") or _quick_pages),
                 )
 
+            from services.terminology_store import get_terminology_store as _get_ts_b
+
+            _ts_b = _get_ts_b(storage_manager.base_dir / "book_terminology.db")
+            with pymupdf.open(str(_local_ref_pdf)) as _src_doc_b:
+                _src_text_b = "\n".join(_src_page.get_text() for _src_page in _src_doc_b)
+            # Finds the glossary of an earlier edition, also when the file has another name.
+            _ts_b.remember_book(tenant_id=ctx.tenant_id, book_context=clean_book_ctx, source_text=_src_text_b)
+            _terms_b = {
+                _tl_b: _ts_b.export_approved_glossary(
+                    tenant_id=ctx.tenant_id, book_context=clean_book_ctx, source_lang=source_lang, target_lang=_tl_b
+                )
+                for _tl_b in clean_targets
+            }
             _burst_handoff = run_ephemeral_gpu_translation_job(
                 file_bytes=file_bytes,
                 original_filename=original_filename or "document.pdf",
@@ -2186,6 +2199,7 @@ def run_multilang_processing_stages(
                 progress_cb=_on_gpu_burst_progress,
                 cancel_check=(controller.is_cancelled_fn if controller is not None else None),
                 existing_lease=existing_gpu_lease,
+                approved_terms=_terms_b,
             )
 
             _gpu_seconds = time.perf_counter() - _burst_t0
@@ -2219,9 +2233,13 @@ def run_multilang_processing_stages(
                         _emit(0.97, f"GPU finished and released. Running AI polish of the {SUPPORTED_LANGUAGES[_tl_b].name} book on the server...", stage_num=5)
                         from services.gpu_ephemeral_orchestrator import H100_HOURLY_USD_ESTIMATE
                         from services.publishing_pipeline import apply_polish_result_to_payload as _apply_polish_result
-                        from services.terminology_store import get_terminology_store as _get_ts_b
                         _fr_model = str(frontier_literary_model or "").strip() or DEFAULT_FRONTIER_LITERARY_MODEL
-                        _ts_b = _get_ts_b(storage_manager.base_dir / "book_terminology.db")
+                        # A scan has no text before the GPU has read it.
+                        _ts_b.remember_book(
+                            tenant_id=ctx.tenant_id,
+                            book_context=clean_book_ctx,
+                            source_text="\n".join(str(_p_b.get("original_text") or "") for _p_b in _pgs_b),
+                        )
                         _gloss_b = _ts_b.export_approved_glossary(
                             tenant_id=ctx.tenant_id,
                             book_context=clean_book_ctx,
@@ -2580,7 +2598,14 @@ def run_multilang_processing_stages(
 
             from services.terminology_store import get_terminology_store
 
-            glossary = get_terminology_store(storage_manager.base_dir / "book_terminology.db").export_approved_glossary(
+            terms = get_terminology_store(storage_manager.base_dir / "book_terminology.db")
+            # Finds the glossary of an earlier edition, also when the file has another name.
+            terms.remember_book(
+                tenant_id=ctx.tenant_id,
+                book_context=clean_book_ctx,
+                source_text="\n".join(p["original_text"] for p in book),
+            )
+            glossary = terms.export_approved_glossary(
                 tenant_id=ctx.tenant_id, book_context=clean_book_ctx, source_lang=source_lang, target_lang=target
             )
             try:
@@ -3716,9 +3741,19 @@ def run_h100_book_batch(
 
     terms = get_terminology_store(storage_manager.base_dir / "book_terminology.db")
     batch.domain_profile = str(print_options.get("domain_profile") or batch.domain_profile)
-    batch.glossary = lambda book, lang: terms.export_approved_glossary(
-        tenant_id=ctx.tenant_id, book_context=folder(book), source_lang=batch.source_lang, target_lang=lang
-    )
+
+    def glossary(book: Book, lang: str) -> Dict[str, str]:
+        pages = (batch.source(book) or {}).get("pages") or []
+        terms.remember_book(
+            tenant_id=ctx.tenant_id,
+            book_context=folder(book),
+            source_text="\n".join(str(p.get("original_text") or "") for p in pages),
+        )
+        return terms.export_approved_glossary(
+            tenant_id=ctx.tenant_id, book_context=folder(book), source_lang=batch.source_lang, target_lang=lang
+        )
+
+    batch.glossary = glossary
     with batch.only_run(), tenant_job_scope(ctx):
         return run_batch_from_screen(
             batch,
@@ -6967,14 +7002,9 @@ def _render_word_studio_tab(
                 width="stretch",
                 key=f"handoff_word_to_editorial_{active_bundle.get('job_id', 'cur')}",
             ):
-                from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
-                chs_h = build_chapters_from_bundle(active_bundle)
-                st.session_state["segments"] = segment_chapters_to_records(chs_h)
-                st.session_state["editorial_book_title"] = str(
-                    active_bundle.get("book_context") or active_bundle.get("original_filename") or "KLINGUA AI Book"
-                )
+                from services.editorial_studio import open_bundle_in_studio
+                open_bundle_in_studio(st.session_state, active_bundle)
                 st.session_state["editorial_origin_route"] = f"Page Editing Studio ({lang_label(_lk_top)})"
-                st.session_state["editorial_chapter_reviews"] = {}
                 st.session_state["ed_active_stage"] = "setup"
                 st.session_state["_pending_ai_corr_mode"] = "editorial"
                 request_tab_navigation(
@@ -8665,7 +8695,20 @@ def _render_ai_correction_tab(
                             entries=[(g_src.strip(), g_tgt.strip())],
                             target_lang=tgt_lang_active,
                         )
-                        st.success(f"Saved `{g_src.strip()} → {g_tgt.strip()}` to RAG glossary.")
+                        if corr_source != "sandbox" and active_bundle:
+                            # The translation reads its terms from the terminology store.
+                            from services.terminology_store import get_terminology_store
+
+                            get_terminology_store(storage_manager.base_dir / "book_terminology.db").upsert_term(
+                                tenant_id=current_user.tenant_id,
+                                book_context=book_ctx_active,
+                                source_lang=str(active_bundle.get("source_lang") or "eng"),
+                                target_lang=tgt_lang_active,
+                                source_term=g_src,
+                                approved_translation=g_tgt,
+                                updated_by=str(current_user.user_id),
+                            )
+                        st.success(f"Saved `{g_src.strip()} → {g_tgt.strip()}` to the glossary.")
                         st.rerun()
             saved_gloss = rag_engine.list_glossary(current_user.tenant_id, limit=15)
             if saved_gloss:
@@ -10796,6 +10839,7 @@ def _render_predownload_viewer_and_hitl(
     exact_pdf_mode: bool = False,
     on_accept_rebuild: Optional[Callable[[List[Dict[str, Any]], Dict[str, Any]], None]] = None,
     save_validated_cb: Optional[Callable[[bytes, str], str]] = None,
+    edition_of: Optional[Tuple[str, str, Path]] = None,
 ) -> None:
     """
     Reusable Pre-Download Output Viewer + Human-in-the-Loop (HITL) Prompt Correction panel.
@@ -11180,6 +11224,20 @@ def _render_predownload_viewer_and_hitl(
         "ℹ️ **What these two buttons do:** **Download** saves the file directly to your device; "
         "**Save Validated Copy to Book Library** archives this reviewed version permanently in your Book Library shelf."
     )
+    if edition_of is not None:
+        from services.edition_ui import render_edition_panel
+
+        tenant_id, book_context, storage_dir = edition_of
+        render_edition_panel(
+            st,
+            file_bytes=file_bytes,
+            filename=filename,
+            tenant_id=tenant_id,
+            book_context=sanitize_stem(book_context),
+            language=target_lang,
+            storage_dir=storage_dir,
+            key=key_prefix,
+        )
 
 
 def _pages_list_has_truncation(pages: Optional[Sequence[Dict[str, Any]]]) -> bool:
@@ -14607,6 +14665,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 pages=_s3_lang_bundle.get("pages"),
                                 source_pdf_path=_s3_lang_bundle.get("input_pdf_path"),
                                 exact_pdf_mode=(_s3_art.get("format_ext") == ".pdf"),
+                                edition_of=(current_user.tenant_id, str(multi_bundle.get("book_context") or multi_bundle.get("doc_stem") or ""), storage_manager.base_dir),
                                 on_accept_rebuild=_on_s3_rebuild,
                             )
                         else:
@@ -14889,17 +14948,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     width="stretch",
                                     key="step3_handoff_to_editorial_btn",
                                 ):
-                                    from services.editorial_studio import build_chapters_from_bundle, segment_chapters_to_records
+                                    from services.editorial_studio import open_bundle_in_studio
                                     _s3_b = st.session_state.get("processed_bundle")
                                     if not (_s3_b and _s3_b.get("pages")) and isinstance(st.session_state.get("multi_bundle"), dict):
                                         _s3_lgs = st.session_state["multi_bundle"].get("languages") or {}
                                         _s3_b = next(iter(_s3_lgs.values()), None)
                                     if isinstance(_s3_b, dict) and _s3_b.get("pages"):
-                                        st.session_state["segments"] = segment_chapters_to_records(build_chapters_from_bundle(_s3_b))
-                                        st.session_state["editorial_book_title"] = str(_s3_b.get("book_context") or _s3_b.get("original_filename") or "KLINGUA AI Book")
+                                        open_bundle_in_studio(st.session_state, _s3_b)
                                         st.session_state["editorial_origin_route"] = "Translate & Convert (Step 3)"
-                                        st.session_state["editorial_chapter_reviews"] = {}
-                                        st.session_state["ed_active_stage"] = "editor"
+                                        st.session_state["ed_active_stage"] = "correct"
                                         st.session_state["_pending_ai_corr_mode"] = "editorial"
                                         request_tab_navigation(
                                             st.session_state,
@@ -15129,6 +15186,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 pages=_mb_lang.get("pages") if _mb_lang else None,
                                 source_pdf_path=_mb_lang.get("input_pdf_path") if _mb_lang else None,
                                 exact_pdf_mode=(pv_fk in ("precision_layout_pdf", "exact_pdf")),
+                                edition_of=(current_user.tenant_id, str((multi_bundle or {}).get("book_context") or ""), storage_manager.base_dir),
                                 on_accept_rebuild=_on_s4_rebuild,
                             )
 
@@ -15515,6 +15573,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 pages=pv_pages,
                                 on_accept_rebuild=_on_lib_rebuild,
                                 save_validated_cb=_save_lib_validated,
+                                edition_of=(current_user.tenant_id, _pv_book_name, storage_manager.base_dir),
                             )
                         except Exception as pv_exc:
                             st.error(f"Preview failed: {sanitize_error_message(pv_exc)}")
