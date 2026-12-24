@@ -132,6 +132,12 @@ def should_bypass_ephemeral_gpu(
     return False, "ephemeral_h100_burst"
 
 
+def average_gpu_util_pct(telemetry: Dict[str, Any]) -> float:
+    """Average GPU use of a run, from the worker's `GpuStageProfiler.summary()` (or the older flat field)."""
+    overall = telemetry.get("overall_gpu") or {}
+    return float(overall.get("gpu_util_avg_pct") or telemetry.get("avg_gpu_util_pct") or 0.0)
+
+
 class GpuFleetRunLedger:
     """
     SQLite WAL ledger (`storage/gpu_fleet_runs.db`) shared between `web_app.py` and the
@@ -1106,11 +1112,7 @@ print(proc.pid)
         handoff_res["peak_gpu_util_pct"] = lease.peak_util
         handoff_res["peak_gpu_mem_mb"] = lease.peak_mem
         _telem_obj = handoff_res.get("gpu_stage_telemetry") if isinstance(handoff_res.get("gpu_stage_telemetry"), dict) else {}
-        _avg_gpu = float(
-            _telem_obj.get("avg_gpu_util_pct")
-            or (_telem_obj.get("summary") or {}).get("avg_gpu_util_pct")
-            or 0.0
-        )
+        _avg_gpu = average_gpu_util_pct(_telem_obj)
         _stage_secs = _telem_obj.get("stages") or _telem_obj.get("stage_seconds") or _telem_obj.get("counters") or {}
         run_ledger.update_run(
             run_id,

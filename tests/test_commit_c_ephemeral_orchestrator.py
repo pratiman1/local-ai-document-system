@@ -358,3 +358,16 @@ def test_watchdog_10m_boot_grace_orphan_stall_and_wallclock_sweeps(tmp_path: Pat
     assert deleted_ids == ["100002", "100004"]
     stalled_after = ledger.get_run_by_droplet_id("100004")
     assert stalled_after is not None and stalled_after["status"] == "watchdog_destroyed"
+
+
+def test_average_gpu_use_is_read_from_the_real_profiler_summary():
+    from services.gpu_ephemeral_orchestrator import average_gpu_util_pct
+    from services.gpu_stage_profiler import GpuStageProfiler
+
+    reading = {"gpu_util_pct": 72.5, "mem_util_pct": 40.0, "vram_used_mib": 1000.0, "power_w": 300.0}
+    with GpuStageProfiler(job_id="job_avg", smi_sampler_fn=lambda: dict(reading)) as prof:
+        prof.switch_stage("translate")
+
+    assert average_gpu_util_pct(prof.summary()) == 72.5
+    assert average_gpu_util_pct({"avg_gpu_util_pct": 61.0}) == 61.0
+    assert average_gpu_util_pct({}) == 0.0
