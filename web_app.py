@@ -2136,6 +2136,8 @@ def run_multilang_processing_stages(
                 )
                 if _want_pub_trans and _pgs_b:
                     try:
+                        # Without this the screen keeps showing the last H100 message while the server works.
+                        _emit(0.97, "GPU finished and released. Running AI polish on the server...", stage_num=5)
                         from services.publishing_pipeline import (
                             DEFAULT_FRONTIER_LITERARY_MODEL as _DEF_FR_M,
                             run_literary_copy_editor_pass as _run_pub_trans,
