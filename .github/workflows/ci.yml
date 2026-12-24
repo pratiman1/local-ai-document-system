@@ -154,6 +154,7 @@ jobs:
             tests/test_one_bad_page_does_not_stop_a_book.py \
             tests/test_paragraph_over_page_break.py \
             tests/test_running_headers.py \
+            tests/test_backup_and_model_choice.py \
             tests/test_table_cells.py \
             tests/test_pdf_urdu_nastaliq.py \
             tests/test_commit_d_nyayaflow_node3.py \
