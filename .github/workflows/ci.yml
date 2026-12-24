@@ -161,6 +161,7 @@ jobs:
             tests/test_hyphenation.py \
             tests/test_book_navigation.py \
             tests/test_glossary_learns.py \
+            tests/test_gpu_leftover_servers_and_records.py \
             tests/test_pdf_urdu_nastaliq.py \
             tests/test_commit_d_nyayaflow_node3.py \
             tests/test_editorial_do_pipeline.py \
@@ -169,6 +170,8 @@ jobs:
             tests/test_book_quality_state.py \
             tests/test_publishing_models_and_proofreader.py \
             tests/test_book_cost_limit.py \
+            tests/test_book_style_guide.py \
+            tests/test_page_break_sentences.py \
             tests/test_batch_book_pipeline.py \
             tests/test_translation_choice.py \
             tests/test_number_fidelity.py \

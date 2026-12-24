@@ -137,6 +137,20 @@ def should_bypass_ephemeral_gpu(
     return False, "ephemeral_h100_burst"
 
 
+def run_record_json(telemetry: Dict[str, Any], **facts: Any) -> str:
+    """What a run spent its time on, small enough for one ledger column: facts plus the used stages."""
+    kept = ("wall_seconds", "gpu_util_avg_pct", "gpu_idle_share_pct", "cpu_util_avg_pct", "vram_peak_mib")
+    stages = {
+        name: {k: st[k] for k in kept if k in st}
+        for name, st in (telemetry.get("stages") or {}).items()
+        if isinstance(st, dict) and st.get("wall_seconds")
+    }
+    overall = {k: v for k, v in (telemetry.get("overall_gpu") or {}).items() if k != "sample_count"}
+    record = {**facts, "worker_seconds": telemetry.get("total_wall_seconds"), "overall": overall,
+              "stages": stages, "counters": telemetry.get("counters") or {}}
+    return json.dumps(record, ensure_ascii=False)
+
+
 def average_gpu_util_pct(telemetry: Dict[str, Any]) -> float:
     """Average GPU use of a run, from the worker's `GpuStageProfiler.summary()` (or the older flat field)."""
     overall = telemetry.get("overall_gpu") or {}
@@ -682,6 +696,7 @@ class EphemeralGpuLease:
         self.ssh_base: List[str] = []
         self.deploy_res: Dict[str, Any] = {}
         self.boot_ready_s = 0.0
+        self.setup_seconds = 0.0
         self.t_burst0 = 0.0
         self.max_wall_s = max(300.0, float(self.max_runtime_minutes) * 60.0)
         self.peak_util = 0.0
@@ -756,12 +771,17 @@ class EphemeralGpuLease:
         self.run_ledger.update_run(self.run_id, droplet_id=str(self.droplet_id), touch_heartbeat=True)
         self.kh_file = Path(f"/tmp/klingua_kh_{self.droplet_id}")
 
+        # Sent on every round of the two waiting loops, so the watchdog can tell within minutes that the app died.
+        def _still_starting() -> None:
+            self.run_ledger.update_run(self.run_id, touch_heartbeat=True)
+
         try:
             boot_deadline = time.monotonic() + 420.0
             while time.monotonic() < boot_deadline:
                 if self.cancel_check and self.cancel_check():
                     self.final_ledger_status = "cancelled_destroyed"
                     raise RuntimeError("Job cancelled by user while H100 droplet was booting.")
+                _still_starting()
                 g_res = self.client.get_droplet(current_user=self.admin_actor, droplet_id=self.droplet_id)
                 if g_res.get("ok"):
                     d_obj = (g_res.get("data") or {}).get("droplet") or {}
@@ -788,6 +808,7 @@ class EphemeralGpuLease:
                 if self.cancel_check and self.cancel_check():
                     self.final_ledger_status = "cancelled_destroyed"
                     raise RuntimeError("Job cancelled by user during SSH handshake.")
+                _still_starting()
                 with suppress(subprocess.TimeoutExpired):  # normal while the server is still booting
                     pr = subprocess.run(
                         self.ssh_base + ["echo READY"], capture_output=True, text=True, timeout=15, shell=False
@@ -818,6 +839,8 @@ class EphemeralGpuLease:
                 role="ephemeral_gpu_worker",
                 git_sha=self.git_sha,
             )
+            self.setup_seconds = round(time.monotonic() - self.t_burst0, 2)
+            self.run_ledger.update_run(self.run_id, status="running", touch_heartbeat=True)
             return self
         except Exception:
             self.__exit__(None, None, None)
@@ -1111,6 +1134,7 @@ print(proc.pid)
             time.sleep(max(1.5, float(poll_interval_seconds)))
 
         # 6. Encrypted streaming SSH pull handoff into quarantined staging -> atomic os.replace()
+        t_handoff0 = time.monotonic()
         run_ledger.update_run(run_id, status="handoff", touch_heartbeat=True)
         if progress_cb:
             progress_cb({
@@ -1145,11 +1169,19 @@ print(proc.pid)
         handoff_res["peak_gpu_mem_mb"] = lease.peak_mem
         _telem_obj = handoff_res.get("gpu_stage_telemetry") if isinstance(handoff_res.get("gpu_stage_telemetry"), dict) else {}
         _avg_gpu = average_gpu_util_pct(_telem_obj)
-        _stage_secs = _telem_obj.get("stages") or _telem_obj.get("stage_seconds") or _telem_obj.get("counters") or {}
+        lease.peak_mem = max(lease.peak_mem, float((_telem_obj.get("overall_gpu") or {}).get("vram_peak_mib") or 0.0))
         run_ledger.update_run(
             run_id,
             avg_gpu_util_pct=_avg_gpu,
-            stage_timings_json=json.dumps(_stage_secs, ensure_ascii=False)[:4000],
+            stage_timings_json=run_record_json(
+                _telem_obj,
+                target_langs=list(target_langs),
+                model=selected_model_id,
+                hourly_usd=H100_HOURLY_USD_ESTIMATE,
+                boot_seconds=boot_ready_s,
+                setup_seconds=lease.setup_seconds,
+                handoff_seconds=round(time.monotonic() - t_handoff0, 2),
+            ),
             peak_gpu_util_pct=lease.peak_util,
             peak_gpu_mem_mb=lease.peak_mem,
             touch_heartbeat=True,

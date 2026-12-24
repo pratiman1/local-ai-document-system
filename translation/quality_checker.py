@@ -842,6 +842,19 @@ def _matches_1200_preview_cut_signature(cleaned_text: str) -> bool:
     return _PREVIEW_CUT_MIN_LEN <= n <= _PREVIEW_CUT_MAX_LEN and cleaned_text.endswith(" …")
 
 
+def without_added_ellipsis(text: str, source: str) -> str:
+    """
+    Removes a closing "…" that the model added because the printed page stops in the middle of a sentence.
+    A text much shorter than its page keeps the mark, because there it can mean that the text was cut off.
+    """
+    t, s = text.rstrip(), source.rstrip()
+    body = re.sub(r"\s*(?:\.{3,}|…)$", "", t)
+    stops_mid_sentence = bool(s) and (s[-1].isalnum() or s[-1] in ",;-–—")
+    if body == t or not stops_mid_sentence or len(body) < 0.6 * len(s) or _matches_1200_preview_cut_signature(t):
+        return text
+    return body
+
+
 def looks_truncated(text: Optional[str], source: Optional[str] = None) -> bool:
     """
     Returns True if `text` appears truncated (either cut at ~1,200 chars by `_truncate_preview`,

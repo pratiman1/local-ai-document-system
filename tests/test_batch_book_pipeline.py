@@ -135,7 +135,7 @@ def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path):
     rest = _Model()
     translate_all(batch, rest, quiet)
     assert set(_statuses(batch).values()) == {"ready"}
-    assert len(rest.asked) <= 2 * len(left)
+    assert len(rest.asked) <= 2 * len(left) + 1  # and one request for the style guide
 
 
 def test_a_page_that_the_model_gets_wrong_goes_to_the_stronger_cloud_model(batch):
@@ -331,7 +331,7 @@ def test_the_server_is_released_before_the_cloud_and_the_pdfs(command, monkeypat
         def __exit__(self, *_exc):
             events.append(f"{self.name} off")
 
-    def translate(batch, model, say, _on_total):
+    def translate(batch, model, say, _on_total, **_options):
         if breaks:
             raise RuntimeError("connection lost")
         translate_all(batch, model, say)

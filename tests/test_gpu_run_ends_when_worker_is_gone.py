@@ -144,10 +144,11 @@ def test_ledger_row_is_closed_when_its_server_is_gone(ledger):
 
 def test_ledger_row_stays_open_while_its_server_exists_or_the_list_may_be_cut_off(ledger):
     ledger.create_run(run_id="grun_1", job_id="j", tenant_id="t", droplet_id="77")
+    ledger.update_run("grun_1", status="running")
     just_created = (datetime.now(timezone.utc) + timedelta(minutes=29)).isoformat()
     others = [{"id": n, "name": "other", "created_at": just_created} for n in range(100, 150)]
 
     _sweep(ledger, minutes_later=30, droplets=[{"id": 77, "name": "own", "created_at": just_created}])
     _sweep(ledger, minutes_later=30, droplets=others)
 
-    assert _ledger_status(ledger) == "provisioning"
+    assert _ledger_status(ledger) == "running"

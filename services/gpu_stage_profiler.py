@@ -47,7 +47,7 @@ _ACTIVE_PROFILER: contextvars.ContextVar[Optional["GpuStageProfiler"]] = context
 def parse_nvidia_smi_csv_line(line: str) -> Optional[Dict[str, float]]:
     """
     Parses one CSV row from:
-      `nvidia-smi --query-gpu=utilization.gpu,utilization.memory,memory.used,power.draw --format=csv,noheader,nounits`
+      `nvidia-smi --query-gpu=utilization.gpu,utilization.memory,memory.used,power.draw,temperature.gpu --format=csv,noheader,nounits`
     Returns None if malformed or empty.
     """
     raw = (line or "").strip()
@@ -67,6 +67,7 @@ def parse_nvidia_smi_csv_line(line: str) -> Optional[Dict[str, float]]:
         mem_util = _flt(parts[1])
         vram_mib = _flt(parts[2])
         power_w = _flt(parts[3]) if len(parts) >= 4 else 0.0
+        temperature = {"temp_c": _flt(parts[4])} if len(parts) >= 5 else {}
     except ValueError:
         return None
     return {
@@ -74,6 +75,7 @@ def parse_nvidia_smi_csv_line(line: str) -> Optional[Dict[str, float]]:
         "mem_util_pct": mem_util,
         "vram_used_mib": vram_mib,
         "power_w": power_w,
+        **temperature,
     }
 
 
@@ -100,7 +102,7 @@ def _default_query_nvidia_smi() -> Optional[Dict[str, float]]:
         proc = subprocess.run(
             [
                 smi_bin,
-                "--query-gpu=utilization.gpu,utilization.memory,memory.used,power.draw",
+                "--query-gpu=utilization.gpu,utilization.memory,memory.used,power.draw,temperature.gpu",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -299,6 +301,9 @@ class GpuStageProfiler:
                 "mem_util_avg_pct": 0.0,
                 "vram_avg_mib": 0.0,
                 "vram_peak_mib": 0.0,
+                "gpu_idle_share_pct": 0.0,
+                "gpu_busy_share_pct": 0.0,
+                "gpu_temp_peak_c": 0.0,
                 "power_avg_w": 0.0,
                 "power_peak_w": 0.0,
                 "cpu_util_avg_pct": 0.0,
@@ -317,6 +322,9 @@ class GpuStageProfiler:
             "mem_util_avg_pct": round(sum(mu) / n, 1),
             "vram_avg_mib": round(sum(vr) / n, 1),
             "vram_peak_mib": round(max(vr), 1),
+            "gpu_idle_share_pct": round(100.0 * sum(u < 5.0 for u in gu) / n, 1),
+            "gpu_busy_share_pct": round(100.0 * sum(u > 80.0 for u in gu) / n, 1),
+            "gpu_temp_peak_c": max(float(s.get("temp_c", 0.0)) for s in samples),
             "power_avg_w": round(sum(pw) / n, 1),
             "power_peak_w": round(max(pw), 1),
             "cpu_util_avg_pct": round(sum(cp) / n, 1),

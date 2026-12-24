@@ -27,7 +27,7 @@ _LABELS = {CLOUD: "☁️ Cloud AI (recommended)", H100: "🖥️ H100 batch"}
 def render_translation_choice(
     *, key: str, book_pages: Sequence[int], languages: Sequence[str], all_pdf: bool, default: str = CLOUD
 ) -> str:
-    """Shows the choice and returns `CLOUD` or `H100`. The H100 can only be chosen when it can keep the cost limit."""
+    """Shows the choice and returns `CLOUD` or `H100`. The H100 can be chosen for any PDF when it is set up."""
     h100 = h100_choice(book_pages, languages, all_pdf=all_pdf)
     if h100.blocked:
         st.session_state[key] = CLOUD
@@ -38,11 +38,14 @@ def render_translation_choice(
         "Quality: expected to be higher. A low-cost model translates and proofreads every page, and a stronger model "
         "redoes as many pages as the limit pays for.",
         h100.blocked
-        or f"Cost: about {h100.cost}, capped at the same limit. Time: about {h100.hours} hours on the server. "
+        or f"Cost: about {h100.cost}, "
+        + (f"MORE than the ₹{h100.limit_inr:,.0f} limit, at most ₹{h100.max_inr:,.0f}. " if h100.over_limit
+           else "capped at the same limit. ")
+        + f"Time: about {h100.hours} hours on the server, after up to 45 minutes to start it. "
         f"Quality: lower. {h100.quality} Pages that fail a check go to cloud AI. "
         "Cost and time are estimates that no real run has confirmed yet.",
     ]
-    return st.radio(
+    chosen = st.radio(
         "How should this be translated?",
         options=[CLOUD, H100],
         format_func=_LABELS.__getitem__,
@@ -50,6 +53,13 @@ def render_translation_choice(
         disabled=bool(h100.blocked),
         key=key,
     )
+    if chosen == H100 and h100.over_limit:
+        st.warning(f"This book is small for an H100. You may pay up to ₹{h100.max_inr:,.0f} for the server.")
+    st.caption(
+        "Glossary: from 8 pages up, one fixed form for each recurring name and term is collected automatically "
+        "and used on every page. Terms you have approved always win."
+    )
+    return chosen
 
 
 def render_last_batch_report(batches_root: Path) -> None:
