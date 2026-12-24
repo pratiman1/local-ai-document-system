@@ -198,6 +198,29 @@ def _entries_of_column(lines: List[Dict[str, Any]], column: int, right: float) -
     return entries
 
 
+def _drop_running_header(columns: List[List[Dict[str, Any]]], pitch: float) -> None:
+    """
+    A running header and the page number set close above the text read as the heading of the page numbers that
+    run over from the page before. The header has no numbers and stands higher than the other columns begin.
+    """
+    tops = [own[0] for own in columns if own]
+    words = [ln["bbox"][3] for ln in tops if not any(c.isdigit() for c in ln["text"])]
+    for own in columns:
+        # The printed page number stands level with the header.
+        if len(own) > 1 and own[0]["text"].isdigit() and any(abs(own[0]["bbox"][3] - at) < 2.0 for at in words):
+            del own[0]
+    for own in columns:
+        others = [other[0]["bbox"][3] for other in columns if other and other is not own]
+        if (
+            others
+            and len(own) > 1
+            and not any(c.isdigit() for c in own[0]["text"])
+            and own[1]["text"][:1].isdigit()
+            and own[0]["bbox"][3] < min(others) - 0.6 * pitch
+        ):
+            del own[0]
+
+
 def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -> Optional[IndexPage]:
     """
     The entries of an index page in reading order, or None for any other page. `page_dict` is the page as
@@ -237,6 +260,8 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
             last += 1
         by_column.append(own[first : last + 1])
         pitches.append(pitch)
+
+    _drop_running_header(by_column, sorted(pitches)[len(pitches) // 2])
 
     entries: List[IndexEntry] = []
     for number, (own, (left, right)) in enumerate(zip(by_column, columns)):

@@ -55,6 +55,17 @@ def _separate_lines(page_text: str) -> List[str]:
     return lines
 
 
+def _rejoin_wrapped(page_text: str) -> List[str]:
+    """A translation that kept the printed line breaks: page numbers that run on join the line of their entry."""
+    lines: List[str] = []
+    for line in _whole_lines(page_text):
+        if lines and line[0].isdigit() and lines[-1].endswith((",", "\u060c")):
+            lines[-1] = f"{lines[-1]} {line}"
+        else:
+            lines.append(line)
+    return _separate_lines("\n".join(lines))
+
+
 def _begins(numbers: Sequence[int], entry: Sequence[int]) -> bool:
     return bool(numbers) and tuple(entry[: len(numbers)]) == tuple(numbers)
 
@@ -96,7 +107,7 @@ def match_index(entries: Sequence[Tuple[int, IndexEntry]], text_by_page: Dict[in
     for page in pages:
         own = [i for i, (p, _) in enumerate(entries) if p == page]
         best: Tuple[List[Tuple[int, int]], List[_Line]] = ([], [])
-        for at, split in enumerate((_whole_lines, _separate_lines)):
+        for at, split in enumerate((_whole_lines, _separate_lines, _rejoin_wrapped)):
             candidate = [_Line(page, text) for text in split(text_by_page[page])]
             matcher = SequenceMatcher(
                 None, [number_run(entries[i][1].text) for i in own], [ln.numbers for ln in candidate], False
@@ -120,6 +131,8 @@ def match_index(entries: Sequence[Tuple[int, IndexEntry]], text_by_page: Dict[in
     doubtful = _settle_same_numbers(entries, lines, found)
 
     texts = [_entry_text(entry, lines, at) for (_, entry), at in zip(entries, found)]
+    # Page numbers that run over from another page read the same in every language.
+    texts = [text or ("" if any(map(str.isalpha, e.text)) else e.text) for text, (_, e) in zip(texts, entries)]
     rest: Dict[int, List[str]] = {page: [] for page in pages}
     for line in lines:
         if not line.used and line.has_words:
