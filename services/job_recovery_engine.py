@@ -46,6 +46,11 @@ def classify_failure_for_user(
         plain_reason = "Cloud AI inference quota or balance limit was reached during this step."
         recommended_fix = "Top up / update the key in Admin Access Vault, or click 'Retry With Fallback Mode' to finish offline."
         suggested_fallback = "local_ollama_or_raw"
+    elif any(k in low for k in ("ssh handshake", "ephemeral h100", "droplet")):
+        # Checked before the timeout rule below: a GPU server that cannot be reached is not an AI polish problem.
+        plain_reason = "The temporary GPU server (H100) could not be started or reached."
+        recommended_fix = f"Click 'Retry From Failed Point (Page {fp})' to try again on a new GPU server. GPU time is paid."
+        suggested_fallback = "human_only"
     elif any(k in low for k in ("ollama", "11434", "connection refused", "timed out", "timeout")):
         plain_reason = "The local Ollama AI Polisher timed out or is currently stopped."
         recommended_fix = "Click 'Retry With Fallback Mode' to skip AI polish and keep the exact IndicTrans2 translation."
