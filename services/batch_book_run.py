@@ -44,6 +44,8 @@ _TOKENS_PER_WORD = 3.0
 # Guess: booting, installing the model server and loading the model.
 _START_HOURS = 0.5
 _H100_INR_PER_HOUR = H100_HOURLY_USD_ESTIMATE * USD_TO_INR_APPROX
+# A small batch that a person sends to the H100 anyway may run this long: the model alone takes up to 45 minutes.
+_MIN_CAP_HOURS = 1.5
 
 # Weighted errors per 1000 words, best open model and best cloud model (Intento, 2026).
 _PUBLISHED_ERRORS = {
@@ -84,6 +86,12 @@ class H100Choice:
     cost: str
     hours: str
     quality: str
+    over_limit: bool = False  # the H100 may cost more than the books' limit; the person decides
+    max_inr: float = 0.0  # the server is given up at this amount
+
+
+def _server_cap_inr(limit: float, slow_inr: float) -> float:
+    return limit if slow_inr <= limit else max(slow_inr, _H100_INR_PER_HOUR * _MIN_CAP_HOURS)
 
 
 def h100_server_ready() -> bool:
@@ -92,8 +100,8 @@ def h100_server_ready() -> bool:
 
 def h100_choice(book_pages: Sequence[int], languages: Sequence[str], *, all_pdf: bool) -> H100Choice:
     """
-    Compares an H100 batch with the cost limit of the same books. A small batch is refused, because the
-    start of the server alone would use up its limit.
+    Compares an H100 batch with the cost limit of the same books. A small batch can be chosen, but is marked
+    as over the limit, because the start of the server alone uses it up.
     """
     total = sum(book_pages) * len(languages)
     limit = sum(limit_inr_for_pages(pages) for pages in book_pages) * len(languages)
@@ -101,11 +109,6 @@ def h100_choice(book_pages: Sequence[int], languages: Sequence[str], *, all_pdf:
     blocked = ""
     if not all_pdf:
         blocked = "The H100 batch only takes PDF books."
-    elif slow["inr"] > limit:
-        blocked = (
-            f"Too few pages for an H100: {total:,} pages in all languages have a limit of ₹{limit:,.0f}, "
-            f"and the server could cost ₹{slow['inr']:,.0f}. It starts to fit at about {_smallest_batch():,} pages."
-        )
     elif not h100_server_ready():
         blocked = "Renting an H100 is not set up. An admin has to save the DigitalOcean token first."
     return H100Choice(
@@ -114,6 +117,8 @@ def h100_choice(book_pages: Sequence[int], languages: Sequence[str], *, all_pdf:
         cost=f"₹{fast['inr']:,.0f} to ₹{slow['inr']:,.0f}",
         hours=f"{_hours_label(fast['hours'])} to {_hours_label(slow['hours'])}",
         quality=expected_quality(languages),
+        over_limit=slow["inr"] > limit,
+        max_inr=_server_cap_inr(limit, slow["inr"]),
     )
 
 
@@ -177,6 +182,7 @@ def translate_on_h100(
     say: SayFn,
     on_total: Callable[[int], None] = lambda _pages: None,
     cancel_check: Callable[[], bool] = lambda: False,
+    cheaper_only: bool = True,
 ) -> bool:
     """
     Translates the open pages on a rented H100 for at most `max_inr`. False when the server could not be
@@ -192,7 +198,7 @@ def translate_on_h100(
             ctx, storage, repo_root=repo_root, max_usd=max_usd, pages=left.pages, cancel_check=cancel_check
         ) as lease:
             with HostedModel(lease, max_usd=max_usd, on_status=say, cancel_check=cancel_check) as model:
-                translate_all(batch, model, say, on_total)
+                translate_all(batch, model, say, on_total, cheaper_only=cheaper_only)
     except Exception as exc:
         say(f"The H100 part ended early: {type(exc).__name__}: {str(exc)[:300]}")
         return False
@@ -258,19 +264,32 @@ def run_batch_from_screen(
     def on_total(done: int) -> None:
         reached[0] = 0.10 + 0.60 * min(1.0, done / pages_left)
 
+    limit = batch_limit_inr(batch)
+    words = sum(
+        len(str(p.get("original_text") or "").split())
+        for pair in batch.pairs()
+        for p in batch.translation(*pair)["pages"]
+    )
+    slow_inr = server_estimate(words)[1]["inr"]
+    # The person was shown this cost and chose the server anyway.
+    over_limit = slow_inr > limit
     translate_on_h100(
         batch,
         ctx,
         storage,
         repo_root=repo_root,
-        max_inr=batch_limit_inr(batch),
+        max_inr=_server_cap_inr(limit, slow_inr),
+        cheaper_only=not over_limit,
         say=lambda text: progress(reached[0], text),
         on_total=on_total,
         cancel_check=cancel_check,
     )
     stop_if_cancelled()
     progress(0.72, "The H100 is released. Cloud AI is finishing the open pages.")
-    finish_in_cloud(batch, stronger_model=stronger_model, say=step(0.75), check_cancelled=stop_if_cancelled)
+    finish_in_cloud(
+        batch, stronger_model=stronger_model, say=step(0.75), check_cancelled=stop_if_cancelled,
+        server_is_extra=over_limit,
+    )
     stop_if_cancelled()
 
     first: Dict[str, Any] = {}

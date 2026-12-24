@@ -331,7 +331,7 @@ def test_the_server_is_released_before_the_cloud_and_the_pdfs(command, monkeypat
         def __exit__(self, *_exc):
             events.append(f"{self.name} off")
 
-    def translate(batch, model, say, _on_total):
+    def translate(batch, model, say, _on_total, **_options):
         if breaks:
             raise RuntimeError("connection lost")
         translate_all(batch, model, say)
