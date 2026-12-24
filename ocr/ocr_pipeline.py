@@ -130,6 +130,12 @@ def render_page_to_image(page: fitz.Page, dpi: int = OCR_DEFAULT_DPI) -> Image.I
     return img
 
 
+def is_blank_page(image: Image.Image) -> bool:
+    """True when the page has next to no ink, so that reading no text from it is correct."""
+    histogram = image.convert("L").histogram()
+    return sum(histogram[:160]) <= 0.002 * sum(histogram)
+
+
 def preprocess_image(image: Image.Image) -> Image.Image:
     """
     Applies light, accuracy-preserving image preprocessing:
@@ -358,6 +364,7 @@ def process_single_page(
                 ocr_text = f"[OCR Error on page {page_num}: {str(ocr_err)}]"
                 ocr_conf = 0.0
 
+            blank_page = not ocr_text.strip() and is_blank_page(prep_img)
             del prep_img
             gc.collect()
 
@@ -366,6 +373,7 @@ def process_single_page(
                 "text": ocr_text,
                 "source": "ocr",
                 "ocr_confidence": ocr_conf,
+                "blank_page": blank_page,
                 "word_count": len(ocr_text.split()),
                 "char_count": len(ocr_text),
                 "error": None,

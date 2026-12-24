@@ -59,6 +59,7 @@ from exporters.universal_exact_exporter import build_universal_exact_copy
 from extractors.universal_parser import parse_document_to_pages, synthesize_reference_pdf_from_pages
 from ocr.ocr_pipeline import run_ocr_job
 from services.book_enhance_worker import run_book_enhancement_job
+from services.book_quality_state import mark_ocr_problems
 from services.gpu_stage_profiler import GpuStageProfiler, record_profiler_counter
 from services.human_authenticity_gate import _split_audit_sentences, audit_page_sentence_parity
 from services.humanizer_engine import polish_editorial_blocks_batch
@@ -900,6 +901,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         aligned_pages.append(page_entry)
                 finally:
                     src_doc.close()
+
+                mark_ocr_problems(aligned_pages, extracted_pages)
 
                 try:
                     aligned_pages = align_pages_to_source_geometry(
