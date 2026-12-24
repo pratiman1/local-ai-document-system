@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from statistics import median
 from typing import Any, Dict, List, Sequence, Tuple
 
 from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
@@ -248,6 +249,11 @@ def _divide_row(text: str, cells: Sequence[Region]) -> List[str]:
     return _divide_words(text.split(), [len(_source(r)) for r in cells])
 
 
+def _is_title(region: Region, order: Sequence[Region]) -> bool:
+    sizes = [float(r.get("font_size", 11.0)) for r in order for _ in range(len(_source(r)))]
+    return float(region.get("font_size", 11.0)) >= 1.3 * median(sizes)
+
+
 def _divide_joined_titles(shares: Dict[str, str], order: Sequence[Region]) -> None:
     """A title that is printed in two regions is often translated as one line, which then fills only one of them."""
     lengths = [(len(shares[str(r["region_id"])]), len(_source(r))) for r in order if shares[str(r["region_id"])]]
@@ -265,7 +271,8 @@ def _divide_joined_titles(shares: Dict[str, str], order: Sequence[Region]) -> No
         if not one_title or bool(pair[0]) == bool(pair[1]) or "\n" in text or len(text.split()) < 2:
             continue
         own, both = len(sources[0 if pair[0] else 1]), sum(map(len, sources))
-        if abs(len(text) - scale * both) < abs(len(text) - scale * own):
+        # Two lines in large type are surely one title. Else its second line would stay in the source language.
+        if _is_title(first, order) or abs(len(text) - scale * both) < abs(len(text) - scale * own):
             parts = _divide_words(text.split(), [len(source) for source in sources])
             shares[str(first["region_id"])], shares[str(second["region_id"])] = parts
 
@@ -296,6 +303,8 @@ def share_table_rows(
     if not rows:
         return {}, blocks
     text_rows = [_cells_of(line) for block in blocks for line in block if CELL_SEPARATOR in line]
+    if not text_rows:
+        return _share_cell_lines(blocks, rows)
     pairs = _pair_rows(text_rows, rows)
     if sum(len(text_rows[a]) == len(rows[b]) for a, b in pairs) < 0.5 * max(len(rows), len(text_rows)):
         pairs = []
@@ -324,6 +333,51 @@ def share_table_rows(
             lines.append(line)
         left.append(lines)
     return shares, [block for block in left if block]
+
+
+def _numbers_agree(lines: Sequence[str], cells: Sequence[Region]) -> bool:
+    """Whether the cells with figures only stand in their places."""
+    figures = [(line, _source(cell)) for line, cell in zip(lines, cells) if not any(map(str.isalpha, _source(cell)))]
+    return sum(_numbers(line) == _numbers(source) for line, source in figures) >= 0.75 * len(figures)
+
+
+def _lines_by_cell(lines: Sequence[str], cells: Sequence[Region]) -> List[str]:
+    """The lines of one row by cell, if there is at least one for each. The longest cell takes those left over."""
+    extra = len(lines) - len(cells)
+    longest = max(range(len(cells)), key=lambda i: len(_source(cells[i])))
+    return [*lines[:longest], " ".join(lines[longest : longest + extra + 1]), *lines[longest + extra + 1 :]]
+
+
+def _share_cell_lines(
+    blocks: List[List[str]], rows: Sequence[Sequence[Region]]
+) -> Tuple[Dict[str, str], List[List[str]]]:
+    """Older translations hold a table as one block with a line for each cell, or as one such block for each row."""
+    shares: Dict[str, str] = {}
+    left, at = [], 0
+    for block in blocks:
+        taken: List[Tuple[Sequence[Region], List[str]]] = []
+        for start in range(at, len(rows)) if len(block) >= 2 else ():
+            size, end = 0, start
+            while end < len(rows) and size < len(block):
+                size, end = size + len(rows[end]), end + 1
+            cells = [cell for row in rows[start:end] for cell in row]
+            if size == len(block) and _numbers_agree(block, cells):
+                taken, at = [(cells, block)], end
+                break
+            row = rows[start]
+            if len(row) >= 2 and len(row) < len(block) <= 2 * len(row):
+                lines = _lines_by_cell(block, row)
+                if _numbers_agree(lines, row):
+                    taken, at = [(row, lines)], start + 1
+                    break
+        for cells, lines in taken:
+            for cell, line in zip(cells, lines):
+                shares[str(cell["region_id"])] = line if any(map(str.isalpha, _source(cell))) else ""
+        if not taken:
+            left.append(block)
+    if len(shares) < 0.5 * sum(map(len, rows)):
+        return {}, blocks
+    return shares, left
 
 
 def _pair_rows(text_rows: Sequence[Sequence[str]], rows: Sequence[Sequence[Region]]) -> List[Tuple[int, int]]:

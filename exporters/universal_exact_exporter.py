@@ -48,6 +48,7 @@ from exporters.image_text_translator import (
     translate_image_bytes,
 )
 from exporters.layout_math import (
+    drawn_words,
     ensure_scanned_page_text_region,
     finalize_pdf_bytes_compact,
     is_rtl_language,
@@ -1126,6 +1127,8 @@ def _fits_header(
     return abs(len(line) - scale * len(_header_text(header))) < abs(len(line) - scale * len(first_title))
 
 
+# Title pages stand among the first pages of a book.
+_FRONT_PAGES = 10
 # How much better a page must fit without a line that is not worded like its header.
 _CLEARLY_WITHOUT = 1.5
 
@@ -1203,6 +1206,12 @@ def _learn_header_translations(
     return learned
 
 
+def _goes_on_after(text: str, page_text: str) -> bool:
+    """Dots that the saved text has inside, such as in a list of dates, do not mean that a region was cut off."""
+    end = " ".join(text.split())[-20:]
+    return end.endswith(("...", "…")) and end in page_text and not page_text.endswith(end)
+
+
 def _text_blocks(page_text: str, page_layout: Dict[str, Any]) -> List[List[str]]:
     """The paragraphs of a translated page as lines, without lines that only repeat a printed page number."""
     # A translation may write the "1" above a chapter title as "1.".
@@ -1211,7 +1220,29 @@ def _text_blocks(page_text: str, page_layout: Dict[str, Any]) -> List[List[str]]
         [line.strip() for line in block.splitlines() if line.strip() and line.strip().rstrip(".") not in markers]
         for block in page_text.split("\n\n")
     ]
-    return [block for block in blocks if block]
+    return _without_text_above_the_chapter_number([block for block in blocks if block], page_text, page_layout)
+
+
+def _without_text_above_the_chapter_number(
+    blocks: List[List[str]], page_text: str, page_layout: Dict[str, Any]
+) -> List[List[str]]:
+    """A chapter page starts with its number. A header that the translation puts above it is not on the page."""
+    regions = [r for r in page_layout.get("text_regions", []) if str(r.get("text") or "").strip()]
+    top = min(regions, key=lambda r: r["bbox"][1], default={})
+    sizes = sorted(float(r.get("font_size") or 11.0) for r in regions)
+    in_large_type = bool(sizes) and float(top.get("font_size") or 11.0) >= 1.3 * sizes[len(sizes) // 2]
+    first = str(top.get("text") or "").strip().rstrip(".") if in_large_type else ""
+    lines = [line.strip().rstrip(".") for line in page_text.splitlines() if line.strip()]
+    if not first.isdigit() or first not in lines[1:4]:
+        return blocks
+    above = lines[: lines.index(first)]
+    rest = [list(block) for block in blocks]
+    for line in above:
+        if len(line) > 80 or not rest or rest[0][0].rstrip(".") != line:
+            return blocks
+        rest[0].pop(0)
+        rest = [block for block in rest if block]
+    return rest
 
 
 def _without_printed_numbers(
@@ -1399,7 +1430,7 @@ def export_exact_pdf_copy(
 
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
-    from translation.quality_checker import looks_truncated as _looks_trunc_exp
+    from translation.quality_checker import looks_truncated as _looks_trunc_exp, without_added_ellipsis
     from translation.script_guard import is_target_script_clean as _is_tgt_clean_exp
 
     for idx, p in enumerate(translated_pages or []):
@@ -1408,6 +1439,8 @@ def export_exact_pdf_copy(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
         page_sr_txt = str(p.get("original_text") or p.get("source_text") or "").strip()
+        if page_sr_txt:
+            page_tr_txt = without_added_ellipsis(page_tr_txt, page_sr_txt)
         page_is_trunc = _looks_trunc_exp(page_tr_txt, page_sr_txt or None)
         text_by_page[pn] = page_tr_txt
         raw_p_units = p.get("units") or p.get("translated_blocks") or []
@@ -1573,7 +1606,9 @@ def export_exact_pdf_copy(
                 and bool(text_by_page.get(p_num, "").strip())
             ):
                 page_txt = text_by_page.get(p_num, "")
-                ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
+                with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as drawn_doc:
+                    drawn_page = drawn_doc[int(pl["page_number"]) - 1]
+                    ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang, page=drawn_page)
             # If has_embedded_photo and 0 OCR blocks: leave photo 100% intact (never paint a white box over it!)
 
     # Build 1-to-1 region translation map
@@ -1611,6 +1646,18 @@ def export_exact_pdf_copy(
                 f"Words in the letters of another language stand on page(s) {'; '.join(listed)}. Please correct them."
             )
     index_terms: List[Tuple[str, str]] = []
+    if source_lang != target_lang:
+        with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as front_doc:
+            drawn = [
+                n + 1
+                for n in range(min(_FRONT_PAGES, front_doc.page_count))
+                if front_doc[n].get_text().strip() and len(drawn_words(front_doc[n])) >= 2
+            ]
+        if drawn:
+            text_notes.append(
+                f"Page(s) {', '.join(map(str, drawn))} have words that are drawn as shapes, perhaps the title of the "
+                "book. They stay in the source language."
+            )
     # Pages with units got the parts of their joined paragraphs when they were translated.
     if source_lang != target_lang and text_by_page and not any(p.get("units") for p in translated_pages or []):
         drafts, by_editor = {}, []
@@ -1834,6 +1881,8 @@ def export_exact_pdf_copy(
         pn_tp = int(p_tp.get("page_number", idx_tp + 1))
         tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p.get("text") or "").strip()
         sr_tp = str(p_tp.get("original_text") or p_tp.get("source_text") or "").strip()
+        if sr_tp:
+            tr_tp = without_added_ellipsis(tr_tp, sr_tp)
         if _looks_trunc_exp(tr_tp, sr_tp or None):
             truncated_page_nums.add(pn_tp)
 
@@ -1842,6 +1891,7 @@ def export_exact_pdf_copy(
         regs_pl = pl_chk.get("text_regions") or []
         if not regs_pl or pn_pl in already_translated_photo_pages:
             continue
+        saved = " ".join(text_by_page.get(pn_pl, "").split())
         src_pl_parts: List[str] = []
         fin_pl_parts: List[str] = []
         for r_chk in regs_pl:
@@ -1852,10 +1902,12 @@ def export_exact_pdf_copy(
                 src_pl_parts.append(r_src)
             if r_fin:
                 fin_pl_parts.append(r_fin)
-            if r_fin.endswith((" …", "...", "…")) and _looks_trunc_exp(r_fin, r_src or None):
+            if r_fin.endswith(("...", "…")) and not _goes_on_after(r_fin, saved) and _looks_trunc_exp(r_fin, r_src or None):
                 truncated_page_nums.add(pn_pl)
         src_pl_joined = "\n\n".join(src_pl_parts)
         fin_pl_joined = "\n\n".join(fin_pl_parts)
+        if _goes_on_after(fin_pl_joined, saved):
+            fin_pl_joined = fin_pl_joined.rstrip(".… ")
         if src_pl_joined and _looks_trunc_exp(fin_pl_joined, src_pl_joined):
             truncated_page_nums.add(pn_pl)
 

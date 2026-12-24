@@ -1479,19 +1479,54 @@ def solve_text_fit_3tier(
     return fit_final
 
 
+def drawn_words(page: pymupdf.Page) -> List[pymupdf.Rect]:
+    """Places of lines whose letters are drawn as shapes. They cannot be read, so they stay in the source language."""
+    return [
+        d["rect"]
+        for d in page.get_drawings()
+        if "f" in d["type"] and len(d["items"]) > 30 and 6.0 <= d["rect"].height <= 40.0 < d["rect"].width
+        and d["rect"].width >= 2.5 * d["rect"].height
+    ]  # fmt: skip
+
+
+def _drawn_title(page: pymupdf.Page) -> Optional[Dict[str, Any]]:
+    """
+    The place and size of a title page whose letters are drawn as shapes: a few filled drawings, one for each line,
+    in the middle of an otherwise empty page.
+    """
+    width, height = page.rect.width, page.rect.height
+    shapes = [d for d in page.get_drawings() if d["rect"].width > 1.0 and d["rect"].height > 1.0]
+    boxes = sorted((pymupdf.Rect(d["rect"]) for d in shapes), key=lambda r: r.y0)
+    if not 1 <= len(boxes) <= 8 or page.get_images() or not all("f" in d["type"] and len(d["items"]) > 8 for d in shapes):
+        return None
+    lines_apart = all(above.y1 <= below.y0 + 2.0 for above, below in zip(boxes, boxes[1:]))
+    like_lines = all(8.0 <= b.height <= 0.1 * height and b.width >= 1.5 * b.height for b in boxes)
+    centred = all(abs((b.x0 + b.x1) / 2 - (boxes[0].x0 + boxes[0].x1) / 2) <= 0.05 * width for b in boxes)
+    if not (lines_apart and like_lines and centred):
+        return None
+    middle, half = (boxes[0].x0 + boxes[0].x1) / 2, min(boxes[0].x0 + boxes[0].x1, 2 * width - boxes[0].x0 - boxes[0].x1) / 2 - 36.0
+    return {
+        "bbox": [middle - half, boxes[0].y0 - 2.0, middle + half, boxes[-1].y1 + 2.0],
+        "font_size": float(sorted(b.height for b in boxes)[len(boxes) // 2]),
+        "alignment": "center",
+    }
+
+
 def ensure_scanned_page_text_region(
     page_layout: Dict[str, Any],
     translated_text: str,
     *,
     target_lang: str = "eng",
     margin_pt: float = 36.0,
+    page: Optional[pymupdf.Page] = None,
 ) -> Optional[str]:
     """
     Handles scanned/image-only PDF pages where PyMuPDF extracted 0 native `text_regions`.
     When `page_layout["text_regions"]` is empty and `translated_text` is non-empty:
       - Removes full-page background scan images (>= 70% of page area) from `graphics`
         so obstacle avoidance does not block 100% of the page.
-      - Synthesizes a clean full-page text region (`p{n}_scan_body`) and returns its `region_id`.
+      - Synthesizes a clean full-page text region (`p{n}_scan_body`) and returns its `region_id`. With `page`,
+        a title that is drawn as shapes gives the region its place and size.
     Returns None if the page already has native text regions or `translated_text` is empty.
     """
     if page_layout.get("text_regions") or not (translated_text or "").strip():
@@ -1529,6 +1564,10 @@ def ensure_scanned_page_text_region(
             "synthetic_scanned_fallback": True,
         }
     ]
+    title = _drawn_title(page) if page is not None else None
+    if title:
+        page_layout["text_regions"][0].update(title)
+        page_layout["graphics"] = [g for g in kept_graphics if g.get("kind") != "vector_graphic"]
     return rid
 
 
