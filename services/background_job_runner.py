@@ -45,6 +45,7 @@ from services.thread_manager import (
 DEFAULT_STALL_MINUTES = 90.0
 DEFAULT_MODEL_IDLE_MINUTES = 20.0
 WATCHDOG_INTERVAL_SECONDS = 30.0
+HEARTBEAT_SECONDS = 300.0
 STOPPING_GRACE_SECONDS = 15.0
 _WORKING_STATUSES = ("running", "resuming", "pausing")
 
@@ -1192,6 +1193,7 @@ class BackgroundJobRunner:
         stall_minutes = _minutes_from_env("LOCALAI_JOB_STALL_MINUTES", DEFAULT_STALL_MINUTES)
         stalled: List[Tuple[str, str]] = []
         stuck_stopping: List[Tuple[str, str]] = []
+        working: List[str] = []
         with self._lock:
             for key, rec in self._jobs.items():
                 thread = self._threads.get(key)
@@ -1200,9 +1202,16 @@ class BackgroundJobRunner:
                 if rec.get("status") == "stopping":
                     if now - float(rec.get("stopping_since_mono") or now) >= STOPPING_GRACE_SECONDS:
                         stuck_stopping.append(key)
-                elif rec.get("status") in _WORKING_STATUSES and stall_minutes > 0:
-                    if now - self._last_sign_of_life(key, rec) >= stall_minutes * 60.0:
+                elif rec.get("status") in _WORKING_STATUSES:
+                    if stall_minutes > 0 and now - self._last_sign_of_life(key, rec) >= stall_minutes * 60.0:
                         stalled.append(key)
+                    elif now - rec.get("_heartbeat_mono", float("-inf")) >= HEARTBEAT_SECONDS:
+                        rec["_heartbeat_mono"] = now
+                        working.append(key[1])
+        # Building a PDF reports nothing for a long time. Without this, a deployment takes the job for a leftover
+        # of an earlier crash and restarts the app in the middle of it.
+        for job_id in working:
+            self._mirror_durable_progress(job_id)
         for key in stuck_stopping:
             self.force_release_stopping_job(key[0], key[1], model_mgr=model_mgr)
         for key in stalled:
