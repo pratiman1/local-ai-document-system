@@ -26,7 +26,7 @@ import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -43,6 +43,7 @@ from services.runtime_incident_store import record_runtime_incident
 from services.runtime_secrets import RuntimeSecretsService
 
 BOOT_GRACE_SECONDS = 600  # 10-minute grace window from DO `created_at`
+DROPLET_LIST_PAGE_SIZE = 50  # `per_page` in DigitalOceanAPIClient.list_ephemeral_gpu_droplets
 ACTIVE_RUN_STATUSES = frozenset({"provisioning", "booting_ssh", "running", "handoff"})
 
 
@@ -100,6 +101,36 @@ def evaluate_droplet_for_watchdog_sweep(
         }
 
     return {"should_destroy": False, "reason": "healthy_active_run", "age_seconds": round(age_s, 1)}
+
+
+def close_runs_without_server(
+    ledger: GpuFleetRunLedger,
+    *,
+    live_droplet_ids: Set[str],
+    now_utc: datetime,
+    boot_grace_seconds: int = BOOT_GRACE_SECONDS,
+    dry_run: bool = False,
+) -> List[str]:
+    """
+    Closes ledger rows whose server no longer exists, for example after the app was killed mid-run.
+    A row counts as abandoned only after its own stall limit, so a server that is still being created is safe.
+    """
+    closed: List[str] = []
+    for row in ledger.list_open_runs():
+        if str(row.get("droplet_id") or "") in live_droplet_ids:
+            continue
+        last_seen = parse_iso_utc(str(row.get("last_heartbeat_utc") or row.get("created_at_utc") or ""))
+        quiet_limit_s = max(float(boot_grace_seconds), float(row.get("stall_timeout_minutes") or 18) * 60.0)
+        if last_seen is None or (now_utc - last_seen).total_seconds() <= quiet_limit_s:
+            continue
+        closed.append(str(row["run_id"]))
+        if not dry_run:
+            ledger.update_run(
+                str(row["run_id"]),
+                status="closed_server_gone",
+                incident_note=f"watchdog: server no longer exists (was {row.get('status')})",
+            )
+    return closed
 
 
 def run_watchdog_sweep(
@@ -166,6 +197,17 @@ def run_watchdog_sweep(
                 )
         inspected.append(rec_info)
 
+    # A full page may hide further servers, so "not listed" would not prove that one is gone.
+    closed_run_ids: List[str] = []
+    if len(tagged_droplets) < DROPLET_LIST_PAGE_SIZE:
+        closed_run_ids = close_runs_without_server(
+            ledger,
+            live_droplet_ids={str(d.get("id") or "") for d in tagged_droplets},
+            now_utc=eff_now,
+            boot_grace_seconds=boot_grace_seconds,
+            dry_run=dry_run,
+        )
+
     return {
         "ok": True,
         "dry_run": dry_run,
@@ -173,6 +215,7 @@ def run_watchdog_sweep(
         "tagged_droplets_found": len(tagged_droplets),
         "destroyed_count": len(destroyed_ids),
         "destroyed_ids": destroyed_ids,
+        "closed_run_ids": closed_run_ids,
         "inspected": inspected,
     }
 

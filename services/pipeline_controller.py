@@ -72,6 +72,8 @@ class JobExecutionController:
         self._on_state_change = on_state_change
         self._worker_actually_paused = False
         self._subprocesses: List[Any] = []
+        # Workers check for Pause/Stop between units of work, so this tells a slow job from a hung one.
+        self.last_checked_mono = time.monotonic()
 
     @property
     def cancel_event(self) -> threading.Event:
@@ -87,6 +89,7 @@ class JobExecutionController:
         return self._cancel_event.is_set()
 
     def is_cancelled_fn(self) -> bool:
+        self.last_checked_mono = time.monotonic()
         return self._cancel_event.is_set()
 
     def is_paused_fn(self) -> bool:
@@ -144,6 +147,7 @@ class JobExecutionController:
             if self._paused_at is not None:
                 self._total_paused_seconds += max(0.0, time.monotonic() - self._paused_at)
                 self._paused_at = None
+            self.last_checked_mono = time.monotonic()
             self._run_gate.set()
             return True
 
@@ -164,6 +168,7 @@ class JobExecutionController:
         Blocks cleanly while paused (0% CPU, fires `on_state_change("paused")` on entry
         and `on_state_change("running")` on resume); returns `False` immediately if cancelled.
         """
+        self.last_checked_mono = time.monotonic()
         if self._cancel_event.is_set():
             return False
         if not self._run_gate.is_set():
@@ -182,6 +187,7 @@ class JobExecutionController:
                 self._run_gate.wait(timeout=max(0.02, float(poll_interval)))
             with self._lock:
                 self._worker_actually_paused = False
+            self.last_checked_mono = time.monotonic()
             if self._cancel_event.is_set():
                 return False
             if self._on_state_change is not None:

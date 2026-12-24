@@ -163,6 +163,8 @@ jobs:
             tests/test_admin_vault_and_ai_polish.py \
             tests/test_workflow_interlocks.py \
             tests/test_durable_background_jobs.py \
+            tests/test_job_watchdog_and_memory.py \
+            tests/test_gpu_run_ends_when_worker_is_gone.py \
             tests/test_naturalness_logs_and_pii.py \
             tests/test_production_hardening_audit.py \
             tests/test_phase2b_security.py \

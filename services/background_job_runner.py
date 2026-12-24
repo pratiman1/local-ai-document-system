@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import os
 import re
 import threading
 import time
@@ -28,17 +29,36 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from services.durable_job_store import DurableJobStore
+from services.memory_hygiene import release_process_memory, without_bytes_saved_on_disk
 from services.page_queue_store import PageQueueStore
 from services.pipeline_controller import JobCancelledByUser, JobExecutionController
 from services.thread_manager import (
+    INDICTRANS2_LOCK,
     ThreadMonitorRegistry,
     get_default_thread_registry,
     sanitize_error_message,
 )
 
 
+# A step may be silent for a long time (a whole-book AI polish reports nothing until it ends),
+# so the limit is generous. It exists to end jobs that would otherwise hang forever.
+DEFAULT_STALL_MINUTES = 90.0
+DEFAULT_MODEL_IDLE_MINUTES = 20.0
+WATCHDOG_INTERVAL_SECONDS = 30.0
+STOPPING_GRACE_SECONDS = 15.0
+_WORKING_STATUSES = ("running", "resuming", "pausing")
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _minutes_from_env(name: str, default: float) -> float:
+    """Reads a limit in minutes. 0 turns the limit off; an unreadable value means the default."""
+    try:
+        return max(0.0, float(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return default
 
 
 class BackgroundJobRunner:
@@ -63,6 +83,11 @@ class BackgroundJobRunner:
         self._page_store = PageQueueStore(base_dir=store_dir, max_cached_pages=page_cache_size)
         self._durable_store: Optional[DurableJobStore] = durable_store
         self._boot_healed: bool = False
+        self._dispatching: set[Tuple[str, str]] = set()
+        self._dispatch_lock = threading.Lock()
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_stop = threading.Event()
+        self._last_busy_mono = time.monotonic()
 
     @property
     def durable_store(self) -> Optional[DurableJobStore]:
@@ -202,6 +227,7 @@ class BackgroundJobRunner:
                 self._jobs.pop(key, None)
                 self._threads.pop(key, None)
                 self._controllers.pop(key, None)
+                self._coordinators.pop(key, None)
                 try:
                     self._page_store.evict_job(key[0], key[1], delete_files=True)
                 except Exception:
@@ -237,8 +263,13 @@ class BackgroundJobRunner:
         selected_model_id: str = "",
         model_mgr: Optional[Any] = None,
         queue_if_busy: bool = False,
+        from_queue: bool = False,
     ) -> str:
-        """Launches `runner_fn` in a background daemon thread and returns `job_id` immediately."""
+        """
+        Launches `runner_fn` in a background daemon thread and returns `job_id` immediately.
+        `from_queue` is set only by the queue dispatcher: the job's durable row already exists as QUEUED,
+        and the duplicate-submission guard would take that row for a job that is already running.
+        """
         clean_tenant = str(tenant_id or "").strip()
         if not clean_tenant:
             raise ValueError("tenant_id is required to launch a background job.")
@@ -260,7 +291,7 @@ class BackgroundJobRunner:
         total_units = eff_total_units
 
         # Durable ledger + idempotent duplicate submission guard (client_request_id)
-        if self._durable_store is not None and clean_user:
+        if self._durable_store is not None and clean_user and not from_queue:
             d_row, created = self._durable_store.create_or_get_job(
                 user_id=clean_user,
                 tenant_id=clean_tenant,
@@ -315,6 +346,14 @@ class BackgroundJobRunner:
                 if queue_if_busy and type(_adm_exc).__name__ == "JobBusyError":
                     _was_enqueued = True
                 else:
+                    if not from_queue:
+                        # Left as QUEUED, this row would block every later retry of the same job.
+                        self._mirror_durable_progress(
+                            clean_job_id,
+                            status="FAILED",
+                            current_stage_label="Not started: the server was busy",
+                            error_details=sanitize_error_message(_adm_exc),
+                        )
                     raise
 
         if _was_enqueued:
@@ -387,7 +426,6 @@ class BackgroundJobRunner:
                         "enable_core_indic_refinement": enable_core_indic_refinement,
                         "grammar_model_name": grammar_model_name,
                         "model_mgr": model_mgr,
-                        "queue_if_busy": True,
                     },
                 })
                 self._prune_if_needed()
@@ -414,7 +452,7 @@ class BackgroundJobRunner:
         def _on_ctrl_state(new_st: str) -> None:
             with self._lock:
                 rec_s = self._jobs.get(key)
-                if rec_s is None or rec_s.get("status") in ("stopping", "cancelled", "completed", "failed"):
+                if rec_s is not state or rec_s.get("status") in ("stopping", "cancelled", "completed", "failed"):
                     return
                 if new_st == "paused" and rec_s.get("status") in ("running", "pausing"):
                     rec_s["status"] = "paused"
@@ -498,6 +536,7 @@ class BackgroundJobRunner:
             "error_message": None,
             "thread_record_id": rec_id,
             "_started_mono": now_mono,
+            "_last_activity_mono": now_mono,
         }
 
         with self._lock:
@@ -532,8 +571,9 @@ class BackgroundJobRunner:
             now_m = time.monotonic()
             with self._lock:
                 st_rec = self._jobs.get(key)
-                if st_rec is None:
+                if st_rec is not state:
                     return
+                st_rec["_last_activity_mono"] = now_m
                 # Monotonic sync: never let a late progress event overwrite STOPPING / CANCELLED
                 if st_rec.get("status") in ("stopping", "cancelled", "completed", "failed") or controller.is_cancelled:
                     return
@@ -716,6 +756,10 @@ class BackgroundJobRunner:
         except Exception:
             pass
 
+        def _owns_job() -> bool:
+            """False once the job was taken away from this worker (stalled or force-stopped) or restarted."""
+            return not state.get("_abandoned") and self._jobs.get(key) in (None, state)
+
         def _worker() -> None:
             cur_t = threading.current_thread()
             reg.update_thread(
@@ -746,8 +790,11 @@ class BackgroundJobRunner:
                         def _on_ref_progress(frac: float, msg: str) -> None:
                             new_msg = f"🇮🇳 Final Quality Certification: {msg}"
                             with self._lock:
+                                if not _owns_job():
+                                    return
                                 sr = self._jobs.get(key)
                                 if sr is not None:
+                                    sr["_last_activity_mono"] = time.monotonic()
                                     prev_frac = float(sr.get("fraction") or 0.96)
                                     # Monotonic progress: NEVER drop backward (e.g. 99.5% -> 96%)!
                                     sr["fraction"] = min(0.998, max(prev_frac, 0.96 + 0.038 * float(frac)))
@@ -848,7 +895,7 @@ class BackgroundJobRunner:
 
                 now_m = time.monotonic()
                 with self._lock:
-                    st_rec = self._jobs.get(key)
+                    st_rec = state if _owns_job() else None
                     if st_rec is not None:
                         st_rec["status"] = "completed"
                         st_rec["fraction"] = 1.0
@@ -932,13 +979,12 @@ class BackgroundJobRunner:
                             event_payload={"status": "COMPLETED", "pages": len(final_pages)},
                         )
                 reg.complete_thread(rec_id, stage="Background conversion complete", auth_db=auth_db)
-                if job_coordinator is not None:
+                if job_coordinator is not None and _owns_job():
                     try:
                         job_coordinator.release_job_slot(
                             clean_job_id,
                             clean_tenant,
                             status="completed",
-                            result_bundle=bundle,
                         )
                         slot_released = True
                     except Exception:
@@ -946,7 +992,7 @@ class BackgroundJobRunner:
             except JobCancelledByUser:
                 now_m = time.monotonic()
                 with self._lock:
-                    st_rec = self._jobs.get(key)
+                    st_rec = state if _owns_job() else None
                     if st_rec is not None:
                         st_rec["status"] = "cancelled"
                         st_rec["is_paused"] = False
@@ -967,7 +1013,7 @@ class BackgroundJobRunner:
                             event_payload={"status": "STOPPED", "preserved_pages": done_n},
                         )
                 reg.complete_thread(rec_id, stage="Cancelled by user (partial pages preserved)", auth_db=auth_db)
-                if job_coordinator is not None:
+                if job_coordinator is not None and _owns_job():
                     try:
                         job_coordinator.release_job_slot(
                             clean_job_id,
@@ -977,11 +1023,11 @@ class BackgroundJobRunner:
                         slot_released = True
                     except Exception:
                         pass
-            except Exception as exc:
+            except BaseException as exc:  # a SystemExit here would leave the job "running" forever
                 safe_err = sanitize_error_message(exc)
                 now_m = time.monotonic()
                 with self._lock:
-                    st_rec = self._jobs.get(key)
+                    st_rec = state if _owns_job() else None
                     if st_rec is not None:
                         st_rec["status"] = "failed"
                         st_rec["eta_seconds"] = None
@@ -1001,7 +1047,7 @@ class BackgroundJobRunner:
                             event_payload={"status": "FAILED"},
                         )
                 reg.fail_thread(rec_id, exc, auth_db=auth_db)
-                if job_coordinator is not None:
+                if job_coordinator is not None and _owns_job():
                     try:
                         job_coordinator.release_job_slot(
                             clean_job_id,
@@ -1013,7 +1059,7 @@ class BackgroundJobRunner:
                     except Exception:
                         pass
             finally:
-                if job_coordinator is not None and not slot_released:
+                if job_coordinator is not None and not slot_released and _owns_job():
                     try:
                         job_coordinator.release_job_slot(
                             clean_job_id,
@@ -1023,13 +1069,55 @@ class BackgroundJobRunner:
                         )
                     except Exception:
                         pass
+                call_kwargs.clear()  # holds the uploaded file
+                self._drop_saved_bytes_of_older_results()
+                release_process_memory()
                 self._dispatch_next_queued_job()
 
         thread = threading.Thread(target=_worker, name=f"bg-conv-{clean_job_id[:8]}", daemon=True)
         with self._lock:
             self._threads[key] = thread
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError as exc:  # the system is out of threads
+            self._fail_unstarted_job(key, exc, job_coordinator)
+            raise
         return clean_job_id
+
+    def _fail_unstarted_job(self, key: Tuple[str, str], exc: BaseException, job_coordinator: Optional[Any]) -> None:
+        """Records why a job could not start and frees the server slot it may already hold."""
+        safe_err = sanitize_error_message(exc)
+        with self._lock:
+            rec = self._jobs.get(key)
+            if rec is not None:
+                rec["status"] = "failed"
+                rec["message"] = f"Failed: {safe_err}"
+                rec["error_message"] = safe_err
+                rec["finished_at"] = rec["updated_at"] = _iso_now()
+                self._persist_manifest(rec)
+            self._mirror_durable_progress(
+                key[1],
+                status="FAILED",
+                current_stage_label=f"Could not start: {safe_err}",
+                error_details=safe_err,
+                event_type="error",
+                event_message=safe_err,
+                event_payload={"status": "FAILED"},
+            )
+        if job_coordinator is not None:
+            job_coordinator.release_job_slot(key[1], key[0], status="failed", error_message=safe_err)
+
+    def _drop_saved_bytes_of_older_results(self) -> None:
+        """Keeps the newest finished book fully in memory; older ones are read back from disk when opened."""
+        with self._lock:
+            finished = [
+                rec
+                for rec in (self._jobs.get(key) for key in reversed(self._order))
+                if rec is not None and rec.get("result_bundle") is not None
+            ]
+            finished.sort(key=lambda rec: str(rec.get("finished_at") or ""), reverse=True)
+            for rec in finished[1:]:
+                rec["result_bundle"] = without_bytes_saved_on_disk(rec["result_bundle"])
 
     def _renumber_queue_locked(self) -> None:
         for idx, item in enumerate(self._pending_queue, start=1):
@@ -1043,36 +1131,159 @@ class BackgroundJobRunner:
                 rec["updated_at"] = _iso_now()
 
     def _dispatch_next_queued_job(self) -> Optional[str]:
-        """Event-driven FIFO dispatcher: promotes the next waiting job the instant a slot frees up."""
-        next_item: Optional[Dict[str, Any]] = None
+        """Starts the longest-waiting job if a slot is free. A job that cannot start is failed, not retried."""
+        with self._dispatch_lock:
+            while True:
+                with self._lock:
+                    if not self._pending_queue:
+                        return None
+                    next_item = self._pending_queue.pop(0)
+                    key = next_item["key"]
+                    self._dispatching.add(key)
+                try:
+                    started = self.start_job(**next_item["kwargs"], from_queue=True)
+                    with self._lock:
+                        self._renumber_queue_locked()
+                    return started
+                except Exception as exc:
+                    if type(exc).__name__ == "JobBusyError":
+                        with self._lock:
+                            self._pending_queue.insert(0, next_item)
+                        return None
+                    self._fail_unstarted_job(key, exc, next_item["kwargs"].get("job_coordinator"))
+                finally:
+                    with self._lock:
+                        self._dispatching.discard(key)
+
+    # ------------------------------------------------------------------
+    # Watchdog: ends hung jobs, keeps the queue moving, frees an idle model
+    # ------------------------------------------------------------------
+
+    def start_watchdog(
+        self,
+        *,
+        model_mgr: Optional[Any] = None,
+        interval_seconds: float = WATCHDOG_INTERVAL_SECONDS,
+    ) -> bool:
+        """Starts the background sweep once per process. Returns False if it is already running."""
         with self._lock:
-            if not self._pending_queue:
-                return None
-            next_item = self._pending_queue.pop(0)
-            self._renumber_queue_locked()
-        if next_item is None:
-            return None
+            if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+                return False
+            self._watchdog_stop.clear()
+
+            def _loop() -> None:
+                while not self._watchdog_stop.wait(interval_seconds):
+                    try:
+                        self.sweep_stalled_work(model_mgr=model_mgr)
+                    except Exception as exc:
+                        from services.runtime_incident_store import record_runtime_incident
+                        record_runtime_incident("services.background_job_runner", "watchdog_sweep", exc, severity="error")
+
+            self._watchdog_thread = threading.Thread(target=_loop, name="bg-job-watchdog", daemon=True)
+            self._watchdog_thread.start()
+            return True
+
+    def stop_watchdog(self) -> None:
+        self._watchdog_stop.set()
+
+    def sweep_stalled_work(self, *, model_mgr: Optional[Any] = None) -> Dict[str, Any]:
+        """One watchdog pass, needed because nothing else runs when no browser is open."""
+        now = time.monotonic()
+        stall_minutes = _minutes_from_env("LOCALAI_JOB_STALL_MINUTES", DEFAULT_STALL_MINUTES)
+        stalled: List[Tuple[str, str]] = []
+        stuck_stopping: List[Tuple[str, str]] = []
+        with self._lock:
+            for key, rec in self._jobs.items():
+                thread = self._threads.get(key)
+                if thread is None or not thread.is_alive():
+                    continue
+                if rec.get("status") == "stopping":
+                    if now - float(rec.get("stopping_since_mono") or now) >= STOPPING_GRACE_SECONDS:
+                        stuck_stopping.append(key)
+                elif rec.get("status") in _WORKING_STATUSES and stall_minutes > 0:
+                    if now - self._last_sign_of_life(key, rec) >= stall_minutes * 60.0:
+                        stalled.append(key)
+        for key in stuck_stopping:
+            self.force_release_stopping_job(key[0], key[1], model_mgr=model_mgr)
+        for key in stalled:
+            self._fail_stalled_job(key, stall_minutes)
+        started = self._dispatch_next_queued_job()
+        return {
+            "stalled": [job_id for _tenant, job_id in stalled],
+            "released": [job_id for _tenant, job_id in stuck_stopping],
+            "started": started,
+            "model_unloaded": self._unload_idle_model(model_mgr),
+        }
+
+    def _last_sign_of_life(self, key: Tuple[str, str], rec: Dict[str, Any]) -> float:
+        """Latest progress report, or latest time the worker checked for Pause/Stop between two units of work."""
+        controller = self._controllers.get(key)
+        return max(
+            float(rec.get("_last_activity_mono") or 0.0),
+            controller.last_checked_mono if controller is not None else 0.0,
+        )
+
+    def _fail_stalled_job(self, key: Tuple[str, str], stall_minutes: float) -> None:
+        reason = (
+            f"Stopped automatically: no progress for {stall_minutes:g} minutes. "
+            "Completed pages are saved. Press Retry to continue."
+        )
+        with self._lock:
+            rec = self._jobs.get(key)
+            if rec is None or rec.get("status") not in _WORKING_STATUSES:
+                return
+            rec["_abandoned"] = True
+            rec["status"] = "failed"
+            rec["eta_seconds"] = None
+            rec["message"] = reason
+            rec["error_message"] = reason
+            rec["finished_at"] = rec["updated_at"] = _iso_now()
+            controller = self._controllers.get(key)
+            coordinator = self._coordinators.pop(key, None)
+            self._persist_manifest(rec)
+            self._mirror_durable_progress(
+                key[1],
+                status="FAILED",
+                current_stage_label=reason,
+                error_details=reason,
+                event_type="error",
+                event_message=reason,
+                event_payload={"status": "FAILED", "stalled": True},
+            )
+        # A thread cannot be killed, but this stops its subprocesses, and a paid GPU server
+        # shuts down as soon as the worker next checks for cancellation.
+        if controller is not None:
+            controller.cancel()
+        if coordinator is not None:
+            coordinator.release_job_slot(key[1], key[0], status="failed", error_message=reason)
+        from services.runtime_incident_store import record_runtime_incident
+        record_runtime_incident(
+            "services.background_job_runner", "stalled_job", TimeoutError(reason), context=key[1], severity="error"
+        )
+
+    def _unload_idle_model(self, model_mgr: Optional[Any]) -> bool:
+        """Frees the translation model once nothing has needed it for a while. The next job loads it again."""
+        now = time.monotonic()
+        if self.list_live_job_ids():
+            self._last_busy_mono = now
+            return False
+        idle_minutes = _minutes_from_env("LOCALAI_MODEL_IDLE_UNLOAD_MINUTES", DEFAULT_MODEL_IDLE_MINUTES)
+        if model_mgr is None or idle_minutes <= 0 or model_mgr.active_translator is None:
+            return False
+        if now - max(self._last_busy_mono, model_mgr.last_used_mono) < idle_minutes * 60.0:
+            return False
+        if not INDICTRANS2_LOCK.acquire(blocking=False):
+            return False  # a translation outside the job queue is using it
         try:
-            return self.start_job(**next_item["kwargs"])
-        except Exception:
-            # If slot was momentarily contended, re-queue at the front cleanly
-            with self._lock:
-                self._pending_queue.insert(0, next_item)
-                self._renumber_queue_locked()
-            return None
+            model_mgr.unload_active_model()
+        finally:
+            INDICTRANS2_LOCK.release()
+        release_process_memory()
+        return True
 
     def get_live_job_ids(self) -> set[str]:
-        """Returns the set of job_ids that currently have a live running worker thread in RAM."""
-        with self._lock:
-            live: set[str] = set()
-            for (_tid, jid), th in list(self._threads.items()):
-                if th is not None and th.is_alive():
-                    live.add(str(jid))
-            for item in self._pending_queue:
-                q_jid = str(item.get("job_id") or "")
-                if q_jid:
-                    live.add(q_jid)
-            return live
+        """Returns the job_ids that have a live worker thread or are waiting in the queue."""
+        return set(self.list_live_job_ids())
 
     def get_queue_summary(self) -> Dict[str, Any]:
         """Privacy-safe live summary of active/queued jobs and elastic resource allocation."""
@@ -1163,9 +1374,7 @@ class BackgroundJobRunner:
             t = self._threads.get(key)
             if t is not None and t.is_alive():
                 return True
-            if any(item.get("key") == key for item in self._pending_queue):
-                return True
-            return False
+            return key in self._dispatching or any(item.get("key") == key for item in self._pending_queue)
 
     def list_live_job_ids(self, tenant_id: Optional[str] = None) -> List[str]:
         """Returns all job_ids that currently have an alive worker thread or active FIFO queue slot."""
@@ -1177,8 +1386,7 @@ class BackgroundJobRunner:
                     continue
                 if thr is not None and thr.is_alive():
                     live.append(j_id)
-            for item in self._pending_queue:
-                t_id, j_id = item.get("key", ("", ""))
+            for t_id, j_id in [*self._dispatching, *(item["key"] for item in self._pending_queue)]:
                 if clean_tenant and t_id != clean_tenant:
                     continue
                 if j_id and j_id not in live:
@@ -1321,6 +1529,7 @@ class BackgroundJobRunner:
             rec = self._jobs.get(key)
             if rec is None or not self._matches_user(rec, user_id):
                 return False
+            rec["_abandoned"] = True
             rec["status"] = "cancelled"
             rec["is_cancelled"] = True
             rec["is_paused"] = False
@@ -1350,8 +1559,8 @@ class BackgroundJobRunner:
                     model_mgr.unload_active()
             except Exception:
                 pass
-        import gc as _gc_rel
-        _gc_rel.collect()
+        release_process_memory()
+        self._dispatch_next_queued_job()
         return True
 
     def set_skip_grammar(self, tenant_id: str, job_id: str, skip: bool) -> bool:
@@ -1388,7 +1597,7 @@ class BackgroundJobRunner:
                 return None
             if rec.get("status") == "stopping":
                 st_mono = float(rec.get("stopping_since_mono") or 0.0)
-                if st_mono > 0.0 and (time.monotonic() - st_mono) >= 15.0:
+                if st_mono > 0.0 and (time.monotonic() - st_mono) >= STOPPING_GRACE_SECONDS:
                     should_auto_release = True
         if should_auto_release:
             self.force_release_stopping_job(clean_tenant, clean_job, user_id=user_id)
