@@ -52,6 +52,7 @@ from exporters.layout_math import (
 )
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
+from translation.book_glossary import unify_terms
 from translation.batch_optimizer import (
     TranslationMemoryCache,
     compute_tm_key,
@@ -333,6 +334,24 @@ def _maybe_translate_zip_media_bytes(
     if res.get("changed") and res.get("bytes"):
         return res["bytes"], 1, int(res.get("translated_count") or 0)
     return data, 0, 0
+
+
+# Lone book headings give the model no context ("Contents" came out as "Preface"), so they are fixed.
+_STANDARD_HEADINGS: Dict[str, Dict[str, str]] = {
+    "hin": {
+        "contents": "विषय-सूची", "preface": "प्रस्तावना", "foreword": "प्राक्कथन",
+        "introduction": "परिचय", "index": "अनुक्रमणिका", "bibliography": "संदर्भ ग्रंथ सूची",
+        "appendix": "परिशिष्ट", "glossary": "शब्दावली",
+    },
+    "tam": {
+        "contents": "பொருளடக்கம்", "preface": "முன்னுரை", "foreword": "அணிந்துரை",
+        "introduction": "அறிமுகம்", "index": "சொல்லடைவு", "bibliography": "நூற்பட்டியல்",
+        "appendix": "பின்னிணைப்பு", "glossary": "சொற்களஞ்சியம்",
+    },
+}
+
+
+_PAGE_MARKER_RE = re.compile(r"[\[(]?(?:\d{1,4}|[ivxl]{1,7}|[IVXL]{1,7})[\])]?\.?")
 
 
 def _is_translatable_text(text: str) -> bool:
@@ -978,6 +997,7 @@ def export_exact_pdf_copy(
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
+    term_variants: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Produces an exact layout- and picture-preserving translated PDF:
@@ -1226,7 +1246,12 @@ def export_exact_pdf_copy(
             unmatched_indices: List[int] = []
             unmatched_texts: List[str] = []
             translated_units: List[str] = [""] * len(unit_texts)
+            headings = _STANDARD_HEADINGS.get(target_lang, {})
             for u_idx, u_txt in enumerate(unit_texts):
+                fixed_heading = headings.get(u_txt.strip().casefold()) if source_lang == "eng" else None
+                if fixed_heading:
+                    translated_units[u_idx] = fixed_heading
+                    continue
                 if not _is_translatable_text(u_txt):
                     translated_units[u_idx] = u_txt
                     continue
@@ -1317,6 +1342,13 @@ def export_exact_pdf_copy(
                     if rid in missing_rids:
                         region_map[rid] = paras[r_idx]
 
+    # Page numbers and list markers need no translation, and their boxes are often too narrow to redraw
+    # them in, so they are left exactly as printed.
+    for pl in page_layouts:
+        for reg in pl.get("text_regions", []):
+            if _PAGE_MARKER_RE.fullmatch(str(reg.get("text") or "").strip()):
+                region_map[str(reg["region_id"])] = ""
+
     # Stacked fractions lose their layout when redrawn as running text, so they stay exactly as printed.
     for pl in page_layouts:
         regs = pl.get("text_regions", [])
@@ -1326,6 +1358,9 @@ def export_exact_pdf_copy(
             # Includes boxes lying inside a fraction, such as the operator between its two halves.
             if any(x0 >= a - 2 and y0 >= b - 2 and x1 <= c + 2 and y1 <= d + 2 for a, b, c, d in stacks):
                 region_map[str(reg["region_id"])] = ""
+
+    if term_variants:
+        region_map = {rid: unify_terms(txt, term_variants) for rid, txt in region_map.items()}
 
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
@@ -2220,6 +2255,7 @@ def build_universal_exact_copy(
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
+    term_variants: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Universal entry point: produces an exact same-format translated document preserving
@@ -2354,4 +2390,5 @@ def build_universal_exact_copy(
         cancel_check=cancel_check,
         pause_wait=pause_wait,
         deadline_monotonic=deadline_monotonic,
+        term_variants=term_variants,
     )

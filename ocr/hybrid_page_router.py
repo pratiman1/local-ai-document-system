@@ -280,6 +280,52 @@ def _extract_graphic_obstacles(page: pymupdf.Page) -> List[Dict[str, Any]]:
     return obstacles
 
 
+# A page number or list marker ("vii", "101", "2."). Deliberately not just "short text": a quotation's last
+# word often sits beside its verse reference, and splitting there would cut the sentence.
+_CELL_MARKER_RE = re.compile(r"[\[(]?(?:\d{1,4}|[ivxl]{1,7}|[IVXL]{1,7})[\])]?\.?")
+
+
+def _split_side_by_side_cells(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    A contents row ("2.  God Almighty  33") or running header ("7    Who is Almighty?") arrives as one
+    block. Translated and redrawn as one block its pieces stack up, so each becomes its own block.
+    """
+    lines = [ln for ln in block.get("lines", []) if "".join(s.get("text", "") for s in ln.get("spans", [])).strip()]
+
+    def _is_cell_break(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+        ax0, ay0, ax1, ay1 = a["bbox"]
+        bx0, by0, bx1, by1 = b["bbox"]
+        same_row = min(ay1, by1) - max(ay0, by0) > 0.5 * min(ay1 - ay0, by1 - by0)
+        size = max(float(s.get("size", 11.0)) for s in a["spans"] + b["spans"])
+        marker = any(_CELL_MARKER_RE.fullmatch("".join(s.get("text", "") for s in ln["spans"]).strip()) for ln in (a, b))
+        return same_row and max(bx0 - ax1, ax0 - bx1) >= size and marker
+
+    cells: set = set()
+    for i in range(len(lines) - 1):
+        if _is_cell_break(lines[i], lines[i + 1]):
+            cells.update((i, i + 1))
+    if not cells:
+        return [block]
+
+    groups: List[List[Dict[str, Any]]] = []
+    for i, ln in enumerate(lines):
+        if i in cells or i - 1 in cells or not groups:
+            groups.append([ln])
+        else:
+            groups[-1].append(ln)
+    return [
+        {
+            **block,
+            "lines": group,
+            "bbox": (
+                min(ln["bbox"][0] for ln in group), min(ln["bbox"][1] for ln in group),
+                max(ln["bbox"][2] for ln in group), max(ln["bbox"][3] for ln in group),
+            ),
+        }
+        for group in groups
+    ]
+
+
 def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[str, Any]:
     """Fast-path (< 15 ms/page) deterministic extraction of text blocks + graphic obstacles."""
     page_w = round(float(page.rect.width), 2)
@@ -298,7 +344,15 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     ]
     page_median_font = sorted(_all_sizes)[len(_all_sizes) // 2] if _all_sizes else 11.0
 
-    for b_idx, blk in enumerate(raw_dict.get("blocks", [])):
+    blocks: List[Tuple[str, Dict[str, Any]]] = []
+    for b_no, raw_blk in enumerate(raw_dict.get("blocks", [])):
+        if raw_blk.get("type", 0) != 0 or is_formula_span_or_block(raw_blk):
+            blocks.append((str(b_no), raw_blk))
+            continue
+        parts = _split_side_by_side_cells(raw_blk)
+        blocks.extend((str(b_no) if len(parts) == 1 else f"{b_no}_{k}", part) for k, part in enumerate(parts))
+
+    for b_idx, blk in blocks:
         if blk.get("type", 0) != 0:
             continue
         lines = blk.get("lines", [])
@@ -446,7 +500,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
 def _page_cache_key(page: pymupdf.Page, page_number: int, ocr_quality: str) -> str:
     h = hashlib.sha256()
-    h.update(f"p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
+    h.update(f"v=2|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
     h.update((page.get_text("text") or "").encode("utf-8", errors="ignore"))
     try:
         h.update(str(len(page.get_images(full=True))).encode("ascii"))

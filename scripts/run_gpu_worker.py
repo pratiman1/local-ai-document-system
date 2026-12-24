@@ -87,7 +87,7 @@ from translation.batch_optimizer import (
     compute_tm_key,
     normalize_segment_text,
 )
-from translation.book_glossary import glossary_locked_translate
+from translation.book_glossary import unify_terms
 from translation.consistency_memory import ConsistencyMemory, build_two_track_book_glossary_lock
 from translation.quality_checker import looks_truncated
 from translation.script_guard import is_target_script_clean
@@ -368,7 +368,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
     translate_images = bool(spec.get("translate_images", True))
     selected_model_id = str(spec.get("selected_model_id") or "indictrans2_1b")
     page_number_map = spec.get("page_number_map") if isinstance(spec.get("page_number_map"), dict) else {}
-    book_terms: Dict[str, Dict[str, str]] = spec.get("book_glossary") or {}
+
+    term_variants: Dict[str, Dict[str, str]] = spec.get("term_variants") or {}
 
     # Optional benchmark tuning overrides from job_spec
     if spec.get("pdf_workers"):
@@ -646,7 +647,6 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         storage_manager=storage_manager,
                         progress_cb=_tr_cb,
                         cancel_check=lambda: cancel_flag.exists(),
-                        extra_glossary=book_terms.get(tgt_lang),
                     )
                     batch_tm_add: List[Tuple[str, str]] = []
                     for tp in trans_res.get("translated_pages", []):
@@ -692,6 +692,11 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         _orig_bk_pg = page_number_map.get(pn_r, page_number_map.get(str(pn_r), pn_r))
                         tp_final = {**tp_final, "original_book_page": int(_orig_bk_pg)}
                     translated_pages.append(tp_final)
+
+                for tp_term in translated_pages:
+                    tp_term["translated_text"] = unify_terms(
+                        str(tp_term.get("translated_text") or ""), term_variants.get(tgt_lang, {})
+                    )
 
                 # Stage-2 Zero-Missing-Line Verifier & 1-by-1 Auto-Retry + preserve units in-memory for Stage 5
                 units_by_page: Dict[int, List[Dict[str, Any]]] = {}
@@ -828,7 +833,6 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     source_lang=source_lang,
                     target_lang=tgt_lang,
                     translate_terms_fn=_glossary_translate_fn,
-                    user_overrides=book_terms.get(tgt_lang),
                     max_entities=40,
                 )
                 _lang_entity_mem = ConsistencyMemory(
@@ -1037,7 +1041,6 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             return [str(getattr(o, "translated_text", o)) for o in outs]
                         return [str(_tr.translate(t, _src, _tgt).translated_text) for t in texts_in]
 
-                    _batch_cb_exact = glossary_locked_translate(_batch_cb_exact, book_terms.get(_tgt_lang, {}))
                     setattr(
                         _batch_cb_exact,
                         "_is_ct2_cuda",
@@ -1076,6 +1079,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             source_pdf_path=str(input_pdf_path),
                             translate_texts_fn=_batch_cb_exact,
                             translated_pages=exact_copy_pages,
+                            term_variants=term_variants.get(_tgt_lang),
                             source_lang=source_lang,
                             target_lang=_tgt_lang,
                             doc_stem=doc_stem,

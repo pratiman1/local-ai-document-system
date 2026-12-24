@@ -1,32 +1,37 @@
 """
-Approved terminology for one book.
+Consistent terminology for one book.
 
-File format (UTF-8 JSON): {"terms": {"tam": {"Allah": "...", "Holy Quran": "..."}}}
-Terms are swapped for placeholders before translation and restored to the approved
-rendering afterwards, so the model cannot vary them.
+File format (UTF-8 JSON): {"variants": {"hin": {"भगवान": "ईश्वर"}}}
+Each listed word is replaced by the preferred one after translation, whole words only. The model
+translates the sentence normally: hiding terms from it beforehand broke the grammar around them.
+Inflected forms are listed one by one.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
-from typing import Callable, Dict, List
+from typing import Dict
 
 from services.runtime_incident_store import record_runtime_incident
 
+# Devanagari (without the danda punctuation) and Tamil: a match must not sit inside a longer word.
+_WORD_CHARS = "\u0900-\u0963\u0966-\u097f\u0b80-\u0bff"
 
-def load_book_glossary(path: Path) -> Dict[str, Dict[str, str]]:
-    """Returns `{target_lang: {term: rendering}}`; empty when there is no usable file."""
+
+def load_term_variants(path: Path) -> Dict[str, Dict[str, str]]:
+    """Returns `{target_lang: {variant: preferred}}`; empty when there is no usable file."""
     if not Path(path).is_file():
         return {}
     try:
-        by_lang = json.loads(Path(path).read_text(encoding="utf-8-sig"))["terms"]
+        by_lang = json.loads(Path(path).read_text(encoding="utf-8-sig")).get("variants") or {}
         loaded: Dict[str, Dict[str, str]] = {}
-        for lang, terms in by_lang.items():
+        for lang, variants in by_lang.items():
             clean = {
-                str(k).strip(): str(v).strip()
-                for k, v in terms.items()
+                unicodedata.normalize("NFC", str(k).strip()): unicodedata.normalize("NFC", str(v).strip())
+                for k, v in variants.items()
                 if str(k).strip() and str(v).strip()
             }
             if clean:
@@ -37,42 +42,10 @@ def load_book_glossary(path: Path) -> Dict[str, Dict[str, str]]:
         return {}
 
 
-def with_possessives(terms: Dict[str, str]) -> Dict[str, str]:
-    """Adds the English possessive of each term, so no stray "'s" is left beside a placeholder."""
-    out = dict(terms)
-    for term, rendering in terms.items():
-        out.setdefault(f"{term}'s", rendering)
-        out.setdefault(f"{term}\u2019s", rendering)
-    return out
-
-
-def glossary_locked_translate(
-    translate_fn: Callable[[List[str]], List[str]],
-    terms: Dict[str, str],
-) -> Callable[[List[str]], List[str]]:
-    """Wraps a batch translate function for callers outside `run_translation_job`."""
-    if not terms:
-        return translate_fn
-
-    from translation.translation_pipeline import _mask_terms_with_sorted_glossary
-
-    glossary = with_possessives(terms)
-    ordered = sorted(glossary, key=len, reverse=True)
-
-    def _translate(texts: List[str]) -> List[str]:
-        masked = [_mask_terms_with_sorted_glossary(t, glossary, ordered) for t in texts]
-        outputs = list(translate_fn([m[0] for m in masked]))
-        lost: List[int] = []
-        for i, (_text, tags) in enumerate(masked):
-            for idx, (_source, rendering) in tags.items():
-                outputs[i], found = re.subn(rf"⟦#\s*{800 + idx}\s*#⟧", lambda _m: rendering, outputs[i])
-                if not found:
-                    lost.append(i)
-                    break
-        # A dropped placeholder would delete the term, so translate that text unmasked instead.
-        if lost:
-            for i, plain in zip(lost, translate_fn([texts[i] for i in lost])):
-                outputs[i] = plain
-        return outputs
-
-    return _translate
+def unify_terms(text: str, variants: Dict[str, str]) -> str:
+    """Replaces every listed variant with its preferred word, in one pass."""
+    if not text or not variants:
+        return text
+    alternation = "|".join(map(re.escape, sorted(variants, key=len, reverse=True)))
+    pattern = f"(?<![{_WORD_CHARS}])(?:{alternation})(?![{_WORD_CHARS}])"
+    return re.sub(pattern, lambda m: variants[m.group(0)], unicodedata.normalize("NFC", text))
