@@ -14,8 +14,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import services.runtime_secrets as runtime_secrets
 from services.ai_model_catalog import (
+    BUDGET_TRANSLATION_MODEL,
     DEFAULT_FRONTIER_LITERARY_MODEL,
-    DEFAULT_PROOFREADER_MODEL,
     FRONTIER_LITERARY_MODELS,
     chat_request_options,
     native_model_name,
@@ -193,7 +193,7 @@ def _run(proofreader_reply):
 
     def transport(payload):
         models.append(payload["model"])
-        if payload["model"] != DEFAULT_PROOFREADER_MODEL:
+        if payload["model"] != BUDGET_TRANSLATION_MODEL:
             return DRAFT
         if isinstance(proofreader_reply, Exception):
             raise proofreader_reply
@@ -204,7 +204,7 @@ def _run(proofreader_reply):
         target_lang="hin",
         mode="publisher_transcreation",
         model_name=DEFAULT_FRONTIER_LITERARY_MODEL,
-        proofreader_model=DEFAULT_PROOFREADER_MODEL,
+        proofreader_model=BUDGET_TRANSLATION_MODEL,
         transport_fn=transport,
     )
     return result, models
@@ -213,7 +213,7 @@ def _run(proofreader_reply):
 def test_a_page_is_rewritten_then_proofread():
     result, models = _run(_reply([("स्कूल गया", "स्कूल गईं")]))
     page = result["pages"][0]
-    assert models == [DEFAULT_FRONTIER_LITERARY_MODEL, DEFAULT_PROOFREADER_MODEL]
+    assert models == [DEFAULT_FRONTIER_LITERARY_MODEL, BUDGET_TRANSLATION_MODEL]
     assert page["translated_text"] == FIXED and page_state(page) == "ok"
     assert (result["proofread_pages"], result["proofread_corrections"]) == (1, 1)
 

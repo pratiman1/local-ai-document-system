@@ -519,6 +519,7 @@ class RuntimeSecretsService:
             get_current_ai_actor,
             unattributed_paid_ai_blocked,
         )
+        from services.book_cost_budget import BUDGET_REACHED, get_current_book_budget
 
         eff_actor = actor if actor is not None else get_current_ai_actor()
         ledger = usage_ledger if usage_ledger is not None else get_ai_usage_ledger()
@@ -603,6 +604,7 @@ class RuntimeSecretsService:
                             pass
             return cost_v
 
+        book_budget = get_current_book_budget()
         priority = list(self.get_provider_priority())
         if prefer_do_inference and "do_inference" in priority:
             priority.remove("do_inference")
@@ -614,6 +616,9 @@ class RuntimeSecretsService:
             _release_pending()  # a previous provider that failed must not keep its reservation
             if prov == "human_only":
                 break
+
+            if book_budget is not None and prov != "do_inference":
+                continue  # the cost limit is only enforced there
 
             if prov == "do_inference":
                 cfg = self.get_do_inference_config()
@@ -636,16 +641,28 @@ class RuntimeSecretsService:
                     {"role": "user", "content": user_prompt},
                 ]
                 payload = {"model": model, "messages": messages, **chat_request_options(model, temperature)}
+                book_hold = book_cost = 0.0
+                if book_budget is not None:
+                    room = book_budget.reserve(model, system_prompt, user_prompt, payload["max_completion_tokens"])
+                    if room is None:
+                        budget_blocked = True
+                        reasons.append(BUDGET_REACHED)
+                        continue
+                    payload["max_completion_tokens"], book_hold = room
+                    book_cost = book_hold  # a request without an answer may still have been billed
                 t0 = time.monotonic()
                 try:
                     content, in_t, out_t = self._post_cloud_chat(
                         url, headers, payload, timeout=timeout, transport_fn=transport_fn
                     )
+                    book_cost, _, _ = compute_cost_usd(
+                        model=model, provider="do_inference", input_tokens=in_t, output_tokens=out_t
+                    )
                     if content:
                         lat = int(round((time.monotonic() - t0) * 1000))
                         in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
                         out_t = out_t or estimate_tokens(content)
-                        cost_v = _log_usage("do_inference", model, in_t, out_t, lat)
+                        cost_v = book_cost = _log_usage("do_inference", model, in_t, out_t, lat)
                         return {
                             "text": content,
                             "provider": "do_inference",
@@ -660,14 +677,15 @@ class RuntimeSecretsService:
                             "fallback_reason": "",
                         }
                 except urllib.error.HTTPError as he:
+                    book_cost = 0.0
                     err_body = ""
                     try:
                         err_body = he.read().decode("utf-8", errors="replace").strip()[:220]
                     except Exception:
                         pass
                     # Self-heal a model this account does not have (404) or may not use (403): discover the
-                    # live /v1/models and retry once
-                    if he.code in (403, 404) and transport_fn is None:
+                    # live /v1/models and retry once. Not within a book budget: the other model may cost far more.
+                    if he.code in (403, 404) and transport_fn is None and book_budget is None:
                         live_models = self.fetch_live_do_models(timeout=min(10.0, float(timeout)))
                         alt_model = self._pick_best_do_model([m for m in live_models if m != model])
                         if alt_model:
@@ -703,10 +721,13 @@ class RuntimeSecretsService:
                     detail = f"DO Inference HTTP {he.code} (model={model})" + (f": {err_body}" if err_body else "")
                     reasons.append(self._vault.redact_secrets(detail))
                 except TruncatedReplyError as cut:
-                    _log_usage("do_inference", model, cut.input_tokens, cut.output_tokens, int((time.monotonic() - t0) * 1000))
+                    book_cost = _log_usage("do_inference", model, cut.input_tokens, cut.output_tokens, int((time.monotonic() - t0) * 1000))
                     reasons.append(f"DO Inference {cut} (model={model})")
                 except Exception as exc:
                     reasons.append(self._vault.redact_secrets(f"DO Inference error: {type(exc).__name__}"))
+                finally:
+                    if book_budget is not None:
+                        book_budget.settle(book_hold, book_cost)
 
             elif prov == "ollama":
                 if not allow_local:
@@ -883,7 +904,8 @@ class RuntimeSecretsService:
         except urllib.error.HTTPError as err:
             if err.code not in (400, 422):
                 raise
-            plain = {"model": payload["model"], "messages": payload["messages"], "max_completion_tokens": 8192}
+            reply_limit = min(8192, payload.get("max_completion_tokens", 8192))
+            plain = {"model": payload["model"], "messages": payload["messages"], "max_completion_tokens": reply_limit}
             if plain == payload:
                 raise
             return cls._post_openai_chat_with_usage(url, headers, plain, timeout=timeout, transport_fn=transport_fn)

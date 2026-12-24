@@ -4,8 +4,7 @@ services/ai_model_catalog.py
 Which cloud models the publishing pipeline uses, and what each model accepts in a request.
 
 Chosen in December 2026 from the lingo.dev translation benchmark (22 models, scored out of 100):
-the writer scores 95.9 to 97.7 in Hindi, Bengali, Tamil, Telugu, Marathi and Gujarati, and the
-proofreader 94.6 to 96.6 at half the price. That benchmark translates product text with AI judges,
+the default literary model scores 95.9 to 97.7 in Hindi, Bengali, Tamil, Telugu, Marathi and Gujarati. That benchmark translates product text with AI judges,
 not books, and does not list the other Indian languages.
 
 100% pure-Python: zero PySide6 and zero `ui/` imports.
@@ -27,7 +26,9 @@ LITERARY_MODEL_LABELS: Dict[str, str] = {
 }
 FRONTIER_LITERARY_MODELS: Tuple[str, ...] = tuple(LITERARY_MODEL_LABELS)
 DEFAULT_FRONTIER_LITERARY_MODEL = FRONTIER_LITERARY_MODELS[0]
-DEFAULT_PROOFREADER_MODEL = "openai-gpt-6.1-terra"
+# Translates and proofreads whole books within the cost limit: a twentieth of the price of the default
+# above, 86 to 92 in the same benchmark (weakest in Telugu and Marathi).
+BUDGET_TRANSLATION_MODEL = "openai-gpt-6-luna"
 
 # Without a limit in the request DigitalOcean cuts replies at about 2048 tokens, thinking included,
 # which is less than one page in most Indian scripts. Only tokens actually written are billed.

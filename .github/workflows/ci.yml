@@ -155,6 +155,7 @@ jobs:
             tests/test_book_quality_benchmark.py \
             tests/test_book_quality_state.py \
             tests/test_publishing_models_and_proofreader.py \
+            tests/test_book_cost_limit.py \
             tests/test_number_fidelity.py \
             tests/test_human_grade_publishing_pipeline.py \
             tests/test_book_lineage.py \

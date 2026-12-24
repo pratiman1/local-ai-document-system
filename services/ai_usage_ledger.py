@@ -34,7 +34,7 @@ from services.storage_manager import get_default_storage_root
 
 logger = logging.getLogger(__name__)
 
-USD_TO_INR_APPROX = 85.0
+USD_TO_INR_APPROX = 93.0  # December 2026
 
 # Published / conservative per-1M-token USD rates (input_per_1m, output_per_1m)
 MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float]] = {

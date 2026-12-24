@@ -125,12 +125,21 @@ from services.auth_db import (
 )
 from services.ai_model_catalog import (
     DEFAULT_FRONTIER_LITERARY_MODEL,
-    DEFAULT_PROOFREADER_MODEL,
     FRONTIER_LITERARY_MODELS,
     LITERARY_MODEL_LABELS,
 )
 from services.background_job_runner import BackgroundJobRunner, get_default_background_job_runner
+from services.book_cost_budget import MAX_INR_PER_400_PAGES, BookBudget
+from services.budget_book_translator import (
+    CLOUD_SUMMARY_KEYS,
+    CloudTranslationUnavailable,
+    cloud_translation_ready,
+    restore_cloud_page_states,
+    summarize_translated_pages,
+    translate_book_within_budget,
+)
 from services.book_quality_state import (
+    PAGE_STATE_KEYS,
     describe_open_pages,
     mark_not_polished,
     open_page_numbers,
@@ -1756,6 +1765,33 @@ def _text_matches_target_script(text: str, target_lang: str) -> bool:
     return is_target_script_clean(text, target_lang, max_foreign_ratio=0.15)
 
 
+def uses_cloud_translation(
+    filename: str,
+    *,
+    mode: str = "offline",
+    literary_polish_mode: Any = "",
+    quality_mode: str = "",
+    custom_provider: Optional[Any] = None,
+    force_ephemeral_gpu: bool = False,
+) -> bool:
+    """
+    True when the book is translated by cloud AI within its cost limit instead of on an H100, whose
+    start-up alone uses most of that limit. Office and web formats still need the region translator.
+    """
+    wants_publisher = (
+        str(literary_polish_mode or "").strip().lower() == "publisher_transcreation"
+        or str(quality_mode or "").strip().lower() == "publisher_human"
+    )
+    return (
+        wants_publisher
+        and (mode or "offline").strip().lower() == "offline"
+        and custom_provider is None
+        and not force_ephemeral_gpu
+        and Path(filename or "document.pdf").suffix.lower() in (".pdf", ".png", ".jpg", ".jpeg")
+        and cloud_translation_ready()
+    )
+
+
 def normalize_hydrated_multi_bundle(
     *,
     original_filename: str,
@@ -2034,6 +2070,16 @@ def run_multilang_processing_stages(
         total_pages=_quick_pages,
         force_gpu=bool(force_ephemeral_gpu),
     )
+    use_cloud_translation = uses_cloud_translation(
+        original_filename,
+        mode=norm_mode,
+        literary_polish_mode=literary_polish_mode,
+        quality_mode=quality_mode,
+        custom_provider=custom_provider,
+        force_ephemeral_gpu=bool(force_ephemeral_gpu),
+    )
+    if use_cloud_translation:
+        _bypass_gpu, _dispatch_route = True, "cloud_translation"
     _do_pat_for_burst = ""
     _node1_id_for_burst = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
     if not _bypass_gpu and norm_mode == "offline" and custom_provider is None:
@@ -2126,6 +2172,7 @@ def run_multilang_processing_stages(
                 existing_lease=existing_gpu_lease,
             )
 
+            _gpu_seconds = time.perf_counter() - _burst_t0
             _mf_b = _burst_handoff["manifest"]
             _prom_b = _burst_handoff["promoted_languages"]
             _tot_pg_b = int(_mf_b.get("page_count") or _quick_pages or 1)
@@ -2150,10 +2197,8 @@ def run_multilang_processing_stages(
                 if _want_pub_trans and _pgs_b:
                     _pt_res = None
                     try:
-                        from services.publishing_pipeline import (
-                            apply_polish_result_to_payload as _apply_polish_result,
-                            run_literary_copy_editor_pass as _run_pub_trans,
-                        )
+                        from services.gpu_ephemeral_orchestrator import H100_HOURLY_USD_ESTIMATE
+                        from services.publishing_pipeline import apply_polish_result_to_payload as _apply_polish_result
                         from services.terminology_store import get_terminology_store as _get_ts_b
                         _fr_model = str(frontier_literary_model or "").strip() or DEFAULT_FRONTIER_LITERARY_MODEL
                         _ts_b = _get_ts_b(storage_manager.base_dir / "book_terminology.db")
@@ -2163,16 +2208,17 @@ def run_multilang_processing_stages(
                             source_lang=source_lang,
                             target_lang=_tl_b,
                         )
-                        _pt_res = _run_pub_trans(
+                        _pt_res = translate_book_within_budget(
                             _pgs_b,
                             source_lang=source_lang,
                             target_lang=_tl_b,
-                            mode="publisher_transcreation",
-                            model_name=_fr_model,
+                            budget=BookBudget.for_pages(
+                                len(_pgs_b), already_spent_usd=_gpu_seconds / 3600.0 * H100_HOURLY_USD_ESTIMATE / total_langs
+                            ),
+                            stronger_model=_fr_model,
                             domain_profile=domain_profile,
                             glossary=_gloss_b,
-                            max_workers=10,
-                            proofreader_model=DEFAULT_PROOFREADER_MODEL,
+                            check_cancelled=_check_ctrl,
                         )
                         _pgs_b = list(_pt_res.get("pages") or _pgs_b)
                         # The worker scored the draft before this polish ran, so its summary is out of date.
@@ -2198,6 +2244,8 @@ def run_multilang_processing_stages(
                             )
                             if _rb_art and _rb_art.get("bytes"):
                                 atomic_write_bytes(Path(_deliv_p), bytes(_rb_art["bytes"]))
+                    except JobCancelledByUser:
+                        raise
                     except Exception as _pt_exc:
                         if _pt_res is None:
                             for _pg_b in _pgs_b:
@@ -2468,6 +2516,49 @@ def run_multilang_processing_stages(
                 storage_path=str(input_pdf_path),
             )
 
+        def _translate_with_cloud(
+            source_pages: List[Dict[str, Any]],
+            restored: Dict[int, str],
+            target: str,
+            on_page: Callable[[Dict[str, Any], int, int, float], None],
+        ) -> Dict[str, Any]:
+            book = []
+            for idx, page in enumerate(source_pages, start=1):
+                number = int(page.get("page_number", idx))
+                text = str(page.get("cleaned_text") or page.get("text") or "").strip()
+                book.append({"page_number": number, "original_text": text, "translated_text": restored.get(number, "")})
+
+            def _pages_done(done_pages: List[Dict[str, Any]], done: int) -> None:
+                first = done - len(done_pages) + 1
+                for position, page in enumerate(done_pages, start=first):
+                    on_page(page, position, len(book), 0.0)
+
+            from services.terminology_store import get_terminology_store
+
+            glossary = get_terminology_store(storage_manager.base_dir / "book_terminology.db").export_approved_glossary(
+                tenant_id=ctx.tenant_id, book_context=clean_book_ctx, source_lang=source_lang, target_lang=target
+            )
+            try:
+                return translate_book_within_budget(
+                    book,
+                    source_lang=source_lang,
+                    target_lang=target,
+                    # An interrupted job already paid for the restored pages; those only need proofreading.
+                    budget=BookBudget.for_pages(len(book) - len(restored) + len(restored) // 3),
+                    finished_pages=set(restored),
+                    stronger_model=str(frontier_literary_model or "").strip() or DEFAULT_FRONTIER_LITERARY_MODEL,
+                    domain_profile=domain_profile,
+                    book_bible_block=book_bible_block,
+                    glossary=glossary,
+                    on_pages_done=_pages_done,
+                    check_cancelled=_check_ctrl,
+                )
+            except CloudTranslationUnavailable as exc:
+                raise RuntimeError(
+                    f"Cloud AI gave no usable translation ({exc}). No H100 was started. Check the DigitalOcean "
+                    "inference balance and key, then try again."
+                ) from exc
+
         # ---- Iterate each target language sequentially (0.16 -> 1.00) ----
         languages_out: Dict[str, Dict[str, Any]] = {}
         lang_span = 0.84 / max(1, total_langs)
@@ -2549,6 +2640,13 @@ def run_multilang_processing_stages(
                                 except Exception:
                                     continue
 
+                    cloud_result: Optional[Dict[str, Any]] = None
+                    if use_cloud_translation:
+                        cloud_result = _translate_with_cloud(pages_copy, precomp_for_lang, tgt_lang, _trans_prog)
+                        for _cp in cloud_result["pages"]:
+                            if str(_cp.get("translated_text") or "").strip():
+                                precomp_for_lang[int(_cp["page_number"])] = str(_cp["translated_text"]).strip()
+
                     poisoned_stage2_tm_keys: List[str] = []
                     for p_idx_c, pg_item in enumerate(pages_copy, start=1):
                         pn_c = int(pg_item.get("page_number", p_idx_c))
@@ -2626,28 +2724,36 @@ def run_multilang_processing_stages(
 
                     inferred_by_pnum: Dict[int, Dict[str, Any]] = {}
                     if uncached_pages:
-                        with indictrans2_inference_slot(
-                            job_id=lang_job_id,
-                            tenant_id=lang_ctx.tenant_id,
-                            registry=thread_registry,
-                            record_id=thread_record_id,
-                            stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — IndicTrans2 Translation",
-                        ):
-                            trans_res = run_translation_job(
-                                pages=uncached_pages,
-                                source_lang=source_lang,
-                                target_lang=tgt_lang,
-                                translator=translator,
-                                doc_id=lang_job_id,
-                                pdf_path=str(input_pdf_path),
-                                domain_profile=domain_profile,
-                                resume_from_recovery=False,
-                                tenant_context=lang_ctx,
-                                storage_manager=storage_manager,
-                                progress_cb=_trans_prog_uncached,
-                                cancel_check=(controller.is_cancelled_fn if controller is not None else None),
-                                pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
-                            )
+                        try:
+                            with indictrans2_inference_slot(
+                                job_id=lang_job_id,
+                                tenant_id=lang_ctx.tenant_id,
+                                registry=thread_registry,
+                                record_id=thread_record_id,
+                                stage_label=f"Language {lang_idx}/{total_langs} ({lang_name}) — IndicTrans2 Translation",
+                            ):
+                                trans_res = run_translation_job(
+                                    pages=uncached_pages,
+                                    source_lang=source_lang,
+                                    target_lang=tgt_lang,
+                                    translator=translator,
+                                    doc_id=lang_job_id,
+                                    pdf_path=str(input_pdf_path),
+                                    domain_profile=domain_profile,
+                                    resume_from_recovery=False,
+                                    tenant_context=lang_ctx,
+                                    storage_manager=storage_manager,
+                                    progress_cb=_trans_prog_uncached,
+                                    cancel_check=(controller.is_cancelled_fn if controller is not None else None),
+                                    pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
+                                )
+                        except Exception as _local_exc:
+                            if cloud_result is None:
+                                raise
+                            # Only a few pages lack a cloud translation: keep the paid book and leave them for review.
+                            from services.runtime_incident_store import record_runtime_incident as _rec_lt
+                            _rec_lt("web_app", "local_draft_for_failed_cloud_pages", _local_exc, severity="warning")
+                            trans_res = {}
                         if trans_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
                             raise JobCancelledByUser("Conversion stopped by user during Stage 2 Translation.")
                         new_tm_pairs: List[Tuple[str, str]] = []
@@ -2706,6 +2812,9 @@ def run_multilang_processing_stages(
                             tp_final = {**tp_final, "original_book_page": int(_orig_bk_pg)}
                         translated_pages.append(tp_final)
 
+                    if cloud_result is not None:
+                        restore_cloud_page_states(translated_pages, cloud_result["pages"])
+
                     # Stage 3 of 5: Grammar Check — Parallel Safety-Gated Pass + Live Diffs (50% -> 75% of lang_span)
                     stage_profiler.switch_stage("polish")
                     _check_ctrl()
@@ -2745,7 +2854,8 @@ def run_multilang_processing_stages(
                             translated_text_full=best_txt,
                         )
 
-                    skip_enh = bool(controller is not None and controller.skip_grammar)
+                    # Cloud pages are already proofread, so later rules must not rewrite them.
+                    skip_enh = cloud_result is not None or bool(controller is not None and controller.skip_grammar)
                     if skip_enh:
                         enh_res = {"pages": {}}
                     elif norm_mode == "online":
@@ -2791,7 +2901,7 @@ def run_multilang_processing_stages(
 
                     # Phase 24 + Max-Output Batch Upgrade: 8-block JSON Pass-2 Polisher via RuntimeSecrets failover
                     # (DigitalOcean Serverless -> Local Ollama -> Human-Only, 6-8x faster than per-paragraph HTTP)
-                    if quality_mode == "studio_human":
+                    if quality_mode == "studio_human" and cloud_result is None:
                         try:
                             import contextvars as _cv_sh
                             from concurrent.futures import ThreadPoolExecutor as _TPE_sh
@@ -2969,7 +3079,7 @@ def run_multilang_processing_stages(
                                 target_lang=tgt_lang,
                                 source_text=p.get("original_text") or enh_p.get("source_text") or "",
                             )
-                            final_text = gram_res["corrected_text"]
+                            final_text = gram_res["corrected_text"] if cloud_result is None else final_text_raw
                             orig_text = p.get("original_text") or enh_p.get("source_text") or ""
                             w_pt, h_pt = 595.0, 842.0
                             if 1 <= p_num <= src_cnt:
@@ -2995,6 +3105,7 @@ def run_multilang_processing_stages(
                                 "line_spacing": 1.5,
                                 "margin_preset": "normal",
                                 "aligned": True,
+                                **{k: p[k] for k in PAGE_STATE_KEYS if cloud_result is not None and k in p},
                             })
                             pct = lang_base + lang_span * (0.75 + 0.13 * (idx / max(1, len(translated_pages))))
                             _emit(
@@ -3024,13 +3135,16 @@ def run_multilang_processing_stages(
                         pass
 
                     # Stage C & D (Human-Grade Publishing): Readability Quality Gate + optional Literary Copy-Editor Pass
-                    pub_qual = run_literary_copy_editor_pass(
-                        aligned_pages,
-                        target_lang=tgt_lang,
-                        mode=literary_polish_mode,
-                        domain_profile=domain_profile,
-                        book_bible_block=book_bible_block,
-                    )
+                    if cloud_result is not None:
+                        pub_qual = summarize_translated_pages(aligned_pages, cloud_result)
+                    else:
+                        pub_qual = run_literary_copy_editor_pass(
+                            aligned_pages,
+                            target_lang=tgt_lang,
+                            mode=literary_polish_mode,
+                            domain_profile=domain_profile,
+                            book_bible_block=book_bible_block,
+                        )
                     aligned_pages = pub_qual["pages"]
                     for _ap in aligned_pages:
                         _apn = str(int(_ap["page_number"]))
@@ -3045,6 +3159,7 @@ def run_multilang_processing_stages(
                         "duplicate_lines_removed": ocr_clean_res["duplicate_lines_removed"],
                         "headers_removed": ocr_clean_res["headers_removed"],
                         "book_bible_terms": len(book_bible_entities),
+                        **{k: pub_qual[k] for k in CLOUD_SUMMARY_KEYS if k in pub_qual},
                     }
 
                     # Stage 5 of 5: Editing Suggestions & Better Word Choices (88% -> 100% of lang_span)
@@ -3190,8 +3305,9 @@ def run_multilang_processing_stages(
                             completed=len(aligned_pages),
                             total=len(aligned_pages),
                         )
-                        active_tr_obj = translator
-                        if active_tr_obj is None:
+                        # The cloud text must be printed as it is, not translated again region by region.
+                        active_tr_obj = translator if cloud_result is None else None
+                        if active_tr_obj is None and cloud_result is None:
                             try:
                                 active_tr_obj = get_translator("indictrans2")
                             except Exception:
@@ -3271,7 +3387,7 @@ def run_multilang_processing_stages(
                                     doc_stem=doc_stem,
                                     domain=domain_profile,
                                     tenant_id=lang_ctx.tenant_id,
-                                    tm_cache=active_tm_cache,
+                                    tm_cache=active_tm_cache if cloud_result is None else None,
                                     translate_images=bool(translate_images),
                                     progress_cb=_exact_prog_cb,
                                     cancel_check=(controller.is_cancelled_fn if controller is not None else None),
@@ -11710,16 +11826,24 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 "all_pages": "✨ Full Book Literary Rewrite (Every Page)",
                 "off": "⚡ Fast Draft (OCR Cleanup + Book Bible + Quality Score Only)",
             }[m],
-            help="Publisher Human-Translated runs H100 Pass-1 first, auto-destroys the H100 ($0/hr), then runs Gate-0 verified formal literary transcreation on Node 1 CPU.",
+            help="Publisher Human-Translated translates every page with cloud AI, proofreads it, and redoes the weakest pages with a stronger model, all within a fixed cost limit.",
         )
         if literary_polish_mode in ("publisher_transcreation", "all_pages", "smart_flagged"):
             st.selectbox(
-                "✍️ Frontier Literary Model",
+                "✍️ Stronger Model for the Weakest Pages",
                 options=list(FRONTIER_LITERARY_MODELS),
                 index=0,
                 key="sidebar_frontier_literary_model",
                 format_func=lambda mid: LITERARY_MODEL_LABELS.get(mid, mid),
-                help="Select the literary writer model used for Publisher Human-Translated transcreation and Studio AI rework.",
+                help=(
+                    "Publisher Human-Translated uses a low-cost model for every page and this one for the weakest "
+                    "pages, as far as the cost limit allows. Studio AI rework uses it too."
+                ),
+            )
+        if literary_polish_mode == "publisher_transcreation":
+            st.caption(
+                f"AI cost limit: ₹{MAX_INR_PER_400_PAGES:.0f} per 400 pages for each language. "
+                "PDF and image books are translated by cloud AI, without starting the H100."
             )
 
         translate_images = st.toggle(
@@ -13535,7 +13659,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                                 from services.runtime_incident_store import record_runtime_incident as _rec_b2
                                                 _rec_b2("web_app", "batch_gpu_lease_page_probe", _qd_exc, severity="debug")
                                         _byp, _ = should_bypass_ephemeral_gpu(total_pages=_pg_est)
-                                        if not _byp:
+                                        if not _byp and not uses_cloud_translation(
+                                            _bf_name,
+                                            mode=str(kw.get("mode") or "offline"),
+                                            literary_polish_mode=kw.get("literary_polish_mode"),
+                                            quality_mode=str(kw.get("quality_mode") or ""),
+                                            custom_provider=kw.get("custom_provider"),
+                                        ):
                                             _needs_shared_gpu = True
                                             break
 
@@ -14394,6 +14524,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     q_c4.metric("📖 Book Bible Terms", str(first_pq.get("book_bible_terms", 0)), "Locked entities")
                     if first_bq["open_pages"]:
                         st.warning(describe_open_pages(first_bq))
+                    if "ai_cost_inr" in first_pq:
+                        st.caption(
+                            f"Cloud AI cost for this language: ₹{first_pq['ai_cost_inr']:.2f} "
+                            f"(limit ₹{first_pq['ai_cost_limit_inr']:.2f}). "
+                            f"{first_pq['stronger_model_pages']} pages were redone by the stronger model."
+                        )
 
                 # Priority 2: 1-Click Exportable Quality, Alignment & Human Sign-Off Report (.html)
                 if avail_langs:

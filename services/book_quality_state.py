@@ -21,6 +21,12 @@ NEEDS_REVIEW = "needs_review"
 NOT_POLISHED = "not_polished"
 NOT_PROOFREAD = "not_proofread"
 
+# What the AI passes record on a page. Copy these when a page is rebuilt, or its state is lost.
+PAGE_STATE_KEYS = (
+    "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
+    "proofread_corrections", "proofread_missing_text", "readability_score", "readability_grade", "readability_flags",
+)
+
 # The most an open page can contribute to the book score, whatever its text looks like.
 _PAGE_SCORE_LIMIT = {NEEDS_REVIEW: 60, NOT_POLISHED: 75, NOT_PROOFREAD: 84}
 # "Publish-Ready" starts at 85, so a book with even one open page stays below it.
@@ -79,6 +85,7 @@ _REASON_TEXT = (
     ("sentence_parity_drop", "the polished text lost a sentence, so the draft was kept"),
     ("coverage_ratio", "the polished text was much shorter or longer, so the draft was kept"),
     ("safety", "the polished text failed a safety check, so the draft was kept"),
+    ("cost limit", "the cost limit for this book was reached"),
     ("http 402", "the AI service refused the request because its balance is empty"),
     ("", "the AI service did not give a usable answer"),
 )
