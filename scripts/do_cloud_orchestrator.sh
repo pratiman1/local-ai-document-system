@@ -201,6 +201,16 @@ cmd_resize_droplet() {
   log_info "Droplet ${DROPLET_ID} resized to ${SIZE_SLUG} and powered back on."
 }
 
+# Keys on the command line would be readable by every program on the server, so s3cmd gets a
+# config that only names the environment variables. s3cmd itself replaces the $NAME values.
+spaces_s3cmd() {
+  DO_SPACES_KEY="${DO_SPACES_KEY}" DO_SPACES_SECRET="${DO_SPACES_SECRET}" s3cmd \
+    --config=<(printf '%s\n' '[default]' 'access_key = $DO_SPACES_KEY' 'secret_key = $DO_SPACES_SECRET') \
+    --host="${REGION}.digitaloceanspaces.com" \
+    --host-bucket="%(bucket)s.${REGION}.digitaloceanspaces.com" \
+    "$@"
+}
+
 # ------------------------------------------------------------------------------
 # 5. provision-spaces — Create/verify DigitalOcean Spaces bucket
 # ------------------------------------------------------------------------------
@@ -215,12 +225,7 @@ cmd_provision_spaces() {
     log_err "DO_SPACES_KEY and DO_SPACES_SECRET are required for Spaces operations."
     exit 13
   fi
-  s3cmd \
-    --access_key="${DO_SPACES_KEY}" \
-    --secret_key="${DO_SPACES_SECRET}" \
-    --host="${REGION}.digitaloceanspaces.com" \
-    --host-bucket="%(bucket)s.${REGION}.digitaloceanspaces.com" \
-    mb "s3://${BUCKET_NAME}" || log_info "Bucket s3://${BUCKET_NAME} already exists (${endpoint})."
+  spaces_s3cmd mb "s3://${BUCKET_NAME}" || log_info "Bucket s3://${BUCKET_NAME} already exists (${endpoint})."
 }
 
 # ------------------------------------------------------------------------------
@@ -245,19 +250,12 @@ cmd_backup_spaces() {
   if [[ -f "${APP_DIR}/storage/localai_app.db" ]]; then
     sqlite3 "${APP_DIR}/storage/localai_app.db" ".backup '${snap_dir}/localai_app.db'"
   fi
-  s3cmd \
-    --access_key="${DO_SPACES_KEY}" \
-    --secret_key="${DO_SPACES_SECRET}" \
-    --host="${REGION}.digitaloceanspaces.com" \
-    --host-bucket="%(bucket)s.${REGION}.digitaloceanspaces.com" \
-    put "${snap_dir}/localai_app.db" "s3://${BUCKET_NAME}/backups/${ts}/localai_app.db"
+  spaces_s3cmd put "${snap_dir}/localai_app.db" "s3://${BUCKET_NAME}/backups/${ts}/localai_app.db"
 
   # Books, outputs and the other databases. Incremental, and nothing is ever deleted from the bucket.
   # Keys and the credential vault stay on this server.
   if [[ -d "${APP_DIR}/storage" ]]; then
-    local s3=(s3cmd --access_key="${DO_SPACES_KEY}" --secret_key="${DO_SPACES_SECRET}"
-      --host="${REGION}.digitaloceanspaces.com" --host-bucket="%(bucket)s.${REGION}.digitaloceanspaces.com")
-    "${s3[@]}" sync --no-progress --quiet \
+    spaces_s3cmd sync --no-progress --quiet \
       --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' \
       --exclude '*.key' --exclude '*.pem' --exclude '*.env' --exclude '*admin_vault*' \
       "${APP_DIR}/storage/" "s3://${BUCKET_NAME}/data/storage/"
@@ -268,7 +266,7 @@ cmd_backup_spaces() {
       sqlite3 "${db}" ".backup '${snap_dir}/db/${rel}'"
     done < <(find -L "${APP_DIR}/storage" -type f -name '*.db' ! -name '*admin_vault*' -print0)
     if [[ -d "${snap_dir}/db" ]]; then
-      "${s3[@]}" sync --no-progress --quiet "${snap_dir}/db/" "s3://${BUCKET_NAME}/data/databases/"
+      spaces_s3cmd sync --no-progress --quiet "${snap_dir}/db/" "s3://${BUCKET_NAME}/data/databases/"
     fi
   fi
   rm -rf "${snap_dir}"

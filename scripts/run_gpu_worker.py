@@ -91,6 +91,7 @@ from translation.book_glossary import unify_terms
 from translation.consistency_memory import ConsistencyMemory, build_two_track_book_glossary_lock
 from translation.quality_checker import looks_truncated
 from translation.script_guard import is_target_script_clean
+from translation.page_joins import page_text_from_units, source_without_headers
 from translation.translation_pipeline import run_translation_job
 from translation.translator_factory import get_translator
 
@@ -257,11 +258,10 @@ def _repair_missing_lines_on_page(
 
     raw_units = page_dict.get("units")
     if isinstance(raw_units, list) and raw_units:
+        raw_units = [u for u in raw_units if isinstance(u, dict)]
+        orig_txt = source_without_headers(orig_txt, raw_units)
         unit_changed = False
-        rebuilt_parts: List[str] = []
         for u in raw_units:
-            if not isinstance(u, dict):
-                continue
             u_s = str(u.get("english_text") or u.get("text") or "").strip()
             u_t = str(u.get("translated_text") or "").strip()
             if u_s and len(u_s.split()) >= 2 and u.get("is_translatable", True):
@@ -271,16 +271,13 @@ def _repair_missing_lines_on_page(
                         cand_u = str(getattr(out_u, "translated_text", out_u) or "").strip()
                         if cand_u and not looks_truncated(cand_u, u_s):
                             u["translated_text"] = cand_u
-                            u_t = cand_u
                             unit_changed = True
                             repaired += 1
                     except Exception as _u_exc:
                         from services.runtime_incident_store import record_runtime_incident as _rec_inc
                         _rec_inc("scripts.run_gpu_worker", "stage2_unit_retry", _u_exc, severity="warning")
-            if u_t:
-                rebuilt_parts.append(u_t)
-        if unit_changed and rebuilt_parts:
-            trans_txt = "\n\n".join(rebuilt_parts)
+        if unit_changed:
+            trans_txt = page_text_from_units(raw_units)
             page_dict["translated_text"] = trans_txt
 
     parity = audit_page_sentence_parity(orig_txt, trans_txt, target_lang=target_lang)

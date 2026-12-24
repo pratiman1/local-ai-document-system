@@ -9,6 +9,7 @@ the text that is printed on them.
 from __future__ import annotations
 
 import re
+from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 # The rest of a paragraph that was joined to the page before. Its unit keeps the place on the page.
@@ -30,11 +31,18 @@ def page_text_from_units(units: Sequence[Dict[str, Any]]) -> str:
     """Page text without running headers, page numbers and the rest of a paragraph from the page before."""
     parts: List[str] = []
     headers: List[str] = []
+    row: Any = None
     for unit in units:
         text = (unit.get("translated_text") or unit.get("hindi_text") or unit.get("english_text", "")).strip()
         block_type = unit.get("block_type")
         if not text or block_type in ("page_number", CONTINUATION):
             continue
+        previous_row, row = row, (unit.get("meta") or {}).get(TABLE_ROW)
+        if row is not None:
+            text = " ".join(text.replace("|", "/").split())
+            if row == previous_row:
+                parts[-1] += CELL_SEPARATOR + text
+                continue
         if block_type == "header":
             headers.append(text)
         elif block_type == "bullet_item":
@@ -49,6 +57,27 @@ def page_text_from_units(units: Sequence[Dict[str, Any]]) -> str:
         # untranslated, which used to fail the whole book.
         parts = headers
     return re.sub(r"\n{3,}", "\n\n", "\n\n".join(parts)).strip()
+
+
+def source_without_headers(text: str, units: Sequence[Dict[str, Any]]) -> str:
+    """The source text of a page without its header and page number lines, which page text leaves out as well."""
+
+    def key(line: str) -> str:
+        return " ".join(line.split()).casefold()
+
+    left_out = [key(str(u.get("english_text") or "")) for u in units if u.get("block_type") in ("header", "page_number")]
+    # The header and the page number beside it may be one line of the source.
+    left_out += [f"{a} {b}" for a in left_out for b in left_out if a != b]
+    if not page_text_from_units([u for u in units if u.get("block_type") != "header"]):
+        return text
+    lines = text.splitlines()
+    kept = [
+        line
+        for i, line in enumerate(lines)
+        # Only at the edges of the page: a number inside the text may equal the page number.
+        if not (min(i, len(lines) - 1 - i) < 4 and key(line) in left_out)
+    ]
+    return "\n".join(kept).strip()
 
 
 def _cut(text: str, share: float) -> Tuple[str, str]:

@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
+from extractors.table_cells import ROW_CELLS, TABLE_ROW, split_table_rows
 from ocr.paragraph_structure import extract_paragraphs
 
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
@@ -181,7 +182,7 @@ def _align_single_lines_with_peers(regions: Sequence[Dict[str, Any]], tol: float
     """
     boxes = [r["bbox"] for r in regions]
     for region in regions:
-        if region.pop("line_count", 0) != 1:
+        if region.pop("line_count", 0) != 1 or TABLE_ROW in region:
             continue
         x0, _y0, x1, _y1 = region["bbox"]
         # A neighbour with the very same extent says nothing about which edge is aligned.
@@ -331,6 +332,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     page_w = round(float(page.rect.width), 2)
     page_h = round(float(page.rect.height), 2)
     raw_dict = page.get_text("dict")
+    raw_dict["blocks"] = split_table_rows(raw_dict.get("blocks", []))
     text_regions: List[Dict[str, Any]] = []
     formula_obstacles: List[Dict[str, Any]] = []
 
@@ -346,7 +348,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
     blocks: List[Tuple[str, Dict[str, Any]]] = []
     for b_no, raw_blk in enumerate(raw_dict.get("blocks", [])):
-        if raw_blk.get("type", 0) != 0 or is_formula_span_or_block(raw_blk):
+        if TABLE_ROW in raw_blk or raw_blk.get("type", 0) != 0 or is_formula_span_or_block(raw_blk):
             blocks.append((str(b_no), raw_blk))
             continue
         parts = _split_side_by_side_cells(raw_blk)
@@ -386,7 +388,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         bbox = [round(float(v), 2) for v in bb]
 
         # Phase 19: Protect formula/math blocks as non-redacted obstacles (pixel-preserved!)
-        if is_formula_span_or_block(blk):
+        if blk.get(ROW_CELLS, 0) < 2 and is_formula_span_or_block(blk):
             formula_obstacles.append({
                 "kind": "formula",
                 "bbox": bbox,
@@ -438,6 +440,8 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "color_rgb": list(primary_color),
             "alignment": align,
             "line_count": len(line_boxes),
+            # Rows with one cell are handled like any other paragraph.
+            **({TABLE_ROW: blk[TABLE_ROW], "alignment": "left"} if blk.get(ROW_CELLS, 0) >= 2 else {}),
         })
 
     _align_single_lines_with_peers(text_regions)
@@ -500,7 +504,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
 def _page_cache_key(page: pymupdf.Page, page_number: int, ocr_quality: str) -> str:
     h = hashlib.sha256()
-    h.update(f"v=2|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
+    h.update(f"v=3|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
     h.update((page.get_text("text") or "").encode("utf-8", errors="ignore"))
     try:
         h.update(str(len(page.get_images(full=True))).encode("ascii"))

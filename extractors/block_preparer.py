@@ -14,13 +14,15 @@ Reconstructs typed blocks from PyMuPDF dict data (blocks, lines, spans with font
   7. Lines are joined only inside a single block, never across blocks.
 """
 
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from typing import List, Tuple, Dict, Any, Optional, Set
 from pathlib import Path
 import re
 import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+from extractors.table_cells import TABLE_PLACE, TABLE_ROW, split_table_rows
 from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, JOINED_TYPE, OWN_TEXT
 
 
@@ -30,7 +32,7 @@ SIDEBOX_LABELS = {
 
 
 # Raised when saved units can no longer be read as they are, so that they are built again.
-UNIT_FORMAT = 2
+UNIT_FORMAT = 4
 
 
 @dataclass
@@ -290,7 +292,7 @@ class BlockPreparer:
         height = p_rect.height
 
         raw_dict = page.get_text("dict")
-        raw_blocks = [b for b in raw_dict.get("blocks", []) if b.get("type") == 0]
+        raw_blocks = split_table_rows([b for b in raw_dict.get("blocks", []) if b.get("type") == 0])
 
         prepared_blocks: List[PreparedBlock] = []
         order = 1
@@ -328,6 +330,20 @@ class BlockPreparer:
             line_texts_raw = [_join_line_spans(l.get("spans", [])).strip() for l in lines]
             raw_text = "\n".join(lt for lt in line_texts_raw if lt).strip()
             if not raw_text:
+                continue
+
+            if TABLE_ROW in b:
+                body_blocks.append({
+                    "raw_block": b,
+                    "bbox": bbox,
+                    "rect": rect,
+                    "lines": lines,
+                    "avg_fs": avg_fs,
+                    "is_bold": is_bold,
+                    "raw_text": raw_text,
+                    TABLE_ROW: b[TABLE_ROW],
+                    TABLE_PLACE: b[TABLE_PLACE],
+                })
                 continue
 
             # -------------------------------------------------------------
@@ -482,7 +498,13 @@ class BlockPreparer:
         # -------------------------------------------------------------
         # Process Body Blocks (Headings, Paragraphs, Bullets, TOC, MCQs)
         # -------------------------------------------------------------
-        body_blocks.sort(key=lambda b: (round(b["rect"].y0 / 15.0), b["rect"].x0))
+        def _reading_order(b: Dict[str, Any]) -> Tuple[float, ...]:
+            if TABLE_ROW in b:
+                top, left = b[TABLE_PLACE]
+                return (round(top / 15.0), left, b[TABLE_ROW], b["rect"].x0)
+            return (round(b["rect"].y0 / 15.0), b["rect"].x0, 0, 0)
+
+        body_blocks.sort(key=_reading_order)
 
         # Merge standalone list-marker blocks (e.g. "1." in its own block) with adjacent same-row text block
         merged_body_blocks: List[Dict[str, Any]] = []
@@ -493,6 +515,7 @@ class BlockPreparer:
             m_standalone = _match_list_line_start(cur_rt)
             if (
                 m_standalone is not None
+                and TABLE_ROW not in cur_b
                 and m_standalone[1] == ""
                 and (b_idx + 1) < len(body_blocks)
             ):
@@ -524,6 +547,21 @@ class BlockPreparer:
             bbox = bb["bbox"]
             avg_fs = bb["avg_fs"]
             is_bold = bb["is_bold"]
+
+            if TABLE_ROW in bb:
+                prepared_blocks.append(PreparedBlock(
+                    type="table_cell",
+                    text=clean_block_text(raw_text),
+                    page=page_number,
+                    bbox=list(bbox),
+                    font_size=avg_fs,
+                    is_bold=is_bold,
+                    order=order,
+                    is_translatable=any(c.isalpha() for c in raw_text),
+                    meta={TABLE_ROW: bb[TABLE_ROW]},
+                ))
+                order += 1
+                continue
 
             # A. Table of Contents Line Processing
             if is_toc:
@@ -990,6 +1028,82 @@ def build_translation_units_for_page(
     return units
 
 
+_LEADING_NUMBER = re.compile(r"^(\d{1,4})\s+(?=\S*[^\W\d_])")
+_TRAILING_NUMBER = re.compile(r"(?<=\S)\s+(\d{1,4})$")
+
+
+def _split_page_number(text: str, page: int, offsets: Set[int]) -> Tuple[str, str, bool]:
+    """A header line without the page number printed beside it, the number, and if the number came first."""
+    for pattern, leads in ((_LEADING_NUMBER, True), (_TRAILING_NUMBER, False)):
+        match = pattern.search(text)
+        if match and int(match.group(1)) - page in offsets:
+            return pattern.sub("", text).strip(), match.group(1), leads
+    return text, "", False
+
+
+def _mark_running_headers(doc_blocks: Dict[int, List[PreparedBlock]]) -> None:
+    """
+    Marks running headers and footers wherever they stand on the page, so that they are neither joined to a
+    paragraph nor left inside the page text. A line is one when it repeats on three pages at one height, or
+    when it stands at that height in the same type size (the header of a short chapter may appear once).
+    """
+    not_header = ("page_number", "side_box", "side_box_label")
+    edges: List[Tuple[str, int, PreparedBlock]] = []
+    for page, blocks in doc_blocks.items():
+        worded = [b for b in blocks if b.type not in not_header and any(c.isalpha() for c in b.text)]
+        if len(worded) < 2:
+            continue
+        top, bottom = min(b.bbox[1] for b in worded), max(b.bbox[3] for b in worded)
+        for b in (b for b in worded if b.type != "table_cell"):
+            one_line = b.bbox[3] - b.bbox[1] <= 2.0 * b.font_size and len(b.text) <= 90
+            if not one_line or b.text.rstrip()[-1:] in ".!?;,":
+                continue
+            if b.bbox[1] <= top + 4.0:
+                edges.append(("top", page, b))
+            elif b.bbox[3] >= bottom - 4.0:
+                edges.append(("bottom", page, b))
+
+    # Printed page numbers run along with the pages, unlike the number in "Chapter 3".
+    distances: Counter[int] = Counter()
+    for _, page, b in edges:
+        numbers = [m.group(1) for m in (_LEADING_NUMBER.search(b.text), _TRAILING_NUMBER.search(b.text)) if m]
+        distances.update({int(n) - page for n in numbers})
+    offsets = {distance for distance, count in distances.items() if count >= 3}
+
+    lines = [(edge, page, b, *_split_page_number(b.text, page, offsets)) for edge, page, b in edges]
+    seen: Dict[Tuple[str, str], List[Tuple[int, PreparedBlock]]] = {}
+    for edge, page, b, text, _, _ in lines:
+        seen.setdefault((edge, text.casefold()), []).append((page, b))
+    places = [
+        (edge, b.bbox[1], b.font_size)
+        for (edge, _), found in seen.items()
+        for _, b in found
+        if len({page for page, other in found if abs(other.bbox[1] - b.bbox[1]) <= 4.0}) >= 3
+    ]
+    places = list({(edge, round(y), round(size, 1)) for edge, y, size in places})
+
+    for edge, page, b, text, number, number_leads in lines:
+        if not any(
+            edge == place and abs(b.bbox[1] - y) <= 4.5 and abs(b.font_size - size) <= 0.6 for place, y, size in places
+        ):
+            continue
+        b.type = "header"
+        b.is_translatable = True
+        b.label = b.section_number = b.bullet_char = ""
+        if not number:
+            continue
+        x0, y0, x1, y1 = b.bbox
+        cut = (x1 - x0) * len(number) / max(1, len(b.text))
+        number_box = [x0, y0, x0 + cut, y1] if number_leads else [x1 - cut, y0, x1, y1]
+        b.text = text
+        b.bbox = [x0 + cut, y0, x1, y1] if number_leads else [x0, y0, x1 - cut, y1]
+        blocks = doc_blocks[page]
+        blocks.insert(
+            blocks.index(b) + (0 if number_leads else 1),
+            replace(b, type="page_number", text=number, bbox=number_box, is_translatable=False, meta={}),
+        )
+
+
 def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_pages: int) -> None:
     """
     Joins a paragraph that runs over a page break to its first page, so that it is translated as one text.
@@ -1003,7 +1117,7 @@ def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_p
         following = next(
             (b for b in doc_blocks.get(p_num + 1, []) if b.is_translatable and b.type not in not_body), None
         )
-        if last is None or following is None or following.type == "heading":
+        if last is None or following is None or following.type in ("heading", "table_cell") or last.type == "table_cell":
             continue
         last_text, next_text = last.text.strip(), following.text.strip()
         ends_mid_sentence = bool(re.search(r"[a-zA-Z0-9,\s\-]$", last_text))
@@ -1036,6 +1150,7 @@ def build_document_translation_units(doc: fitz.Document) -> Dict[str, Any]:
         page = doc[pno]
         doc_blocks[p_num] = preparer.prepare_page(page, page_number=p_num)
 
+    _mark_running_headers(doc_blocks)
     _join_page_continuations(doc_blocks, len(doc))
 
     pages_dict: Dict[str, List[Dict[str, Any]]] = {}
@@ -1119,6 +1234,7 @@ def build_document_translation_units_from_path(
         finally:
             doc.close()
 
+    _mark_running_headers(doc_blocks)
     _join_page_continuations(doc_blocks, total_pages)
 
     pages_dict: Dict[str, List[Dict[str, Any]]] = {}
