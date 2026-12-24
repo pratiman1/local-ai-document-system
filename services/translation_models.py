@@ -1409,6 +1409,7 @@ class ModelMemoryManager:
         self._lock = threading.Lock()
         self.active_model_id: Optional[str] = None
         self.active_translator: Optional[Translator] = None
+        self.last_used_mono = time.monotonic()
 
     def get_memory_status(self) -> Dict[str, Any]:
         return {
@@ -1573,6 +1574,7 @@ class ModelMemoryManager:
         Automatically unloads any previously loaded model first to prevent OOM.
         """
         mid = (model_id or "indictrans2").strip()
+        self.last_used_mono = time.monotonic()
         if self.active_model_id == mid and self.active_translator is not None:
             return self.active_translator
 

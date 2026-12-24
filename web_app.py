@@ -1131,6 +1131,7 @@ def _get_cached_background_job_runner() -> BackgroundJobRunner:
             runner.attach_durable_store(d_store, self_heal_on_boot=True)
     except Exception:
         pass
+    runner.start_watchdog(model_mgr=_get_model_memory_manager())
     return runner
 
 
@@ -5686,12 +5687,14 @@ def _render_word_studio_tab(
                         f"Target: `{_cb_lang}` · Status: **{'✅ Proofreading Complete' if _cb_done else '⏳ Proofreading Pending'}**"
                     )
                 if bg_runner is not None and current_user is not None:
-                    all_bg = bg_runner.list_jobs(current_user.tenant_id, active_only=False, user_id=current_user.user_id)
+                    all_bg = bg_runner.list_jobs(
+                        current_user.tenant_id, active_only=False, include_page_bodies=False, user_id=current_user.user_id
+                    )
                     active_bg = [j for j in all_bg if j.get("status") == "running"]
                     completed_bg = [j for j in all_bg if j.get("status") == "completed" and j.get("result_bundle")]
                     if active_bg:
                         bg_job = active_bg[0]
-                        done_cnt = len(bg_job.get("completed_pages") or {})
+                        done_cnt = int(bg_job.get("completed_pages_count") or 0)
                         bc1, bc2 = st.columns([3.0, 1.4])
                         with bc1:
                             st.info(
@@ -11904,7 +11907,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             )
 
     def _dock_stop_job(target_jid: str) -> None:
-        _cur_snap = bg_runner.get_job(current_user.tenant_id, target_jid, user_id=current_user.user_id)
+        _cur_snap = bg_runner.get_job(
+            current_user.tenant_id, target_jid, user_id=current_user.user_id, include_page_bodies=False
+        )
         if _cur_snap and _cur_snap.get("status") == "stopping":
             bg_runner.force_release_stopping_job(
                 current_user.tenant_id, target_jid, user_id=current_user.user_id, model_mgr=model_mgr

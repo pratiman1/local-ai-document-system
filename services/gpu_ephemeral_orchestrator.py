@@ -83,6 +83,11 @@ class EphemeralGpuStallOrTimeoutError(RuntimeError):
     """Raised when an ephemeral GPU run exceeds its wall-clock cap or no-progress stall ceiling."""
 
 
+_WORKER_EXITED_MARK = "KLINGUA_WORKER_EXITED"
+# Statuses of a run that may still have a server. The last one means its deletion failed.
+OPEN_RUN_STATUSES = ("provisioning", "booting_ssh", "running", "handoff", "destroy_error_pending_watchdog")
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -285,6 +290,15 @@ class GpuFleetRunLedger:
                 (clean_id,),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def list_open_runs(self) -> List[Dict[str, Any]]:
+        """Runs that the ledger still counts as having a server."""
+        marks = ", ".join("?" for _ in OPEN_RUN_STATUSES)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM gpu_fleet_runs WHERE status IN ({marks})", OPEN_RUN_STATUSES
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_recent_runs(self, limit: int = 25) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -768,10 +782,13 @@ class EphemeralGpuLease:
                 if self.cancel_check and self.cancel_check():
                     self.final_ledger_status = "cancelled_destroyed"
                     raise RuntimeError("Job cancelled by user during SSH handshake.")
-                pr = subprocess.run(self.ssh_base + ["echo READY"], capture_output=True, text=True, timeout=15, shell=False)
-                if pr.returncode == 0 and "READY" in pr.stdout:
-                    ssh_ready = True
-                    break
+                with suppress(subprocess.TimeoutExpired):  # normal while the server is still booting
+                    pr = subprocess.run(
+                        self.ssh_base + ["echo READY"], capture_output=True, text=True, timeout=15, shell=False
+                    )
+                    if pr.returncode == 0 and "READY" in pr.stdout:
+                        ssh_ready = True
+                        break
                 time.sleep(4.0)
             if not ssh_ready:
                 self.final_ledger_status = "failed_destroyed"
@@ -988,20 +1005,25 @@ print(proc.pid)
         max_stall_s = max(120.0, float(stall_timeout_minutes) * 60.0)
         last_sig: Tuple[Any, ...] = (-1, -1, -1.0, -1.0)
         last_advance_mono = time.monotonic()
+        polls_without_worker = 0
 
         while True:
             now_m = time.monotonic()
             if cancel_check and cancel_check():
-                subprocess.run(ssh_base + [f"touch {remote_job_dir}/CANCEL"], capture_output=True, timeout=10, shell=False)
+                with suppress(subprocess.TimeoutExpired):  # the server is destroyed next in any case
+                    subprocess.run(ssh_base + [f"touch {remote_job_dir}/CANCEL"], capture_output=True, timeout=10, shell=False)
                 lease.final_ledger_status = "cancelled_destroyed"
                 raise RuntimeError("Job cancelled by user; stopping H100 worker and destroying droplet.")
 
-            if (now_m - t_burst0) > max_wall_s or (now_m - last_advance_mono) > max_stall_s:
-                reason_kind = (
-                    f"max_runtime_exceeded_{max_runtime_minutes}m"
-                    if (now_m - t_burst0) > max_wall_s
-                    else f"no_progress_stall_{stall_timeout_minutes}m"
-                )
+            # Two polls in a row, because the worker may finish between the two halves of one poll.
+            worker_exited = polls_without_worker >= 2
+            if worker_exited or (now_m - t_burst0) > max_wall_s or (now_m - last_advance_mono) > max_stall_s:
+                if worker_exited:
+                    reason_kind = "worker_process_exited"
+                elif (now_m - t_burst0) > max_wall_s:
+                    reason_kind = f"max_runtime_exceeded_{max_runtime_minutes}m"
+                else:
+                    reason_kind = f"no_progress_stall_{stall_timeout_minutes}m"
                 rescue_dir = resolve_within(
                     storage_manager.get_job_subdir("checkpoints", context=ctx),
                     f"rescued_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
@@ -1026,16 +1048,23 @@ print(proc.pid)
                 )
                 raise err_obj
 
-            p_res = subprocess.run(
-                ssh_base + [f"cat {remote_job_dir}/progress.json 2>/dev/null || echo '{{}}'"],
-                capture_output=True,
-                text=True,
-                timeout=20,
-                shell=False,
+            poll_cmd = (
+                f"cat {remote_job_dir}/progress.json 2>/dev/null || echo '{{}}'; "
+                f'kill -0 "$(cat {remote_job_dir}/worker.pid)" 2>/dev/null || printf "\\n{_WORKER_EXITED_MARK}\\n"'
             )
+            try:
+                p_res = subprocess.run(
+                    ssh_base + [poll_cmd], capture_output=True, text=True, timeout=20, shell=False
+                )
+            except subprocess.TimeoutExpired:
+                # One slow reply must not throw away a paid run; the stall limit above ends a lasting outage.
+                time.sleep(max(1.5, float(poll_interval_seconds)))
+                continue
             if p_res.returncode == 0 and p_res.stdout.strip():
+                progress_json, exited_mark, _rest = p_res.stdout.partition(_WORKER_EXITED_MARK)
+                polls_without_worker = polls_without_worker + 1 if exited_mark else 0
                 try:
-                    prog = json.loads(p_res.stdout.strip())
+                    prog = json.loads(progress_json.strip())
                 except Exception:
                     prog = {}
                 if prog:
