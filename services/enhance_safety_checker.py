@@ -99,6 +99,12 @@ def has_valid_target_script(text: str, target_lang: str) -> bool:
         "tel": r"[\u0C00-\u0C7F]",  # Telugu
         "ben": r"[\u0980-\u09FF]",  # Bengali
         "mal": r"[\u0D00-\u0D7F]",  # Malayalam
+        "asm": r"[\u0980-\u09FF]",  # Bengali-Assamese
+        "guj": r"[\u0A80-\u0AFF]",  # Gujarati
+        "kan": r"[\u0C80-\u0CFF]",  # Kannada
+        "pan": r"[\u0A00-\u0A7F]",  # Gurmukhi
+        "ori": r"[\u0B00-\u0B7F]",  # Odia
+        "urd": r"[\u0600-\u06FF]",  # Arabic/Urdu
         "eng": r"[A-Za-z]",          # Latin
     }
     pat = script_patterns.get(target_lang.lower())

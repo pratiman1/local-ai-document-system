@@ -114,6 +114,7 @@ from services.local_ai_formatter import (
     _resolve_language_name,
     check_local_llm_health,
 )
+from translation.script_guard import is_target_script_clean
 
 # Common English stopwords / sentence-starters excluded from Book Bible proper-noun extraction
 _STOP_CAPS = frozenset({
@@ -826,6 +827,8 @@ def run_literary_copy_editor_pass(
             cand_wc = len(cleaned_cand.split())
             cov_ratio = cand_wc / float(base_wc)
             c_cov_bad = (base_wc >= 15) and (cov_ratio < 0.55 or cov_ratio > 2.0)
+            if not is_target_script_clean(cleaned_cand, target_lang):
+                return p_idx, c_idx, "__SAFETY_REJECTED__", "wrong_script"
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, ""
             rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")

@@ -51,6 +51,10 @@ class BookBudget:
     def for_pages(cls, pages: int, already_spent_usd: float = 0.0) -> "BookBudget":
         return cls(limit_inr_for_pages(pages) / USD_TO_INR_APPROX - max(0.0, already_spent_usd))
 
+    @classmethod
+    def for_inr(cls, inr: float) -> "BookBudget":
+        return cls(inr / USD_TO_INR_APPROX)
+
     @property
     def spent_inr(self) -> float:
         return round(self.spent_usd * USD_TO_INR_APPROX, 2)
