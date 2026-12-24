@@ -25,7 +25,7 @@ NOT_PROOFREAD = "not_proofread"
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
     "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
-    "readability_score", "readability_grade", "readability_flags",
+    "foreign_words", "readability_score", "readability_grade", "readability_flags",
 )
 
 # The most an open page can contribute to the book score, whatever its text looks like.
@@ -117,6 +117,7 @@ _REASON_TEXT = (
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
     ("reads_like_a_translation", "the text is correct but reads like a word-for-word translation"),
+    ("foreign_letters", "some words are written in the letters of another language"),
     ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),
     ("sentence_parity_drop", "the polished text lost a sentence, so the draft was kept"),

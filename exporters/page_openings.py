@@ -24,7 +24,9 @@ _NOT_IN_PAGE_TEXT = ("header", "footer", "page_number")
 # A page counts as one without its first lines only if its text fits clearly better without them.
 _CLEARLY_BETTER = 4.0
 # Share of the words of a passage that stand in a text with the same content, also after polishing.
-_SAME_CONTENT = 0.45
+_SAME_CONTENT = 0.3
+# In a short passage a few words that stand there by chance weigh more.
+_SHORT_PASSAGE, _SAME_SHORT_CONTENT = 8, 0.5
 
 Unit = Dict[str, Any]
 
@@ -58,7 +60,7 @@ def _paragraph(shares: Mapping[str, str], at: int) -> str:
     return max(shares.get(str(at), "").split("\n"), key=len)
 
 
-def _cut_after(whole: str, own_text: str, share: float) -> Tuple[str, str]:
+def _cut_after(whole: str, own_text: str, share: float, weights: Mapping[str, float]) -> Tuple[str, str]:
     """
     Divides a paragraph where another wording of its first part ends, so that no words are lost or repeated at the
     page break. Words of the first part belong before the cut, all others after it.
@@ -67,11 +69,14 @@ def _cut_after(whole: str, own_text: str, share: float) -> Tuple[str, str]:
     expected = share * len(words)
     left = Counter(_bare(word) for word in own_text.split())
     last = {_bare(word) for word in own_text.split()[-6:]}
+    rare = max(weights.values(), default=1.0) or 1.0
     score, best = 0.0, (float("-inf"), 0)
     for i, word in enumerate(words[:-1], start=1):
         known = left[_bare(word)] > 0
         left[_bare(word)] -= known
-        score += (1.5 if _bare(word) in last else 1.0) if known else -0.5
+        # "In" or "and" may stand anywhere, so such a word does not pull the cut behind it.
+        telling = min(1.0, 0.2 + 1.2 * weights.get(_bare(word), rare) / rare)
+        score += (1.5 if _bare(word) in last else 1.0) * telling if known else -0.5
         end = 1.5 if word[-1] in ".!?।॥۔" else 1.0 if word[-1] in ",;:،؛" else 0.0
         best = max(best, (score + end - 0.15 * abs(i - expected), i))
     return " ".join(words[: best[1]]), " ".join(words[best[1] :])
@@ -104,8 +109,9 @@ def _holds(text: str, passage: str, weights: Mapping[str, float]) -> bool:
     def weight(counted: Counter) -> float:
         return sum(n * weights.get(word, rare) for word, n in counted.items())
 
+    needed = _SAME_CONTENT if size >= _SHORT_PASSAGE else _SAME_SHORT_CONTENT
     return any(
-        weight(Counter(words[i : i + size + size // 4]) & passage_words) >= _SAME_CONTENT * weight(passage_words)
+        weight(Counter(words[i : i + size + size // 4]) & passage_words) >= needed * weight(passage_words)
         for i in range(0, max(1, len(words) - size + 1), max(1, size // 5))
     )
 
@@ -148,7 +154,7 @@ def restore_page_openings(
             continue
         whole = _joined_part(first_drafts.get(number, ""), units, at)
         polished = _paragraph(_fit(text, units, {at: own_source})[0], at)
-        rest = _cut_after(whole, polished, share)[1] if whole else ""
+        rest = _cut_after(whole, polished, share, weights)[1] if whole else ""
         # The first lines of the next page and the last ones of this page may hold it in other words.
         near = 2 * len(rest.split())
         if rest and not _holds(" ".join(next_text.split()[:near]), rest, weights) and not _holds(polished, rest, weights):

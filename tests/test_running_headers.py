@@ -9,6 +9,7 @@ import pytest
 
 from extractors.hidden_text import visible_text
 from extractors.block_preparer import build_document_translation_units_from_path
+from exporters import page_openings
 from exporters.universal_exact_exporter import (
     _find_running_headers,
     _learn_header_translations,
@@ -264,3 +265,10 @@ def test_text_under_a_white_box_stays_hidden(box_on_top):
     with pymupdf.open(stream=text) as saved:
         words = str(visible_text(saved[0]))
     assert ("Hidden header" in words) != box_on_top and "manager" in words
+
+
+def test_common_word_after_the_page_break_does_not_move_the_cut():
+    pages = ["में और का", "में और है", "में का है", "में नदी", "और पहाड़"]
+    whole = "पुराने घरों के नक्शे में देखना चाहिए। पाँच वर्ग हैं: रंग, रूप, नाम, स्थान में और समय में देखना;"
+    own = "पुराने घरों के नक्शे में देखना चाहिए।"
+    assert page_openings._cut_after(whole, own, 0.4, page_openings._word_weights([*pages, whole]))[1].startswith("पाँच वर्ग")

@@ -67,7 +67,7 @@ from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.book_glossary import unify_terms
-from translation.script_guard import _TARGET_SCRIPT_RANGES, _in_ranges, _norm_lang
+from translation.script_guard import _TARGET_SCRIPT_RANGES, _in_ranges, _norm_lang, words_in_foreign_letters
 from translation.batch_optimizer import (
     TranslationMemoryCache,
     compute_tm_key,
@@ -1571,6 +1571,21 @@ def export_exact_pdf_copy(
 
     unsorted_index_pages: List[int] = []
     text_notes: List[str] = []
+    if source_lang != target_lang and text_by_page:
+        layout_text = {
+            int(pl["page_number"]): " ".join(str(r.get("text") or "") for r in pl.get("text_regions", []))
+            for pl in page_layouts
+        }
+        foreign = {
+            number: words_in_foreign_letters(layout_text[number], text, target_lang)
+            for number, text in sorted(text_by_page.items())
+            if number in layout_text
+        }
+        listed = [f"{number} ({', '.join(words[:3])})" for number, words in foreign.items() if words]
+        if listed:
+            text_notes.append(
+                f"Words in the letters of another language stand on page(s) {'; '.join(listed)}. Please correct them."
+            )
     index_terms: List[Tuple[str, str]] = []
     # Pages with units got the parts of their joined paragraphs when they were translated.
     if source_lang != target_lang and text_by_page and not any(p.get("units") for p in translated_pages or []):

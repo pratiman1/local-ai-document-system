@@ -137,7 +137,8 @@ def match_index(entries: Sequence[Tuple[int, IndexEntry]], text_by_page: Dict[in
     texts = [text or ("" if any(map(str.isalpha, e.text)) else e.text) for text, (_, e) in zip(texts, entries)]
     rest: Dict[int, List[str]] = {page: [] for page in pages}
     for line in lines:
-        if not line.used and line.has_words:
+        # A single letter is one of those above the groups of entries, which are drawn anew.
+        if not line.used and line.has_words and sum(c.isalnum() for c in line.text) > 1:
             rest[line.page].append(line.text)
     return IndexMatch(texts, rest, doubtful)
 

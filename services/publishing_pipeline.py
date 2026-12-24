@@ -141,7 +141,7 @@ from services.local_ai_formatter import (
     _resolve_language_name,
     check_local_llm_health,
 )
-from translation.script_guard import is_target_script_clean
+from translation.script_guard import is_target_script_clean, words_in_foreign_letters
 
 # Common English stopwords / sentence-starters excluded from Book Bible proper-noun extraction
 _STOP_CAPS = frozenset({
@@ -789,7 +789,7 @@ def run_literary_copy_editor_pass(
     number_problems: Dict[int, str] = {}
 
     def _polish_one_chunk(
-        task_item: Tuple[int, int, str, str, str], number_problem: str = ""
+        task_item: Tuple[int, int, str, str, str], number_problem: str = "", foreign_words: str = ""
     ) -> Tuple[int, int, Optional[str], str]:
         p_idx, c_idx, src_chunk, tgt_chunk, prev_tail_c = task_item
         prompt_parts: List[str] = []
@@ -811,6 +811,12 @@ def run_literary_copy_editor_pass(
             prompt_parts.append(
                 f"<rejected_attempt>\nAn earlier translation of this page failed the number check. {number_problem}. "
                 "Translate the page again. Keep each number that <source_text> writes in digits in digits, and add no other digits.\n"
+                "</rejected_attempt>"
+            )
+        if foreign_words:
+            prompt_parts.append(
+                "<rejected_attempt>\nAn earlier translation of this page had words in the letters of another language: "
+                f"{foreign_words}. Translate the page again and write those words in the target language.\n"
                 "</rejected_attempt>"
             )
         user_prompt = "\n\n".join(prompt_parts)
@@ -894,6 +900,9 @@ def run_literary_copy_editor_pass(
             c_cov_bad = (base_wc >= 15) and (cov_ratio < 0.55 or cov_ratio > 2.0)
             if not is_target_script_clean(cleaned_cand, target_lang):
                 return p_idx, c_idx, "__SAFETY_REJECTED__", "wrong_script"
+            foreign = words_in_foreign_letters(src_chunk, cleaned_cand, target_lang)
+            if foreign and not foreign_words and not number_problem:
+                return _polish_one_chunk(task_item, foreign_words=", ".join(foreign[:10]))
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, ""
             if c_num_bad and not c_cov_bad:
@@ -1061,6 +1070,13 @@ def run_literary_copy_editor_pass(
                 trans = cleaned_final
                 p_copy["translated_text"] = trans
                 q_after = score_human_readability(orig, trans, target_lang=target_lang)
+        foreign = [] if p_copy.get("is_human_locked") else words_in_foreign_letters(orig, trans, target_lang)
+        p_copy.pop("foreign_words", None)
+        if foreign:
+            p_copy["foreign_words"] = foreign[:10]
+            p_copy["needs_manual_review"] = True
+            p_copy["manual_review_reason"] = "foreign_letters"
+            manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
         p_copy["readability_score"] = q_after["score"]
         p_copy["readability_grade"] = q_after["grade"]
         p_copy["readability_flags"] = q_after["flags"]

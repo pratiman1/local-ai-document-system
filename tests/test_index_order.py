@@ -328,3 +328,8 @@ def test_entry_whose_two_lines_were_translated_far_apart_is_whole_again():
     match = match_index([(1, e) for e in entries], {1: text})
     assert match.texts == ["नहर, 7, 9।", "दीपक बनाने वाले और रखवाले मीनार, 65।", "नदी, 12, 40।"]
     assert match.rest[1] == []
+
+
+def test_letter_above_the_entries_is_not_taken_for_the_title():
+    entries = [(9, IndexEntry("Canal, 7", lines=["Canal, 7"]))]
+    assert match_index(entries, {9: "सूचकांक\nए.\nनहर, 7"}).rest == {9: ["सूचकांक"]}
