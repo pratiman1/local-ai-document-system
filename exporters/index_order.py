@@ -155,11 +155,6 @@ def match_translations(entries: Sequence[IndexEntry], page_text: str) -> Tuple[L
             found[i] = same[0]
             if same[0] in left:
                 left.remove(same[0])
-    for i, entry in enumerate(entries):
-        start = _first_pages(entry.text)
-        # Numbers that run over a page break are read together with the running header above them.
-        if not found[i] and start and any(_first_pages(ln) == start and ln[0].isdigit() for ln in page_text.splitlines() if ln):
-            found[i] = entry.text[len(entry.heading) :].strip(" ,")
     for i, (entry, text) in enumerate(zip(entries, found)):
         # The numbers of the source are right, whatever the translation did to them.
         if text and number_run(text) != number_run(entry.text):

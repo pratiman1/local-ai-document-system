@@ -2,6 +2,7 @@
 
 from exporters.index_order import IndexEntry, match_translations
 from exporters.universal_exact_exporter import _without_printed_numbers
+from extractors.index_pages import _drop_running_header
 
 
 def _region(rid, text):
@@ -31,3 +32,14 @@ def test_page_numbers_that_wrap_stay_with_their_entry():
     entries = [_entry("Jihad, 237, 246, 278."), _entry("Jinn, 24, 104.")]
     found, _ = match_translations(entries, "جہاد، 237، 246،\n278۔\nجن، 24، 104۔")
     assert found == ["جہاد، 237، 246، 278۔", "جن، 24، 104۔"]
+
+
+def test_a_running_header_is_not_the_heading_of_numbers_that_run_over():
+    def line(text, x, bottom):
+        return {"text": text, "bbox": (x, bottom - 10, x + 100, bottom)}
+
+    left = [line("302", 118, 145), line("222, 261, 262,", 143, 165)]
+    right = [line("Almighty God in Islam", 371, 145), line("161, 162, 179,", 329, 165)]
+    _drop_running_header([left, right], 16.0)
+    assert [ln["text"] for ln in right] == ["161, 162, 179,"]
+    assert [ln["text"] for ln in left] == ["222, 261, 262,"]
