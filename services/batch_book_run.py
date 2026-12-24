@@ -23,6 +23,7 @@ from services.batch_book_pipeline import (
     BookBatch,
     SayFn,
     finish_in_cloud,
+    incomplete_pdf_pages,
     prepare_sources,
     report_row,
     translate_all,
@@ -289,8 +290,10 @@ def run_batch_from_screen(
             except Exception as exc:
                 problem = f"{type(exc).__name__}: {exc}"[:300]
         for lang in batch.languages:
-            has_file = bool((printed.get(lang) or {}).get("exact_copy_artifact"))
-            rows.append(report_row(batch, book, lang, printed=has_file, problem=problem))
+            edition = printed.get(lang) or {}
+            pdf = edition.get("exact_copy_artifact") or {}
+            pdf_pages = incomplete_pdf_pages(pdf, edition.get("pages") or ())
+            rows.append(report_row(batch, book, lang, printed=bool(pdf), problem=problem, pdf_pages=pdf_pages))
         write_report(batch, rows)
     if not first:
         raise RuntimeError(f"No book could be printed. First problem: {rows[0]['problem'] or 'unknown'}")

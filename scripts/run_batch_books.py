@@ -83,8 +83,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise RuntimeError(result.get("error") or "the text could not be read")
         return result["pages"]
 
-    def render(source_pdf: Path, filename: str, pages: List[Dict[str, Any]], lang: str) -> bytes:
-        artifact = build_universal_exact_copy(
+    def render(source_pdf: Path, filename: str, pages: List[Dict[str, Any]], lang: str) -> Dict[str, Any]:
+        return build_universal_exact_copy(
             original_filename=filename,
             original_file_bytes=source_pdf.read_bytes(),
             source_pdf_path=str(source_pdf),
@@ -94,7 +94,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             doc_stem=Path(filename).stem,
             tenant_id=ctx.tenant_id,
         )
-        return bytes(artifact.get("bytes") or b"")
 
     with batch.only_run(), tenant_job_scope(ctx):
         prepare_sources(batch, read_pages, say)

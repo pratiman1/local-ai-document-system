@@ -83,7 +83,7 @@ def batch(tmp_path):
 
 
 def _render(_source, _name, pages, _lang):
-    return b"%PDF " + " ".join(p["translated_text"] for p in pages).encode()
+    return {"bytes": b"%PDF " + " ".join(p["translated_text"] for p in pages).encode()}
 
 
 def _statuses(batch):
@@ -171,6 +171,17 @@ def test_a_page_with_only_a_number_does_not_keep_a_book_open(tmp_path):
     prepare_sources(batch, lambda path: [*_read(path), {"page_number": 2, "text": "42"}], quiet)
     translate_all(batch, _Model(), quiet)
     assert set(_statuses(batch).values()) == {"ready"}
+
+
+@pytest.mark.parametrize("found", ["truncated_pages", "missing_text_pages", "very_small_type_pages"])
+def test_a_book_whose_pdf_lost_text_is_never_called_ready(batch, found):
+    translate_all(batch, _Model(), quiet)
+    rows = write_books(batch, lambda *a: {**_render(*a), found: [2] if a[1] == "a.pdf" else []}, quiet)
+    for row in rows:
+        whole = row["book"] != "a.pdf"
+        assert (row["status"], row["open_pages"]) == (("ready", "") if whole else ("needs review", "2"))
+        assert whole or (row["score"] <= 84 and "PDF on page(s) 2" in row["problem"])
+    assert {p.name[:1] for p in (batch.root / "output" / "ready").iterdir()} == {"b"}
 
 
 def test_a_book_with_an_open_page_is_never_called_ready(batch):

@@ -145,6 +145,26 @@ def test_every_book_reaches_the_library_in_every_language(job):
     assert fractions == sorted(fractions) and all(event.page_number is None for event in job.seen)
 
 
+@pytest.mark.parametrize("found", ["truncated_pages", "pdf_problem"])
+def test_a_library_book_whose_pdf_lost_text_is_not_reported_ready(job, monkeypatch, found):
+    print_all = web_app.run_multilang_processing_stages
+
+    def loses_text(**options):
+        result = print_all(**options)
+        if options["original_filename"] == "a.pdf":
+            hindi = result["languages"]["hin"]
+            if found == "truncated_pages":
+                hindi["exact_copy_artifact"][found] = [2]
+            else:
+                hindi["pages"][1][found] = "pdf_very_small_type"
+        return result
+
+    monkeypatch.setattr(web_app, "run_multilang_processing_stages", loses_text)
+    job.run()
+    report = _report(job)
+    assert report.pop(("a.pdf", "hin")) == "needs review" and set(report.values()) == {"ready"}
+
+
 def test_choosing_the_same_books_again_pays_for_nothing_twice(job):
     job.run()
     asked = len(job.model.asked)

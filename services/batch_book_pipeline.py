@@ -423,11 +423,32 @@ def finish_in_cloud(
 # ---- 4. finished books ----
 
 
-def report_row(batch: BookBatch, book: Book, lang: str, *, printed: bool, problem: str) -> Dict[str, Any]:
-    """One line of the report. A book is only `ready` when it was printed and every page passed every check."""
+def incomplete_pdf_pages(pdf: Dict[str, Any], pages: Sequence[Dict[str, Any]] = ()) -> List[int]:
+    """
+    Pages whose text is missing, cut or too small in the finished PDF, from what the PDF export returned
+    and from the pages it marked.
+    """
+    found = {int(p["page_number"]) for p in pages if p.get("pdf_problem")}
+    for key in ("truncated_pages", "missing_text_pages", "very_small_type_pages"):
+        found.update(int(number) for number in pdf.get(key) or ())
+    return sorted(found)
+
+
+def report_row(
+    batch: BookBatch, book: Book, lang: str, *, printed: bool, problem: str, pdf_pages: Sequence[int] = ()
+) -> Dict[str, Any]:
+    """
+    One line of the report. A book is only `ready` when every page passed every check and is complete in the
+    PDF. `pdf_pages` are the pages that are not (see `incomplete_pdf_pages`).
+    """
     saved = batch.translation(book, lang)
     pages = saved["pages"]
-    waiting = open_pages(pages)
+    for page in pages:
+        if int(page["page_number"]) in pdf_pages:
+            page.update(needs_manual_review=True, manual_review_reason="pdf_missing_text")
+    waiting = sorted({*open_pages(pages), *pdf_pages})
+    if pdf_pages and not problem:
+        problem = f"Text is missing, cut or very small in the PDF on page(s) {', '.join(map(str, pdf_pages))}"
     if not any(p.get("translated_text") for p in pages):
         status = "not translated"
     elif not printed:
@@ -458,11 +479,11 @@ def write_report(batch: BookBatch, rows: Sequence[Dict[str, Any]]) -> Path:
 
 
 def write_books(
-    batch: BookBatch, render: Callable[[Path, str, List[Dict[str, Any]], str], bytes], say: SayFn = print
+    batch: BookBatch, render: Callable[[Path, str, List[Dict[str, Any]], str], Dict[str, Any]], say: SayFn = print
 ) -> List[Dict[str, Any]]:
     """
     Writes one PDF for each book and language and `report.csv`, which has a row for every pair.
-    `render(source_pdf, filename, pages, language)` returns the PDF.
+    `render(source_pdf, filename, pages, language)` returns the result of the PDF export.
     """
     output = batch.root / "output"
     rows: List[Dict[str, Any]] = []
@@ -474,15 +495,16 @@ def write_books(
             leaf = f"{sanitize_stem(Path(book.filename).stem)}_{book.book_id[:6]}_{lang}.pdf"
             for folder in ("ready", "needs_review"):
                 (output / folder / leaf).unlink(missing_ok=True)
-            content, problem = b"", source_problem
+            content, problem, pdf_pages = b"", source_problem, []
             if not problem and any(p.get("translated_text") for p in pages):
                 try:
-                    content = render(batch.source_path(book), book.filename, pages, lang)
+                    pdf = render(batch.source_path(book), book.filename, pages, lang)
+                    content, pdf_pages = bytes(pdf.get("bytes") or b""), incomplete_pdf_pages(pdf)
                     if not content.startswith(b"%PDF"):
                         raise ValueError("the result is not a PDF")
                 except Exception as exc:
-                    content, problem = b"", f"{type(exc).__name__}: {exc}"[:300]
-            row = report_row(batch, book, lang, printed=bool(content), problem=problem)
+                    content, problem, pdf_pages = b"", f"{type(exc).__name__}: {exc}"[:300], []
+            row = report_row(batch, book, lang, printed=bool(content), problem=problem, pdf_pages=pdf_pages)
             if content:
                 target = output / row["status"].replace(" ", "_") / leaf
                 target.parent.mkdir(parents=True, exist_ok=True)
