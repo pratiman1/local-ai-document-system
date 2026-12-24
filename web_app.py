@@ -124,6 +124,13 @@ from services.auth_db import (
     require_admin,
 )
 from services.background_job_runner import BackgroundJobRunner, get_default_background_job_runner
+from services.book_quality_state import (
+    describe_open_pages,
+    mark_not_polished,
+    open_page_numbers,
+    page_state,
+    summarize_book_quality,
+)
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.cloud_advisor import recommend_cloud_infra
 from services.email_service import EmailConfigError, build_email_sender, is_smtp_configured
@@ -1832,7 +1839,7 @@ def normalize_hydrated_multi_bundle(
             lb.setdefault("step_translation_checked", True)
             lb.setdefault("step_grammar_checked", True)
             lb.setdefault("step_aligned_to_input", True)
-            lb.setdefault("step_human_polished", True)
+            lb.setdefault("step_human_polished", not open_page_numbers(lb.get("pages") or []))
             lb.setdefault("proofreading_complete", True)
             for _pg_h in (lb.get("pages") or []):
                 if isinstance(_pg_h, dict) and str(_pg_h.get("translated_text") or "").strip():
@@ -2135,9 +2142,11 @@ def run_multilang_processing_stages(
                     or str(quality_mode or "").strip().lower() == "publisher_human"
                 )
                 if _want_pub_trans and _pgs_b:
+                    _pt_res = None
                     try:
                         from services.publishing_pipeline import (
                             DEFAULT_FRONTIER_LITERARY_MODEL as _DEF_FR_M,
+                            apply_polish_result_to_payload as _apply_polish_result,
                             run_literary_copy_editor_pass as _run_pub_trans,
                         )
                         from services.terminology_store import get_terminology_store as _get_ts_b
@@ -2160,7 +2169,8 @@ def run_multilang_processing_stages(
                             max_workers=10,
                         )
                         _pgs_b = list(_pt_res.get("pages") or _pgs_b)
-                        _ed_pl["pages"] = _pgs_b
+                        # The worker scored the draft before this polish ran, so its summary is out of date.
+                        _apply_polish_result(_ed_pl, _pt_res)
                         if _draft_p and Path(_draft_p).is_file():
                             import json as _json_pt
                             atomic_write_bytes(
@@ -2183,6 +2193,9 @@ def run_multilang_processing_stages(
                             if _rb_art and _rb_art.get("bytes"):
                                 atomic_write_bytes(Path(_deliv_p), bytes(_rb_art["bytes"]))
                     except Exception as _pt_exc:
+                        if _pt_res is None:
+                            for _pg_b in _pgs_b:
+                                mark_not_polished(_pg_b)
                         from services.runtime_incident_store import record_runtime_incident as _rec_pt
                         _rec_pt("web_app", "post_handoff_publisher_transcreation", _pt_exc, context=f"{ctx.job_id}:{_tl_b}", severity="warning")
                 _deliv_bytes = Path(_deliv_p).read_bytes() if _deliv_p and Path(_deliv_p).is_file() else b""
@@ -3019,6 +3032,7 @@ def run_multilang_processing_stages(
                             export_pages_dict[_apn]["translated_text"] = _ap["translated_text"]
                     publishing_quality_summary = {
                         "average_readability_score": pub_qual["average_readability_score"],
+                        "text_readability_score": pub_qual["text_readability_score"],
                         "polished_pages": pub_qual["polished_pages"],
                         "flagged_pages": pub_qual["flagged_pages"],
                         "ocr_repairs": ocr_clean_res["ocr_repairs"],
@@ -3069,7 +3083,7 @@ def run_multilang_processing_stages(
                             "step_translation_checked": True,
                             "step_grammar_checked": True,
                             "step_aligned_to_input": True,
-                            "step_human_polished": True,
+                            "step_human_polished": pub_qual["book_quality"]["is_ready"],
                             "pages": aligned_pages,
                         }
                         atomic_write_bytes(
@@ -4214,6 +4228,7 @@ def set_page_approval(
     for p in pages:
         if int(p.get("page_number", 0)) == int(page_number):
             p["approved"] = bool(approved)
+            p["review_approved"] = bool(approved)
             found = True
             break
     if not found:
@@ -4241,6 +4256,7 @@ def reset_page_to_original(
             p["translated_text"] = baseline
             p["edited"] = False
             p["approved"] = False
+            p["review_approved"] = False
             exp_entry = export_dict.setdefault(str(pn), {"page_number": pn, "translated_text": baseline})
             exp_entry["translated_text"] = baseline
             return p
@@ -6241,6 +6257,7 @@ def _render_word_studio_tab(
                         if st.button(f"↩️ Revert Page {_dpn} to Pre-Pipeline Text", key=f"studio_revert_pg_{_lk_top}_{_dpn}"):
                             _diff_pg["translated_text"] = str(_diff_pg.get("pre_pipeline_text") or "")
                             _diff_pg["literary_polished"] = False
+                            mark_not_polished(_diff_pg)
                             _sync_bundle_state()
                             st.success(f"Reverted Page {_dpn} cleanly.")
                             st.rerun()
@@ -6782,6 +6799,8 @@ def _render_word_studio_tab(
             return f"Page {pn}"
         sc = pg.get("readability_score")
         sc_tag = f" · {int(sc)}/100" if sc is not None else ""
+        if page_state(pg) != "ok":
+            return f"⚠️ Page {pn} (Needs Review)"
         if pg.get("approved"):
             return f"✅ Page {pn} (Approved{sc_tag})"
         if sc is not None and int(sc) < 85:
@@ -6937,7 +6956,7 @@ def _render_word_studio_tab(
                 label_visibility="collapsed",
             )
         with tb5:
-            cur_approved = bool(cur_page.get("approved", False))
+            cur_approved = bool(cur_page.get("approved", False)) and page_state(cur_page) == "ok"
             _approve_btn_lbl = (
                 "✅ Approved (Undo)"
                 if cur_approved
@@ -14373,11 +14392,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 first_pq = (multi_bundle["languages"].get(avail_langs[0]) or {}).get("publishing_quality") if avail_langs else None
                 if first_pq:
+                    # From the pages, not the saved summary: older books saved a score that ignored failed polish.
+                    first_bq = summarize_book_quality((multi_bundle["languages"].get(avail_langs[0]) or {}).get("pages") or [])
                     q_c1, q_c2, q_c3, q_c4 = st.columns(4)
-                    q_c1.metric("🏆 Readability Score", f"{first_pq.get('average_readability_score', 100)} / 100", f"{first_pq.get('polished_pages', 0)} AI-polished")
-                    q_c2.metric("⚠️ Pages Flagged (<80)", str(first_pq.get("flagged_pages", 0)), "Review in Studio")
+                    q_c1.metric("🏆 Book Quality Score", f"{first_bq['book_score']} / 100", f"{first_bq['polished_pages']} of {first_bq['total_pages']} pages AI-polished", delta_color="off")
+                    q_c2.metric("⚠️ Pages Not Ready", str(len(first_bq["open_pages"])), "Review in Studio", delta_color="off")
                     q_c3.metric("🧹 OCR & Dup Repairs", str(int(first_pq.get("ocr_repairs", 0)) + int(first_pq.get("duplicate_lines_removed", 0)) + int(first_pq.get("headers_removed", 0))), "Pre-translation")
                     q_c4.metric("📖 Book Bible Terms", str(first_pq.get("book_bible_terms", 0)), "Locked entities")
+                    if first_bq["open_pages"]:
+                        st.warning(describe_open_pages(first_bq))
 
                 # Priority 2: 1-Click Exportable Quality, Alignment & Human Sign-Off Report (.html)
                 if avail_langs:

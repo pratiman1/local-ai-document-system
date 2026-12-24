@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from services.book_quality_benchmark import run_book_deliverable_benchmark
+from services.book_quality_state import open_page_numbers
 from services.first_time_right_gate import (
     auto_heal_flagged_pages,
     build_first_time_right_scorecard,
@@ -197,7 +198,8 @@ def run_strict_studio_rework_orchestrator(
 
     # ---- Gate 7: Final Publication Readiness Verdict ----
     has_hard_fail = any(g["status"] == "FAIL" for g in checklist)
-    pub_ready = (not has_hard_fail) and (bm_score >= float(min_publication_score))
+    open_pages = open_page_numbers(pages)
+    pub_ready = (not has_hard_fail) and (bm_score >= float(min_publication_score)) and not open_pages
     checklist.append({
         "gate_id": "G7_PUBLICATION_VERDICT",
         "label": "7. Final Publication Readiness Verdict",

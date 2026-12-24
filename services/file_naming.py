@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from services.book_quality_state import open_page_numbers
+
 # Complete ISO 639-1 / BCP-47 mapping for all 22 scheduled Indian languages + world languages
 ISO_LANG_MAP: Dict[str, str] = {
     "eng": "EN",
@@ -177,9 +179,10 @@ def resolve_stage_token(
 
     b = bundle or {}
     bm = b.get("benchmark_report")
-    if isinstance(bm, dict) and bm.get("passed"):
+    has_open_pages = bool(open_page_numbers(b.get("pages") or []))
+    if isinstance(bm, dict) and bm.get("passed") and not has_open_pages:
         return "HUMAN-CERTIFIED"
-    if b.get("step_human_polished") and b.get("step_grammar_checked") and b.get("step_aligned_to_input"):
+    if not has_open_pages and b.get("step_human_polished") and b.get("step_grammar_checked") and b.get("step_aligned_to_input"):
         return "HUMAN-CERTIFIED"
     if b.get("proofreading_complete") or b.get("step_aligned_to_input") or b.get("step_grammar_checked"):
         return "PROOFREAD"

@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from config.languages import SUPPORTED_LANGUAGES
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.local_ai_formatter import fix_indic_punctuation_and_spacing
+from services.number_fidelity import compare_numbers
 from services.originality_audit import compute_burstiness, detect_mt_patterns
 
 # Common literal English->Hindi/Indic calques that LLMs immediately spot as MT
@@ -349,9 +350,7 @@ def audit_page_human_authenticity(
             })
 
     # 5. Factual & numeric fidelity against source (normalize localized Indic digits first)
-    src_nums = set(_NUM_RE.findall(_normalize_digits_ascii(src)))
-    tgt_nums = set(_NUM_RE.findall(_normalize_digits_ascii(tgt)))
-    missing_nums = sorted(n for n in src_nums if n not in tgt_nums)
+    missing_nums = compare_numbers(src, tgt, target_lang=target_lang).missing
     if missing_nums:
         issues.append({
             "signal": "factual_numbers",

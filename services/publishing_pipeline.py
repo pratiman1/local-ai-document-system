@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 from config.language_profiles import get_language_profile
 from config.languages import SUPPORTED_LANGUAGES
+from services.book_quality_state import mark_not_polished, mark_polished, summarize_book_quality
 from services.front_matter_guard import (
     postclean_front_matter_translation,
     preclean_front_matter_source,
@@ -599,6 +600,8 @@ def run_literary_copy_editor_pass(
       - `mode="all_pages"`     : Polishes every page concurrently using sliding context tails.
     Every LLM rewrite is verified via `EnhanceSafetyChecker` + sentence parity; any failed
     or safety-rejected chunk is flagged `needs_manual_review = True` (never silently dropped).
+    A page that was due for polish but never reached the model gets `polish_status = "not_polished"`.
+    `average_readability_score` is the book score: open pages lower it (see `book_quality_state`).
     """
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
@@ -672,16 +675,19 @@ def run_literary_copy_editor_pass(
         trans = str(p_copy.get("translated_text") or "")
         q_before = score_human_readability(orig, trans, target_lang=target_lang)
         pre_scores.append(q_before)
-        if not llm_ready or bool(p_copy.get("is_human_locked")) or not (trans.strip() or (is_pub_trans and orig.strip())):
+        if bool(p_copy.get("is_human_locked")) or not (trans.strip() or (is_pub_trans and orig.strip())):
             continue
         if norm_mode in ("all_pages", "publisher_transcreation"):
             candidate_polish_items.append((q_before["score"], i, orig, trans, draft_tails[i]))
-        elif norm_mode == "smart_flagged":
+        else:
             calque_cnt = len(detect_mt_patterns([{"id": str(i + 1), "source": orig, "target": trans}]))
             dropped_cnt = len(audit_page_sentence_parity(orig, trans, target_lang=target_lang)["dropped_source_indices"])
             if q_before["score"] < int(quality_threshold) or calque_cnt > 0 or dropped_cnt > 0:
                 priority_score = q_before["score"] - (calque_cnt * 6) - (dropped_cnt * 15)
                 candidate_polish_items.append((priority_score, i, orig, trans, draft_tails[i]))
+    due_for_polish = {it[1] for it in candidate_polish_items}
+    if not llm_ready or norm_mode == "off":
+        candidate_polish_items = []
 
     if norm_mode == "smart_flagged" and max_polish_pages > 0 and len(candidate_polish_items) > int(max_polish_pages):
         candidate_polish_items.sort(key=lambda it: (it[0], it[1]))
@@ -779,7 +785,7 @@ def run_literary_copy_editor_pass(
         if is_pub_trans:
             # In publisher_transcreation mode allow natural human sentence merging/splitting
             # and restoring numbers from precleaned English `<source_text>`; reject dropped or
-            # >2 hallucinated numbers, safety failures, and word-count ratio outside [0.55, 2.0].
+            # invented numbers, safety failures, and word-count ratio outside [0.55, 2.0].
             c_num_bad = any(
                 ("Number mismatch" in f or "Unmatched new numbers" in f)
                 for f in c_safety.get("flags", [])
@@ -854,15 +860,13 @@ def run_literary_copy_editor_pass(
                 page_safety_ref = trans_i
                 page_safety_enh = merged_cand
             safety = EnhanceSafetyChecker.check_safety(
-                source_text=page_safety_ref,
+                source_text=page_safety_ref if is_pub_trans else _strip_standalone_folio_lines(orig_i),
                 current_text=page_safety_ref,
                 enhanced_text=page_safety_enh,
                 target_lang=target_lang,
             )
-            num_corrupted = (
-                any(("Number mismatch" in f or "Unmatched new numbers" in f) for f in safety.get("flags", []))
-                if is_pub_trans
-                else any("Number mismatch" in f for f in safety.get("flags", []))
+            num_corrupted = any(
+                ("Number mismatch" in f or "Unmatched new numbers" in f) for f in safety.get("flags", [])
             )
             if safety.get("is_valid") and not num_corrupted and merged_cand:
                 polish_results[i] = (merged_cand, any_rejected_c, reason_summary)
@@ -871,7 +875,6 @@ def run_literary_copy_editor_pass(
 
     out_pages: List[Dict[str, Any]] = []
     polished_count = 0
-    flagged_count = 0
     safety_rejected_count = 0
     manual_review_needed_pages: List[int] = []
 
@@ -890,9 +893,16 @@ def run_literary_copy_editor_pass(
             if rsn_txt and not p_copy.get("is_human_locked"):
                 p_copy["needs_manual_review"] = True
                 p_copy["manual_review_reason"] = rsn_txt
+                p_copy["polish_status"] = "partly_polished" if acc_txt else "not_polished"
                 manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
+            elif acc_txt:
+                mark_polished(p_copy)
             q_after = score_human_readability(orig, trans, target_lang=target_lang)
         else:
+            if i in due_for_polish:
+                mark_not_polished(p_copy)
+            elif p_copy.get("polish_status") == "not_polished":
+                p_copy.pop("polish_status")  # an earlier run wanted to polish it, this one does not
             q_after = pre_scores[i]
         if norm_mode != "off" and not p_copy.get("is_human_locked") and trans.strip():
             cleaned_final = postclean_front_matter_translation(
@@ -908,14 +918,9 @@ def run_literary_copy_editor_pass(
         p_copy["readability_score"] = q_after["score"]
         p_copy["readability_grade"] = q_after["grade"]
         p_copy["readability_flags"] = q_after["flags"]
-        if q_after["score"] < int(quality_threshold):
-            flagged_count += 1
         out_pages.append(p_copy)
 
-    avg_score = round(
-        sum(int(p.get("readability_score", 0)) for p in out_pages) / max(1, len(out_pages)),
-        1,
-    )
+    book_quality = summarize_book_quality(out_pages)
     human_review_pages = sorted(
         set(
             int(p.get("page_number", idx + 1))
@@ -923,12 +928,15 @@ def run_literary_copy_editor_pass(
             if int(p.get("readability_score", 100)) < int(quality_threshold)
         )
         | set(manual_review_needed_pages)
+        | set(book_quality["open_pages"])
     )
     return {
         "pages": out_pages,
-        "average_readability_score": avg_score,
+        "average_readability_score": book_quality["book_score"],
+        "text_readability_score": book_quality["text_score"],
+        "book_quality": book_quality,
         "polished_pages": polished_count,
-        "flagged_pages": flagged_count,
+        "flagged_pages": len(human_review_pages),
         "safety_rejected": safety_rejected_count,
         "mode_used": norm_mode,
         "llm_available": llm_ready,
@@ -937,3 +945,16 @@ def run_literary_copy_editor_pass(
         "human_review_pages": human_review_pages,
         "manual_review_needed_pages": sorted(set(manual_review_needed_pages)),
     }
+
+
+def apply_polish_result_to_payload(payload: Dict[str, Any], polish_result: Dict[str, Any]) -> None:
+    """Puts the pages of a later polish pass, and the score that belongs to them, into a saved book."""
+    payload["pages"] = polish_result["pages"]
+    payload["publishing_quality"] = {
+        **(payload.get("publishing_quality") or {}),
+        **{
+            key: polish_result[key]
+            for key in ("average_readability_score", "text_readability_score", "polished_pages", "flagged_pages")
+        },
+    }
+    payload["step_human_polished"] = polish_result["book_quality"]["is_ready"]

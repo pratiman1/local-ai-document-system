@@ -32,6 +32,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config.languages import SUPPORTED_LANGUAGES
+from services.book_quality_state import OK, mark_not_polished, mark_polished, page_state, summarize_book_quality
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.offline_enhancer import OfflineEnhancer
 from services.proofreading_suggester import generate_offline_suggestions
@@ -1121,17 +1122,18 @@ def humanize_literary_entire_book(
         f"STRICTLY preserve all facts, numbers, dates, names, and paragraph structure from the source.{bible_clause} "
         "Do NOT add new facts or commentary. Return ONLY the polished page text."
     )
-    def _hum_page_worker(pg_h: Dict[str, Any]) -> Optional[Tuple[str, str, bool]]:
+    # The last item is True for an accepted AI polish, False for a failed one, None when none was needed.
+    def _hum_page_worker(pg_h: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[bool]]]:
         orig_h = str(pg_h.get("original_text") or "").strip()
         trans_h = str(pg_h.get("translated_text") or "").strip()
         if not trans_h or pg_h.get("is_human_locked"):
             return None
-        if skip_clean_pages:
+        if skip_clean_pages and page_state(pg_h) == OK:
             det_clean = fix_indic_punctuation_and_spacing(trans_h, target_lang=target_lang)
             if _is_page_already_publication_clean(
                 orig_h, det_clean, target_lang=target_lang, threshold=clean_score_threshold
             ):
-                return trans_h, det_clean, False
+                return trans_h, det_clean, None
         user_p = f"Source:\n{orig_h}\n\nDraft {lang_name} Translation:\n{trans_h}" if orig_h else trans_h
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
@@ -1165,12 +1167,15 @@ def humanize_literary_entire_book(
             continue
         trans, new_txt, was_llm = h_out
         if was_llm:
+            mark_polished(pg)
             if new_txt != trans:
                 pg["translated_text"] = new_txt
                 pg["literary_polished"] = True
                 polished += 1
             llm_pages += 1
         else:
+            if was_llm is False:
+                mark_not_polished(pg)
             if new_txt != trans:
                 pg["translated_text"] = new_txt
                 polished += 1
@@ -1206,14 +1211,15 @@ def compute_book_quality_scorecard(bundle: Dict[str, Any]) -> Dict[str, Any]:
         score_human_readability(str(p.get("original_text") or ""), str(p.get("translated_text") or ""), target_lang=target_lang)["score"]
         for p in pages
     ]
-    avg_read = int(round(sum(scores) / float(max(1, len(scores)))))
+    book_quality = summarize_book_quality(pages, scores)
+    avg_read = int(round(book_quality["book_score"]))
     approved = sum(1 for p in pages if p.get("approved"))
 
     steps_done = {
         "translate": bool(bundle.get("step_translation_checked")),
         "grammar": bool(bundle.get("step_grammar_checked")),
         "align": bool(bundle.get("step_aligned_to_input")),
-        "humanize": bool(bundle.get("step_human_polished")),
+        "humanize": bool(bundle.get("step_human_polished")) and book_quality["is_ready"],
         "saved": bool(bundle.get("proofreading_complete")),
     }
     if not steps_done["translate"]:
@@ -1233,6 +1239,7 @@ def compute_book_quality_scorecard(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "total_pages": total,
         "human_readability": avg_read,
         "approved_pages": approved,
+        "book_quality": book_quality,
         "steps_done": steps_done,
         "next_step_key": nxt_k,
         "next_step_label": nxt_l,
@@ -1315,7 +1322,7 @@ def run_complete_book_ai_pipeline(
                 if not trans_p or pg_p.get("is_human_locked"):
                     continue
                 det_p = fix_indic_punctuation_and_spacing(trans_p, target_lang=target_lang)
-                if _is_page_already_publication_clean(
+                if page_state(pg_p) == OK and _is_page_already_publication_clean(
                     orig_p, det_p, target_lang=target_lang, threshold=clean_score_threshold
                 ):
                     pre_cleaned_by_idx[idx_p] = det_p
@@ -1378,12 +1385,12 @@ def run_complete_book_ai_pipeline(
                 except Exception:
                     pass
 
-        uni_by_idx: Dict[int, Optional[Tuple[str, str, bool]]] = {
+        uni_by_idx: Dict[int, Optional[Tuple[str, str, Optional[bool]]]] = {
             f_idx: u_out for f_idx, u_out in zip(flagged_indices, flagged_outs)
         }
         for c_idx, det_txt in pre_cleaned_by_idx.items():
             orig_tr_c = str(pages[c_idx].get("translated_text") or "").strip()
-            uni_by_idx[c_idx] = (orig_tr_c, det_txt, False)
+            uni_by_idx[c_idx] = (orig_tr_c, det_txt, None)
 
         for idx0, pg in enumerate(pages):
             u_out = uni_by_idx.get(idx0)
@@ -1391,12 +1398,15 @@ def run_complete_book_ai_pipeline(
                 continue
             trans, new_txt, accepted = u_out
             if accepted:
+                mark_polished(pg)
                 if new_txt != trans:
                     pg["translated_text"] = new_txt
                     pg["literary_polished"] = True
                     improved_n += 1
                 llm_n += 1
             else:
+                if accepted is False:
+                    mark_not_polished(pg)
                 if new_txt != trans:
                     pg["translated_text"] = new_txt
                     improved_n += 1

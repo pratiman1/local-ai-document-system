@@ -24,6 +24,8 @@ import unicodedata
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from services.number_fidelity import compare_numbers
+
 _INDIC_TARGET_LANGS = {
     "hin", "mar", "tam", "tel", "ben", "mal", "kan", "guj", "pan", "ori", "asm", "nep", "san", "urd",
     "hi", "mr", "ta", "te", "bn", "ml", "kn", "gu", "pa", "or", "as", "ne", "sa", "ur",
@@ -139,9 +141,7 @@ def evaluate_page_first_time_right(
         }
 
     # 1. Numeric fidelity
-    src_nums = set(_extract_numbers(src))
-    tgt_nums = set(_extract_numbers(tgt))
-    missing_nums = sorted(n for n in src_nums if n not in tgt_nums)
+    missing_nums = compare_numbers(src, tgt, target_lang=tlang).missing
     num_penalty = min(30.0, 12.0 * len(missing_nums))
     if missing_nums:
         issues.append(f"Dropped number(s): {', '.join(missing_nums[:5])}")

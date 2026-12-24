@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from services.admin_vault import write_secret_file_exclusive
+from services.book_quality_state import page_state
 from services.humanizer_engine import build_quality_signoff_report
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -140,6 +141,9 @@ def build_signoff_report_from_lang_bundle(
     for idx, p in enumerate(pages, start=1):
         pnum = int(p.get("page_number", idx))
         fl = int(p.get("fluency_score") or p.get("readability_score") or 95)
+        is_open = page_state(p) != "ok"
+        if is_open:
+            fl = min(fl, 60)
         reverted = int(p.get("humanizer_reverted") or 0)
         polished = int(p.get("humanizer_polished") or 0)
         act = "reverted_to_raw" if reverted > 0 else ("polished" if polished > 0 else "unchanged")
@@ -147,9 +151,9 @@ def build_signoff_report_from_lang_bundle(
             "block_id": f"page_{pnum}",
             "edit_action": act,
             "fluency_score": fl,
-            "needs_human_review": bool(reverted > 0 or fl < 80),
+            "needs_human_review": bool(reverted > 0 or fl < 80 or is_open),
             "human_review_reason": (
-                f"{reverted} paragraph(s) auto-reverted" if reverted > 0 else ("Fluency below 80" if fl < 80 else "")
+                f"{reverted} paragraph(s) auto-reverted" if reverted > 0 else ("Fluency below 80" if fl < 80 else ("AI polish failed or was rejected" if is_open else ""))
             ),
         })
     return build_quality_signoff_report(
