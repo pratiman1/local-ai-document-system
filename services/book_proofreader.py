@@ -18,9 +18,10 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from config.language_profiles import get_language_profile
+from services.book_style_guide import terms_for_page
 from services.enhance_safety_checker import EnhanceSafetyChecker
 
 # Returns (reply or None, reason for a failure).
@@ -37,6 +38,8 @@ class ProofreadResult:
     corrections: List[Dict[str, str]] = field(default_factory=list)
     missing_text: List[str] = field(default_factory=list)
     reason: str = ""
+    # 1 (hard to understand) to 5 (reads as if written in this language); None when it was not rated.
+    naturalness: Optional[int] = None
 
 
 def build_proofreader_prompt(target_lang: str, glossary: Optional[Dict[str, str]] = None) -> str:
@@ -46,19 +49,27 @@ def build_proofreader_prompt(target_lang: str, glossary: Optional[Dict[str, str]
         f"<translation> is the {profile.name} text about to be printed. Find only real errors in <translation>: "
         "spelling, wrong gender, number, case or verb agreement, wrong postpositions or suffixes, punctuation, "
         "repeated words, untranslated words, and words whose meaning contradicts <source_text>. "
+        "If you rate the naturalness 3 or lower, also correct the worst phrases, at most three, that no "
+        f"{profile.name} author would write because they copy the word order or an idiom of <source_text>. "
         f"{profile.grammar_checklist} "
-        "Do NOT change style, correct wording, names, numbers or dates. If the page is correct, return empty lists. "
-        'Return ONLY this JSON: {"corrections": [{"find": "...", "replace": "..."}], "missing": ["..."]}. '
+        "Do NOT change other correct wording, the tone, names, numbers or dates. If the page is correct, return empty lists. "
+        'Return ONLY this JSON: {"corrections": [{"find": "...", "replace": "..."}], "missing": ["..."], "naturalness": 4}. '
         '"find" is copied exactly from <translation>, with enough words around the error to occur only once. '
-        '"missing" lists sentences of <source_text> that <translation> leaves out completely.'
+        '"missing" lists sentences of <source_text> that <translation> leaves out completely. '
+        f'"naturalness" rates <translation> as a {profile.name} reader who never sees the source: 5 reads as if written '
+        "in the language, 4 good with a stiff phrase or two, 3 clear but recognisably translated, 2 stiff or "
+        "word-for-word in most sentences, 1 hard to understand. Lists, tables and title pages without prose get 5."
     )
     terms = [f"{s} => {t}" for s, t in list((glossary or {}).items())[:40] if s and t]
     if terms:
-        prompt += " Approved terms, never change them: " + "; ".join(terms) + "."
+        prompt += (
+            " Approved terms: never change them, and where <translation> uses another form, correct it to the approved "
+            "one with the right ending: " + "; ".join(terms) + "."
+        )
     return prompt
 
 
-def _parse_reply(reply: str) -> Optional[Dict[str, list]]:
+def _parse_reply(reply: str) -> Optional[Dict[str, Any]]:
     start, end = reply.find("{"), reply.rfind("}")
     if start < 0 or end < start:
         return None
@@ -68,8 +79,12 @@ def _parse_reply(reply: str) -> Optional[Dict[str, list]]:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("corrections"), list):
         return None
-    missing = data.get("missing")
-    return {"corrections": data["corrections"], "missing": missing if isinstance(missing, list) else []}
+    missing, rating = data.get("missing"), data.get("naturalness")
+    return {
+        "corrections": data["corrections"],
+        "missing": missing if isinstance(missing, list) else [],
+        "naturalness": rating if type(rating) is int and 1 <= rating <= 5 else None,
+    }
 
 
 def _is_small_and_exact(find: str, replace: str, text: str, locked_terms: Sequence[str]) -> bool:
@@ -118,7 +133,7 @@ def proofread_text(
             text = candidate
             applied.append({"find": find, "replace": replace})
     missing = [str(m).strip() for m in parsed["missing"] if str(m).strip()]
-    return ProofreadResult(text, True, applied, missing)
+    return ProofreadResult(text, True, applied, missing, naturalness=parsed["naturalness"])
 
 
 def proofread_pages(
@@ -127,9 +142,13 @@ def proofread_pages(
     target_lang: str,
     ask: AskFn,
     glossary: Optional[Dict[str, str]] = None,
+    guide_terms: Optional[Dict[str, str]] = None,
     max_workers: int = 10,
 ) -> Dict[int, ProofreadResult]:
-    """Proofreads `{page index: (source, translation)}`. Stops calling a provider that never answers."""
+    """
+    Proofreads `{page index: (source, translation)}`. Stops calling a provider that never answers.
+    `glossary` holds terms a person approved, `guide_terms` those of the book's style guide.
+    """
     lock = threading.Lock()
     state = {"answered": False, "failures": 0, "reason": ""}
 
@@ -147,7 +166,8 @@ def proofread_pages(
         return reply, reason
 
     def work(item: Tuple[str, str]) -> ProofreadResult:
-        return proofread_text(item[0], item[1], target_lang=target_lang, ask=guarded_ask, glossary=glossary)
+        terms = terms_for_page(item[0], approved=glossary, guide_terms=guide_terms)
+        return proofread_text(item[0], item[1], target_lang=target_lang, ask=guarded_ask, glossary=terms)
 
     if not items:
         return {}

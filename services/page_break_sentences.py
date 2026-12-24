@@ -1,0 +1,76 @@
+"""
+services/page_break_sentences.py
+--------------------------------
+Keeps a sentence whole that runs over a page break, so that it is translated once, by one request.
+
+Pages are translated side by side. When each page gets its own half of a sentence, the halves do not fit
+together: one is cut off, or both pages tell the whole sentence. Here the rest of the sentence moves to the
+page where it began.
+
+100% pure-Python: zero PySide6 and zero `ui/` imports.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, List, Mapping, Sequence, Tuple
+
+_MAX_REST_CHARS = 400
+_MIN_LINE_CHARS = 30
+_MAX_HEADER_CHARS = 80
+_SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)\]]*(?=\s|$)")
+_ENDS_SENTENCE_RE = re.compile(r"[.!?:;।॥۔][\"'”’)\]]*$")
+# "Dr. ", "H. Glenn", "pp. ": a full stop that does not end the sentence.
+_ABBREVIATION_RE = re.compile(r"(?:^|[\s(])(?:[A-Za-z]|Mr|Mrs|Ms|Dr|Prof|St|vs|etc|cf|pp|vol|no|e\.g|i\.e)\.$", re.IGNORECASE)
+_FOLIO_RE = re.compile(r"\d{1,4}")
+# "non-" at the end of a line and "Western" on the next one are one word that keeps its hyphen.
+_SPLIT_COMPOUND_RE = re.compile(r"(?<=[a-z])-[ \t]*\n[ \t]*(?=[A-Z])")
+
+
+def _split_header(text: str) -> Tuple[str, str]:
+    """The page number and running title at the top of a page, and the text below them."""
+    lines = text.splitlines(keepends=True)
+    top = [line.strip() for line in lines[:2]]
+    count = 0
+    if top and _FOLIO_RE.fullmatch(top[0]):
+        count = 1
+    elif len(top) == 2 and _FOLIO_RE.fullmatch(top[1]) and top[0][:1].isupper() and len(top[0]) <= _MAX_HEADER_CHARS:
+        count = 2
+    return "".join(lines[:count]), "".join(lines[count:])
+
+
+def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
+    """(what completes the last sentence of `text`, `next_text` without it); the first is empty when nothing moves."""
+    ending = re.sub(r"\n\s*\d{1,4}\s*$", "", text.rstrip())
+    last_lines = [line.strip() for line in ending.splitlines()[-2:]] or [""]
+    # The last line of a page may be short, but then a line of running text stands above it.
+    if max(map(len, last_lines)) < _MIN_LINE_CHARS or _ENDS_SENTENCE_RE.search(ending):
+        return "", next_text
+    header, body = _split_header(next_text.lstrip())
+    body = body.lstrip()
+    # A small letter is the sure sign of a continued sentence. A heading or a list entry starts with a capital.
+    if not re.match(r"[a-z]", body):
+        return "", next_text
+    for end in _SENTENCE_END_RE.finditer(body[: _MAX_REST_CHARS + 1]):
+        rest = body[: end.end()]
+        if _ABBREVIATION_RE.search(rest):
+            continue
+        remaining = body[end.end() :].lstrip()
+        # Numbers are compared page by page, so they stay where they are. A page must keep some text.
+        if any(ch.isdigit() for ch in rest) or not remaining:
+            return "", next_text
+        return rest, header + remaining
+    return "", next_text
+
+
+def sources_with_whole_sentences(pages: Sequence[Mapping[str, Any]]) -> List[str]:
+    """The `original_text` of each page for translation. The pages themselves are not changed."""
+    texts = [_SPLIT_COMPOUND_RE.sub("-", str(p.get("original_text") or "")) for p in pages]
+    for i in range(len(texts) - 1):
+        if pages[i].get("is_human_locked") or pages[i + 1].get("is_human_locked"):
+            continue
+        rest, remaining = _rest_of_sentence(texts[i], texts[i + 1])
+        if rest:
+            texts[i] = re.sub(r"\n\s*\d{1,4}\s*$", "", texts[i].rstrip()) + "\n" + rest
+            texts[i + 1] = remaining
+    return texts

@@ -2013,6 +2013,11 @@ def run_multilang_processing_stages(
         if controller is not None and not controller.wait_if_paused_or_cancelled():
             raise JobCancelledByUser("Conversion stopped by user.")
 
+    def _style_guide_path(target: str) -> Path:
+        """Next to the finished book, so that continuing or repeating it keeps the same names and tone."""
+        folder = resolve_within(storage_manager.get_tenant_root(ctx), "books", clean_book_ctx, target)
+        return folder / "style_guide.json"
+
     def _emit(
         frac: float,
         msg: str,
@@ -2233,6 +2238,7 @@ def run_multilang_processing_stages(
                             domain_profile=domain_profile,
                             glossary=_gloss_b,
                             check_cancelled=_check_ctrl,
+                            guide_path=_style_guide_path(_tl_b),
                         )
                         _pgs_b = list(_pt_res.get("pages") or _pgs_b)
                         # The worker scored the draft before this polish ran, so its summary is out of date.
@@ -2590,6 +2596,7 @@ def run_multilang_processing_stages(
                     glossary=glossary,
                     on_pages_done=_pages_done,
                     check_cancelled=_check_ctrl,
+                    guide_path=_style_guide_path(target),
                 )
             except CloudTranslationUnavailable as exc:
                 raise RuntimeError(
@@ -5752,7 +5759,6 @@ def _render_bg_tracker_body(
                         key=f"bg_cta_switch_retry_{latest['job_id']}",
                     ):
                         st.session_state["_pending_translation_model_id"] = _best_alt["model_id"]
-                        st.session_state["sidebar_auto_select_model"] = False
                         st.session_state.pop("_preflight_selected_primary_model", None)
                         st.session_state.pop("pf_dialog_primary_model", None)
                         st.session_state["dismissed_bg_err_id"] = latest["job_id"]
@@ -10387,7 +10393,6 @@ def _render_admin_governance_tab(
             if st.button("✅ Apply Selected Model", type="primary", width="stretch", key="gov_apply_model_btn"):
                 st.session_state["gov_applied_translation_model"] = _pick_apply
                 st.session_state["_pending_selected_translation_model_id"] = _pick_apply
-                st.session_state["sidebar_auto_select_model"] = False
                 st.session_state.pop("_preflight_selected_primary_model", None)
                 st.session_state.pop("pf_dialog_primary_model", None)
                 st.session_state["gov_model_action_notice"] = (
@@ -11737,9 +11742,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             model_catalog=model_catalog,
             doc_profile=st.session_state.get("doc_profile"),
         )
+        st.session_state.setdefault("sidebar_auto_select_model", True)
         _auto_sel_on = st.toggle(
             "🤖 Auto-Select Model (Book + Server Capacity)",
-            value=True,
             key="sidebar_auto_select_model",
             help="Automatically chooses the safest, highest-quality ready model for your uploaded book and server RAM/CPU/GPU capacity.",
         )
@@ -11798,7 +11803,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     key="sidebar_switch_ready_model_btn",
                 ):
                     st.session_state["_pending_selected_translation_model_id"] = _best_r_id
-                    st.session_state["sidebar_auto_select_model"] = False
                     st.session_state.pop("_preflight_selected_primary_model", None)
                     st.session_state.pop("pf_dialog_primary_model", None)
                     st.rerun()
@@ -12064,9 +12068,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 help="Kept strictly in browser session memory; never written to disk, SQLite, or logs.",
             )
             if st.session_state.get("online_api_key"):
-                if st.button("Clear API Key from Session", key="sidebar_clear_api_key_btn"):
-                    st.session_state["online_api_key"] = ""
-                    st.rerun()
+                # A callback runs before the key field is drawn again, so it may change the field's value.
+                st.button(
+                    "Clear API Key from Session",
+                    key="sidebar_clear_api_key_btn",
+                    on_click=lambda: st.session_state.update(online_api_key=""),
+                )
         else:
             st.info("100% Offline mode: Parse/OCR, IndicTrans2 translation, grammar check, alignment, and editing suggestions run locally.")
 
@@ -16345,7 +16352,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     _resume_target_jid = str(caps.get("target_journey_job_id") or jid)
                                     if diag.get("recommended_model_id"):
                                         st.session_state["_pending_translation_model_id"] = diag["recommended_model_id"]
-                                        st.session_state["sidebar_auto_select_model"] = False
                                     if _respawn_or_resume_job(_resume_target_jid):
                                         request_tab_navigation(
                                             st.session_state,

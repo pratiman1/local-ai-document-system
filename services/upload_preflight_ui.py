@@ -441,8 +441,6 @@ def show_upload_preflight_dialog(
             st.session_state["_preflight_selected_primary_model"] = chosen_primary
             if chosen_primary:
                 st.session_state["_pending_selected_translation_model_id"] = chosen_primary
-                if prim_m and chosen_primary != prim_m.get("model_id"):
-                    st.session_state["sidebar_auto_select_model"] = False
             st.session_state["_preflight_selected_fallback_model"] = chosen_fallback
             st.session_state["_preflight_quality_mode"] = chosen_quality
             st.session_state["_preflight_tone_profile"] = chosen_tone
