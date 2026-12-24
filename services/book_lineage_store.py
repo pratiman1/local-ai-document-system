@@ -16,6 +16,8 @@ Guarantees:
 
 from __future__ import annotations
 
+from services.legacy_paths import rebase_stored_paths  # noqa: E402
+
 import json
 import sqlite3
 import threading
@@ -105,7 +107,7 @@ class BookLineageStore:
 
     @staticmethod
     def _row_to_source(row: sqlite3.Row, translations: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-        d = dict(row)
+        d = rebase_stored_paths(dict(row))
         try:
             d["metadata"] = json.loads(d.pop("metadata_json", "{}") or "{}")
         except Exception:
@@ -118,7 +120,7 @@ class BookLineageStore:
             "SELECT * FROM translated_books WHERE source_book_id = ? AND status != 'deleted' ORDER BY updated_at DESC",
             (source_book_id,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [rebase_stored_paths(dict(r)) for r in rows]
 
     def find_duplicate_source_book(
         self,
@@ -324,7 +326,7 @@ class BookLineageStore:
                 )
             conn.execute("UPDATE source_books SET updated_at = ? WHERE id = ?", (now, source_book_id))
             row = conn.execute("SELECT * FROM translated_books WHERE id = ?", (trn_id,)).fetchone()
-            return dict(row) if row else None
+            return rebase_stored_paths(dict(row)) if row else None
 
     def mark_translation_deleted(self, tenant_id: str, stored_path: str) -> int:
         """
