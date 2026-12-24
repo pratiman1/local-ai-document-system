@@ -10,6 +10,7 @@ Safety Invariants:
   2. 10-Minute Boot Grace Window (`BOOT_GRACE_SECONDS = 600` on DO `created_at`) so newly
      booting droplets are never destroyed prematurely, while orphaned tagged droplets
      older than 10 minutes with no active SQLite row ARE swept cleanly.
+     A server whose app fell silent for 6 minutes during start-up is destroyed without waiting for that window.
   3. Enforces heartbeat stall (`stall_timeout_minutes`, default 18m) and hard wall-clock
      (`max_runtime_minutes`, default 180m) ceilings from `storage/gpu_fleet_runs.db`.
   4. Always destroys exclusively via 4-check `destroy_droplet_verified()` (which fails closed
@@ -38,12 +39,19 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 from services.do_api_client import DEFAULT_NODE1_PUBLIC_IP, DigitalOceanAPIClient
-from services.gpu_ephemeral_orchestrator import GpuFleetRunLedger, parse_iso_utc
+from services.gpu_ephemeral_orchestrator import (
+    H100_HOURLY_USD_ESTIMATE,
+    GpuFleetRunLedger,
+    parse_iso_utc,
+)
 from services.runtime_incident_store import record_runtime_incident
 from services.runtime_secrets import RuntimeSecretsService
 
 BOOT_GRACE_SECONDS = 600  # 10-minute grace window from DO `created_at`
 DROPLET_LIST_PAGE_SIZE = 50  # `per_page` in DigitalOceanAPIClient.list_ephemeral_gpu_droplets
+# While a server starts, the app reports every few seconds. Six silent minutes mean that the app is gone.
+STARTING_RUN_STATUSES = frozenset({"provisioning", "booting_ssh"})
+STARTING_SILENCE_SECONDS = 360
 ACTIVE_RUN_STATUSES = frozenset({"provisioning", "booting_ssh", "running", "handoff"})
 
 
@@ -64,6 +72,15 @@ def evaluate_droplet_for_watchdog_sweep(
         return {"should_destroy": False, "reason": "missing_created_at", "age_seconds": 0.0}
 
     age_s = max(0.0, (now_utc - created_dt).total_seconds())
+    if ledger_row is not None and str(ledger_row.get("status") or "").strip().lower() in STARTING_RUN_STATUSES:
+        last_sign = parse_iso_utc(str(ledger_row.get("last_heartbeat_utc") or "")) or created_dt
+        silent_s = (now_utc - last_sign).total_seconds()
+        if silent_s > STARTING_SILENCE_SECONDS:
+            return {
+                "should_destroy": True,
+                "reason": f"app_gone_while_starting_{int(silent_s)}s",
+                "age_seconds": round(age_s, 1),
+            }
     if age_s < float(boot_grace_seconds):
         return {"should_destroy": False, "reason": "within_10m_boot_grace", "age_seconds": round(age_s, 1)}
 
@@ -186,6 +203,7 @@ def run_watchdog_sweep(
                     ledger.update_run(
                         str(row["run_id"]),
                         status="watchdog_destroyed",
+                        estimated_cost_usd=round(decision["age_seconds"] / 3600.0 * H100_HOURLY_USD_ESTIMATE, 4),
                         destroyed_at_utc=eff_now.isoformat(),
                         incident_note=f"watchdog:{decision['reason']}",
                     )

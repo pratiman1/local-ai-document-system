@@ -156,6 +156,7 @@ jobs:
             tests/test_running_headers.py \
             tests/test_backup_and_model_choice.py \
             tests/test_table_cells.py \
+            tests/test_gpu_leftover_servers_and_records.py \
             tests/test_pdf_urdu_nastaliq.py \
             tests/test_commit_d_nyayaflow_node3.py \
             tests/test_editorial_do_pipeline.py \
