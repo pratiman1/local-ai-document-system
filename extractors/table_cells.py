@@ -202,16 +202,24 @@ def _find_columns(rows: Sequence[_Piece]) -> List[_Column]:
     for size in sorted(counts, reverse=True):
         if size < 2 or sum(n for cells, n in counts.items() if cells >= size) < 2 or counts[size] < 2:
             continue
-        found = [_find_column([row.cells[i] for row in rows if len(row.cells) == size]) for i in range(size)]
-        columns = [column for column in found if column is not None]
-        if len(columns) == size and all(a.right <= b.left + 1.0 for a, b in zip(columns, columns[1:])):
-            return columns
+        full = [row for row in rows if len(row.cells) == size]
+        # A long word in the heading may reach over the text of the next column, so it is tried without it too.
+        for chosen in (full, full[1:]) if len(full) > _MIN_ROWS else (full,):
+            found = [_find_column([row.cells[i] for row in chosen]) for i in range(size)]
+            columns = [column for column in found if column is not None]
+            if len(columns) == size and all(a.right <= b.left + 1.0 for a, b in zip(columns, columns[1:])):
+                return columns
     return []
 
 
 def _place_cells(piece: _Piece, columns: Sequence[_Column]) -> bool:
     """Gives every cell the column it stands in. False when a cell stands outside or two share a column."""
     piece.columns = []
+    if len(piece.cells) == len(columns) and all(
+        min(_right(cell), c.right) > max(_left(cell), c.left) for cell, c in zip(piece.cells, columns)
+    ):
+        piece.columns = list(range(len(columns)))
+        return True
     for cell in piece.cells:
         over = [i for i, c in enumerate(columns) if min(_right(cell), c.right) - max(_left(cell), c.left) > 0]
         near = [
@@ -353,12 +361,15 @@ def _join_label_lines(rows: List[_Piece]) -> List[_Piece]:
     joined: List[_Piece] = []
     for row in rows:
         above, cell = joined[-1] if joined else None, row.cells[0]
+        # Without its serial number a row is surely the rest of the one above, also where all lines stand far apart.
+        numbered = above is not None and above.columns[0] == 0 and _LIST_MARKER.fullmatch(_cell_text(above.cells[0]).strip())
+        near = (1.0 if numbered and row.columns[0] == 1 else 0.6) * _height(cell[0])
         if (
             above is not None
             and row.columns[0] in above.columns
             and not set(row.columns[1:]) & set(above.columns)
             and _text(cell[0])[:1].islower()
-            and -2.0 < row.top - _bottom(above.cells[above.columns.index(row.columns[0])]) < 0.6 * _height(cell[0])
+            and -2.0 < row.top - _bottom(above.cells[above.columns.index(row.columns[0])]) < near
         ):
             above.cells[above.columns.index(row.columns[0])].extend(cell)
             cells = sorted(zip(above.columns + row.columns[1:], above.cells + row.cells[1:]), key=lambda pair: pair[0])

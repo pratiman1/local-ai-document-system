@@ -145,3 +145,27 @@ def test_table_rows_are_paired_by_their_figures_when_the_heading_has_other_cells
     shares, left = share_table_rows(text, regions)
     assert [shares[f"{r}1"] for r in (1, 2, 3)] == ["तेल", "बत्ती", "काँच"]
     assert f"{shares['00']} {shares['01']}" == "बिंदु हर दीपक के लिए" and left == [["अंत"]]
+
+
+def test_headings_saved_below_their_paragraphs_are_found():
+    texts = [
+        ("Common Practice", "प्रचलित व्यवहार"),
+        ("In most towns the wells were dug by the people who lived near them, and kept clean by all.",
+         "अधिकतर नगरों में कुएँ उन्हीं लोगों ने खोदे जो पास में रहते थे, और सबने उन्हें साफ़ रखा।"),
+        ("Special Practice", "विशेष व्यवहार"),
+        ("In the hill towns, on the other hand, the wells belonged to the temple. A keeper opened them in the morning "
+         "and closed them after sunset, and strangers had to ask for water.",
+         "दूसरी ओर पहाड़ी नगरों में कुएँ मंदिर के होते थे। एक रखवाला उन्हें सुबह खोलता और सूर्यास्त के बाद बंद करता था, "
+         "और अजनबियों को पानी माँगना पड़ता था।"),
+        ("Choice of the Place", "स्थान का चुनाव"),
+        ("The place was always chosen first, before any money was collected.",
+         "धन इकट्ठा करने से पहले हमेशा स्थान चुना जाता था।"),
+    ]  # fmt: skip
+    regions, top = [], 50.0
+    for i, (source, _) in enumerate(texts):
+        height = 12.0 * (1 + len(source) // 80)
+        regions.append({"region_id": str(i), "text": source, "bbox": [36.0, top, 460.0, top + height], "font_size": 10.0})
+        top += height + 8.0
+    order = [0, 1, 3, 2, 5, 4]
+    shares = share_among_regions([[texts[i][1]] for i in order], regions, [])
+    assert [shares[str(i)] for i in range(len(texts))] == [translated for _, translated in texts]

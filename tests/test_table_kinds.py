@@ -216,14 +216,18 @@ def test_figures_beside_the_second_line_of_a_label_belong_to_the_same_row():
         lines = [{"bbox": (x, y, x + 5 * len(t), y + 10), "spans": [{"text": t}]} for x, t in cells]
         return {"type": 0, "bbox": (cells[0][0], y, lines[-1]["bbox"][2], y + 10), "lines": lines}
 
-    blocks = []
+    # All lines stand at one distance, and a word of the heading reaches over the names.
+    blocks = [row_block(85, (40, "No"), (70, "Name"), (150, "Page where"), (260, "Year"))]
+    y = 100
     for i, name in enumerate(NAMES):
-        y, figures = 100 + 30 * i, [(200, str(311 + i)), (260, str(2 + i))]
+        figures = [(185, str(311 + i)), (260, str(2 + i))]
         if i == 2:
-            blocks += [row_block(y, (40, "3"), (70, name)), row_block(y + 12, (70, "and around"), *figures)]
+            blocks += [row_block(y, (40, "3"), (70, name)), row_block(y + 16, (70, "and other places"), *figures)]
+            y += 32
         else:
-            blocks.append(row_block(y, (40, str(i + 1)), (70, name), *figures))
+            blocks.append(row_block(y, (40, str(i + 1)), (70, f"{name} and villages"), *figures))
+            y += 16
     rows = {}
     for block in split_table_rows(blocks):
         rows.setdefault(block.get(TABLE_ROW), []).append(" ".join(ln["spans"][0]["text"] for ln in block["lines"]))
-    assert ["3", "Jhansi and around", "313", "4"] in rows.values() and len(rows) == len(NAMES)
+    assert ["3", "Jhansi and other places", "313", "4"] in rows.values() and len(rows) == len(NAMES) + 1
