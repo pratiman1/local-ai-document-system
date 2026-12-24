@@ -2197,6 +2197,8 @@ def run_multilang_processing_stages(
                 if _want_pub_trans and _pgs_b:
                     _pt_res = None
                     try:
+                        # Without this the screen keeps showing the last H100 message while the server works.
+                        _emit(0.97, "GPU finished and released. Running AI polish on the server...", stage_num=5)
                         from services.gpu_ephemeral_orchestrator import H100_HOURLY_USD_ESTIMATE
                         from services.publishing_pipeline import apply_polish_result_to_payload as _apply_polish_result
                         from services.terminology_store import get_terminology_store as _get_ts_b
@@ -9227,8 +9229,8 @@ def _render_admin_governance_tab(
                     f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · Public `{_n3_pub}:8501`"
                 )
             st.caption(
-                "Switching NyayaFlow AI OFF powers down the Dedicated Node 3 Droplet (`power_off`) and hides its tab "
-                "with zero data loss — switching ON starts (or auto-provisions) Node 3 and restores all cases immediately."
+                "Switching NyayaFlow AI OFF powers down Node 3, snapshots it, then deletes it to stop billing (it is "
+                "kept if the snapshot fails) — switching ON rebuilds it from that snapshot, which takes several minutes."
             )
         with mc2:
             def _resolve_do_pat_and_inf_for_nf() -> Tuple[str, Dict[str, str]]:
@@ -9264,7 +9266,7 @@ def _render_admin_governance_tab(
                         except Exception as _nf_off_exc:
                             from services.runtime_incident_store import record_runtime_incident as _rec_nf_off
                             _rec_nf_off("web_app", "admin_nf_toggle_off", _nf_off_exc, severity="warning")
-                    st.warning("NyayaFlow AI switched OFF and Dedicated Node 3 Droplet stop (`power_off`) issued.")
+                    st.warning("NyayaFlow AI switched OFF. Node 3 will be snapshotted and then deleted.")
                     st.rerun()
             else:
                 if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):

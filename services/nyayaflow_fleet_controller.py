@@ -472,6 +472,45 @@ print(json.dumps({"streamlit_http": st_code, "health_http": hl_code}))
     }
 
 
+def retire_nyayaflow_node3(
+    *,
+    current_user: Any,
+    client: DigitalOceanAPIClient,
+    store: NyayaFlowFleetStateStore,
+    droplet_id: str,
+    node1_droplet_id: Any = None,
+    poll_seconds: float = 10.0,
+) -> str:
+    """
+    Snapshot the switched-off Node 3, then delete it so it stops being billed. The droplet is kept if the
+    snapshot cannot be verified, or if the module was switched back on while the snapshot ran.
+    """
+    for _ in range(30):
+        got = client.get_droplet(current_user=current_user, droplet_id=droplet_id)
+        if str(((got.get("data") or {}).get("droplet") or {}).get("status") or "") == "off":
+            break
+        time.sleep(poll_seconds)
+    name = f"nyayaflow-node3-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
+    snapshot_id = client.snapshot_nyayaflow_droplet(
+        current_user=current_user, droplet_id=droplet_id, name=name, poll_seconds=poll_seconds
+    )
+    if store.get_state().get("last_action") != "retiring":
+        client.power_action_nyayaflow_droplet(
+            current_user=current_user, droplet_id=droplet_id, action_type="power_on",
+            node1_droplet_id=node1_droplet_id,
+        )
+        return "kept_module_back_on"
+    client.delete_nyayaflow_droplet(
+        current_user=current_user, droplet_id=droplet_id, snapshot_id=snapshot_id,
+        node1_droplet_id=node1_droplet_id,
+    )
+    store.update_state(
+        droplet_id="", private_ip="", public_ip="", bootstrapped=0,
+        power_status="not_created", last_action="destroyed_after_snapshot",
+    )
+    return "destroyed"
+
+
 def handle_admin_nyayaflow_module_toggle(
     *,
     current_user: Any,
@@ -488,8 +527,8 @@ def handle_admin_nyayaflow_module_toggle(
     """
     Couples the Admin & Governance `NyayaFlow AI [ON / OFF]` toggle directly to DigitalOcean
     power/provisioning controls on Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1`, tag `NAYAY`):
-      - `enabled=False` -> `power_off` Node 3 Droplet (`POST /v2/droplets/{id}/actions`).
-      - `enabled=True`  -> `power_on` existing Node 3 Droplet, or create & bootstrap it if absent.
+      - `enabled=False` -> `power_off`, snapshot, then delete Node 3 so it is no longer billed.
+      - `enabled=True`  -> `power_on` existing Node 3, or create it (from the last snapshot) and bootstrap it.
     """
     if not (do_api_token or "").strip() and do_client is None:
         return {"ok": False, "skipped": "no_do_pat_configured"}
@@ -518,8 +557,25 @@ def handle_admin_nyayaflow_module_toggle(
             private_ip=extract_droplet_private_ipv4(existing),
             public_ip=extract_droplet_public_ipv4(existing),
             power_status="off",
-            last_action="power_off",
+            last_action="retiring",
         )
+
+        def _bg_retire() -> None:
+            try:
+                retire_nyayaflow_node3(
+                    current_user=current_user, client=client, store=store, droplet_id=did,
+                    node1_droplet_id=node1_droplet_id,
+                    poll_seconds=10.0 if run_bootstrap_async else 0.0,
+                )
+            except Exception as bg_exc:
+                record_runtime_incident("nyayaflow_fleet_controller", "bg_retire_node3", bg_exc, severity="error")
+
+        if act_res.get("ok", True):
+            if run_bootstrap_async:
+                threading.Thread(target=_bg_retire, name="nyayaflow-node3-retire", daemon=True).start()
+            else:
+                _bg_retire()
+                st_now = store.get_state()
         return {"ok": bool(act_res.get("ok", True)), "action": "power_off", "droplet_id": did, "state": st_now}
 
     # enabled == True: Start existing droplet or create from NYAYAFLOW_NODE3_BLUEPRINT

@@ -858,7 +858,7 @@ class BackgroundJobRunner:
                         if _ref_warning:
                             st_rec["message"] = f"Translation complete (partial refinement notice: {_ref_warning})"
                         else:
-                            st_rec["message"] = f"All stages complete — Grammar, Alignment & Human Polish verified{_core_ref_summary}!"
+                            st_rec["message"] = f"Translation complete — ready for your review{_core_ref_summary}."
                         st_rec["language_status"] = {t: "done" for t in targets}
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]

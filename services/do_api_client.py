@@ -20,6 +20,7 @@ Harnesses DigitalOcean v2 APIs (`https://api.digitalocean.com/v2/`):
 from __future__ import annotations
 
 import json
+import time
 import logging
 import os
 import re
@@ -105,6 +106,9 @@ def resolve_nyayaflow_vpc_uuid(explicit: Any = None) -> str:
     """VPC for NyayaFlow Node 3: explicit argument, else `LOCALAI_NYAYAFLOW_VPC_UUID`, else "" (invalid values are ignored)."""
     cand = str(explicit if explicit is not None else "").strip() or os.environ.get("LOCALAI_NYAYAFLOW_VPC_UUID", "").strip()
     return cand if _UUID_RE.fullmatch(cand) else ""
+
+
+NYAYAFLOW_SNAPSHOT_PREFIXES = ("nyayaflow-node3-", "NAYAY-")
 
 
 def build_nyayaflow_node3_blueprint() -> Dict[str, Any]:
@@ -1009,6 +1013,82 @@ class DigitalOceanAPIClient:
                 return dict(d)
         return None
 
+    def latest_nyayaflow_snapshot_id(self, *, current_user: Any) -> Optional[int]:
+        """Newest NyayaFlow Node 3 snapshot, or None. Raises when the list cannot be read."""
+        require_admin(current_user)
+        res = self._request("GET", "/snapshots?resource_type=droplet&per_page=200")
+        if not res.get("ok"):
+            raise RuntimeError(f"Failed to list snapshots (HTTP {res.get('status')}): {res.get('error')}")
+        ours = [
+            s for s in ((res.get("data") or {}).get("snapshots") or [])
+            if str(s.get("name") or "").startswith(NYAYAFLOW_SNAPSHOT_PREFIXES)
+        ]
+        if not ours:
+            return None
+        return int(max(ours, key=lambda s: str(s.get("created_at") or ""))["id"])
+
+    def snapshot_nyayaflow_droplet(
+        self,
+        *,
+        current_user: Any,
+        droplet_id: Any,
+        name: str,
+        poll_seconds: float = 10.0,
+        timeout_seconds: float = 1800.0,
+    ) -> int:
+        """Snapshots Node 3 and returns the snapshot id only once DigitalOcean lists it. Raises otherwise."""
+        require_admin(current_user)
+        clean_id = str(droplet_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid numeric droplet_id: {clean_id!r}")
+        res = self._request("POST", f"/droplets/{clean_id}/actions", payload={"type": "snapshot", "name": name})
+        if not res.get("ok"):
+            raise RuntimeError(f"Snapshot request failed (HTTP {res.get('status')}): {res.get('error')}")
+        action_id = ((res.get("data") or {}).get("action") or {}).get("id")
+        deadline = time.monotonic() + timeout_seconds
+        status = "in-progress"
+        while status == "in-progress" and time.monotonic() < deadline:
+            time.sleep(poll_seconds)
+            got = self._request("GET", f"/actions/{action_id}")
+            status = str(((got.get("data") or {}).get("action") or {}).get("status") or "in-progress")
+        if status != "completed":
+            raise RuntimeError(f"Snapshot did not complete (status={status})")
+        listed = self._request("GET", f"/droplets/{clean_id}/snapshots")
+        for snap in ((listed.get("data") or {}).get("snapshots") or []):
+            if str(snap.get("name") or "") == name:
+                return int(snap["id"])
+        raise RuntimeError("Snapshot completed but is not listed for the droplet")
+
+    def delete_nyayaflow_droplet(
+        self,
+        *,
+        current_user: Any,
+        droplet_id: Any,
+        snapshot_id: int,
+        node1_droplet_id: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        The only path that deletes Node 3, and only with a listed snapshot of that same droplet.
+        Fails closed for the controller, an unconfigured controller id, or a droplet without the NyayaFlow tag.
+        """
+        require_admin(current_user)
+        clean_id = str(droplet_id or "").strip()
+        clean_n1 = resolve_node1_droplet_id(node1_droplet_id)
+        if not clean_id.isdigit() or not clean_n1.isdigit() or clean_id == clean_n1:
+            raise PermissionError("Refusing delete: the droplet or protected Node 1 id is invalid.")
+        got = self._request("GET", f"/droplets/{clean_id}")
+        droplet = (got.get("data") or {}).get("droplet") or {}
+        if NYAYAFLOW_NODE3_TAG not in (droplet.get("tags") or []):
+            raise PermissionError("Refusing delete: the droplet does not carry the NyayaFlow tag.")
+        listed = self._request("GET", f"/droplets/{clean_id}/snapshots")
+        ids = {int(s["id"]) for s in ((listed.get("data") or {}).get("snapshots") or [])}
+        if int(snapshot_id) not in ids:
+            raise PermissionError("Refusing delete: no verified snapshot of this droplet.")
+        res = self._request("DELETE", f"/droplets/{clean_id}")
+        if not res.get("ok") and int(res.get("status") or 0) not in (204, 404):
+            raise RuntimeError(f"Delete failed (HTTP {res.get('status')}): {res.get('error')}")
+        return res
+
     def ensure_nyayaflow_droplet(
         self,
         *,
@@ -1043,6 +1123,11 @@ class DigitalOceanAPIClient:
                     "Refusing to create NyayaFlow Node 3: LOCALAI_NYAYAFLOW_VPC_UUID is not set (it would land in the "
                     "region's default VPC, away from the controller). See scripts/fleet.env.example."
                 )
+            # Rebuild from the last snapshot so cases stored on the previous droplet come back.
+            if not (blueprint or {}).get("image"):
+                snapshot_id = self.latest_nyayaflow_snapshot_id(current_user=current_user)
+                if snapshot_id:
+                    spec["image"] = snapshot_id
             for tg in (spec.get("tags") or [NYAYAFLOW_NODE3_TAG]):
                 self.ensure_tag_exists(current_user=current_user, tag_name=str(tg))
 

@@ -775,7 +775,9 @@ def run_literary_copy_editor_pass(
             if is_pub_trans:
                 transient_tokens = transient_tokens + ("offline", "empty", "connection", "reset", "eof")
             transient = any(tok in low_r for tok in transient_tokens)
-            if not transient or attempt >= 2 or transport_fn is not None:
+            # A provider that has never answered and timed out once is not retried.
+            timed_out_cold = not breaker["answered"] and ("timed out" in low_r or "timeout" in low_r)
+            if not transient or timed_out_cold or attempt >= 2 or transport_fn is not None:
                 break
             time.sleep((0.8 if is_pub_trans else 0.5) * (2 ** attempt))
 
@@ -847,6 +849,13 @@ def run_literary_copy_editor_pass(
         eff_max_w = int(max_workers) if (max_workers is not None and max_workers > 0) else default_w
         workers = min(len(scheduled_chunks), max(1, eff_max_w))
         chunk_outcomes: Dict[Tuple[int, int], Tuple[Optional[str], str]] = {}
+        # Probe with one chunk first: if nothing answers, do not queue the rest behind the same timeout.
+        first, scheduled_chunks = scheduled_chunks[0], scheduled_chunks[1:]
+        pi, ci, c_out, c_rsn = _polish_one_chunk(first)
+        chunk_outcomes[(pi, ci)] = (c_out, c_rsn)
+        if not breaker["answered"]:
+            breaker["failures"] = PROVIDER_FAILURE_LIMIT
+
         if workers <= 1:
             for tk in scheduled_chunks:
                 pi, ci, c_out, c_rsn = _polish_one_chunk(tk)
