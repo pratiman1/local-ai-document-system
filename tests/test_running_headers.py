@@ -10,6 +10,7 @@ import pytest
 from extractors.hidden_text import visible_text
 from extractors.block_preparer import build_document_translation_units_from_path
 from exporters import page_openings
+from ocr.hybrid_page_router import infer_block_alignment
 from exporters.universal_exact_exporter import (
     _find_running_headers,
     _learn_header_translations,
@@ -272,3 +273,24 @@ def test_common_word_after_the_page_break_does_not_move_the_cut():
     whole = "पुराने घरों के नक्शे में देखना चाहिए। पाँच वर्ग हैं: रंग, रूप, नाम, स्थान में और समय में देखना;"
     own = "पुराने घरों के नक्शे में देखना चाहिए।"
     assert page_openings._cut_after(whole, own, 0.4, page_openings._word_weights([*pages, whole]))[1].startswith("पाँच वर्ग")
+
+
+@pytest.mark.parametrize("opening", [False, True])
+def test_header_saved_in_other_words_is_not_taken_for_the_heading(opening):
+    layout = {"page_number": 9, "text_regions": [
+        {"region_id": "h", "text": "The Hidden Roots of Lamps", "bbox": [60, 40, 220, 50], "font_size": 9.0},
+        *([{"region_id": "o", "text": REST + ".", "bbox": [60, 70, 380, 100], "font_size": 11.0}] if opening else []),
+        {"region_id": "t", "text": "Kinds of rooms", "bbox": [60, 110, 160, 124], "font_size": 11.0},
+        {"region_id": "b", "text": OPEN + " " + REST + ".", "bbox": [60, 130, 380, 200], "font_size": 11.0},
+    ]}  # fmt: skip
+    text = f"दीपकों की छिपी हुई जड़ें\n\nकमरों के प्रकार\n\n{SENTENCE} {SENTENCE}"
+    text = f"{SENTENCE}\n\n{text}" if opening else text
+    learned = {"the hidden roots of lamps": "दीपकों के छिपे मूल"}
+    shares = _share_page_text(text, layout, {"h": "top"}, {}, learned)
+    assert shares["t"] == "कमरों के प्रकार" and shares["b"] == f"{SENTENCE} {SENTENCE}"
+    assert "जड़ें" not in " ".join(shares.values())
+
+
+def test_indented_paragraph_that_goes_on_overleaf_is_justified():
+    assert infer_block_alignment((48, 0, 468, 24), 504, line_boxes=[(48, 0, 468, 11), (36, 13, 468, 24)]) == "justify"
+    assert infer_block_alignment((300, 0, 468, 24), 504, line_boxes=[(300, 0, 468, 11), (380, 13, 468, 24)]) == "right"

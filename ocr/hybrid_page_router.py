@@ -168,6 +168,10 @@ def _alignment_from_lines(
     # Justified lines end exactly on the edge; ragged lines only come close.
     if len(ends) > 2 and start_spread <= 1.0 and _spread(ends[:-1]) <= 1.0:
         return "justify"
+    # Two full lines, the first one perhaps indented: a paragraph that goes on overleaf.
+    if len(ends) == 2 and _spread(ends) <= 1.0 and ends[1] - starts[1] >= 200.0:
+        if -1.0 <= (starts[1] - starts[0] if rtl else starts[0] - starts[1]) <= 0.15 * (ends[1] - starts[1]):
+            return "justify"
     # Otherwise the steadiest of left edge, right edge and centre wins (ties: reading side).
     mids = [(a + b) / 2.0 for a, b in zip(starts, ends)]
     spreads = {"left": start_spread, "right": _spread(ends), "center": _spread(mids)}

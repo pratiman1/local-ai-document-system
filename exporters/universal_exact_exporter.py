@@ -1126,18 +1126,29 @@ def _fits_header(
     return abs(len(line) - scale * len(_header_text(header))) < abs(len(line) - scale * len(first_title))
 
 
+# How much better a page must fit without a line that is not worded like its header.
+_CLEARLY_WITHOUT = 1.5
+
+
 def _fits_without(
-    blocks: List[List[str]], at: int, regions: Sequence[Dict[str, Any]], running_headers: Dict[str, str]
+    blocks: List[List[str]],
+    at: int,
+    regions: Sequence[Dict[str, Any]],
+    running_headers: Dict[str, str],
+    clearly_by: float = 0.0,
 ) -> bool:
-    """Whether the first or last line of a page is no text of its regions. Page text is mostly saved without headers."""
+    """
+    Whether a line is no text of the regions of a page: the first line of its first block, or the last one of its
+    last block. Page text is mostly saved without headers.
+    """
     body = [
         r for r in regions if str(r["region_id"]) not in running_headers and any(c.isalpha() for c in str(r.get("text") or ""))
     ]
     if not body:
         return True
     rest = [list(block) for block in blocks]
-    rest[at].pop(at)
-    return align_with_regions([b for b in rest if b], body)[1] <= align_with_regions(blocks, body)[1]
+    rest[at].pop(-1 if at == -1 else 0)
+    return align_with_regions([b for b in rest if b], body)[1] <= align_with_regions(blocks, body)[1] - clearly_by
 
 
 def _likeness(a: str, b: str) -> float:
@@ -1258,11 +1269,20 @@ def _share_page_text(
         wording = known or learned
         if wording and running_headers[rid] == "top":
             # Lines that were given back to the top of the page stand above a header that was saved with its text.
-            for i, block in enumerate(blocks[1:3], start=1):
-                if len(block) == 1 and _likeness(_without_page_number(block[0], source), wording) >= 0.8:
-                    if not any(_translation_key(str(r.get("text") or "")) == _translation_key(source) for r in body):
-                        blocks = [*blocks[:i], *blocks[i + 1 :]]
-                    break
+            # It may be saved in other words than on most pages.
+            same_source = any(
+                r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
+            )
+            alike = [
+                _likeness(_without_page_number(block[0], source), wording) if len(block) == 1 or not i else 0.0
+                for i, block in enumerate(blocks)
+            ]
+            i = max(range(len(alike)), key=alike.__getitem__, default=0)
+            if i and not same_source and (
+                alike[i] >= 0.8 and i < 3
+                or alike[i] >= 0.4 and _fits_without(blocks, i, regions, running_headers, _CLEARLY_WITHOUT)
+            ):
+                blocks = [*blocks[:i], *blocks[i + 1 :]]
         line = _header_line(blocks, running_headers[rid], source) if blocks else ""
         if line and _translation_key(line) == _translation_key(source):
             # The header was left untranslated in the page text: it is dropped, not drawn as a body paragraph.
@@ -1276,6 +1296,10 @@ def _share_page_text(
             is_header = bool(line) and _likeness(_without_page_number(line, source), learned) >= 0.5
         else:
             is_header = bool(line) and (not _is_contents_page(page_layout) or _fits_header(line, reg, regions, blocks))
+        if line and not is_header and wording and not any(TABLE_ROW in r for r in regions):
+            is_header = _likeness(_without_page_number(line, source), wording) >= 0.25 and _fits_without(
+                blocks, at, regions, running_headers, _CLEARLY_WITHOUT
+            )
         # The title "Index" below the header "Index" is often translated only once.
         twice = any(
             r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
