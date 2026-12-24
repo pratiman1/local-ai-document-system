@@ -146,6 +146,7 @@ def test_pages_of_another_size_are_scaled_to_the_size_of_the_book():
         page.draw_rect(pymupdf.Rect(width / 2 - 50, height / 2 - 50, width / 2 + 50, height / 2 + 50), fill=(0, 0, 0))
         page.insert_text((width / 4, height / 4), "Word")
     doc[0].set_cropbox(pymupdf.Rect(6, 6, 606, 786))
+    doc.xref_set_key(doc[0].xref, "TrimBox", "[6 6 606 786]")  # as large as the page: no bleed is set up
     made = build_print_file(doc.tobytes(), title="Book", marks=False)
     notes = " ".join(made.notes)
     assert "Page(s) 1 had another size" in notes and "178 x 229 mm" in notes and not made.problems

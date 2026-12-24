@@ -430,9 +430,10 @@ def _same_size_for_all(doc: pymupdf.Document) -> Tuple[List[int], Tuple[float, f
         page = doc[number]
         if page.rotation:
             page.remove_rotation()
-        if doc.xref_get_key(page.xref, "TrimBox")[0] == "array":
-            continue  # already set up for print
         bottom_up = _crop_from_below(doc, page)
+        kind, value = doc.xref_get_key(page.xref, "TrimBox")
+        if kind == "array" and any(abs(float(a) - b) > 1 for a, b in zip(value.strip("[]").split(), bottom_up)):
+            continue  # already set up for print, with its own bleed
         scale = min(width / w, height / h)
         x = (width - w * scale) / 2 - bottom_up.x0 * scale
         y = (height - h * scale) / 2 - bottom_up.y0 * scale
