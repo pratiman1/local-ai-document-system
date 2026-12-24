@@ -1047,14 +1047,14 @@ def _mark_running_headers(doc_blocks: Dict[int, List[PreparedBlock]]) -> None:
     paragraph nor left inside the page text. A line is one when it repeats on three pages at one height, or
     when it stands at that height in the same type size (the header of a short chapter may appear once).
     """
-    not_header = ("page_number", "side_box", "side_box_label", "table_cell")
+    not_header = ("page_number", "side_box", "side_box_label")
     edges: List[Tuple[str, int, PreparedBlock]] = []
     for page, blocks in doc_blocks.items():
         worded = [b for b in blocks if b.type not in not_header and any(c.isalpha() for c in b.text)]
         if len(worded) < 2:
             continue
         top, bottom = min(b.bbox[1] for b in worded), max(b.bbox[3] for b in worded)
-        for b in worded:
+        for b in (b for b in worded if b.type != "table_cell"):
             one_line = b.bbox[3] - b.bbox[1] <= 2.0 * b.font_size and len(b.text) <= 90
             if not one_line or b.text.rstrip()[-1:] in ".!?;,":
                 continue

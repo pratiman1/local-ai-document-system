@@ -182,7 +182,7 @@ def _align_single_lines_with_peers(regions: Sequence[Dict[str, Any]], tol: float
     """
     boxes = [r["bbox"] for r in regions]
     for region in regions:
-        if region.pop("line_count", 0) != 1:
+        if region.pop("line_count", 0) != 1 or TABLE_ROW in region:
             continue
         x0, _y0, x1, _y1 = region["bbox"]
         # A neighbour with the very same extent says nothing about which edge is aligned.

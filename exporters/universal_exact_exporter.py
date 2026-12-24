@@ -957,13 +957,13 @@ def _edge_lines(page_layout: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]
     Measured from the text and not from the paper edge, because margins differ a lot between books.
     """
     regions = [r for r in page_layout.get("text_regions", []) if str(r.get("text") or "").strip()]
-    worded = [r for r in regions if not _is_page_marker(r) and TABLE_ROW not in r]
+    worded = [r for r in regions if not _is_page_marker(r)]
     if len(worded) < 2:
         return []
     top = min(r["bbox"][1] for r in worded)
     bottom = max(r["bbox"][3] for r in worded)
     out: List[Tuple[str, Dict[str, Any]]] = []
-    for reg in worded:
+    for reg in (r for r in worded if TABLE_ROW not in r):
         text = _header_text(reg)
         if len(text) > 90 or "\n" in text or text[-1] in ".!?;,":
             continue

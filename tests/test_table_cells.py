@@ -9,7 +9,7 @@ import pytest
 
 from exporters.universal_exact_exporter import export_exact_pdf_copy
 from extractors.block_preparer import build_document_translation_units_from_path
-from ocr.hybrid_page_router import extract_digital_page_layout
+from ocr.hybrid_page_router import _align_single_lines_with_peers, extract_digital_page_layout
 from tests.test_paragraph_over_page_break import _Translator, _words
 from translation.page_joins import page_text_from_units
 from translation.translation_pipeline import run_translation_job
@@ -144,6 +144,54 @@ def test_row_saved_as_one_paragraph_stays_in_its_row(table):
     text = _translated_text(table).replace(" | ", " ")
     drawn = [" ".join(row) for row in _drawn(table, text)]
     assert all(HINDI[_flat(row[0])] in line for row, line in zip(ROWS, drawn))
+
+
+def _tight_page(rows: List[Dict[int, str]], title: str = "") -> pymupdf.Document:
+    """A page that holds nothing but a header and table rows, each given as {column: cell}."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=460, height=600)
+    page.insert_text((240, 80), "A Book Of Kings", fontsize=8)
+    if title:
+        page.insert_text((COLUMNS[0], 108), title, fontsize=8)
+    for i, row in enumerate(rows):
+        for column, cell in row.items():
+            page.insert_text((COLUMNS[column], 130 + i * 13), cell, fontsize=8)
+    return doc
+
+
+FULL_ROWS = [dict(enumerate(["Akbar", "1556", "Agra", "Reform"])) for _ in range(4)]
+
+
+def test_short_rows_at_both_ends_belong_to_the_table(tmp_path):
+    rows = [{3: "the older kings"}, *FULL_ROWS, {0: "Shivaji", 3: "Forts"}]
+    path = tmp_path / "book.pdf"
+    _tight_page(rows).save(path)
+    cells = [u["english_text"] for u in _units(path) if u["block_type"] == "table_cell"]
+    assert cells == [cell for row in rows for cell in row.values()]
+
+
+def test_title_above_the_table_stays_out_of_it(tmp_path):
+    path = tmp_path / "book.pdf"
+    _tight_page(FULL_ROWS, title="Kings of the north").save(path)
+    assert [u["block_type"] for u in _units(path) if "north" in u["english_text"]] != ["table_cell"]
+
+
+def test_cells_keep_their_left_alignment():
+    cell = {"bbox": [300, 100, 440, 110], "alignment": "left", "line_count": 1}
+    neighbour = {"bbox": [60, 50, 440, 90], "alignment": "justify", "line_count": 3}
+    regions = [{**cell, "table_row": 1}, dict(cell), neighbour]
+    _align_single_lines_with_peers(regions)
+    assert [r["alignment"] for r in regions] == ["left", "right", "justify"]
+
+
+def test_header_is_found_on_a_page_that_is_all_table(tmp_path):
+    doc = _tight_page(FULL_ROWS)
+    for _ in range(3):
+        doc.insert_pdf(_tight_page(FULL_ROWS))
+    path = tmp_path / "book.pdf"
+    doc.save(path)
+    pages = build_document_translation_units_from_path(str(path))["pages"]
+    assert all([u["english_text"] for u in p if u["block_type"] == "header"] == ["A Book Of Kings"] for p in pages.values())
 
 
 def test_contents_page_is_not_a_table(tmp_path):

@@ -83,6 +83,28 @@ def split_table_rows(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         and all(column(cell) >= 0 for cell in cells_of[id(b)])
         and (len(cells_of[id(b)]) == 1 or _is_row(cells_of[id(b)]))
     ]
+    # A table may begin or end with rows of one or two cells, such as a cell continued from the page before.
+    # A single cell in the first column could also be the title above the table or the text below it.
+    line_height = median(ln["bbox"][3] - ln["bbox"][1] for b in full for cell in cells_of[id(b)] for ln in cell)
+    others = [
+        b
+        for b in text_blocks
+        if all(b is not row for row in rows)
+        and cells_of[id(b)]
+        and all(column(cell) >= 0 for cell in cells_of[id(b)])
+        and (_is_row(cells_of[id(b)]) or (len(cells_of[id(b)]) == 1 and column(cells_of[id(b)][0]) > 0))
+    ]
+    first, last = min(b["bbox"][1] for b in rows), max(b["bbox"][3] for b in rows)
+    for block in sorted(others, key=lambda b: -b["bbox"][3]):
+        if -1.0 <= first - block["bbox"][3] <= 0.6 * line_height:
+            rows.append(block)
+            first = block["bbox"][1]
+    for block in sorted(others, key=lambda b: b["bbox"][1]):
+        if -1.0 <= block["bbox"][1] - last <= 0.6 * line_height:
+            rows.append(block)
+            last = block["bbox"][3]
+    top = first
+
     row_number = {id(b): n for n, b in enumerate(sorted(rows, key=lambda b: b["bbox"][1]))}
     right_edge = max(b["bbox"][2] for b in rows)
 
