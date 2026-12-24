@@ -8,7 +8,12 @@ import pymupdf
 import pytest
 
 from extractors.block_preparer import build_document_translation_units_from_path
-from exporters.universal_exact_exporter import export_exact_pdf_copy
+from exporters.universal_exact_exporter import (
+    _find_running_headers,
+    _learn_header_translations,
+    _share_page_text,
+    export_exact_pdf_copy,
+)
 from scripts.run_gpu_worker import _repair_missing_lines_on_page
 from tests.test_paragraph_over_page_break import _Translator, _words
 from translation.page_joins import source_without_headers
@@ -131,6 +136,28 @@ def _export(headers: List[str], texts: List[str]) -> List[str]:
 def test_header_missing_from_the_saved_text_takes_its_translation_from_other_pages():
     texts = [f"{HEADER_HI}\n\n{SENTENCE}"] * 3 + [SENTENCE]
     assert _export([HEADER] * 4, texts) == [HEADER_HI] * 4
+
+
+def test_page_number_saved_with_a_header_is_not_printed_on_other_pages():
+    texts = [f"{HEADER_HI} {n}\n\n{SENTENCE}" for n in ("284", "285", "२८६", "287")] + [SENTENCE]
+    assert _export([HEADER] * 5, texts) == [HEADER_HI] * 5
+
+
+def test_header_and_page_number_in_one_box_keep_their_own_number():
+    regions = [
+        {"page_number": n, "text_regions": [
+            {"region_id": f"h{n}", "text": f"{HEADER}\n{n + 170}", "bbox": [300, 115, 477, 140]},
+            {"region_id": f"b{n}", "text": REST, "bbox": [135, 150, 477, 300]},
+        ]}
+        for n in range(1, 5)
+    ]
+    found = _find_running_headers(regions, set())
+    assert sorted(found) == ["h1", "h2", "h3", "h4"]
+    texts = {n: f"{HEADER_HI}\n\n{SENTENCE}" for n in (1, 2, 3)} | {4: SENTENCE}
+    learned = _learn_header_translations(regions, texts, found)
+    shares = [_share_page_text(texts[n], regions[n - 1], found, {}, learned) for n in texts]
+    assert [s[f"h{n}"] for n, s in zip(texts, shares)] == [f"{HEADER_HI}   {n + 170}" for n in texts]
+    assert [s[f"b{n}"] for n, s in zip(texts, shares)] == [SENTENCE] * 4
 
 
 def test_heading_at_the_start_of_the_text_is_not_taken_for_the_header():

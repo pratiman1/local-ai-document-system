@@ -963,7 +963,7 @@ def _edge_lines(page_layout: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]
     bottom = max(r["bbox"][3] for r in worded)
     out: List[Tuple[str, Dict[str, Any]]] = []
     for reg in worded:
-        text = str(reg["text"]).strip()
+        text = _header_text(reg)
         if len(text) > 90 or "\n" in text or text[-1] in ".!?;,":
             continue
         if reg["bbox"][1] <= top + 4.0:
@@ -1002,6 +1002,19 @@ def _header_line(blocks: List[List[str]], edge: str, source: str) -> str:
     at = 0 if edge == "top" else -1
     line = blocks[at][at] if sum(len(block) for block in blocks) > 1 else ""
     return line if len(line) <= max(40, 2 * len(source)) and line[-1:] not in ".!?।॥۔:,;" else ""
+
+
+def _header_text(region: Dict[str, Any]) -> str:
+    """The text of a region without a page number that has its own line in it."""
+    lines = [ln.strip() for ln in str(region.get("text") or "").splitlines() if ln.strip()]
+    return "\n".join(ln for ln in lines if not _PAGE_MARKER_RE.fullmatch(ln)) or "\n".join(lines)
+
+
+def _without_page_number(line: str, source: str) -> str:
+    """A translated header without the page number that was saved with it, unless the source has a number."""
+    if re.search(r"\d", source):
+        return line
+    return " ".join(re.sub(r"\d+", " ", line).split()).strip(" |-–—·•.,:")
 
 
 def _translation_key(source: str) -> str:
@@ -1044,8 +1057,8 @@ def _learn_header_translations(
         blocks = _text_blocks(text_by_page.get(int(layout["page_number"]), ""), layout)
         for reg in layout.get("text_regions", []):
             edge = running_headers.get(str(reg["region_id"]))
-            source = str(reg.get("text") or "").strip()
-            line = _header_line(blocks, edge, source) if edge and blocks else ""
+            source = _header_text(reg)
+            line = _without_page_number(_header_line(blocks, edge, source), source) if edge and blocks else ""
             if line:
                 found.setdefault(_translation_key(source), []).append(line)
     learned: Dict[str, str] = {}
@@ -1089,12 +1102,13 @@ def _share_page_text(
 
     body = []
     for reg in regions:
-        rid, source = str(reg["region_id"]), str(reg.get("text") or "").strip()
+        rid = str(reg["region_id"])
         if _is_page_marker(reg) or _is_stacked_fraction(reg, page_layout.get("graphics", [])):
             continue
         if rid not in running_headers:
             body.append(reg)
             continue
+        source = _header_text(reg)
         known = _header_translation(header_translations, source)
         learned = _header_translation(learned_headers, source)
         at = 0 if running_headers[rid] == "top" else -1
@@ -1102,14 +1116,21 @@ def _share_page_text(
         if known:
             is_header = line == known
         elif learned:
-            is_header = bool(line) and _likeness(line, learned) >= 0.5
+            is_header = bool(line) and _likeness(_without_page_number(line, source), learned) >= 0.5
         else:
             is_header = bool(line) and not _is_contents_page(page_layout)
         if is_header:
             blocks[at].pop(at)
             blocks = [block for block in blocks if block]
-            known = known or learned or line
-        shares[rid] = known or learned
+            known = known or learned or _without_page_number(line, source)
+        translation = known or learned
+        if translation:
+            # A page number printed in the same box is drawn again with the header.
+            printed = [ln.strip() for ln in str(reg.get("text") or "").splitlines() if ln.strip()]
+            numbers = [ln for ln in printed if ln != source and _PAGE_MARKER_RE.fullmatch(ln)]
+            number_leads = bool(numbers) and printed[0] == numbers[0]
+            translation = "   ".join([*numbers, translation] if number_leads else [translation, *numbers])
+        shares[rid] = translation
 
     # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is stamped
     # on top of the lines around them.
