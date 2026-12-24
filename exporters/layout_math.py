@@ -1501,6 +1501,24 @@ def _free_bottom(
     return max(y1, floor)
 
 
+def _without_printed_text(bbox: RectTuple, printed_text: Sequence[Sequence[float]]) -> RectTuple:
+    """
+    The area to erase for a region. In closely set lines the boxes overlap by a point or two, and erasing one
+    line would take the figures or the formula above or below it along, which are not drawn again.
+    """
+    x0, y0, x1, y1 = (float(v) for v in bbox)
+    top, bottom = y0, y1
+    for ox0, oy0, ox1, oy1 in (map(float, box[:4]) for box in printed_text):
+        overlap = min(y1, oy1) - max(y0, oy0)
+        if min(x1, ox1) <= max(x0, ox0) or not 0.0 < overlap < 0.4 * min(y1 - y0, oy1 - oy0):
+            continue
+        if oy0 > y0:
+            bottom = min(bottom, oy0 - 0.1)
+        else:
+            top = max(top, oy1 + 0.1)
+    return (x0, top, x1, bottom) if bottom - top > 0.2 * (y1 - y0) else (x0, y0, x1, y1)
+
+
 def _reconstruct_pages_on_doc(
     doc: Any,
     layout_by_page: Dict[int, Dict[str, Any]],
@@ -1542,6 +1560,11 @@ def _reconstruct_pages_on_doc(
         # background-RGB fill ONLY for rasterized OCR text regions.
         # NEVER redact or white-out a region if we have NO non-empty replacement text for it!
         has_vector_redactions = False
+        printed_text = [
+            r["bbox"]
+            for r in ordered_regions
+            if not str(translated_texts_by_region.get(str(r.get("region_id", "")), r.get("text", "")) or "").strip()
+        ] + [obs["bbox"] for obs in obstacles if obs.get("kind") == "formula"]
         for reg in ordered_regions:
             rid = str(reg.get("region_id", ""))
             _rep_txt_chk = str(translated_texts_by_region.get(rid, reg.get("text", "")) or "").strip()
@@ -1562,7 +1585,7 @@ def _reconstruct_pages_on_doc(
                 # True text-only redaction never touches images or vector art, so redact full text bbox
                 # cleanly even when text sits on top of a colored banner, table cell, or photo!
                 try:
-                    page.add_redact_annot(pymupdf.Rect(*bbox), fill=False)
+                    page.add_redact_annot(pymupdf.Rect(*_without_printed_text(bbox, printed_text)), fill=False)
                     has_vector_redactions = True
                 except Exception:
                     for sub_rect in _obstacle_free_redaction_rects(bbox, obstacles, pad=1.0):
