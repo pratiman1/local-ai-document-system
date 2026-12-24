@@ -94,6 +94,7 @@ class HostedModel:
         max_usd: float,
         model: str = HOSTED_MODEL,
         on_status: Optional[Callable[[str], None]] = None,
+        cancel_check: Callable[[], bool] = lambda: False,
     ) -> None:
         self.lease = lease
         self.max_usd = float(max_usd)
@@ -103,6 +104,7 @@ class HostedModel:
         self.output_tokens = 0
         self.answers = 0
         self._say = on_status or (lambda _text: None)
+        self._cancelled = cancel_check
         self._last_answer = time.monotonic()
         self._waiting = 0
         self._lock = threading.Lock()
@@ -184,6 +186,8 @@ class HostedModel:
             if self._ready():
                 self._say(f"The model is ready. The server has cost Rs {self.spent_inr:.0f} so far.")
                 return
+            if self._cancelled():
+                raise HostedModelStopped("the batch was stopped by the user")
             if self.spent_usd >= self.max_usd:
                 raise RuntimeError("The money for the server was used up before the model was ready.")
             self._keep_tunnel(port)
@@ -206,6 +210,8 @@ class HostedModel:
                 self.stop("the money for the server is used up")
             elif self._waiting and time.monotonic() - self._last_answer > _STALL_TIMEOUT_S:
                 self.stop("the model stopped answering")
+            elif self._cancelled():
+                self.stop("the batch was stopped by the user")
             if self.stop_reason:
                 return
             self._keep_tunnel(port)

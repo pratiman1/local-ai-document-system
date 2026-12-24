@@ -89,7 +89,7 @@ def restore_cloud_page_states(pages: Sequence[Dict[str, Any]], cloud_pages: Sequ
 
 def summarize_translated_pages(pages: List[Dict[str, Any]], cloud_result: Dict[str, Any]) -> Dict[str, Any]:
     """The result of `translate_book_within_budget` for pages that were rebuilt since."""
-    cost = {k: cloud_result[k] for k in ("stronger_model_pages", "ai_cost_inr", "ai_cost_limit_inr")}
+    cost = {k: cloud_result[k] for k in ("stronger_model_pages", "ai_cost_inr", "ai_cost_limit_inr") if k in cloud_result}
     return {**_summary(pages), **cost}
 
 

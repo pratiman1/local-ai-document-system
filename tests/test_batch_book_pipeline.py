@@ -20,7 +20,9 @@ for folder in (PROJECT_ROOT, PROJECT_ROOT / "scripts"):
 
 import run_batch_books
 import services.batch_book_pipeline as pipeline
+import services.batch_book_run as batch_book_run
 import services.hosted_translation_model as hosted
+from config.languages import SUPPORTED_LANGUAGES
 from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL
 from services.batch_book_pipeline import BookBatch, finish_in_cloud, open_pages, prepare_sources, translate_all, write_books
 from services.hosted_translation_model import HostedModel, HostedModelStopped, remote_start_script
@@ -41,7 +43,7 @@ def _pdf(path, years):
         if year:
             page.insert_textbox(pymupdf.Rect(60, 60, 540, 400), TEXT.format(year=year), fontsize=12)
     path.write_bytes(document.tobytes())
-    return path
+    return path.name, path.read_bytes()
 
 
 def _read(path):
@@ -182,10 +184,21 @@ def test_a_book_with_an_open_page_is_never_called_ready(batch):
     assert len(rows) == 4 and {r["open_pages"] for r in rows if r["book"] == "a.pdf"} == {"2"}
 
 
+@pytest.mark.parametrize("lang", sorted(set(SUPPORTED_LANGUAGES) - {"eng", "hin", "mar"}))
+@pytest.mark.parametrize("wrong", [HINDI, TEXT])
+def test_text_in_the_wrong_language_is_never_ready(tmp_path, lang, wrong):
+    batch = BookBatch.open(
+        tmp_path / "x", "w", files=[_pdf(tmp_path / "w.pdf", [1950])], source_lang="eng", languages=[lang]
+    )
+    prepare_sources(batch, _read, quiet)
+    translate_all(batch, _Model(lambda p: _answer(p) if "proofreader" in str(p) else wrong.format(year=1950)), quiet)
+    assert set(_statuses(batch).values()) == {"not translated"}
+
+
 def test_a_book_that_cannot_be_read_is_reported_and_does_not_stop_the_others(tmp_path):
     broken = tmp_path / "broken.pdf"
     broken.write_bytes(b"%PDF-1.7 nothing here")
-    files = [broken, _pdf(tmp_path / "empty.pdf", [0]), _pdf(tmp_path / "good.pdf", [1950])]
+    files = [(broken.name, broken.read_bytes()), _pdf(tmp_path / "empty.pdf", [0]), _pdf(tmp_path / "good.pdf", [1950])]
     batch = BookBatch.open(tmp_path / "x", "mixed", files=files, source_lang="eng", languages=["hin"])
     prepare_sources(batch, _read, quiet)
     translate_all(batch, _Model(), quiet)
@@ -284,7 +297,7 @@ def command(tmp_path, monkeypatch):
 
 
 def test_the_command_spends_nothing_unless_told_to(command, monkeypatch, capsys):
-    monkeypatch.setattr(run_batch_books, "rent_h100", lambda *_a, **_k: pytest.fail("rented a server"))
+    monkeypatch.setattr(batch_book_run, "rent_h100", lambda *_a, **_k: pytest.fail("rented a server"))
     monkeypatch.setattr(run_batch_books, "finish_in_cloud", lambda *_a, **_k: pytest.fail("used cloud AI"))
     assert run_batch_books.main(command) == 0
     assert "Nothing was spent" in capsys.readouterr().out
@@ -307,15 +320,15 @@ def test_the_server_is_released_before_the_cloud_and_the_pdfs(command, monkeypat
         def __exit__(self, *_exc):
             events.append(f"{self.name} off")
 
-    def translate(batch, model, say):
+    def translate(batch, model, say, _on_total):
         if breaks:
             raise RuntimeError("connection lost")
         translate_all(batch, model, say)
 
     monkeypatch.setattr(run_batch_books, "cloud_translation_ready", lambda: True)
-    monkeypatch.setattr(run_batch_books, "rent_h100", lambda *_a, **_k: Rented("server"))
-    monkeypatch.setattr(run_batch_books, "HostedModel", lambda *_a, **_k: Rented("model"))
-    monkeypatch.setattr(run_batch_books, "translate_all", translate)
+    monkeypatch.setattr(batch_book_run, "rent_h100", lambda *_a, **_k: Rented("server"))
+    monkeypatch.setattr(batch_book_run, "HostedModel", lambda *_a, **_k: Rented("model"))
+    monkeypatch.setattr(batch_book_run, "translate_all", translate)
     monkeypatch.setattr(run_batch_books, "finish_in_cloud", lambda *_a, **_k: events.append("cloud"))
     code = run_batch_books.main([*command, "--rent-h100", "--max-server-inr", "100"])
     released = ["server on", "model on", "model off", "server off"]

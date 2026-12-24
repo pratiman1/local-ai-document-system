@@ -129,6 +129,8 @@ from services.ai_model_catalog import (
     LITERARY_MODEL_LABELS,
 )
 from services.background_job_runner import BackgroundJobRunner, get_default_background_job_runner
+from services.batch_book_pipeline import Book, BookBatch, SayFn
+from services.batch_book_run import H100_BATCH_JOB_TYPE, run_batch_from_screen
 from services.book_cost_budget import MAX_INR_PER_400_PAGES, BookBudget
 from services.budget_book_translator import (
     CLOUD_SUMMARY_KEYS,
@@ -147,6 +149,7 @@ from services.book_quality_state import (
     summarize_book_quality,
 )
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
+from services.translation_choice_ui import H100, render_last_batch_report, render_translation_choice
 from services.cloud_advisor import recommend_cloud_infra
 from services.email_service import EmailConfigError, build_email_sender, is_smtp_configured
 from services.google_auth import (
@@ -1967,6 +1970,7 @@ def run_multilang_processing_stages(
     gpu_tuning_overrides: Optional[Dict[str, Any]] = None,
     existing_gpu_lease: Optional[Any] = None,
     frontier_literary_model: str = "",
+    finished_book: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Phase 6 Multi-Format & Multi-Language Sequential 5-Stage Runner:
@@ -1975,6 +1979,9 @@ def run_multilang_processing_stages(
       Stage 3 of 5: Grammar Check (rule-based + optional AI)
       Stage 4 of 5: Formatting & Page Alignment
       Stage 5 of 5: Editing Suggestions & Better Word Choices
+
+    `finished_book` (see `services.batch_book_run.finished_book`) holds the text and translations of a book
+    that a batch already translated. It is then only checked, printed and saved.
     """
     cfg = settings or load_server_settings()
     norm_mode = (mode or "offline").strip().lower()
@@ -2071,7 +2078,7 @@ def run_multilang_processing_stages(
         total_pages=_quick_pages,
         force_gpu=bool(force_ephemeral_gpu),
     )
-    use_cloud_translation = uses_cloud_translation(
+    use_cloud_translation = finished_book is not None or uses_cloud_translation(
         original_filename,
         mode=norm_mode,
         literary_polish_mode=literary_polish_mode,
@@ -2080,7 +2087,8 @@ def run_multilang_processing_stages(
         force_ephemeral_gpu=bool(force_ephemeral_gpu),
     )
     if use_cloud_translation:
-        _bypass_gpu, _dispatch_route = True, "cloud_translation"
+        _bypass_gpu = True
+        _dispatch_route = "cloud_translation" if finished_book is None else H100_BATCH_JOB_TYPE
     _do_pat_for_burst = ""
     _node1_id_for_burst = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
     if not _bypass_gpu and norm_mode == "offline" and custom_provider is None:
@@ -2461,7 +2469,7 @@ def run_multilang_processing_stages(
                     original_text_full=src_txt,
                 )
 
-            ocr_res = run_ocr_job(
+            ocr_res = (finished_book or {}).get("ocr") or run_ocr_job(
                 pdf_path=str(input_pdf_path),
                 target_lang=source_lang,
                 dpi=cfg.ocr_dpi,
@@ -2645,7 +2653,11 @@ def run_multilang_processing_stages(
 
                     cloud_result: Optional[Dict[str, Any]] = None
                     if use_cloud_translation:
-                        cloud_result = _translate_with_cloud(pages_copy, precomp_for_lang, tgt_lang, _trans_prog)
+                        cloud_result = (
+                            finished_book["languages"][tgt_lang]
+                            if finished_book is not None
+                            else _translate_with_cloud(pages_copy, precomp_for_lang, tgt_lang, _trans_prog)
+                        )
                         for _cp in cloud_result["pages"]:
                             if str(_cp.get("translated_text") or "").strip():
                                 precomp_for_lang[int(_cp["page_number"])] = str(_cp["translated_text"]).strip()
@@ -3582,6 +3594,83 @@ def run_multilang_processing_stages(
             "execution_route": _dispatch_route,
             "languages": languages_out,
         }
+
+
+def h100_batches_root(storage_manager: StorageManager, ctx: TenantJobContext) -> Path:
+    """Where the H100 batches of this user are kept, so that a stopped batch can be continued."""
+    return resolve_within(storage_manager.get_tenant_root(ctx), "batches", sanitize_stem(ctx.user_id or "user"))
+
+
+def run_h100_book_batch(
+    *,
+    batch: BookBatch,
+    ctx: TenantJobContext,
+    storage_manager: StorageManager,
+    event_cb: Optional[Callable[[PipelineProgressEvent], None]] = None,
+    controller: Optional[JobExecutionController] = None,
+    frontier_literary_model: str = "",
+    **print_options: Any,
+) -> Dict[str, Any]:
+    """Background job: translates a batch on one H100 and saves every book to the Book Library."""
+    cfg = print_options.get("settings") or load_server_settings()
+    cancelled = controller.is_cancelled_fn if controller is not None else (lambda: False)
+    names = [sanitize_stem(Path(b.filename).stem) for b in batch.books]
+
+    def folder(book: Book) -> str:
+        name = sanitize_stem(Path(book.filename).stem)
+        return name if names.count(name) == 1 else f"{name}_{book.book_id[:6]}"
+
+    def progress(fraction: float, text: str) -> None:
+        if event_cb is not None:
+            stage = 1 if fraction < 0.10 else 2 if fraction < 0.72 else 3 if fraction < 0.78 else 5
+            event_cb(PipelineProgressEvent(kind="progress", fraction=fraction, message=text, stage_num=stage, stage_total=5))
+
+    def read_book(path: Path) -> Dict[str, Any]:
+        return run_ocr_job(
+            pdf_path=str(path),
+            target_lang=batch.source_lang,
+            dpi=cfg.ocr_dpi,
+            max_workers=cfg.ocr_max_workers,
+            tenant_context=ctx,
+            storage_manager=storage_manager,
+            progress_cb=lambda _page, done, total, _eta: progress(0.05, f"Reading a book: page {done} of {total}"),
+            cancel_check=cancelled,
+        )
+
+    def print_book(book: Book, finished: Dict[str, Any], number: int, say: SayFn) -> Dict[str, Any]:
+        return run_multilang_processing_stages(
+            file_bytes=batch.source_path(book).read_bytes(),
+            original_filename=book.filename,
+            source_lang=batch.source_lang,
+            target_langs=batch.languages,
+            book_context=folder(book),
+            ctx=ctx if number == 1 else ctx.with_job(f"{ctx.job_id[:44]}_b{number}"),
+            storage_manager=storage_manager,
+            controller=controller,
+            event_cb=lambda event: say(f"{book.filename}: {event.message}"),
+            finished_book=finished,
+            **print_options,
+        )
+
+    from services.terminology_store import get_terminology_store
+
+    terms = get_terminology_store(storage_manager.base_dir / "book_terminology.db")
+    batch.domain_profile = str(print_options.get("domain_profile") or batch.domain_profile)
+    batch.glossary = lambda book, lang: terms.export_approved_glossary(
+        tenant_id=ctx.tenant_id, book_context=folder(book), source_lang=batch.source_lang, target_lang=lang
+    )
+    with batch.only_run(), tenant_job_scope(ctx):
+        return run_batch_from_screen(
+            batch,
+            ctx=ctx,
+            storage=storage_manager,
+            repo_root=PROJECT_ROOT,
+            stronger_model=frontier_literary_model or DEFAULT_FRONTIER_LITERARY_MODEL,
+            read_book=read_book,
+            print_book=print_book,
+            progress=progress,
+            cancel_check=cancelled,
+        )
 
 
 def stream_multilang_processing_events(
@@ -11848,7 +11937,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if literary_polish_mode == "publisher_transcreation":
             st.caption(
                 f"AI cost limit: ₹{MAX_INR_PER_400_PAGES:.0f} per 400 pages for each language. "
-                "PDF and image books are translated by cloud AI, without starting the H100."
+                "PDF and image books are translated by cloud AI, unless you choose the H100 batch when you start."
             )
 
         translate_images = st.toggle(
@@ -12062,6 +12151,37 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if st.session_state.get("active_journey_job_id") == target_jid:
             st.session_state.pop("active_journey_job_id", None)
 
+    def _start_h100_batch(batch: BookBatch, job_ctx: TenantJobContext) -> str:
+        batch.remember_job(job_ctx.job_id)
+        return bg_runner.start_job(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.user_id,
+            job_id=job_ctx.job_id,
+            original_filename=batch.books[0].filename,
+            source_lang=batch.source_lang,
+            target_langs=batch.languages,
+            book_context=sanitize_stem(Path(batch.books[0].filename).stem),
+            runner_fn=run_h100_book_batch,
+            runner_kwargs={
+                "batch": batch,
+                "ctx": job_ctx,
+                "storage_manager": storage_manager,
+                "settings": settings,
+                "auth_db": auth_db,
+                "domain_profile": domain_profile,
+                "preferred_output_format": preferred_output_format,
+                "translate_images": bool(translate_images),
+                "literary_polish_mode": "publisher_transcreation",
+                "frontier_literary_model": str(st.session_state.get("sidebar_frontier_literary_model") or ""),
+            },
+            thread_registry=thread_registry,
+            auth_db=auth_db,
+            job_coordinator=job_coordinator,
+            module="translator",
+            job_type=H100_BATCH_JOB_TYPE,
+            queue_if_busy=True,
+        )
+
     def _respawn_or_resume_job(target_jid: str, *, fallback_mode: str = "") -> bool:
         """
         Resumes a live paused thread OR spawns a real new background worker from
@@ -12080,6 +12200,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
         )
         if row is None:
             return False
+        if str(row.get("job_type") or "") == H100_BATCH_JOB_TYPE:
+            ctx_batch = auth_db.mint_verified_context_for_session(session_token)
+            batch_again = BookBatch.of_job(h100_batches_root(storage_manager, ctx_batch), target_jid)
+            if batch_again is None or bg_runner.has_live_worker(current_user.tenant_id, target_jid):
+                return False
+            _start_h100_batch(batch_again, ctx_batch.with_job(target_jid))
+            st.session_state["active_journey_job_id"] = target_jid
+            st.session_state["active_bg_job_id"] = target_jid
+            return True
         orig_fn_r = str(row.get("original_filename") or "document.pdf")
         resolved_input_bytes: Optional[bytes] = None
         in_path_raw = str(row.get("input_payload_path") or "").strip()
@@ -13278,6 +13407,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         batch_books=_batch_books_meta,
                         available_lang_codes=lang_codes,
                         pdf_bytes=uploaded_file.getvalue() if Path(uploaded_file.name).suffix.lower() == ".pdf" else None,
+                        choose_engine=uses_cloud_translation(
+                            uploaded_file.name, mode=mode_choice, literary_polish_mode=literary_polish_mode
+                        ),
                     )
 
             auto_check_deps = st.checkbox(
@@ -13451,6 +13583,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 and Path(uploaded_file.name).suffix.lower() == ".pdf"
                 and str(st.session_state.get("_step1_corrupt_pdf_reason") or "").strip()
             )
+            _can_choose_engine = bool(
+                uploaded_file is not None and doc_profile is not None and target_langs
+                and uses_cloud_translation(uploaded_file.name, mode=mode_choice, literary_polish_mode=literary_polish_mode)
+            )
+            _engine = ""
+            if _can_choose_engine:
+                _engine = render_translation_choice(
+                    key="translation_engine",
+                    book_pages=[len(_split_selected_pages)] if _split_mode_selected != "full" and _split_selected_pages
+                    else [int(b["pages"]) for b in _batch_books_meta],
+                    languages=target_langs,
+                    all_pdf=all(Path(b["filename"]).suffix.lower() == ".pdf" for b in _batch_books_meta),
+                )
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 _bg_btn_lbl = (
@@ -13469,14 +13614,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 run_clicked = st.button(
                     "▶ Run Live Foreground Pipeline (Watch Page-by-Page)",
                     key="step2_start_fg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok or _step1_corrupt_block),
+                    disabled=(
+                        uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok
+                        or _step1_corrupt_block or _engine == H100
+                    ),
                 )
+            render_last_batch_report(
+                h100_batches_root(storage_manager, auth_db.mint_verified_context_for_session(session_token))
+            )
 
             _preflight_launch_now = bool(st.session_state.pop("_preflight_trigger_launch", False))
             if _preflight_launch_now:
                 _pf_popped_mid = str(st.session_state.pop("_preflight_selected_primary_model", "") or "").strip()
                 if _pf_popped_mid:
                     selected_translation_model_id = _pf_popped_mid
+                _engine = str(st.session_state.pop("_preflight_engine", "") or "")
                 if st.session_state.get("_preflight_target_langs"):
                     target_langs = list(st.session_state["_preflight_target_langs"])
                 if st.session_state.get("_preflight_max_workers"):
@@ -13511,6 +13663,22 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
                 if not bg_ready:
                     pass
+                elif _engine == H100:
+                    try:
+                        ctx_h100 = auth_db.mint_verified_context_for_session(session_token)
+                        _h100_batch = BookBatch.for_books(
+                            h100_batches_root(storage_manager, ctx_h100),
+                            [(f.name, f.getvalue()) for f in (uploaded_files_batch or [uploaded_file])],
+                            source_lang=source_lang,
+                            languages=target_langs,
+                        )
+                        st.session_state["active_journey_job_id"] = _start_h100_batch(_h100_batch, ctx_h100)
+                        st.session_state.pop("_hide_journey_card_jid", None)
+                        st.rerun()
+                    except JobBusyError as busy_err:
+                        st.warning(str(busy_err))
+                    except Exception as exc:
+                        st.error(f"Could not start the H100 batch: {sanitize_error_message(exc)}")
                 elif use_chunked_mode and len(target_langs) == 1 and Path(uploaded_file.name).suffix.lower() == ".pdf":
                     try:
                         ctx_chk = auth_db.mint_verified_context_for_session(session_token)
@@ -14533,9 +14701,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         st.warning(describe_open_pages(first_bq))
                     if "ai_cost_inr" in first_pq:
                         st.caption(
-                            f"Cloud AI cost for this language: ₹{first_pq['ai_cost_inr']:.2f} "
+                            f"AI cost for this language: ₹{first_pq['ai_cost_inr']:.2f} "
                             f"(limit ₹{first_pq['ai_cost_limit_inr']:.2f}). "
-                            f"{first_pq['stronger_model_pages']} pages were redone by the stronger model."
+                            + (
+                                f"{first_pq['stronger_model_pages']} pages were redone by the stronger model."
+                                if "stronger_model_pages" in first_pq
+                                else "This includes the book's share of the H100."
+                            )
                         )
 
                 # Priority 2: 1-Click Exportable Quality, Alignment & Human Sign-Off Report (.html)

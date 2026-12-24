@@ -29,6 +29,7 @@ from services.upload_preflight import (
     compute_system_capacity_recommendation,
     execute_preflight_subsystem_action,
 )
+from services.translation_choice_ui import CLOUD, render_translation_choice
 
 _QUALITY_OPTIONS = {
     "balanced_1b": "Balanced Human-Like (Recommended)",
@@ -61,6 +62,7 @@ def show_upload_preflight_dialog(
     batch_books: Optional[Sequence[Dict[str, Any]]] = None,
     available_lang_codes: Optional[Sequence[str]] = None,
     pdf_bytes: Optional[bytes] = None,
+    choose_engine: bool = False,
 ) -> None:
     """Interactive modal pop-up for Pipeline Settings, Capacity Advisor, Model Chain & Launch."""
     lbl = lambda c: (code_to_label or {}).get(c, str(c).upper())
@@ -243,6 +245,18 @@ def show_upload_preflight_dialog(
         if (_pf_split_mode in ("manual_slice", "auto_sample") and _pf_split_pages)
         else total_batch_pages
     )
+    chosen_engine = ""
+    if choose_engine and chosen_target_langs:
+        with st.container(border=True):
+            chosen_engine = render_translation_choice(
+                key="pf_dlg_engine",
+                book_pages=[max(1, int(b.get("pages") or 1)) for b in books_list]
+                if effective_batch_pages == total_batch_pages
+                else [effective_batch_pages],
+                languages=chosen_target_langs,
+                all_pdf=all(str(b["filename"]).lower().endswith(".pdf") for b in books_list),
+                default=str(st.session_state.get("translation_engine") or CLOUD),
+            )
     live_cap = compute_system_capacity_recommendation(
         num_books=num_books,
         total_pages=effective_batch_pages,
@@ -423,6 +437,7 @@ def show_upload_preflight_dialog(
         ):
             st.session_state["_preflight_approved_sig"] = upload_sig
             st.session_state["_preflight_target_langs"] = list(chosen_target_langs)
+            st.session_state["_preflight_engine"] = chosen_engine
             st.session_state["_preflight_selected_primary_model"] = chosen_primary
             if chosen_primary:
                 st.session_state["_pending_selected_translation_model_id"] = chosen_primary
