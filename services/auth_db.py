@@ -18,6 +18,8 @@ Security Guarantees:
 
 from __future__ import annotations
 
+from services.legacy_paths import rebase_stored_paths  # noqa: E402
+
 import hashlib
 import hmac
 import json
@@ -1059,7 +1061,7 @@ class AuthDatabase:
                 ORDER BY created_at DESC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [rebase_stored_paths(dict(r)) for r in rows]
 
     def clear_audit_events(self, actor: AuthenticatedUser) -> int:
         """Admin-only: clears old governance audit events and records a fresh accountability marker."""
@@ -1224,7 +1226,7 @@ class AuthDatabase:
                 """,
                 (clean_tenant, max(1, min(200, int(limit)))),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [rebase_stored_paths(dict(r)) for r in rows]
 
     def clear_audit_events(self, actor: AuthenticatedUser) -> int:
         """Admin-only: clears old governance audit events and records a fresh accountability marker."""
@@ -1257,7 +1259,7 @@ class AuthDatabase:
                 """,
                 (job_id, clean_tenant),
             ).fetchone()
-            return dict(row) if row is not None else None
+            return rebase_stored_paths(dict(row)) if row is not None else None
 
     def log_event(
         self,
