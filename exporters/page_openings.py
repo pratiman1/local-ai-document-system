@@ -3,7 +3,7 @@ exporters/page_openings.py
 --------------------------
 Older translations put a paragraph that runs over a page break whole on its first page. Where that page was
 polished afterwards, the part of the second page was cut off, and the second page starts without its first lines.
-Here those lines go back to the page they are printed on.
+Here those lines go back to the page they are printed on. Where both pages hold them, the first page is cut.
 """
 
 from __future__ import annotations
@@ -87,11 +87,28 @@ def _bare(word: str) -> str:
     return word.strip(".,;:!?।॥۔،؛\"'“”‘’()[]").casefold()
 
 
-def _joined_part(text: str, units: Sequence[Unit], at: int) -> str:
+def _cut_before(whole: str, next_text: str, share: float, weights: Mapping[str, float]) -> Tuple[str, str]:
+    """Divides a paragraph where another wording of its last part begins."""
+    words = whole.split()
+    left = Counter(_bare(word) for word in next_text.split())
+    rare = max(weights.values(), default=1.0) or 1.0
+    score, best = 0.0, (float("-inf"), 0)
+    for i in range(len(words) - 1, 0, -1):
+        word = _bare(words[i])
+        known = left[word] > 0
+        left[word] -= known
+        score += min(1.0, 0.2 + 1.2 * weights.get(word, rare) / rare) if known else -0.5
+        before = words[i - 1][-1]
+        end = 1.5 if before in ".!?।॥۔" else 1.0 if before in ",;:،؛" else 0.0
+        best = max(best, (score + end - 0.15 * abs(i - share * len(words)), i))
+    return " ".join(words[: best[1]]), " ".join(words[best[1] :])
+
+
+def _joined_part(text: str, units: Sequence[Unit], at: int, clearly_by: float = 0.0) -> str:
     """The joined paragraph in the text of its first page, or "" if only the part of that page is there."""
     own = str(units[at]["meta"][OWN_TEXT])
     shares, cost = _fit(text, units, {})
-    if not text.strip() or cost >= _fit(text, units, {at: own})[1]:
+    if not text.strip() or cost >= _fit(text, units, {at: own})[1] - clearly_by:
         return ""
     return _paragraph(shares, at)
 
@@ -141,11 +158,17 @@ def restore_page_openings(
         opening = next((i for i, u in enumerate(next_units) if u.get("block_type") == CONTINUATION), None)
         if opening is None:
             continue
-        with_opening = _fit(next_text, next_units, {})[1]
-        if with_opening - _fit(next_text, next_units, {opening: ""})[1] < _CLEARLY_BETTER:
-            continue
         own_source = str(units[at]["meta"][OWN_TEXT])
         share = len(own_source) / max(1.0, float(len(str(units[at]["english_text"]))))
+        next_shares, with_opening = _fit(next_text, next_units, {})
+        if with_opening - _fit(next_text, next_units, {opening: ""})[1] < _CLEARLY_BETTER:
+            # The next page has its first lines. If they stand at the end of this page too, they are said twice.
+            whole = _joined_part(text, units, at, _CLEARLY_BETTER)
+            own, rest = _cut_before(whole, _paragraph(next_shares, opening), share, weights)
+            near = " ".join(next_text.split()[: 2 * len(rest.split())])
+            if own and rest and text.count(whole) == 1 and _holds(near, rest, weights):
+                text_by_page[number] = text.replace(whole, own)
+            continue
         whole = _joined_part(text, units, at)
         own, rest = cut_text(whole, share)
         if rest and text.count(whole) == 1:

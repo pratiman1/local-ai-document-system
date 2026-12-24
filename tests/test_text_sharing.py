@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pymupdf
+import pytest
 
 from exporters.page_openings import restore_page_openings
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, split_text_by_region_size
@@ -147,25 +148,11 @@ def test_table_rows_are_paired_by_their_figures_when_the_heading_has_other_cells
     assert f"{shares['00']} {shares['01']}" == "बिंदु हर दीपक के लिए" and left == [["अंत"]]
 
 
-def test_headings_saved_below_their_paragraphs_are_found():
-    texts = [
-        ("Common Practice", "प्रचलित व्यवहार"),
-        ("In most towns the wells were dug by the people who lived near them, and kept clean by all.",
-         "अधिकतर नगरों में कुएँ उन्हीं लोगों ने खोदे जो पास में रहते थे, और सबने उन्हें साफ़ रखा।"),
-        ("Special Practice", "विशेष व्यवहार"),
-        ("In the hill towns, on the other hand, the wells belonged to the temple. A keeper opened them in the morning "
-         "and closed them after sunset, and strangers had to ask for water.",
-         "दूसरी ओर पहाड़ी नगरों में कुएँ मंदिर के होते थे। एक रखवाला उन्हें सुबह खोलता और सूर्यास्त के बाद बंद करता था, "
-         "और अजनबियों को पानी माँगना पड़ता था।"),
-        ("Choice of the Place", "स्थान का चुनाव"),
-        ("The place was always chosen first, before any money was collected.",
-         "धन इकट्ठा करने से पहले हमेशा स्थान चुना जाता था।"),
-    ]  # fmt: skip
-    regions, top = [], 50.0
-    for i, (source, _) in enumerate(texts):
-        height = 12.0 * (1 + len(source) // 80)
-        regions.append({"region_id": str(i), "text": source, "bbox": [36.0, top, 460.0, top + height], "font_size": 10.0})
-        top += height + 8.0
-    order = [0, 1, 3, 2, 5, 4]
-    shares = share_among_regions([[texts[i][1]] for i in order], regions, [])
-    assert [shares[str(i)] for i in range(len(texts))] == [translated for _, translated in texts]
+@pytest.mark.parametrize("second_opening", [REST_HI, REST_HI.replace("अपने पीछे भारी दरवाजे बंद करके", "पीछे के भारी द्वार बंद कर")])
+def test_words_that_the_next_page_repeats_are_cut_from_the_first(second_opening):
+    texts = {1: FIRST_WHOLE, 2: f"{second_opening}\n\n{SECOND_CUT}"}
+    second = texts[2]
+    assert restore_page_openings(_book(), texts, {}) == ([], [])
+    # In other words the place of the cut is not exact.
+    assert texts[2] == second and texts[1].startswith(FIRST_OWN)
+    assert len(texts[1].split()) - len(FIRST_OWN.split()) <= (0 if second_opening == REST_HI else 3)

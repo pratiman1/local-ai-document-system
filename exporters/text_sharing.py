@@ -26,7 +26,7 @@ _EXTRA_PARAGRAPH_COST = 2.5
 # For each number that stands only in the source or only in the translation of a region.
 _NUMBER_MISMATCH_COST, _MOST_NUMBER_MISMATCHES = 1.5, 4
 # Another order of the regions must fit the text clearly better than the one stored in the PDF.
-_CLEARLY_BETTER, _HARDLY_WORSE = 3.0, 0.5
+_CLEARLY_BETTER = 3.0
 _SENTENCE_MARKS = ".!?।॥۔"
 # Spread of translated length around its expected length per character (Gale and Church, 1993).
 _LENGTH_VARIANCE = 6.8
@@ -208,28 +208,6 @@ def align_with_regions(blocks: Sequence[Sequence[str]], regions: Sequence[Region
     return best
 
 
-def _align_with_moved_headings(blocks: List[List[str]], regions: Sequence[Region]) -> Dict[str, str]:
-    """
-    A saved text may hold headings below their paragraphs. Where a region would stay without text, each heading is
-    also tried above the paragraph before it. The new order counts if the whole page then fits clearly better.
-    """
-    as_saved, cost_as_saved = align_with_regions(blocks, regions)
-    if all(as_saved.get(str(r["region_id"])) or not any(map(str.isalpha, _source(r))) for r in regions):
-        return as_saved
-    shares, cost = as_saved, cost_as_saved
-    for at in range(1, len(blocks)):
-        above, heading = blocks[at - 1], blocks[at]
-        is_heading = len(heading) == 1 and len(heading[0]) <= 80 and heading[0][-1] not in _SENTENCE_MARKS
-        if not is_heading or above[-1][-1] not in _SENTENCE_MARKS:
-            continue
-        moved = [*blocks[: at - 1], heading, above, *blocks[at + 1 :]]
-        new_shares, new_cost = align_with_regions(moved, regions)
-        # One heading in its place often helps only when the next one is in its place too.
-        if new_cost < cost + _HARDLY_WORSE:
-            blocks, shares, cost = moved, new_shares, new_cost
-    return shares if cost < cost_as_saved - _CLEARLY_BETTER else as_saved
-
-
 def share_among_regions(
     blocks: Sequence[Sequence[str]], regions: Sequence[Region], rows: Sequence[Sequence[Region]]
 ) -> Dict[str, str]:
@@ -246,7 +224,7 @@ def share_among_regions(
         left.append(lines)
     # Older translations hold a table row as one paragraph, with the numbers that stay as printed in it.
     numbers = +kept
-    shares = _align_with_moved_headings([block for block in left if block], regions)
+    shares, _ = align_with_regions([block for block in left if block], regions)
     for region in regions:
         if TABLE_ROW not in region or not numbers:
             continue
