@@ -472,6 +472,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
         if hasattr(translator, "configure_decoding"):
             translator.configure_decoding(num_beams=int(os.environ.get("LOCALAI_INDICTRANS_NUM_BEAMS", "4")))
     except Exception as _tr_init_exc:
+        if not effective_model_id.startswith("indictrans2"):
+            # An explicitly chosen model must not be swapped for another one without the user knowing.
+            raise RuntimeError(f"The selected translation model {effective_model_id!r} did not load: {_tr_init_exc}") from _tr_init_exc
         print(f"WARN: build_translator_for_selection({effective_model_id!r}) fallback: {_tr_init_exc}", file=sys.stderr)
         effective_model_id = "indictrans2"
         translator = get_translator("indictrans2")
