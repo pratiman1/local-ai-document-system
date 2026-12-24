@@ -120,9 +120,15 @@ def translated_outline(
 
 
 def fill_known_titles(
-    page_layouts: Sequence[Dict[str, Any]], region_map: Dict[str, str], is_contents_page: Callable[[Dict[str, Any]], bool]
+    page_layouts: Sequence[Dict[str, Any]],
+    region_map: Dict[str, str],
+    is_contents_page: Callable[[Dict[str, Any]], bool],
+    index_terms: Sequence[Tuple[str, str]] = (),
 ) -> None:
-    """Gives headings without a translation the one that the same words have in the contents or on another page."""
+    """
+    Gives headings without a translation the one that the same words have in the contents, on another page or in
+    the index.
+    """
     known: Dict[str, Counter] = {}
     for layout in page_layouts:
         contents = is_contents_page(layout)
@@ -137,6 +143,9 @@ def fill_known_titles(
                 words, translated = _split_numbering(title)[1], _split_numbering(wording)[1]
                 if len(_key(words)) >= 4 and translated.strip() and _key(translated) != _key(words):
                     known.setdefault(_key(words), Counter())[" ".join(translated.split())] += 1
+    for term, translation in index_terms:
+        if len(_key(term)) >= 4 and _key(term) not in known:
+            known[_key(term)] = Counter([translation])
     for layout in page_layouts:
         for region in layout.get("text_regions", []):
             source = str(region.get("text") or "").strip()

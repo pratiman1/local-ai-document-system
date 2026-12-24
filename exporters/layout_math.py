@@ -121,6 +121,51 @@ def _htmlbox_font(target_lang: str) -> Tuple[str, str, Optional["pymupdf.Archive
     return faces, "urdunastaliq", pymupdf.Archive(str(folder))
 
 
+# MuPDF has the Indian scripts in a regular weight only, so bold text needs a font of its own.
+_BOLD_FONTS = {
+    "hin": "Devanagari", "mar": "Devanagari", "nep": "Devanagari", "san": "Devanagari", "ben": "Bengali",
+    "asm": "Bengali", "tam": "Tamil", "tel": "Telugu", "mal": "Malayalam", "kan": "Kannada", "guj": "Gujarati",
+    "pan": "Gurmukhi", "ori": "Oriya",
+}  # fmt: skip
+_BOLD_FONT_PATHS: Dict[str, Optional[Path]] = {}
+_LATIN_RUN = re.compile(r"[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f0-9 .,:;&'’()/-]*")
+
+
+def _bold_font_file(target_lang: str) -> Optional[Path]:
+    """The bold cut of the font that MuPDF uses for this script, or its sans serif sister. None if not installed."""
+    script = _BOLD_FONTS.get((target_lang or "").strip().lower().split("_")[0].split("-")[0])
+    if not script:
+        return None
+    if script not in _BOLD_FONT_PATHS:
+        folders = [Path(__file__).resolve().parents[1] / "fonts", Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
+        folders += [Path.home() / ".local/share/fonts", Path.home() / "Library/Fonts", Path("/Library/Fonts")]
+        names = [f"Noto{kind}{script}-Bold.ttf" for kind in ("Serif", "Sans")]
+        found = (file for name in names for folder in folders if folder.is_dir() for file in folder.rglob(name))
+        _BOLD_FONT_PATHS[script] = next(found, None)
+    return _BOLD_FONT_PATHS[script]
+
+
+def _bold_font(target_lang: str) -> Tuple[str, str, Optional["pymupdf.Archive"]]:
+    """`(@font-face css, font-family, archive)` for bold text, as `_htmlbox_font` for regular text."""
+    file = _bold_font_file(target_lang)
+    if file is None:
+        return _htmlbox_font(target_lang)
+    face = f"@font-face{{font-family:indicbold;font-weight:bold;src:url({file.name});}}"
+    return face, "indicbold,sans-serif", pymupdf.Archive(str(file.parent))
+
+
+def _bold_markup(text: str, target_lang: str) -> str:
+    """Escaped text in which Latin words keep the bold sans serif that they have in regular Indian text."""
+    if _bold_font_file(target_lang) is None:
+        return html_lib.escape(text)
+    parts, at = [], 0
+    for run in _LATIN_RUN.finditer(text):
+        latin = html_lib.escape(run.group())
+        parts += [html_lib.escape(text[at : run.start()]), f'<span style="font-family:sans-serif">{latin}</span>']
+        at = run.end()
+    return "".join([*parts, html_lib.escape(text[at:])])
+
+
 def check_indic_shaping_readiness() -> Dict[str, Any]:
     """
     Runtime readiness check for Indic/Urdu complex-script shaping & font availability.
@@ -1119,8 +1164,9 @@ def _draw_line_safe(
             b_int = max(0, min(255, int(round(color[2] * 255))))
             weight_css = "bold" if bold else "normal"
 
-            faces, family, archive = _htmlbox_font(target_lang)
-            line_height = NASTALIQ_LINE_HEIGHT if archive else 1.25
+            nastaliq = _htmlbox_font(target_lang)[2] is not None
+            faces, family, archive = _bold_font(target_lang) if bold else _htmlbox_font(target_lang)
+            line_height = NASTALIQ_LINE_HEIGHT if nastaliq else 1.25
 
             pr = page.rect
             if line_bbox and len(line_bbox) >= 4:
@@ -1136,11 +1182,11 @@ def _draw_line_safe(
                 rx1 = pr.x1 - 4.0
                 ry1 = min(pr.y1, baseline_y + font_size * 0.65)
 
-            if archive:  # room for Nastaliq's slope, so a single line is not shrunk
+            if nastaliq:  # room for Nastaliq's slope, so a single line is not shrunk
                 ry1 = min(pr.y1, max(ry1, ry0 + font_size * (NASTALIQ_LINE_HEIGHT + 0.2)))
             if rx1 > rx0 + 2.0 and ry1 > ry0 + 2.0:
                 rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
-                safe_html = f'<div dir="{dir_attr}">{html_lib.escape(text)}</div>'
+                safe_html = f'<div dir="{dir_attr}">{_bold_markup(text, target_lang) if bold else html_lib.escape(text)}</div>'
                 css = (
                     f"{faces}div {{ font-family: {family}; font-size: {font_size:.2f}pt; "
                     f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
@@ -1276,17 +1322,26 @@ def _render_region_as_html_paragraphs(
     line_h = line_height or (NASTALIQ_LINE_HEIGHT if archive else get_script_line_height(target_lang))
     parts: List[str] = []
     same_paragraphs = bool(source_paragraphs) and len(source_paragraphs or []) == len(paras)
+    are_bold = [bool(p.get("bold", bold)) for p in source_paragraphs or []] if same_paragraphs else [bold] * len(paras)
+    if any(are_bold) and _bold_font_file(target_lang) is not None:
+        faces, bold_family, archive = _bold_font(target_lang)
+    else:
+        bold_family = family
     for i, ptxt in enumerate(paras):
         ind = indents[i] if i < len(indents) else 0.0
         side = float(source_paragraphs[i].get("left_indent_em", 0.0)) * fs if same_paragraphs else 0.0
         right, left = (side, 0.0) if rtl else (0.0, side)
         above = spacing_pt[i] if i else 0.0
         style = f"text-indent:{ind * fs:.2f}pt;margin:{above:.2f}pt {right:.2f}pt 0 {left:.2f}pt;"
+        if are_bold[i]:
+            style += f"font-weight:bold;font-family:{bold_family};"
+        if same_paragraphs and source_paragraphs[i].get("centred"):
+            style += "text-align:center;"
         if align_css == "justify":
             ptxt = with_break_points(ptxt, target_lang, (float(bbox[2]) - float(bbox[0])) / fs)
-        parts.append(f'<p style="{style}">{html_lib.escape(ptxt)}</p>')
+        parts.append(f'<p style="{style}">{_bold_markup(ptxt, target_lang) if are_bold[i] else html_lib.escape(ptxt)}</p>')
     css = (
-        f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
+        f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:normal;"
         f"color:rgb({r_i},{g_i},{b_i});text-align:{align_css};line-height:{line_h:.2f};}}"
         "p{padding:0;}"
     )

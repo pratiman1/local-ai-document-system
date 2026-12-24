@@ -311,6 +311,8 @@ class SortedIndex:
     # The regions to draw on each index page, in place of those that held index text.
     regions: Dict[int, List[Dict[str, Any]]] = field(default_factory=dict)
     texts: Dict[str, str] = field(default_factory=dict)
+    # The headings of the entries with their translations.
+    terms: List[Tuple[str, str]] = field(default_factory=list)
     # The text of each index page that is not part of the index, such as its title.
     other_text: Dict[int, str] = field(default_factory=dict)
     # Pages whose index could not be sorted. The entries are set in the order of the translated text.
@@ -353,6 +355,12 @@ def sort_index(
                     text = heading_of(text) + entries[i].text[len(entries[i].heading) :]
                 texts[i] = text.strip()
             missing = [i for i in missing if not texts[i] or texts[i] == entries[i].text]
+        doubtful = {*missing, *match.doubtful}
+        result.terms += [
+            (entry.heading, heading_of(text))
+            for i, (entry, text) in enumerate(zip(entries, texts))
+            if i not in doubtful and not entry.is_letter and heading_of(text)
+        ]
         sortable = len(missing) <= max(1, _UNTRANSLATED_SHARE * len(entries))
         if sortable:
             for i in missing:
@@ -425,8 +433,8 @@ def _add_column(
             "bbox": box,
             "text": text,
             "paragraphs": [
-                {**style, "space_before_pt": style["gap_em"] * size}
-                for style in (paragraph_style(line, leading) for line in lines)
+                {**style, "space_before_pt": style["gap_em"] * size, "bold": line.letter, "centred": line.letter}
+                for line, style in ((line, paragraph_style(line, leading)) for line in lines)
             ],
             "font_size": size,
             "bold": False,

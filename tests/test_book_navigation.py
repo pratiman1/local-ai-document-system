@@ -157,3 +157,7 @@ def test_heading_without_a_translation_takes_the_wording_of_the_contents():
     texts = {"c": "वाचनालय कक्ष 5\nमीनार 9", "h": "", "code": ""}
     fill_known_titles([contents, page], texts, lambda layout: layout is contents)
     assert texts["h"] == "2. मीनार" and texts["code"] == ""
+
+    texts = {"c": "", "h": "", "code": ""}
+    fill_known_titles([page], texts, lambda layout: False, [("the tower", "मीनार")])
+    assert texts["h"] == "2. मीनार"

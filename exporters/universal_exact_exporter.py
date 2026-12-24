@@ -1563,6 +1563,7 @@ def export_exact_pdf_copy(
 
     unsorted_index_pages: List[int] = []
     text_notes: List[str] = []
+    index_terms: List[Tuple[str, str]] = []
     # Pages with units got the parts of their joined paragraphs when they were translated.
     if source_lang != target_lang and text_by_page and not any(p.get("units") for p in translated_pages or []):
         drafts, by_editor = {}, []
@@ -1588,6 +1589,7 @@ def export_exact_pdf_copy(
                 translate=_translate_titles if translate_texts_fn is not None else None,
             )
         unsorted_index_pages = sorted_index.unsorted_pages
+        index_terms = sorted_index.terms
         if sorted_index.untranslated_pages:
             text_notes.append(
                 f"Some index entries of page(s) {', '.join(map(str, sorted_index.untranslated_pages))} have no "
@@ -1754,7 +1756,7 @@ def export_exact_pdf_copy(
                     region_map[rid] = title
 
     if source_lang != target_lang:
-        fill_known_titles(page_layouts, region_map, _is_contents_page)
+        fill_known_titles(page_layouts, region_map, _is_contents_page, index_terms)
 
     # Page numbers and list markers need no translation, and their boxes are often too narrow to redraw
     # them in, so they are left exactly as printed.

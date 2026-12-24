@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import pymupdf
 
 from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
-from ocr.paragraph_structure import extract_paragraphs
+from ocr.paragraph_structure import extract_paragraphs, is_mostly_bold
 
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
     "cmmi",
@@ -364,7 +364,6 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         line_texts: List[str] = []
         font_sizes: List[float] = []
         colors: List[Tuple[float, float, float]] = []
-        is_bold = False
 
         for ln in lines:
             span_parts: List[str] = []
@@ -374,8 +373,6 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
                     span_parts.append(stxt)
                     font_sizes.append(float(sp.get("size", 11.0)))
                     colors.append(_int_color_to_rgb(int(sp.get("color", 0))))
-                    if int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower():
-                        is_bold = True
             joined_line = "".join(span_parts).strip()
             if joined_line:
                 line_texts.append(joined_line)
@@ -436,7 +433,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "text": region_text,
             "paragraphs": paragraphs,
             "font_size": avg_fs,
-            "bold": is_bold,
+            "bold": is_mostly_bold(lines),
             "color_rgb": list(primary_color),
             "alignment": align,
             "line_count": len(line_boxes),
