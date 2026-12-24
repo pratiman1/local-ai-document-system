@@ -32,6 +32,7 @@ GUIDE = {
         {"source": "Mohan", "target": "मोहन"},
         {"source": "Nobody Else", "target": "कोई"},
         {"source": "garden", "target": "garden"},
+        {"source": "They", "target": "ज़hey"},
         {"source": "rain", "target": "2 बारिश"},
     ],
 }
@@ -170,10 +171,10 @@ def test_a_redone_page_that_reads_worse_is_not_used():
 # ---- the request for one page ----
 
 
-def test_a_sentence_that_runs_over_the_page_break_is_shown_whole():
+def test_a_sentence_that_stays_split_is_shown_with_its_continuation():
     pages = _pages(2)
     pages[0]["original_text"] = "They laughed for a long time. Then the old gardener, who had seen everything,\n12"
-    pages[1]["original_text"] = "13\nput down his spade and began to sing. The birds fell silent."
+    pages[1]["original_text"] = "13\nput down his spade at 5 and began to sing. The birds fell silent."
     model = _Model(translate=lambda _p: "वे देर तक हँसते रहे। फिर बूढ़े माली ने, जिसने सब कुछ देखा था,")
     _translate(pages, model, max_workers=1)
     first = next(p for p in model.written if "They laughed" in p["messages"][1]["content"].split("<source_text>")[1])

@@ -353,10 +353,13 @@ def extract_book_bible_entities(
                     continue
             counts[phrase] += 1
 
+    book_text = "\n".join(str(pg.get("original_text") or pg.get("cleaned_text") or pg.get("text") or "") for pg in pages)
+    small = Counter(re.findall(r"\b[a-z]{2,}\b", book_text))
     ranked = [
         {"term": term, "count": cnt}
-        for term, cnt in counts.most_common(max_terms * 2)
-        if cnt >= max(1, int(min_freq))
+        for term, cnt in counts.most_common(max_terms * 4)
+        # A word that is as common in small letters only stood at the start of a sentence or in a title.
+        if cnt >= max(1, int(min_freq)) and small[term.lower()] < cnt
     ]
     return ranked[:max_terms]
 
@@ -375,7 +378,7 @@ def format_book_bible_prompt_block(
             lines.append(f"- {g.get('source_term', '')} => {g.get('target_term', '')}")
     if entities:
         top_terms = ", ".join(str(e["term"]) for e in list(entities)[:20])
-        lines.append(f"Key Recurring Names & Historical Terms (keep spelling consistent across all pages): {top_terms}")
+        lines.append(f"Key Recurring Names & Historical Terms (write each in the script of the translation, spelled the same way on all pages): {top_terms}")
     block = "\n".join(lines).strip()
     if len(block) > max_chars:
         block = block[: max_chars - 3].rstrip() + "..."

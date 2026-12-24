@@ -33,6 +33,7 @@ from services.book_quality_state import (
 )
 from services.book_style_guide import BookStyleGuide, book_style_guide
 from services.local_ai_formatter import _call_local_chat_completion_with_reason, _resolve_language_name
+from services.page_break_sentences import sources_with_whole_sentences
 from services.publishing_pipeline import (
     FRONTIER_TIMEOUT_SECONDS,
     extract_book_bible_entities,
@@ -149,23 +150,19 @@ def translate_book_within_budget(
     Raises `CloudTranslationUnavailable` when the first pages fail and there is no draft to keep.
     """
     book = [dict(p) for p in pages]
-    previous_endings = {
-        _number(p, i): page_tail(str(book[i - 1].get("original_text") or "")) if i else "" for i, p in enumerate(book)
-    }
-
+    sources = sources_with_whole_sentences(book)
+    source_of = {_number(p, i): text for i, (p, text) in enumerate(zip(book, sources))}
+    previous_endings = {_number(p, i): page_tail(sources[i - 1]) if i else "" for i, p in enumerate(book)}
     next_beginnings = {
-        _number(p, i): unfinished_page_continuation(
-            str(p.get("original_text") or ""), str(book[i + 1].get("original_text") or "")
-        )
-        for i, p in enumerate(book[:-1])
+        _number(p, i): unfinished_page_continuation(sources[i], sources[i + 1]) for i, p in enumerate(book[:-1])
     }
     guide = BookStyleGuide()
 
     def run(batch: List[Dict[str, Any]], model: str) -> List[Dict[str, Any]]:
         if check_cancelled is not None:
             check_cancelled()
-        return run_literary_copy_editor_pass(
-            batch,
+        done = run_literary_copy_editor_pass(
+            [{**p, "original_text": source_of[_number(p, 0)]} for p in batch],
             source_lang=source_lang,
             target_lang=target_lang,
             mode="publisher_transcreation",
@@ -181,6 +178,7 @@ def translate_book_within_budget(
             guide_terms=guide.terms,
             transport_fn=transport_fn,
         )["pages"]
+        return [{**new, "original_text": old.get("original_text")} for old, new in zip(batch, done)]
 
     def ask(system_prompt: str, user_prompt: str, model: str = BUDGET_TRANSLATION_MODEL) -> Tuple[Optional[str], str]:
         return _call_local_chat_completion_with_reason(
@@ -235,7 +233,7 @@ def translate_book_within_budget(
             if on_pages_done is not None:
                 on_pages_done(done, len(finished) + start + len(done))
 
-        texts = {i: (str(book[i].get("original_text") or ""), str(book[i]["translated_text"])) for i in unread}
+        texts = {i: (sources[i], str(book[i]["translated_text"])) for i in unread}
         checked = proofread_pages(
             texts, target_lang=target_lang, ask=ask, glossary=glossary, guide_terms=guide.terms, max_workers=max_workers
         )

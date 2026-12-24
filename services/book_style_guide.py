@@ -36,6 +36,7 @@ _MAX_NAMES = 80
 _MAX_TERMS = 120
 _MAX_STYLE_CHARS = 900
 _MAX_TERM_CHARS = 80
+_INDIAN_FAMILIES = frozenset({"indo_aryan", "eastern_indic", "dravidian", "perso_arabic"})
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ def _parse(reply: str, book_text: str, target_lang: str) -> Optional[BookStyleGu
     style = " ".join(str(data.get("style") or "").split())
     if len(style) > _MAX_STYLE_CHARS:
         style = style[:_MAX_STYLE_CHARS].rsplit(".", 1)[0] + "."
+    family = get_language_profile(target_lang).family
     terms: Dict[str, str] = {}
     for item in data["terms"] if isinstance(data.get("terms"), list) else []:
         if not isinstance(item, dict) or len(terms) >= _MAX_TERMS:
@@ -95,6 +97,9 @@ def _parse(reply: str, book_text: str, target_lang: str) -> Optional[BookStyleGu
             continue
         # A digit in a term could make a correct page fail the check of its numbers.
         if re.search(r"[\d<>]", source + target) or source not in book_text:
+            continue
+        # "ज़oroastrian": the model fell back to Latin letters in the middle of a name.
+        if re.search(r"[A-Za-z]", target) and family in _INDIAN_FAMILIES:
             continue
         if has_valid_target_script(target, target_lang) and is_target_script_clean(target, target_lang):
             terms[source] = target
