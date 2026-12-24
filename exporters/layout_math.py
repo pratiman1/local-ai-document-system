@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import pymupdf
 
 from exporters.hyphenation import with_break_points
+from exporters.shared_glyphs import place_svg_with_shared_letters
 
 _SCRIPT_FONT_CACHE: Dict[str, Optional[str]] = {}
 
@@ -245,10 +246,11 @@ def _stamp_htmlbox_with_exact_unicode(
         scratch_doc.close()
 
     try:
-        with pymupdf.open("svg", svg_str.encode("utf-8")) as svg_doc:
-            vec_pdf_bytes = svg_doc.convert_to_pdf()
-        with pymupdf.open("pdf", vec_pdf_bytes) as vec_doc:
-            page.show_pdf_page(rect, vec_doc, 0)
+        if not place_svg_with_shared_letters(page, rect, svg_str):
+            with pymupdf.open("svg", svg_str.encode("utf-8")) as svg_doc:
+                vec_pdf_bytes = svg_doc.convert_to_pdf()
+            with pymupdf.open("pdf", vec_pdf_bytes) as vec_doc:
+                page.show_pdf_page(rect, vec_doc, 0)
     except Exception as _vec_exc:
         from services.runtime_incident_store import record_runtime_incident as _rec_inc
         _rec_inc("exporters.layout_math", "svg_vector_stamp", _vec_exc, severity="warning")

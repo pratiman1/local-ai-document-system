@@ -161,6 +161,7 @@ jobs:
             tests/test_hyphenation.py \
             tests/test_book_navigation.py \
             tests/test_print_ready.py \
+            tests/test_shared_letter_shapes.py \
             tests/test_edition_details.py \
             tests/test_glossary_learns.py \
             tests/test_gpu_leftover_servers_and_records.py \
