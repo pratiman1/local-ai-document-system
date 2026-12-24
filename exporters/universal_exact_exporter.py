@@ -1167,6 +1167,29 @@ def _text_blocks(page_text: str, page_layout: Dict[str, Any]) -> List[List[str]]
     return [block for block in blocks if block]
 
 
+def _without_printed_numbers(
+    blocks: List[List[str]], regions: Sequence[Dict[str, Any]], running_headers: Dict[str, str]
+) -> List[List[str]]:
+    """
+    Page text without the printed page number at its start or end, in whatever digits it was saved. The number
+    stays where it is printed; drawn again it lands as a tiny extra line under the header.
+    """
+    printed = {
+        int(number)
+        for reg in regions
+        if _is_page_marker(reg) or str(reg["region_id"]) in running_headers
+        for line in str(reg.get("text") or "").splitlines()
+        for number in re.findall(r"^\s*(\d+)\b|\b(\d+)\s*$", line)
+        for number in number
+        if number
+    }
+    for at in (0, -1):
+        while blocks and re.fullmatch(r"\d{1,4}", blocks[at][at].strip()) and int(blocks[at][at]) in printed:
+            blocks[at].pop(at)
+            blocks = [block for block in blocks if block]
+    return blocks
+
+
 def _share_page_text(
     page_text: str,
     page_layout: Dict[str, Any],
@@ -1182,7 +1205,7 @@ def _share_page_text(
     """
     regions = page_layout.get("text_regions", [])
     shares = {str(r["region_id"]): "" for r in regions}
-    blocks = _text_blocks(page_text, page_layout)
+    blocks = _without_printed_numbers(_text_blocks(page_text, page_layout), regions, running_headers)
 
     body = []
     for reg in regions:
@@ -1197,7 +1220,13 @@ def _share_page_text(
         learned = _header_translation(learned_headers, source)
         at = 0 if running_headers[rid] == "top" else -1
         line = _header_line(blocks, running_headers[rid], source) if blocks else ""
-        if known:
+        if line and _translation_key(line) == _translation_key(source):
+            # The header was left untranslated in the page text: it is dropped, not drawn as a body paragraph.
+            blocks[at].pop(at)
+            blocks = [block for block in blocks if block]
+            line = _header_line(blocks, running_headers[rid], source) if blocks else ""
+            is_header = bool(line) and line == (known or learned)
+        elif known:
             is_header = line == known
         elif learned:
             is_header = bool(line) and _likeness(_without_page_number(line, source), learned) >= 0.5
