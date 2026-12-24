@@ -35,7 +35,7 @@ def test_accidental_english_repeat_is_still_removed():
 
 
 def test_polish_stops_calling_a_provider_that_never_answers():
-    from services.publishing_pipeline import PROVIDER_FAILURE_LIMIT, run_literary_copy_editor_pass
+    from services.publishing_pipeline import run_literary_copy_editor_pass
 
     calls = []
 
@@ -48,10 +48,10 @@ def test_polish_stops_calling_a_provider_that_never_answers():
         for n in range(1, 61)
     ]
     result = run_literary_copy_editor_pass(
-        pages, target_lang="hin", mode="all_pages", transport_fn=dead_provider, max_workers=1
+        pages, target_lang="hin", mode="all_pages", transport_fn=dead_provider, max_workers=10
     )
 
-    assert len(calls) == PROVIDER_FAILURE_LIMIT
+    assert len(calls) == 1
     assert len(result["pages"]) == 60
     assert all(p["translated_text"] == "कानून स्पष्ट है।" for p in result["pages"])
     assert all(p.get("needs_manual_review") for p in result["pages"])
