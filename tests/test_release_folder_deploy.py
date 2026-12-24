@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+
+from services.durable_job_store import DurableJobStore
+from services.gpu_ephemeral_orchestrator import GpuFleetRunLedger
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "deploy_remote.sh"
@@ -113,5 +118,62 @@ def test_refuses_to_leave_hand_edits_or_data_behind(server, breakage, message):
     breakage(app / "releases" / old[:7])
     r = deploy(_commit(repo, "v2"))
     assert r.returncode == 1 and message in r.stdout, r.stdout + r.stderr
+    assert os.readlink(app / "current") == f"releases/{old[:7]}"
+    assert [p.name for p in (app / "releases").iterdir()] == [old[:7]]
+
+
+def _save_job(app, status, minutes_ago, *, gpu=False):
+    storage = app / "shared" / "storage"
+    seen = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+    if gpu:
+        store = GpuFleetRunLedger(db_path=storage / "gpu_fleet_runs.db")
+        store.create_run(run_id="run_1", job_id="j", tenant_id="t")
+        query, db = "UPDATE gpu_fleet_runs SET status = ?, last_heartbeat_utc = ?", store.db_path
+    else:
+        db = storage / "durable_jobs.db"
+        DurableJobStore(db_path=db)
+        query = ("INSERT INTO background_jobs (id, user_id, tenant_id, created_at, status, updated_at) "
+                 "VALUES ('job_1', 'u', 't', '', ?, ?)")
+    with sqlite3.connect(db) as conn:
+        conn.execute(query, (status, seen))
+    conn.close()
+
+
+@pytest.mark.parametrize("status,gpu", [("RUNNING", False), ("QUEUED", False), ("running", True)])
+def test_refuses_to_restart_over_running_work(server, status, gpu):
+    repo, app, old, deploy = server
+    _save_job(app, status, 2, gpu=gpu)
+    r = deploy(_commit(repo, "v2"))
+    assert r.returncode == 1 and "would interrupt" in r.stdout, r.stdout + r.stderr
+    assert os.readlink(app / "current") == f"releases/{old[:7]}"
+
+
+@pytest.mark.parametrize("status,minutes_ago,gpu", [
+    ("COMPLETED", 1, False), ("PAUSED", 1, False), ("RUNNING", 600, False), ("running", 600, True),
+])
+def test_finished_paused_or_abandoned_work_does_not_block(server, status, minutes_ago, gpu):
+    repo, app, old, deploy = server
+    _save_job(app, status, minutes_ago, gpu=gpu)
+    new = _commit(repo, "v2")
+    r = deploy(new)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert os.readlink(app / "current") == f"releases/{new[:7]}"
+
+
+def test_job_that_starts_during_the_deploy_keeps_the_live_release(server):
+    repo, app, old, deploy = server
+    _save_job(app, "COMPLETED", 1)
+    db = app / "shared" / "storage" / "durable_jobs.db"
+    # the package install is the slow step in which a user can start a job
+    pip = app / "shared" / "venv" / "bin" / "pip"
+    now = datetime.now(timezone.utc).isoformat()
+    pip.write_text(f"""#!/bin/sh
+[ "$1" = install ] || exit 0
+python3 -c "import sqlite3; c = sqlite3.connect('{db}'); c.execute(\\"UPDATE background_jobs SET status='RUNNING', updated_at='{now}'\\"); c.commit()"
+""")
+    pip.chmod(0o755)
+    (repo / "requirements-server.txt").write_text("")
+    r = deploy(_commit(repo, "v2"))
+    assert r.returncode == 1 and "started during the deploy" in r.stdout, r.stdout + r.stderr
     assert os.readlink(app / "current") == f"releases/{old[:7]}"
     assert [p.name for p in (app / "releases").iterdir()] == [old[:7]]

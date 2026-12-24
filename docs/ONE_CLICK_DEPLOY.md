@@ -31,6 +31,9 @@ checks `/_stcore/health` and **rolls back automatically** if it is not healthy.
   are left alone) and installs a systemd drop-in so the service reads that file. A failed health check restores the previous file.
 - A variable you never set is not an error: the app deploys, and only the feature that needs it stays refused with a clear message.
 
+- Refuses to start while a translation or GPU run is active, because the restart would kill it. Deploy again when it has finished,
+  or stop the job in the app. By hand on the server, `DEPLOY_OVER_RUNNING_JOBS=1` skips this check.
+
 ## Server folder layouts
 The deploy handles both, chosen automatically:
 - **Git checkout** in the app directory: fast-forwarded to the exact commit, as described above.
