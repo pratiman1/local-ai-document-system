@@ -30,6 +30,21 @@ def test_fewer_sentences_than_regions_leaves_trailing_regions_empty():
     assert _split_text_by_region_size([SENTENCE], ["a", "b", "c"]) == [SENTENCE, "", ""]
 
 
+def test_headings_keep_their_place_when_the_page_text_lacks_the_header():
+    long_sentence = "जो व्यक्ति सत्य की खोज करता है उसे पहले धैर्य सीखना चाहिए और हर उत्तर को ध्यान से समझना चाहिए।"
+    body, longer = " ".join([long_sentence] * 2), " ".join([long_sentence] * 4)
+    regions = ["THE RUNNING HEADER", "First heading", "x" * 190 + ".", "Second heading", "x" * 370 + "."]
+    text = ["पहला शीर्षक", body, "दूसरा शीर्षक", longer]
+    assert _split_text_by_region_size(text, regions) == ["", *text]
+
+
+def test_paragraph_split_across_two_boxes_is_divided_and_not_crammed_into_one():
+    sentence = " ".join(["शब्द"] * 80)
+    first, second = _split_text_by_region_size([sentence], ["x" * 200, "x" * 200])
+    assert f"{first} {second}" == sentence
+    assert 150 < len(first) < 250
+
+
 def test_region_without_letters_receives_no_page_text():
     doc = pymupdf.open()
     page = doc.new_page(width=432, height=648)

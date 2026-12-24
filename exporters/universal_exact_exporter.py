@@ -944,27 +944,61 @@ def _header_key(text: str) -> str:
     return re.sub(r"[\W\d_]+", " ", text).strip().casefold()
 
 
-def _running_header_keys(page_layouts: Sequence[Dict[str, Any]]) -> set:
-    """Short one-line texts that repeat in the top or bottom margin of at least three pages."""
-    pages_by_key: Dict[str, set] = {}
-    for pl in page_layouts:
-        for reg in pl.get("text_regions", []):
-            key = _header_key(str(reg.get("text") or ""))
-            if key and _is_margin_line(reg, float(pl["height"])):
-                pages_by_key.setdefault(key, set()).add(int(pl["page_number"]))
-    return {key for key, pages in pages_by_key.items() if len(pages) >= 3}
+def _is_page_marker(region: Dict[str, Any]) -> bool:
+    return bool(_PAGE_MARKER_RE.fullmatch(str(region.get("text") or "").strip()))
 
 
-def _is_margin_line(region: Dict[str, Any], page_height: float) -> bool:
-    text = str(region.get("text") or "").strip()
-    _, y0, _, y1 = region["bbox"]
-    return len(text) <= 90 and "\n" not in text and (y1 <= page_height * 0.13 or y0 >= page_height * 0.88)
+def _edge_lines(page_layout: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """
+    The short one-line regions that are the highest or lowest text of a page, as ("top" | "bottom", region).
+    Measured from the text and not from the paper edge, because margins differ a lot between books.
+    """
+    regions = [r for r in page_layout.get("text_regions", []) if str(r.get("text") or "").strip()]
+    worded = [r for r in regions if not _is_page_marker(r)]
+    if len(worded) < 2:
+        return []
+    top = min(r["bbox"][1] for r in worded)
+    bottom = max(r["bbox"][3] for r in worded)
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    for reg in worded:
+        text = str(reg["text"]).strip()
+        if len(text) > 90 or "\n" in text or text[-1] in ".!?;,":
+            continue
+        if reg["bbox"][1] <= top + 4.0:
+            out.append(("top", reg))
+        elif reg["bbox"][3] >= bottom - 4.0:
+            out.append(("bottom", reg))
+    return out
+
+
+def _find_running_headers(page_layouts: Sequence[Dict[str, Any]], known_keys: Collection[str]) -> Dict[str, str]:
+    """
+    Region ids of running headers and footers, each with "top" or "bottom". A text that repeats on three
+    pages at one height is a header, and so is any other edge line at that height (chapter headers may be rare).
+    """
+    seen: Dict[Tuple[str, str], List[float]] = {}
+    edges = [(edge, reg) for pl in page_layouts for edge, reg in _edge_lines(pl)]
+    for edge, reg in edges:
+        key = _header_key(str(reg["text"]))
+        if key:
+            seen.setdefault((edge, key), []).append(float(reg["bbox"][1]))
+    heights: Dict[str, List[float]] = {"top": [], "bottom": []}
+    for (edge, _), tops in seen.items():
+        for y in tops:
+            if sum(1 for other in tops if abs(other - y) <= 4.0) >= 3:
+                heights[edge].append(y)
+    return {
+        str(reg["region_id"]): edge
+        for edge, reg in edges
+        if _header_key(str(reg["text"])) in known_keys
+        or any(abs(float(reg["bbox"][1]) - y) <= 4.0 for y in heights[edge])
+    }
 
 
 def _share_page_text(
     page_text: str,
     page_layout: Dict[str, Any],
-    header_keys: set,
+    running_headers: Dict[str, str],
     header_translations: Dict[str, str],
 ) -> Dict[str, str]:
     """
@@ -975,46 +1009,37 @@ def _share_page_text(
     """
     regions = page_layout.get("text_regions", [])
     shares = {str(r["region_id"]): "" for r in regions}
-    paragraphs = [p.strip() for p in page_text.split("\n\n") if p.strip()]
-    lines = [p.strip() for p in page_text.splitlines() if p.strip()]
-
-    def source(region: Dict[str, Any]) -> str:
-        return str(region.get("text") or "").strip()
-
-    markers = {source(r) for r in regions if _PAGE_MARKER_RE.fullmatch(source(r))}
-    paragraphs = [p for p in paragraphs if p not in markers]
-    lines = [p for p in lines if p not in markers]
-    body = [
-        r for r in regions
-        if source(r) not in markers and not _is_stacked_fraction(r, page_layout.get("graphics", []))
+    markers = {str(r["text"]).strip() for r in regions if _is_page_marker(r)}
+    blocks = [
+        [line.strip() for line in block.splitlines() if line.strip() and line.strip() not in markers]
+        for block in page_text.split("\n\n")
     ]
-    headers = [
-        r for r in body
-        if _is_margin_line(r, float(page_layout["height"])) and _header_key(source(r)) in header_keys
-    ]
-    if len(headers) < len(body):
-        for header in headers:
-            body.remove(header)
-            limit = max(40, 2 * len(source(header)))
-            at_top = header["bbox"][1] < float(page_layout["height"]) / 2.0
-            known = header_translations.get(_header_key(source(header)), "")
-            edge = lines[0 if at_top else -1] if len(lines) > 1 else ""
-            # Some pages do carry the translated header, as their first or last line.
-            if edge and (edge == known or (not known and len(edge) <= limit and edge[-1] not in ".!?।॥۔:,;")):
-                known = edge
-                for parts in (lines, paragraphs):
-                    if parts and parts[0 if at_top else -1] == edge:
-                        parts.pop(0 if at_top else -1)
-            shares[str(header["region_id"])] = known
+    blocks = [block for block in blocks if block]
 
-    if len(paragraphs) < len(body) and len(lines) > len(paragraphs):
-        paragraphs = lines
-    if len(paragraphs) != len(body):
-        # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is
-        # stamped on top of the lines around them.
-        body = [r for r in body if any(c.isalpha() for c in source(r))] or body
-        paragraphs = _split_text_by_region_size(paragraphs, [source(r) for r in body])
-    for region, text in zip(body, paragraphs):
+    body = []
+    for reg in regions:
+        rid, source = str(reg["region_id"]), str(reg.get("text") or "").strip()
+        if _is_page_marker(reg) or _is_stacked_fraction(reg, page_layout.get("graphics", [])):
+            continue
+        if rid not in running_headers:
+            body.append(reg)
+            continue
+        known = header_translations.get(_header_key(source), "")
+        at = 0 if running_headers[rid] == "top" else -1
+        edge = blocks[at][at] if sum(len(block) for block in blocks) > 1 else ""
+        # Some pages do carry the translated header, as their first or last line.
+        looks_like_header = len(edge) <= max(40, 2 * len(source)) and edge[-1:] not in ".!?।॥۔:,;"
+        if edge and (edge == known or (not known and looks_like_header)):
+            known = edge
+            blocks[at].pop(at)
+            blocks = [block for block in blocks if block]
+        shares[rid] = known
+
+    # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is stamped
+    # on top of the lines around them.
+    body = [r for r in body if any(c.isalpha() for c in str(r.get("text") or ""))] or body
+    paragraphs = ["\n".join(block) for block in blocks]
+    for region, text in zip(body, _split_text_by_region_size(paragraphs, [str(r.get("text") or "") for r in body])):
         shares[str(region["region_id"])] = text
     return shares
 
@@ -1046,41 +1071,99 @@ def find_pages_missing_text(
     return missing
 
 
+# What it costs to end a region's text at each kind of place, on the scale of the length cost below.
+_PARAGRAPH_END, _LINE_END, _SENTENCE_END, _CLAUSE_END, _WORD_END = 0.0, 0.5, 4.0, 7.0, 10.0
+_EMPTY_REGION_COST, _EMPTY_REGION_COST_PER_CHAR = 6.0, 0.05
+# For a full stop at the end of a heading, or none at the end of a paragraph: the texts do not belong together.
+_ENDING_MISMATCH_COST = 3.0
+_SENTENCE_MARKS = ".!?।॥۔"
+# Spread of translated length around its expected length per character (Gale and Church, 1993).
+_LENGTH_VARIANCE = 6.8
+
+
+def _cut_points(paragraphs: Sequence[str]) -> List[Tuple[str, float]]:
+    """The text in pieces that may go to different regions, each with the cost of cutting after it."""
+    pieces: List[Tuple[str, float]] = []
+    for paragraph in paragraphs:
+        for line in (ln.strip() for ln in paragraph.splitlines()):
+            if not line:
+                continue
+            for sentence in (s for s in re.split(r"(?<=[.!?।॥۔])\s+", line) if s):
+                for clause in (c for c in re.split(r"(?<=[,;:،؛])\s+", sentence) if c):
+                    piece = ""
+                    for word in clause.split():
+                        if len(piece) >= 40:
+                            pieces.append((piece, _WORD_END))
+                            piece = ""
+                        piece = f"{piece} {word}".strip()
+                    pieces.append((piece, _CLAUSE_END))
+                pieces[-1] = (pieces[-1][0], _SENTENCE_END)
+            pieces[-1] = (pieces[-1][0], _LINE_END)
+        if pieces:
+            pieces[-1] = (pieces[-1][0], _PARAGRAPH_END)
+    return pieces
+
+
 def _split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequence[str]) -> List[str]:
     """
-    Shares translated page text across regions in reading order, in proportion to how much source text
-    each region held, so no small region is crammed with text (and shrunk) while a large one stays empty.
-    Splits only between sentences. Returns one string per region ("" when there are too few sentences).
+    Shares translated page text across regions in reading order. Each region gets about as much text as its
+    source text needs, and a cut falls between paragraphs where possible, then between sentences. A region is
+    left empty ("") when no text of a fitting length exists for it, such as a heading missing from the page text.
     """
-    units: List[Tuple[int, str]] = []
-    for p_idx, para in enumerate(paragraphs):
-        units.extend((p_idx, s.strip()) for s in re.split(r"(?<=[.!?।॥])\s+", para) if s.strip())
-    count = len(region_sources)
+    pieces = _cut_points(paragraphs)
+    count, total = len(region_sources), len(pieces)
+    if not count or not total:
+        return [""] * count
+    ends = [0]
+    for piece, _ in pieces:
+        ends.append(ends[-1] + len(piece) + 1)
     weights = [max(1, len(t.strip())) for t in region_sources]
-    total_weight = float(sum(weights))
-    total_chars = float(sum(len(u) for _, u in units))
-    out: List[str] = []
-    taken = 0
-    used_chars = 0
-    cum_weight = 0
+    scale = ends[-1] / float(sum(weights))
+
+    ends_sentence = [piece.rstrip("\"'”’)»")[-1:] in tuple(_SENTENCE_MARKS) for piece, _ in pieces]
+
+    # best[i]: lowest cost of placing the first i pieces into the regions seen so far.
+    best = [0.0] + [float("inf")] * total
+    choices: List[List[int]] = []
     for r_idx, weight in enumerate(weights):
-        cum_weight += weight
-        target = total_chars * cum_weight / total_weight
-        keep_back = count - r_idx - 1
-        chunk = ""
-        last_para = -1
-        while taken < len(units):
-            p_idx, unit = units[taken]
-            is_last = r_idx == count - 1
-            # Take at least one sentence, then stop once the next one sits mostly past this region's share.
-            if chunk and not is_last and (used_chars + len(unit) / 2.0 > target or len(units) - taken <= keep_back):
-                break
-            chunk += ("" if not chunk else ("\n" if p_idx != last_para else " ")) + unit
-            last_para = p_idx
-            used_chars += len(unit)
-            taken += 1
-        out.append(chunk)
-    return out
+        expected = weight * scale
+        source_ends_sentence = region_sources[r_idx].rstrip(" \n\"'”’)»")[-1:] in tuple(_SENTENCE_MARKS)
+        nxt = [float("inf")] * (total + 1)
+        came_from = [0] * (total + 1)
+        for start, cost_so_far in enumerate(best):
+            if cost_so_far == float("inf"):
+                continue
+            for end in range(start, total + 1):
+                length = ends[end] - ends[start]
+                if end == start:
+                    cost = cost_so_far + _EMPTY_REGION_COST + _EMPTY_REGION_COST_PER_CHAR * expected
+                    if cost <= nxt[end] + 1e-9:  # on a tie the later region stays empty
+                        nxt[end], came_from[end] = cost, start
+                    continue
+                cost = (length - expected) ** 2 / (_LENGTH_VARIANCE * (length + expected) / 2.0)
+                if length > expected and cost > 400.0 and end > start + 1 and r_idx < count - 1:
+                    break
+                cost += cost_so_far
+                if end < total:
+                    cost += pieces[end - 1][1]
+                if ends_sentence[end - 1] != source_ends_sentence:
+                    cost += _ENDING_MISMATCH_COST
+                if cost < nxt[end]:
+                    nxt[end], came_from[end] = cost, start
+        best = nxt
+        choices.append(came_from)
+
+    out: List[str] = []
+    end = total
+    for came_from in reversed(choices):
+        start = came_from[end]
+        text = ""
+        for i in range(start, end):
+            joint = "" if i == start else ("\n" if pieces[i - 1][1] <= _LINE_END else " ")
+            text += joint + pieces[i][0]
+        out.append(text)
+        end = start
+    return out[::-1]
 
 
 # ------------------------------------------------------------------
@@ -1420,7 +1503,7 @@ def export_exact_pdf_copy(
             for src, tr in (p.get("running_headers") or {}).items()
             if str(tr).strip()
         }
-        header_keys = _running_header_keys(page_layouts) | set(header_translations)
+        running_headers = _find_running_headers(page_layouts, header_translations)
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
@@ -1434,7 +1517,7 @@ def export_exact_pdf_copy(
                 rid = str(regs[0]["region_id"])
                 region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
             else:
-                shares = _share_page_text(page_txt, pl, header_keys, header_translations)
+                shares = _share_page_text(page_txt, pl, running_headers, header_translations)
                 for rid in missing_rids:
                     region_map[rid] = shares[rid]
 

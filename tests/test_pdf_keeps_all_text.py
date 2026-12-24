@@ -20,21 +20,21 @@ HEADER_HI = "सत्य की खोज"
 PARAGRAPH = " ".join([SENTENCE] * 3)
 
 
-def _book(pages: int = 3, header: str = HEADER, paragraphs: int = 4) -> bytes:
+def _book(pages: int = 3, paragraphs: int = 4, margin: int = 0) -> bytes:
     doc = pymupdf.open()
     for number in range(pages):
-        page = doc.new_page(width=420, height=595)
-        page.insert_text((150, 38), header, fontsize=9)
+        page = doc.new_page(width=420, height=595 + 2 * margin)
+        page.insert_text((150, 38 + margin), HEADER, fontsize=9)
         for i in range(paragraphs):
-            top = 60 + i * 110
+            top = 60 + margin + i * 110
             page.insert_textbox(pymupdf.Rect(50, top, 370, top + 100), SOURCE * 3, fontsize=11, fontname="tiro")
-        page.insert_text((205, 580), str(number + 7), fontsize=9)
+        page.insert_text((205, 580 + margin), str(number + 7), fontsize=9)
     return doc.tobytes()
 
 
-def _export(page_text: str, **page_fields):
+def _export(page_text: str, margin: int = 0, **page_fields):
     return export_exact_pdf_copy(
-        _book(),
+        _book(margin=margin),
         translated_pages=[{"page_number": n, "translated_text": page_text, **page_fields} for n in (1, 2, 3)],
         target_lang="hin",
     )
@@ -62,6 +62,13 @@ def test_page_text_without_the_running_header_stays_out_of_the_header_box(page_t
     assert _page(result).count("व्यक्ति") == page_text.count("व्यक्ति")
     assert _page(result, HEADER_BOX) == HEADER
     assert result["missing_text_pages"] == []
+    assert result["very_small_type_pages"] == []
+
+
+def test_header_is_found_on_a_page_with_wide_margins():
+    result = _export("\n\n".join([PARAGRAPH] * 4), margin=100)
+    assert _page(result, pymupdf.Rect(0, 0, 420, 150)) == HEADER
+    assert _page(result).count("व्यक्ति") == 12
     assert result["very_small_type_pages"] == []
 
 
