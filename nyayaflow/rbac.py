@@ -137,6 +137,11 @@ def normalize_legal_role(role: str | LegalRole | None, *, fallback_app_role: str
         return raw
     if (fallback_app_role or "").strip().lower() == "admin":
         return LegalRole.MANAGING_PARTNER.value
+    app_role = (fallback_app_role or "").strip().lower()
+    if app_role in ("clerk", "munshi", "court_clerk"):
+        return LegalRole.COURT_CLERK.value
+    if app_role == "client":
+        return LegalRole.CLIENT.value
     return LegalRole.SENIOR_ADVOCATE.value
 
 

@@ -41,6 +41,9 @@ def get_role_permissions(role: str) -> Dict[str, bool]:
     """
     r = (role or "member").strip().lower()
     is_clerk = r in ("clerk", "munshi", "court_clerk")
+    if r == "client":
+        # A client only reads their own matters; every capability here belongs to the office.
+        return {"role": r, **{name: False for name in get_role_permissions("member") if name != "role"}}
     return {
         "role": "clerk" if is_clerk else r,
         "can_view_daily_board": True,

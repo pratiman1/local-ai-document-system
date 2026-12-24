@@ -265,6 +265,9 @@ def render_nyayaflow_workspace(
         key="nf_workspace_mode_radio",
     )
     st.session_state["nf_workspace_mode"] = chosen_nav
+    # The other views list every matter; only the full suite narrows them to the client's own.
+    if active_role == LegalRole.CLIENT.value:
+        chosen_nav = "full_suite"
 
     if chosen_nav == "case_library":
         from nyayaflow.guided_ui import render_interactive_case_library
@@ -328,8 +331,6 @@ def render_nyayaflow_workspace(
         if active_role == LegalRole.CLIENT.value
         else db.list_matters(tenant_id)
     )
-    if active_role == LegalRole.CLIENT.value and not matters:
-        matters = db.list_matters(tenant_id)[:1]  # Preview fallback for Partner testing Client Portal
 
     # Active Matter Selector Bar
     active_matter: Optional[Dict[str, Any]] = None
