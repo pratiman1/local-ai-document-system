@@ -25,7 +25,6 @@ _NOT_IN_PAGE_TEXT = ("header", "footer", "page_number")
 _CLEARLY_BETTER = 4.0
 # Share of the words of a passage that stand in a text with the same content, also after polishing.
 _SAME_CONTENT = 0.3
-_SAME_SENTENCE = 0.6
 # In a short passage a few words that stand there by chance weigh more.
 _SHORT_PASSAGE, _SAME_SHORT_CONTENT = 8, 0.5
 
@@ -119,7 +118,7 @@ def _word_weights(texts: Sequence[str]) -> Dict[str, float]:
     return {word: math.log((len(texts) + 1) / count) for word, count in pages.items()}
 
 
-def _holds(text: str, passage: str, weights: Mapping[str, float], needed: float = 0.0) -> bool:
+def _holds(text: str, passage: str, weights: Mapping[str, float]) -> bool:
     """Whether a part of a text says the same as a passage, perhaps in other words."""
     words, passage_words = [_bare(w) for w in text.split()], Counter(_bare(w) for w in passage.split())
     size, rare = sum(passage_words.values()), max(weights.values(), default=1.0)
@@ -127,7 +126,7 @@ def _holds(text: str, passage: str, weights: Mapping[str, float], needed: float 
     def weight(counted: Counter) -> float:
         return sum(n * weights.get(word, rare) for word, n in counted.items())
 
-    needed = needed or (_SAME_CONTENT if size >= _SHORT_PASSAGE else _SAME_SHORT_CONTENT)
+    needed = _SAME_CONTENT if size >= _SHORT_PASSAGE else _SAME_SHORT_CONTENT
     return any(
         weight(Counter(words[i : i + size + size // 4]) & passage_words) >= needed * weight(passage_words)
         for i in range(0, max(1, len(words) - size + 1), max(1, size // 5))
@@ -179,10 +178,6 @@ def restore_page_openings(
         whole = _joined_part(first_drafts.get(number, ""), units, at)
         polished = _paragraph(_fit(text, units, {at: own_source})[0], at)
         rest = _cut_after(whole, polished, share, weights)[1] if whole else ""
-        sentences = re.split(r"(?<=[.!?।॥۔])\s+", rest)
-        while len(sentences) > 1 and _holds(polished, sentences[0], weights, _SAME_SENTENCE):
-            sentences.pop(0)  # it is read on the page before
-        rest = " ".join(sentences)
         # The first lines of the next page and the last ones of this page may hold it in other words.
         near = 2 * len(rest.split())
         if rest and not _holds(" ".join(next_text.split()[:near]), rest, weights) and not _holds(polished, rest, weights):

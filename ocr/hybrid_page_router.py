@@ -169,8 +169,9 @@ def _alignment_from_lines(
     if len(ends) > 2 and start_spread <= 1.0 and _spread(ends[:-1]) <= 1.0:
         return "justify"
     # Two full lines, the first one perhaps indented: a paragraph that goes on overleaf.
-    if len(ends) == 2 and _spread(ends) <= 1.0 and ends[1] - starts[1] >= 200.0:
-        if -1.0 <= (starts[1] - starts[0] if rtl else starts[0] - starts[1]) <= 0.15 * (ends[1] - starts[1]):
+    if len(ends) == 2 and not rtl and _spread(ends) <= 0.3 and ends[1] - starts[1] >= 200.0:
+        indent = starts[0] - starts[1]
+        if abs(indent) <= 0.1 or 6.0 <= indent <= 0.15 * (ends[1] - starts[1]):
             return "justify"
     # Otherwise the steadiest of left edge, right edge and centre wins (ties: reading side).
     mids = [(a + b) / 2.0 for a, b in zip(starts, ends)]
