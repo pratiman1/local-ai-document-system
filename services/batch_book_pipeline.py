@@ -196,6 +196,10 @@ class BookBatch:
     def save_translation(self, book: Book, lang: str, pages: List[Dict[str, Any]], cost_inr: float) -> None:
         _write_json(self._text_path(book, lang), {"pages": pages, "cost_inr": round(cost_inr, 4)})
 
+    def guide_path(self, book: Book, lang: str) -> Path:
+        """Where the style guide of a book in one language is kept (see `book_style_guide`)."""
+        return self.root / "books" / book.book_id / f"{lang}_style_guide.json"
+
     def add_cost(self, book: Book, lang: str, inr: float) -> None:
         with self._cost_lock:
             saved = self.translation(book, lang)
@@ -317,6 +321,7 @@ def _translate_pair(
             glossary=batch.glossary(book, lang) or None,
             check_cancelled=check_cancelled,
             max_workers=REQUESTS_PER_BOOK,
+            guide_path=batch.guide_path(book, lang),
             transport_fn=transport_fn,
         )
     except CloudTranslationUnavailable:

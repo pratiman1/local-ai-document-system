@@ -24,13 +24,16 @@ NOT_PROOFREAD = "not_proofread"
 # What the AI passes record on a page. Copy these when a page is rebuilt, or its state is lost.
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
-    "proofread_corrections", "proofread_missing_text", "pdf_problem", "readability_score", "readability_grade", "readability_flags",
+    "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
+    "readability_score", "readability_grade", "readability_flags",
 )
 
 # The most an open page can contribute to the book score, whatever its text looks like.
 _PAGE_SCORE_LIMIT = {NEEDS_REVIEW: 60, NOT_POLISHED: 75, NOT_PROOFREAD: 84}
 # "Publish-Ready" starts at 85, so a book with even one open page stays below it.
 OPEN_BOOK_SCORE_LIMIT = 84
+# The proofreader rates how natural a page reads, from 1 to 5. Up to this it is not fit to print.
+STIFF_NATURALNESS = 2
 
 
 def page_state(page: Dict[str, Any]) -> str:
@@ -58,15 +61,22 @@ def mark_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = "polished"
     page.pop("needs_manual_review", None)
     page.pop("manual_review_reason", None)
-    for key in ("proofread_status", "proofread_corrections", "proofread_missing_text"):
+    for key in ("proofread_status", "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem"):
         page.pop(key, None)
 
 
 def mark_proofread(page: Dict[str, Any], result: "ProofreadResult") -> None:
     """Records the proofreading of a page that was just polished."""
     page["proofread_status"] = "proofread" if result.done else NOT_PROOFREAD
+    if not result.done and result.reason:
+        page["proofread_problem"] = result.reason
     if result.corrections:
         page["proofread_corrections"] = result.corrections
+    if result.naturalness is not None:
+        page["naturalness"] = result.naturalness
+        if result.naturalness <= STIFF_NATURALNESS:
+            page["needs_manual_review"] = True
+            page["manual_review_reason"] = "reads_like_a_translation"
     if result.missing_text:
         page["proofread_missing_text"] = result.missing_text
         page["needs_manual_review"] = True
@@ -106,6 +116,7 @@ _REASON_TEXT = (
     ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
+    ("reads_like_a_translation", "the text is correct but reads like a word-for-word translation"),
     ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),
     ("sentence_parity_drop", "the polished text lost a sentence, so the draft was kept"),

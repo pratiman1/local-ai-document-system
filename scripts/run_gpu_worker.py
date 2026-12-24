@@ -483,6 +483,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
 
     with tenant_job_scope(ctx), GpuStageProfiler(job_id=job_id) as stage_profiler:
         # ---- Stage 1: Parse / OCR ----
+        stage_profiler.set_counter("model_load_seconds", int(round(time.perf_counter() - t0)))
         stage_profiler.switch_stage("ocr")
         _check_cancelled()
         ext = Path(original_filename).suffix.lower()
