@@ -36,6 +36,15 @@ def _book(lang, pages=8, rotation=0):
     return document
 
 
+def _bytes_drawn(document):
+    """Size of the drawings alone. The font of the invisible text layer depends on the machine."""
+    return sum(
+        len(document.xref_stream_raw(xref))
+        for xref in range(1, document.xref_length())
+        if document.xref_get_key(xref, "Subtype")[1] == "/Form"
+    )
+
+
 def _pixels(page):
     return np.frombuffer(page.get_pixmap(dpi=150).samples, np.uint8).astype(int)
 
@@ -45,8 +54,8 @@ def test_pages_look_the_same_and_the_file_is_much_smaller(monkeypatch, lang, rot
     small = layout_math.finalize_pdf_bytes_compact(_book(lang, rotation=rotation))
     monkeypatch.setattr(layout_math, "place_svg_with_shared_letters", lambda *_a: False)
     large = layout_math.finalize_pdf_bytes_compact(_book(lang, rotation=rotation))
-    assert len(small) * 3 < len(large)
     with pymupdf.open("pdf", small) as new, pymupdf.open("pdf", large) as old:
+        assert _bytes_drawn(new) * 3 < _bytes_drawn(old)
         for page, before in zip(new, old, strict=True):
             assert page.get_text() == before.get_text()
             assert (_pixels(before) < 128).any()
