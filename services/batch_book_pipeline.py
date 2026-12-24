@@ -37,9 +37,10 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 from config.languages import SUPPORTED_LANGUAGES
 from services.book_cost_budget import BookBudget, limit_inr_for_pages
-from services.book_quality_state import OK, page_state, summarize_book_quality
+from services.book_quality_state import OK, mark_ocr_problems, page_state, summarize_book_quality
 from services.budget_book_translator import CloudTranslationUnavailable, translate_book_within_budget
 from services.hosted_translation_model import PARALLEL_REQUESTS
+from services.page_defect_map import blocking_pages, build_defect_map, defect_map_csv
 from services.publishing_pipeline import (
     clean_ocr_and_deduplicate_pages,
     extract_book_bible_entities,
@@ -449,7 +450,8 @@ def incomplete_pdf_pages(pdf: Dict[str, Any], pages: Sequence[Dict[str, Any]] = 
 
 
 def report_row(
-    batch: BookBatch, book: Book, lang: str, *, printed: bool, problem: str, pdf_pages: Sequence[int] = ()
+    batch: BookBatch, book: Book, lang: str, *, printed: bool, problem: str, pdf_pages: Sequence[int] = (),
+    pdf: Optional[Dict[str, Any]] = None, defects: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     One line of the report. A book is only `ready` when every page passed every check and is complete in the
@@ -460,7 +462,12 @@ def report_row(
     for page in pages:
         if int(page["page_number"]) in pdf_pages:
             page.update(needs_manual_review=True, manual_review_reason="pdf_missing_text")
-    waiting = sorted({*open_pages(pages), *pdf_pages})
+    mark_ocr_problems(pages, (batch.ocr(book) or {}).get("pages") or ())
+    found = build_defect_map(pages, pdf)
+    if defects is not None:
+        defects.extend({"book": book.filename, "language": lang, **row} for row in found)
+    # A page that OCR could not read has no text, so only the defect map knows that it is open.
+    waiting = sorted({*open_pages(pages), *pdf_pages, *blocking_pages(found)})
     if pdf_pages and not problem:
         problem = f"Text is missing, cut or very small in the PDF on page(s) {', '.join(map(str, pdf_pages))}"
     if not any(p.get("translated_text") for p in pages):
@@ -481,7 +488,9 @@ def report_row(
     }
 
 
-def write_report(batch: BookBatch, rows: Sequence[Dict[str, Any]]) -> Path:
+def write_report(
+    batch: BookBatch, rows: Sequence[Dict[str, Any]], defects: Sequence[Dict[str, Any]] = ()
+) -> Path:
     table = io.StringIO()
     writer = csv.DictWriter(table, fieldnames=list(rows[0]))
     writer.writeheader()
@@ -489,6 +498,7 @@ def write_report(batch: BookBatch, rows: Sequence[Dict[str, Any]]) -> Path:
     path = batch.root / "output" / "report.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(path, table.getvalue().encode("utf-8-sig"))
+    atomic_write_bytes(path.with_name("defect_map.csv"), defect_map_csv(defects, ("book", "language")))
     return path
 
 
@@ -501,6 +511,7 @@ def write_books(
     """
     output = batch.root / "output"
     rows: List[Dict[str, Any]] = []
+    defects: List[Dict[str, Any]] = []
     for book in batch.books:
         source_problem = (batch.source(book) or {"error": "not read yet"})["error"]
         for lang in batch.languages:
@@ -509,7 +520,7 @@ def write_books(
             leaf = f"{sanitize_stem(Path(book.filename).stem)}_{book.book_id[:6]}_{lang}.pdf"
             for folder in ("ready", "needs_review"):
                 (output / folder / leaf).unlink(missing_ok=True)
-            content, problem, pdf_pages = b"", source_problem, []
+            content, problem, pdf_pages, pdf = b"", source_problem, [], {}
             if not problem and any(p.get("translated_text") for p in pages):
                 try:
                     pdf = render(batch.source_path(book), book.filename, pages, lang)
@@ -518,13 +529,16 @@ def write_books(
                         raise ValueError("the result is not a PDF")
                 except Exception as exc:
                     content, problem, pdf_pages = b"", f"{type(exc).__name__}: {exc}"[:300], []
-            row = report_row(batch, book, lang, printed=bool(content), problem=problem, pdf_pages=pdf_pages)
+            row = report_row(
+                batch, book, lang, printed=bool(content), problem=problem, pdf_pages=pdf_pages,
+                pdf=pdf, defects=defects,
+            )
             if content:
                 target = output / row["status"].replace(" ", "_") / leaf
                 target.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_bytes(target, content)
             rows.append(row)
-    report = write_report(batch, rows)
+    report = write_report(batch, rows, defects)
     ready = sum(r["status"] == "ready" for r in rows)
     say(f"{ready} of {len(rows)} books are ready. The rest are listed with their open pages in {report}.")
     return rows

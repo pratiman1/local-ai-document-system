@@ -294,6 +294,7 @@ def run_batch_from_screen(
 
     first: Dict[str, Any] = {}
     rows: List[Dict[str, Any]] = []
+    defects: List[Dict[str, Any]] = []
     for number, book in enumerate(batch.books, start=1):
         stop_if_cancelled()
         problem, printed = (batch.source(book) or {}).get("error") or "", {}
@@ -312,8 +313,11 @@ def run_batch_from_screen(
             edition = printed.get(lang) or {}
             pdf = edition.get("exact_copy_artifact") or {}
             pdf_pages = incomplete_pdf_pages(pdf, edition.get("pages") or ())
-            rows.append(report_row(batch, book, lang, printed=bool(pdf), problem=problem, pdf_pages=pdf_pages))
-        write_report(batch, rows)
+            rows.append(report_row(
+                batch, book, lang, printed=bool(pdf), problem=problem, pdf_pages=pdf_pages,
+                pdf=pdf, defects=defects,
+            ))
+        write_report(batch, rows, defects)
     if not first:
         raise RuntimeError(f"No book could be printed. First problem: {rows[0]['problem'] or 'unknown'}")
     ready = sum(row["status"] == "ready" for row in rows)

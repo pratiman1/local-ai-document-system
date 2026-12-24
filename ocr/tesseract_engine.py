@@ -14,12 +14,14 @@ import io
 import logging
 import os
 import platform
+import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from PIL import Image, ImageFilter, ImageOps
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,7 @@ from ocr.base_engine import (
     LanguageNotInstalledError,
 )
 from ocr.language_mapping import get_missing_language_instructions, map_app_lang_to_tesseract
+from ocr.paragraph_structure import _join_lines
 from services.tenant_context import (
     TenantIsolationError,
     resolve_tenant_context,
@@ -89,6 +92,45 @@ try:
 except ImportError:
     pytesseract = None
     _PYTESSERACT_AVAILABLE = False
+
+
+# A list item starts its own line. Tesseract often reads a printed bullet as `*`, `e` or `¢`; `e` is left
+# out here because it cannot be told from a word.
+_OCR_LIST_MARKER_RE = re.compile(r"^(?:[•●▪◦‣¢*–-]|\d{1,3}[.)]|[A-Za-z][.)])\s")
+
+
+def _text_with_paragraphs(words: Sequence[Tuple[Tuple[str, str], str, int, int, str]]) -> str:
+    """
+    Page text from Tesseract's words, each given as ((block, paragraph), line, top, height, text).
+    The lines of a paragraph are joined so that no sentence is cut, and paragraphs are separated by an
+    empty line. A paragraph starts where Tesseract finds one, and also at a clearly wider gap between
+    lines, which its single-block mode does not report.
+    """
+    lines: List[Dict[str, Any]] = []
+    for paragraph, number, top, height, word in words:
+        if not lines or (lines[-1]["paragraph"], lines[-1]["number"]) != (paragraph, number):
+            lines.append({"paragraph": paragraph, "number": number, "top": top, "bottom": top + height, "words": []})
+        line = lines[-1]
+        line["top"], line["bottom"] = min(line["top"], top), max(line["bottom"], top + height)
+        line["words"].append(word)
+    if not lines:
+        return ""
+
+    gaps = [cur["top"] - prev["bottom"] for prev, cur in zip(lines, lines[1:])]
+    usual_gap = statistics.median(gaps) if gaps else 0
+    line_height = statistics.median(line["bottom"] - line["top"] for line in lines)
+    wide_gap = max(2 * usual_gap, line_height)
+
+    paragraphs: List[List[str]] = [[" ".join(lines[0]["words"])]]
+    for prev, cur, gap in zip(lines, lines[1:], gaps):
+        text = " ".join(cur["words"])
+        if cur["paragraph"] != prev["paragraph"] or gap > wide_gap:
+            paragraphs.append([text])
+        elif _OCR_LIST_MARKER_RE.match(text):
+            paragraphs[-1].append(text)
+        else:
+            paragraphs[-1][-1] = _join_lines([paragraphs[-1][-1], text])
+    return "\n\n".join("\n".join(parts) for parts in paragraphs)
 
 
 class TesseractEngine(OCREngine):
@@ -443,7 +485,7 @@ class TesseractEngine(OCREngine):
                 raise OCRError(f"Tesseract execution failed: {proc.stderr.strip()}")
 
             lines = proc.stdout.strip().splitlines()
-            words = []
+            words: List[Tuple[Tuple[str, str], str, int, int, str]] = []
             confs = []
 
             for line in lines[1:]:  # skip TSV header
@@ -453,9 +495,9 @@ class TesseractEngine(OCREngine):
                     word_str = parts[11].strip()
                     if conf_val >= 0 and word_str:
                         confs.append(conf_val)
-                        words.append(word_str)
+                        words.append(((parts[2], parts[3]), parts[4], int(parts[7]), int(parts[9]), word_str))
 
-            text_result = " ".join(words)
+            text_result = _text_with_paragraphs(words)
             avg_conf = sum(confs) / max(1, len(confs)) if confs else 0.0
             return text_result, round(avg_conf, 1)
 

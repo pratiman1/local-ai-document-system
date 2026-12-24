@@ -145,11 +145,13 @@ from services.book_quality_state import (
     PAGE_STATE_KEYS,
     describe_open_pages,
     mark_not_polished,
+    mark_ocr_problems,
     mark_pdf_problems,
     open_page_numbers,
     page_state,
     summarize_book_quality,
 )
+from services.page_defect_map import build_defect_map, defect_map_csv
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.translation_choice_ui import H100, render_last_batch_report, render_translation_choice
 from services.cloud_advisor import recommend_cloud_infra
@@ -3231,6 +3233,9 @@ def run_multilang_processing_stages(
                         aligned_pages = geo_aligned["pages"]
                     except Exception:
                         pass
+
+                    # Before the quality gate, so that a badly read page is counted as open.
+                    mark_ocr_problems(aligned_pages, extracted_pages)
 
                     # Stage C & D (Human-Grade Publishing): Readability Quality Gate + optional Literary Copy-Editor Pass
                     if cloud_result is not None:
@@ -14850,6 +14855,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     q_c4.metric("📖 Book Bible Terms", str(first_pq.get("book_bible_terms", 0)), "Locked entities")
                     if first_bq["open_pages"]:
                         st.warning(describe_open_pages(first_bq))
+                    _dm_bundle = multi_bundle["languages"].get(avail_langs[0]) or {}
+                    _dm_rows = build_defect_map(_dm_bundle.get("pages") or [], _dm_bundle.get("exact_copy_artifact"))
+                    if _dm_rows:
+                        with st.expander(f"🗺️ Defect map: {len({r['page_number'] for r in _dm_rows})} pages to check"):
+                            st.dataframe(_dm_rows, hide_index=True, width="stretch")
+                            st.download_button(
+                                "Download defect map", defect_map_csv(_dm_rows),
+                                file_name="defect_map.csv", mime="text/csv", key="defect_map_btn",
+                            )
                     if "ai_cost_inr" in first_pq:
                         st.caption(
                             f"AI cost for this language: ₹{first_pq['ai_cost_inr']:.2f} "
