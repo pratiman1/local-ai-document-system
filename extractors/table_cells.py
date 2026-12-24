@@ -110,6 +110,8 @@ class _Piece:
     source: int
     cells: List[Cell]
     columns: List[int] = field(default_factory=list)
+    # Its lines went to the row above.
+    joined: bool = False
 
     @property
     def top(self) -> float:
@@ -343,6 +345,27 @@ def _without_page_header(group: List[_Piece], pieces: Sequence[_Piece]) -> List[
     return rows[first : len(rows) - last]
 
 
+def _join_label_lines(rows: List[_Piece]) -> List[_Piece]:
+    """A line of its own in the first column that starts with a small letter ends the label of the row above it."""
+    joined: List[_Piece] = []
+    for row in rows:
+        cell = row.cells[0]
+        above = joined[-1] if joined else None
+        if (
+            above is not None
+            and len(row.cells) == 1
+            and row.columns == [0]
+            and above.columns[0] == 0
+            and _text(cell[0])[:1].islower()
+            and row.top - _bottom(above.cells[0]) < 0.6 * _height(cell[0])
+        ):
+            above.cells[0].extend(cell)
+            row.joined = True
+        else:
+            joined.append(row)
+    return joined
+
+
 def _find_tables(pieces: Sequence[_Piece]) -> List[Tuple[List[_Piece], List[_Column]]]:
     tables = []
     taken: Set[int] = set()
@@ -353,6 +376,7 @@ def _find_tables(pieces: Sequence[_Piece]) -> List[Tuple[List[_Piece], List[_Col
             continue
         rows = _complete(rows, columns, [p for p in pieces if id(p) not in taken])
         taken.update(id(row) for row in rows)
+        rows = _join_label_lines(rows)
         for i, column in enumerate(columns):
             cells = [cell for row in rows if len(row.cells) >= 2 for cell, at in zip(row.cells, row.columns) if at == i]
             following = columns[i + 1].left if i + 1 < len(columns) else float("inf")
@@ -424,12 +448,14 @@ def split_table_rows(blocks: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for i, block in enumerate(blocks):
         pieces = pieces_of.get(i, [])
-        if not any(id(p) in in_table for p in pieces):
+        if not any(id(p) in in_table or p.joined for p in pieces):
             out.append(block)
             continue
         # Text of the block that is not in the table keeps together where it stands together.
         rest: List[Line] = []
         for piece in [*pieces, None]:
+            if piece is not None and piece.joined:
+                continue
             if piece is not None and id(piece) not in in_table:
                 rest.extend(piece.lines)
                 continue

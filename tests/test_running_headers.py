@@ -222,3 +222,15 @@ def test_title_that_repeats_the_header_and_was_translated_once_stays_with_the_ti
     ]}  # fmt: skip
     shares = _share_page_text(f"दीपक\n\n{SENTENCE} {SENTENCE}", layout, {"h": "top"}, {}, {})
     assert shares["h"] == shares["t"] == "दीपक"
+
+
+def test_heading_at_the_top_of_a_page_is_not_taken_for_the_header():
+    layout = {"page_number": 9, "text_regions": [
+        {"region_id": "h", "text": "Introduction", "bbox": [60, 40, 120, 50], "font_size": 9.0},
+        {"region_id": "t", "text": "Kinds of lamps", "bbox": [60, 90, 160, 104], "font_size": 11.0},
+        {"region_id": "b", "text": OPEN + " " + REST + ".", "bbox": [60, 130, 380, 200], "font_size": 11.0},
+    ]}  # fmt: skip
+    shares = _share_page_text(f"दीपकों के प्रकार\n\n{SENTENCE} {SENTENCE}", layout, {"h": "top"}, {}, {})
+    assert shares["t"] == "दीपकों के प्रकार" and shares["h"] == ""
+    shares = _share_page_text(f"परिचय\n\nदीपकों के प्रकार\n\n{SENTENCE} {SENTENCE}", layout, {"h": "top"}, {}, {})
+    assert shares["t"] == "दीपकों के प्रकार" and shares["h"] == "परिचय"

@@ -97,6 +97,19 @@ def test_opening_lost_in_the_second_step_comes_back_from_the_first_translation()
     assert len(texts[2]) - len(SECOND_CUT) > 0.6 * len(REST_HI) and texts[2].split("\n\n")[0] in FIRST_WHOLE
 
 
+def test_page_break_follows_the_polished_wording():
+    polished = OPEN_HI.replace("धीरे धीरे चलता था", "आराम से टहलता था")
+    texts = {1: FIRST_OWN.replace(OPEN_HI, polished), 2: SECOND_CUT}
+    restore_page_openings(_book(), texts, {1: FIRST_WHOLE})
+    assert texts[2] == f"{REST_HI}\n\n{SECOND_CUT}"
+
+
+def test_opening_that_is_there_in_other_words_is_not_doubled():
+    reworded = REST_HI.replace("अपने पीछे भारी दरवाजे बंद करके", "पीछे के भारी द्वार बंद कर")
+    texts = {1: FIRST_OWN, 2: f"{reworded} {SECOND_CUT}"}
+    assert restore_page_openings(_book(), texts, {1: FIRST_WHOLE}) == ([], [])
+
+
 def test_paragraph_saved_whole_on_its_first_page_is_divided():
     texts = {1: FIRST_WHOLE, 2: SECOND_CUT}
     assert restore_page_openings(_book(), texts, {}) == ([2], [])

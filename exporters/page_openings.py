@@ -9,7 +9,7 @@ Here those lines go back to the page they are printed on.
 from __future__ import annotations
 
 import re
-from difflib import SequenceMatcher
+from collections import Counter
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pymupdf
@@ -21,8 +21,9 @@ from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, OWN_TEXT, cu
 
 _NOT_IN_PAGE_TEXT = ("header", "footer", "page_number")
 # A page counts as one without its first lines only if its text fits clearly better without them.
-_CLEARLY_BETTER = 5.0
-_SAME_TEXT = 0.6
+_CLEARLY_BETTER = 4.0
+# Share of the words of a passage that stand in a text with the same content, also after polishing.
+_SAME_CONTENT = 0.45
 
 Unit = Dict[str, Any]
 
@@ -51,22 +52,49 @@ def _fit(text: str, units: Sequence[Unit], replaced: Mapping[int, str]) -> Tuple
     return align_with_regions(_blocks(text), _as_regions(units, replaced))
 
 
-def _joined_part(text: str, units: Sequence[Unit], at: int) -> Tuple[str, str]:
-    """The joined paragraph in the text of its first page as (own part, rest), or empty if only the own part is there."""
-    own, whole = str(units[at]["meta"][OWN_TEXT]), str(units[at]["english_text"])
+def _paragraph(shares: Mapping[str, str], at: int) -> str:
+    """The text of one paragraph, without a line of its neighbours that was counted to it."""
+    return max(shares.get(str(at), "").split("\n"), key=len)
+
+
+def _cut_after(whole: str, own_text: str, share: float) -> Tuple[str, str]:
+    """
+    Divides a paragraph where another wording of its first part ends, so that no words are lost or repeated at the
+    page break. Words of the first part belong before the cut, all others after it.
+    """
+    words = whole.split()
+    expected = share * len(words)
+    left = Counter(_bare(word) for word in own_text.split())
+    score, best = 0.0, (float("-inf"), 0)
+    for i, word in enumerate(words[:-1], start=1):
+        known = left[_bare(word)] > 0
+        left[_bare(word)] -= known
+        score += 1.0 if known else -0.6
+        end = 1.5 if word[-1] in ".!?।॥۔" else 1.0 if word[-1] in ",;:،؛" else 0.0
+        best = max(best, (score + end - 0.15 * abs(i - expected), i))
+    return " ".join(words[: best[1]]), " ".join(words[best[1] :])
+
+
+def _bare(word: str) -> str:
+    return word.strip(".,;:!?।॥۔،؛\"'“”‘’()[]").casefold()
+
+
+def _joined_part(text: str, units: Sequence[Unit], at: int) -> str:
+    """The joined paragraph in the text of its first page, or "" if only the part of that page is there."""
+    own = str(units[at]["meta"][OWN_TEXT])
     shares, cost = _fit(text, units, {})
     if not text.strip() or cost >= _fit(text, units, {at: own})[1]:
-        return "", ""
-    return cut_text(shares.get(str(at), ""), len(own) / max(1.0, float(len(whole))))
+        return ""
+    return _paragraph(shares, at)
 
 
-def _is_in(part: str, text: str) -> bool:
-    """Whether a text holds a passage, perhaps in slightly other words."""
-    words, all_words = part.split(), text.split()
-    step = max(1, len(words) // 3)
+def _holds(text: str, passage: str) -> bool:
+    """Whether a part of a text says the same as a passage, perhaps in other words."""
+    words, passage_words = [_bare(w) for w in text.split()], Counter(_bare(w) for w in passage.split())
+    size = sum(passage_words.values())
     return any(
-        SequenceMatcher(None, words, all_words[i : i + len(words)], False).ratio() >= _SAME_TEXT
-        for i in range(0, max(1, len(all_words) - len(words) + step), step)
+        sum((Counter(words[i : i + size + size // 4]) & passage_words).values()) >= _SAME_CONTENT * size
+        for i in range(0, max(1, len(words) - size + 1), max(1, size // 5))
     )
 
 
@@ -96,15 +124,21 @@ def restore_page_openings(
         with_opening = _fit(next_text, next_units, {})[1]
         if with_opening - _fit(next_text, next_units, {opening: ""})[1] < _CLEARLY_BETTER:
             continue
-        own, rest = _joined_part(text, units, at)
-        in_place = f"{own} {rest}"
-        if rest and text.count(in_place) == 1:
-            text_by_page[number] = text.replace(in_place, own)
+        own_source = str(units[at]["meta"][OWN_TEXT])
+        share = len(own_source) / max(1.0, float(len(str(units[at]["english_text"]))))
+        whole = _joined_part(text, units, at)
+        own, rest = cut_text(whole, share)
+        if rest and text.count(whole) == 1:
+            text_by_page[number] = text.replace(whole, own)
             text_by_page[following] = f"{rest}\n\n{next_text}"
             moved.append(following)
             continue
-        rest = _joined_part(first_drafts.get(number, ""), units, at)[1]
-        if rest and not _is_in(rest, text) and not _is_in(rest, next_text):
+        whole = _joined_part(first_drafts.get(number, ""), units, at)
+        polished = _paragraph(_fit(text, units, {at: own_source})[0], at)
+        rest = _cut_after(whole, polished, share)[1] if whole else ""
+        # The first lines of the next page and the last ones of this page may hold it in other words.
+        near = 2 * len(rest.split())
+        if rest and not _holds(" ".join(next_text.split()[:near]), rest) and not _holds(polished, rest):
             text_by_page[following] = f"{rest}\n\n{next_text}"
             from_draft.append(following)
     return moved, from_draft

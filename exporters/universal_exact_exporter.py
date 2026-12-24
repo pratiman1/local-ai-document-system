@@ -62,7 +62,7 @@ from exporters.book_navigation import (
 )
 from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
-from exporters.text_sharing import share_among_regions, share_table_rows
+from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -1126,6 +1126,20 @@ def _fits_header(
     return abs(len(line) - scale * len(_header_text(header))) < abs(len(line) - scale * len(first_title))
 
 
+def _fits_without(
+    blocks: List[List[str]], at: int, regions: Sequence[Dict[str, Any]], running_headers: Dict[str, str]
+) -> bool:
+    """Whether the first or last line of a page is no text of its regions. Page text is mostly saved without headers."""
+    body = [
+        r for r in regions if str(r["region_id"]) not in running_headers and any(c.isalpha() for c in str(r.get("text") or ""))
+    ]
+    if not body:
+        return True
+    rest = [list(block) for block in blocks]
+    rest[at].pop(at)
+    return align_with_regions([b for b in rest if b], body)[1] <= align_with_regions(blocks, body)[1]
+
+
 def _likeness(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
 
@@ -1225,11 +1239,13 @@ def _share_page_text(
             is_header = bool(line) and _likeness(_without_page_number(line, source), learned) >= 0.5
         else:
             is_header = bool(line) and (not _is_contents_page(page_layout) or _fits_header(line, reg, regions, blocks))
+        # The title "Index" below the header "Index" is often translated only once.
+        twice = any(
+            r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
+        )
+        if is_header and not known and not twice and not any(TABLE_ROW in r for r in regions):
+            is_header = _fits_without(blocks, at, regions, running_headers)
         if is_header:
-            # The title "Index" below the header "Index" is often translated only once.
-            twice = any(
-                r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
-            )
             if not twice or sum(line in block for block in blocks) > 1:
                 blocks[at].pop(at)
             blocks = [block for block in blocks if block]

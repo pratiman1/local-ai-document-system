@@ -182,17 +182,21 @@ def test_table_with_serial_numbers_and_wrapped_labels_is_found(tmp_path):
     assert cells[:4] == rows[0] and cells[4:8] == rows[1]
 
 
-def test_label_in_two_lines_is_one_cell():
+@pytest.mark.parametrize("own_block", [False, True])
+def test_label_in_two_lines_is_one_cell(own_block):
     def line(text, x, y):
         return {"bbox": (x, y, x + 5 * len(text), y + 10), "spans": [{"text": text}]}
 
     lines = []
     for i, (name, trade) in enumerate(zip(NAMES, TRADES)):
         lines += [line(name, 60, 100 + 30 * i), line(trade, 200, 100 + 30 * i)]
-    lines.append(line("and around", 60, 111))
-    block = {"type": 0, "bbox": (60, 100, 260, 270), "lines": lines}
-    cells = [" ".join(ln["spans"][0]["text"] for ln in b["lines"]) for b in split_table_rows([block]) if TABLE_ROW in b]
+    label = line("and around", 60, 111)
+    blocks = [{"type": 0, "bbox": (60, 100, 260, 270), "lines": lines if own_block else [*lines, label]}]
+    if own_block:
+        blocks.append({"type": 0, "bbox": label["bbox"], "lines": [label]})
+    cells = [" ".join(ln["spans"][0]["text"] for ln in b["lines"]) for b in split_table_rows(blocks) if TABLE_ROW in b]
     assert cells[:4] == ["Delhi and around", "Paper", "Agra", "Marble"]
+    assert len(cells) == 2 * len(NAMES)
 
 
 def test_page_header_above_a_table_is_no_row(tmp_path):
