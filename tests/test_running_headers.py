@@ -192,7 +192,8 @@ def test_heading_at_the_start_of_the_text_is_not_taken_for_the_header():
     assert _export([HEADER] * 4, texts) == [HEADER_HI] * 4
 
 
-def test_first_title_of_a_contents_page_does_not_go_into_the_header():
+@pytest.mark.parametrize("saved_header, drawn_header", [("", "Contents"), ("विषय सूची\n\n", "विषय सूची")])
+def test_header_and_first_title_of_a_contents_page_are_told_apart(saved_header, drawn_header):
     doc = pymupdf.open(stream=_book([HEADER] * 3), filetype="pdf")
     page = doc.new_page(width=612, height=792)
     page.insert_text((440, HEADER_TOP + 10), "Contents", fontsize=10)
@@ -203,11 +204,11 @@ def test_first_title_of_a_contents_page_does_not_go_into_the_header():
         doc.tobytes(),
         translated_pages=[
             *({"page_number": n, "translated_text": f"{HEADER_HI}\n\n{SENTENCE}"} for n in (1, 2, 3)),
-            {"page_number": 4, "translated_text": titles},
+            {"page_number": 4, "translated_text": saved_header + titles},
         ],
         target_lang="hin",
     )
     with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
         words = out[3].get_text("text", clip=pymupdf.Rect(0, HEADER_TOP - 5, 612, HEADER_TOP + 20)).split()
-        assert words == ["Contents"]
+        assert words == drawn_header.split()
         assert out[3].get_text().count("अध्याय") == 6

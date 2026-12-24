@@ -1039,6 +1039,19 @@ def _is_contents_page(page_layout: Dict[str, Any]) -> bool:
     return sum(1 for ln in lines if re.search(r"(?:^|\D[\s.…])\d{1,4}$", ln)) >= 5
 
 
+def _fits_header(
+    line: str, header: Dict[str, Any], regions: Sequence[Dict[str, Any]], blocks: List[List[str]]
+) -> bool:
+    """Whether the first line of a contents page is as long as its header, and not as long as its first title."""
+    titles = [r for r in regions if r is not header and any(c.isalpha() for c in str(r.get("text") or ""))]
+    if not titles:
+        return True
+    source_length = sum(len(str(r["text"])) for r in [header, *titles])
+    scale = sum(len(ln) for block in blocks for ln in block) / max(1, source_length)
+    first_title = str(min(titles, key=lambda r: (r["bbox"][1], r["bbox"][0]))["text"]).splitlines()[0]
+    return abs(len(line) - scale * len(_header_text(header))) < abs(len(line) - scale * len(first_title))
+
+
 def _likeness(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
 
@@ -1136,7 +1149,7 @@ def _share_page_text(
         elif learned:
             is_header = bool(line) and _likeness(_without_page_number(line, source), learned) >= 0.5
         else:
-            is_header = bool(line) and not _is_contents_page(page_layout)
+            is_header = bool(line) and (not _is_contents_page(page_layout) or _fits_header(line, reg, regions, blocks))
         if is_header:
             blocks[at].pop(at)
             blocks = [block for block in blocks if block]
