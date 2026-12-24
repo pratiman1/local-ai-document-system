@@ -7,10 +7,13 @@ the stored records are left as they are.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict
 
-LEGACY_STORAGE_ROOT = "/root/local-ai-document-system/shared/storage"
+_LEGACY_APP = "/root/local-ai-document-system"
+# The old app reached one storage folder by several names: shared/, a top-level link, and release links.
+_LEGACY_STORAGE_RE = re.compile(re.escape(_LEGACY_APP) + r"/(?:shared/|current/|releases/[^/\"\\]+/)?storage(?![\w.-])")
 
 
 def _current_storage_root() -> str:
@@ -22,9 +25,9 @@ def _current_storage_root() -> str:
 
 def rebase_stored_paths(record: Dict[str, Any]) -> Dict[str, Any]:
     """Rewrites legacy storage paths in the text values of one record (JSON columns included)."""
-    stale = [k for k, v in record.items() if isinstance(v, str) and LEGACY_STORAGE_ROOT in v]
+    stale = [k for k, v in record.items() if isinstance(v, str) and _LEGACY_APP in v]
     if stale:
         current = _current_storage_root()
         for key in stale:
-            record[key] = record[key].replace(LEGACY_STORAGE_ROOT, current)
+            record[key] = _LEGACY_STORAGE_RE.sub(lambda _m: current, record[key])
     return record

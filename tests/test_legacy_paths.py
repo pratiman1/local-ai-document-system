@@ -4,13 +4,18 @@ import inspect
 import json
 from pathlib import Path
 
+import pytest
+
 from services.durable_job_store import DurableJobStore
-from services.legacy_paths import LEGACY_STORAGE_ROOT, rebase_stored_paths
+from services.legacy_paths import rebase_stored_paths
+
+APP = "/root/local-ai-document-system"
 
 
-def test_record_paths_are_translated_on_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("old_root", ["shared/storage", "storage", "current/storage", "releases/33266cc/storage"])
+def test_every_old_name_of_the_storage_folder_is_translated(old_root, tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAI_STORAGE_ROOT", str(tmp_path))
-    old = f"{LEGACY_STORAGE_ROOT}/durable_jobs/t/u/job/out.docx"
+    old = f"{APP}/{old_root}/durable_jobs/t/u/job/out.docx"
     record = {"final_output_path": old, "outcome_artifacts_json": json.dumps({"docx": old}), "page_count": 3}
 
     out = rebase_stored_paths(record)
@@ -19,6 +24,13 @@ def test_record_paths_are_translated_on_read(tmp_path, monkeypatch):
     assert out["final_output_path"] == expected
     assert json.loads(out["outcome_artifacts_json"]) == {"docx": expected}
     assert out["page_count"] == 3
+
+
+def test_other_paths_are_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAI_STORAGE_ROOT", str(tmp_path))
+    record = {"note": f"{APP}/storage_old/x and {APP}/venv/bin/python"}
+
+    assert rebase_stored_paths(dict(record)) == record
 
 
 def test_job_rows_use_the_translation():
