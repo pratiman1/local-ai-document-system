@@ -127,6 +127,32 @@ def _join_parts_of_a_line(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return joined
 
 
+def _without_edge_rows(lines: List[Dict[str, Any]], size: float) -> List[Dict[str, Any]]:
+    """
+    Drops the running header and the page number, which often stand hardly further from the entries than these
+    do from each other. They are set in another size, or the page number stands alone beside the title.
+    """
+    rows: List[List[Dict[str, Any]]] = []
+    for line in sorted(lines, key=lambda ln: ln["bbox"][3]):
+        if rows and line["bbox"][3] - rows[-1][0]["bbox"][3] < 3.0:
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+    gaps = [b[0]["bbox"][3] - a[0]["bbox"][3] for a, b in zip(rows, rows[1:])]
+    if len(rows) < 3:
+        return lines
+    usual = sorted(gaps)[len(gaps) // 2]
+
+    def is_edge(row: List[Dict[str, Any]], gap: float) -> bool:
+        if gap < 1.1 * usual or any("," in ln["text"] for ln in row):
+            return False
+        page_number = any(re.fullmatch(r"\d{1,4}", ln["text"]) or _PAGE_HEADER.fullmatch(ln["text"]) for ln in row)
+        return page_number or all(abs(ln["size"] - size) > 0.04 * size for ln in row)
+
+    edges = [row for row, gap in ((rows[0], gaps[0]), (rows[-1], gaps[-1])) if is_edge(row, gap)]
+    return [ln for ln in lines if not any(ln is e for row in edges for e in row)]
+
+
 def _columns(located: Sequence[Dict[str, Any]]) -> List[List[float]]:
     columns: List[List[float]] = []
     for line in sorted(located, key=lambda ln: ln["bbox"][0]):
@@ -184,7 +210,8 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
         return None
     sizes = sorted(ln["size"] for ln in located)
     size = sizes[len(sizes) // 2]
-    located = [ln for ln in located if abs(ln["size"] - size) <= 0.15 * size]
+    lines = _without_edge_rows(lines, size)
+    located = [ln for ln in lines if _LOCATED.fullmatch(ln["text"]) and abs(ln["size"] - size) <= 0.15 * size]
     page_width = float(page_dict.get("width") or 612.0)
     columns = _columns(located)
     if len(columns) > 4 or not columns:
@@ -203,8 +230,6 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
         gaps = sorted(b["bbox"][3] - a["bbox"][3] for a, b in zip(own[marks[0]:marks[-1]], own[marks[0] + 1:]))
         pitch = gaps[len(gaps) // 2] if gaps else size * 1.2
         first, last = marks[0], marks[-1]
-        while first < last and _PAGE_HEADER.fullmatch(own[first]["text"]) and _gap(own, first) > 1.4 * pitch:
-            first += 1
         # A bare heading or a letter may stand above the first line with a page number.
         while first and _gap(own, first - 1) <= (1.6 if len(re.findall(r"\w", own[first - 1]["text"])) == 1 else 1.3) * pitch:
             first -= 1

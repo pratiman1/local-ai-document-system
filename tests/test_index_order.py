@@ -282,6 +282,25 @@ def test_wrapped_and_moved_lines_find_their_entries(order):
     assert "282" in text and "283" in text
 
 
+def test_index_keeps_the_line_distance_of_the_print():
+    result, _ = _sorted_wrapped(_wrapped_text(), 8)
+
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        lines = sorted({round(w[3]) for w in out[0].get_text("words") if w[1] > 78})
+    steps = [b - a for a, b in zip(lines, lines[1:])]
+    assert 12 <= sorted(steps)[len(steps) // 2] <= 14
+
+
+@pytest.mark.parametrize("gap", [16, 17.5, 24])
+def test_a_header_close_to_the_entries_is_no_entry(gap):
+    doc = _wrapped_pdf(headers=False)
+    page = doc[0]
+    page.insert_text((54, 90 - gap), "Index", fontsize=10)
+    page.insert_text((250, 90 - gap), "283", fontsize=10)
+
+    assert read_index_page(page.get_text("dict")).entries[0].text.startswith("army, 12")
+
+
 def test_page_headers_are_no_entries():
     entries = [e.text for page in find_index_pages(_wrapped_pdf()).values() for e in page.entries]
 

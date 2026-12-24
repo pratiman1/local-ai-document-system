@@ -174,20 +174,20 @@ def _lay_out(nodes: Sequence[_Node], *, letters: bool, spaced: bool) -> List[_Li
     return out
 
 
-def paragraph_style(line: _Line, target_lang: str) -> Dict[str, float]:
+def paragraph_style(line: _Line, leading: float) -> Dict[str, float]:
     indent = line.level * _LEVEL_INDENT
     return {
         "left_indent_em": 0.0 if line.letter else indent + _TURNOVER,
         "first_line_indent_em": 0.0 if line.letter else -_TURNOVER,
-        "gap_em": _line_height(target_lang) if line.gap else 0.0,
+        "gap_em": leading if line.gap else 0.0,
     }
 
 
-def _height(line: _Line, width: float, size: float, target_lang: str) -> float:
+def _height(line: _Line, width: float, size: float, target_lang: str, leading: float) -> float:
     faces, family, archive = _htmlbox_font(target_lang)
-    style = paragraph_style(line, target_lang)
+    style = paragraph_style(line, leading)
     side = "right" if is_rtl_language(target_lang) else "left"
-    css = f"{faces}body{{margin:0;}}p{{font-family:{family};font-size:{size}pt;line-height:{_line_height(target_lang)};margin:0;padding:0;}}"
+    css = f"{faces}body{{margin:0;}}p{{font-family:{family};font-size:{size}pt;line-height:{leading};margin:0;padding:0;}}"
     body = (
         f'<p style="margin-{side}:{style["left_indent_em"] * size}pt;'
         f'text-indent:{style["first_line_indent_em"] * size}pt">{html_lib.escape(line.text)}</p>'
@@ -197,10 +197,10 @@ def _height(line: _Line, width: float, size: float, target_lang: str) -> float:
 
 
 def _fill(
-    lines: Sequence[_Line], columns: Sequence[Tuple[int, List[float]]], size: float, target_lang: str
+    lines: Sequence[_Line], columns: Sequence[Tuple[int, List[float]]], size: float, target_lang: str, leading: float
 ) -> Optional[List[List[_Line]]]:
     """Deals the lines to the columns in order, or gives None when they do not fit in this type size."""
-    heights = [_height(line, columns[0][1][2] - columns[0][1][0], size, target_lang) for line in lines]
+    heights = [_height(line, columns[0][1][2] - columns[0][1][0], size, target_lang, leading) for line in lines]
     filled: List[List[_Line]] = []
     at = 0
     for _, (_, top, _, bottom) in columns:
@@ -208,7 +208,7 @@ def _fill(
         taken: List[_Line] = []
         while at < len(lines):
             line = lines[at] if taken else replace(lines[at], gap=False)
-            need = heights[at] + (_line_height(target_lang) * size if line.gap else 0.0)
+            need = heights[at] + (leading * size if line.gap else 0.0)
             # A letter or a heading without pages of its own does not stay alone at the foot of a column.
             follower = heights[at + 1] if at + 1 < len(lines) and (line.letter or not number_run(line.text)) else 0.0
             if need + follower > room and taken or need > room:
@@ -220,8 +220,25 @@ def _fill(
     return filled if at == len(lines) else None
 
 
+def _fit(
+    lines: Sequence[_Line], grid: Sequence[Tuple[int, List[float]]], page: IndexPage, target_lang: str
+) -> Tuple[float, float, Optional[List[List[_Line]]]]:
+    """The size, the line height and the filled columns: as printed if there is room, else closer, then smaller."""
+    size, closest = page.font_size, _line_height(target_lang)
+    leading = max(closest, min(1.8, round(page.line_pitch / size, 2)))
+    while True:
+        filled = _fill(lines, grid, size, target_lang, leading)
+        if filled is not None or size < SMALLEST_INDEX_TYPE + 0.25:
+            return size, leading, filled
+        if leading > closest:
+            leading = max(closest, round(leading - 0.08, 2))
+        else:
+            size = round(size - 0.25, 2)
+
+
 def _balanced(
-    lines: Sequence[_Line], grid: Sequence[Tuple[int, List[float]]], filled: List[List[_Line]], size: float, lang: str
+    lines: Sequence[_Line], grid: Sequence[Tuple[int, List[float]]], filled: List[List[_Line]], size: float, lang: str,
+    leading: float,
 ) -> List[List[_Line]]:
     """Ends the columns of the last page at one height, instead of one full and one nearly empty column."""
     last_page = grid[max(i for i, column in enumerate(filled) if column)][0]
@@ -233,7 +250,7 @@ def _balanced(
     while high - low > size / 2:
         middle = (low + high) / 2
         shorter = [(n, [x0, y0, x1, min(y1, y0 + middle)]) for n, (x0, y0, x1, y1) in columns]
-        attempt = _fill(rest, shorter, size, lang)
+        attempt = _fill(rest, shorter, size, lang, leading)
         if attempt is None:
             low = middle
         else:
@@ -359,25 +376,33 @@ def sort_index(
         lines = _lay_out(
             nodes, letters=sum(e.is_letter for e in entries) >= 2, spaced=any(p.spaced for p in run.values())
         )
-        size, filled = first.font_size, None
-        while filled is None and size >= SMALLEST_INDEX_TYPE:
-            filled = _fill(lines, grid, size, target_lang)
-            if filled is None:
-                size = round(size - 0.25, 2)
+        size, leading, filled = _fit(lines, grid, first, target_lang)
         if filled is None:
             _set_unsorted(result, run, match, kept, text_by_page, target_lang)
             continue
 
-        filled = _balanced(lines, grid, filled, size, target_lang)
+        filled = _balanced(lines, grid, filled, size, target_lang, leading)
 
         result.untranslated_pages += sorted({placed[i][0] for i in missing})
         result.doubtful_pages += sorted({placed[i][0] for i in match.doubtful})
         for number in run:
             result.regions[number] = kept[number]
-            result.other_text[number] = "\n".join(match.rest[number])
+            result.other_text[number] = "\n".join(_text_of_titles(match.rest[number], kept[number]))
         for at, ((number, box), column) in enumerate(zip(grid, filled)):
-            _add_column(result, f"p{number}_index{at}", number, box, column, size, first.color, target_lang)
+            _add_column(result, f"p{number}_index{at}", number, box, column, size, leading, first.color, target_lang)
     return result
+
+
+def _text_of_titles(rest: List[str], titles: Sequence[Dict[str, Any]]) -> List[str]:
+    """As many of the left-over lines as there are titles and headers on the page, those of the likeliest length."""
+    lengths = [len(str(r.get("text") or "")) for r in titles if any(c.isalpha() for c in str(r.get("text") or ""))]
+    left = [line for line in rest if not number_run(line)] or list(rest)
+    if len(left) <= len(lengths):
+        return left
+    taken = []
+    for length in lengths:
+        taken.append(min((i for i in range(len(left)) if i not in taken), key=lambda i: abs(len(left[i]) - length)))
+    return [left[i] for i in sorted(taken)]
 
 
 def _add_column(
@@ -387,6 +412,7 @@ def _add_column(
     box: Sequence[float],
     lines: Sequence[_Line],
     size: float,
+    leading: float,
     color: int,
     target_lang: str,
 ) -> None:
@@ -400,13 +426,13 @@ def _add_column(
             "text": text,
             "paragraphs": [
                 {**style, "space_before_pt": style["gap_em"] * size}
-                for style in (paragraph_style(line, target_lang) for line in lines)
+                for style in (paragraph_style(line, leading) for line in lines)
             ],
             "font_size": size,
             "bold": False,
             "color_rgb": [((color >> shift) & 255) / 255.0 for shift in (16, 8, 0)],
             "alignment": "right" if is_rtl_language(target_lang) else "left",
-            "line_height": _line_height(target_lang),
+            "line_height": leading,
             "is_index": True,
         }
     )
@@ -436,16 +462,15 @@ def _set_unsorted(
         while lines and len(titles) < above and not number_run(lines[0].text) and lines[0].text in match.rest[number]:
             titles.append(lines.pop(0).text)
         grid = _grid({number: page}, {number: [r["bbox"] for r in kept[number]]}, rtl=is_rtl_language(target_lang))
-        size, filled = page.font_size, None
-        while lines and filled is None and size >= SMALLEST_INDEX_TYPE:
-            filled = _fill(lines, grid, size, target_lang)
-            size = size if filled else round(size - 0.25, 2)
+        if not lines or not grid:
+            continue
+        size, leading, filled = _fit(lines, grid, page, target_lang)
         if filled is None:
             continue
         result.regions[number] = list(kept[number])
         result.other_text[number] = "\n".join(titles)
         for at, ((_, box), column) in enumerate(zip(grid, filled)):
-            _add_column(result, f"p{number}_index{at}", number, box, column, size, page.color, target_lang)
+            _add_column(result, f"p{number}_index{at}", number, box, column, size, leading, page.color, target_lang)
 
 
 def _mostly_inside(box: Sequence[float], outer: Sequence[float]) -> bool:
