@@ -39,6 +39,7 @@ from services.publishing_pipeline import (
 
 BATCH_PAGES = 30
 _REPAIR_BATCH_PAGES = 6
+_RETRY_ALLOWANCE = 3
 GOOD_PAGE_SCORE = 88
 _NO_ANSWER_SIGNS = ("cloud ai", "ai_provider_unavailable", "transport_error", "empty_response")
 CLOUD_SUMMARY_KEYS = (
@@ -110,6 +111,21 @@ def _summary(pages: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def pages_without_translation(
+    pages: Sequence[Dict[str, Any]], drafts: Dict[int, str]
+) -> List[Dict[str, Any]]:
+    """
+    Stand-ins for pages cloud AI could not translate: its draft if there is one, else the original text, so that
+    the book keeps every page. The server has no GPU, so these are never translated on it.
+    """
+    out = []
+    for page in pages:
+        source = str(page.get("cleaned_text") or page.get("text") or "")
+        number = int(page.get("page_number") or 0)
+        out.append({**page, "original_text": source, "translated_text": drafts.get(number) or source})
+    return out
+
+
 def translate_book_within_budget(
     pages: Sequence[Dict[str, Any]],
     *,
@@ -126,12 +142,15 @@ def translate_book_within_budget(
     max_workers: int = 10,
     spend_to_limit: bool = True,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    usable: Optional[Callable[[str, str], bool]] = None,
 ) -> Dict[str, Any]:
     """
     Translates `pages` (`original_text`, and `translated_text` when there already is a draft).
     `finished_pages` were translated before the job was interrupted, so they are only proofread, once.
     `spend_to_limit=False` gives the stronger model only open and weak pages, not every page it can pay for.
     `on_pages_done(new pages, pages done so far)` is called after each batch, `check_cancelled` may raise.
+    With `usable(translation, source)`, pages it rejects are asked for again within a small extra allowance that
+    goes over the book's limit, and are marked for review if that fails too.
     Raises `CloudTranslationUnavailable` when the first pages fail and there is no draft to keep.
     """
     book = [dict(p) for p in pages]
@@ -238,9 +257,45 @@ def translate_book_within_budget(
                     if page_state(book[i]) != OK or new["readability_score"] >= enough:
                         book[i] = new
                         repaired += 1
+
+    retry_cost_inr = 0.0
+    if usable is not None:
+
+        def missed() -> List[int]:
+            return [
+                i
+                for i, p in enumerate(book)
+                if any(ch.isalpha() for ch in str(p.get("original_text") or ""))
+                and not p.get("is_human_locked")
+                and not usable(str(p.get("translated_text") or ""), str(p.get("original_text") or ""))
+            ]
+
+        if missed():
+            # Three times the pages' own share, so that one long page does not exhaust it.
+            extra = BookBudget.for_pages(_RETRY_ALLOWANCE * len(missed()))
+            with book_budget_scope(extra):
+                for model in dict.fromkeys([BUDGET_TRANSLATION_MODEL, stronger_model or BUDGET_TRANSLATION_MODEL]):
+                    todo = missed()
+                    for start in range(0, len(todo), _REPAIR_BATCH_PAGES):
+                        if extra.refused:
+                            break
+                        chosen = todo[start : start + _REPAIR_BATCH_PAGES]
+                        sources = [{**dict(pages[i]), "translated_text": "", "literary_polished": False} for i in chosen]
+                        redone = run(sources, model)
+                        if _service_failed(redone):
+                            break
+                        for i, new in zip(chosen, redone):
+                            if usable(str(new.get("translated_text") or ""), str(new.get("original_text") or "")):
+                                book[i] = new
+                                if on_pages_done is not None:
+                                    on_pages_done([new], len(book))
+            retry_cost_inr = extra.spent_inr
+        for i in missed():
+            book[i].update(needs_manual_review=True, manual_review_reason="page_not_translated", literary_polished=False)
+
     return {
         **_summary(book),
         "stronger_model_pages": repaired,
-        "ai_cost_inr": budget.spent_inr,
+        "ai_cost_inr": budget.spent_inr + retry_cost_inr,
         "ai_cost_limit_inr": budget.limit_inr,
     }

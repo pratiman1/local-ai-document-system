@@ -136,6 +136,7 @@ from services.budget_book_translator import (
     CLOUD_SUMMARY_KEYS,
     CloudTranslationUnavailable,
     cloud_translation_ready,
+    pages_without_translation,
     restore_cloud_page_states,
     summarize_translated_pages,
     translate_book_within_budget,
@@ -2590,6 +2591,8 @@ def run_multilang_processing_stages(
                     glossary=glossary,
                     on_pages_done=_pages_done,
                     check_cancelled=_check_ctrl,
+                    usable=lambda text, source: _text_matches_target_script(text, target)
+                    and not looks_truncated(text, source),
                 )
             except CloudTranslationUnavailable as exc:
                 raise RuntimeError(
@@ -2765,8 +2768,16 @@ def run_multilang_processing_stages(
                         _trans_prog(page_dict, min(total_pages, _pre_done_count + completed), total_pages, eta)
 
                     inferred_by_pnum: Dict[int, Dict[str, Any]] = {}
+                    missed_by_cloud: set = set()
+                    trans_res = {}
                     if uncached_pages:
-                        try:
+                        if cloud_result is not None:
+                            # The local model needs about 20 minutes a page here; these pages go to review instead.
+                            missed_by_cloud = {int(p.get("page_number", 0) or 0) for p in uncached_pages}
+                            trans_res = {"translated_pages": pages_without_translation(uncached_pages, precomp_for_lang)}
+                            for _n, _mp in enumerate(trans_res["translated_pages"], start=1):
+                                _trans_prog_uncached(_mp, _n, len(uncached_pages), 0.0)
+                        else:
                             with indictrans2_inference_slot(
                                 job_id=lang_job_id,
                                 tenant_id=lang_ctx.tenant_id,
@@ -2789,13 +2800,6 @@ def run_multilang_processing_stages(
                                     cancel_check=(controller.is_cancelled_fn if controller is not None else None),
                                     pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
                                 )
-                        except Exception as _local_exc:
-                            if cloud_result is None:
-                                raise
-                            # Only a few pages lack a cloud translation: keep the paid book and leave them for review.
-                            from services.runtime_incident_store import record_runtime_incident as _rec_lt
-                            _rec_lt("web_app", "local_draft_for_failed_cloud_pages", _local_exc, severity="warning")
-                            trans_res = {}
                         if trans_res.get("was_cancelled") or (controller is not None and controller.is_cancelled):
                             raise JobCancelledByUser("Conversion stopped by user during Stage 2 Translation.")
                         new_tm_pairs: List[Tuple[str, str]] = []
@@ -2856,6 +2860,9 @@ def run_multilang_processing_stages(
 
                     if cloud_result is not None:
                         restore_cloud_page_states(translated_pages, cloud_result["pages"])
+                    for _mp in translated_pages:
+                        if int(_mp.get("page_number", 0) or 0) in missed_by_cloud:
+                            _mp.update(needs_manual_review=True, manual_review_reason="page_not_translated", literary_polished=False)
 
                     # Stage 3 of 5: Grammar Check — Parallel Safety-Gated Pass + Live Diffs (50% -> 75% of lang_span)
                     stage_profiler.switch_stage("polish")
