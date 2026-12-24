@@ -126,100 +126,99 @@ def test_nayay_droplet_is_immune_to_delete_and_node1_is_immune_to_power_off() ->
         )
 
 
-def test_admin_toggle_on_creates_then_off_stops_then_on_restarts_without_duplicate(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("LOCALAI_NODE1_DROPLET_ID", "100000001")  # protected controller now comes from the environment
-    monkeypatch.setenv("LOCALAI_FLEET_SSH_KEY_IDS", "100000011,100000012")
-    monkeypatch.setenv("LOCALAI_NYAYAFLOW_VPC_UUID", "00000000-0000-4000-8000-000000000001")
-    calls: List[Tuple[str, str, Dict[str, Any]]] = []
-    live_droplets: List[Dict[str, Any]] = []
+def _fake_do(snapshot_status: str = "completed") -> Tuple[DigitalOceanAPIClient, Dict[str, Any]]:
+    do: Dict[str, Any] = {"calls": [], "droplets": [], "snapshots": []}
+
+    def ok(data: Dict[str, Any], status: int = 200) -> Dict[str, Any]:
+        return {"ok": True, "status": status, "data": data}
 
     def mock_http(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], timeout: float) -> Dict[str, Any]:
         pl = json.loads(body.decode("utf-8")) if body else {}
-        calls.append((method, url, pl))
+        do["calls"].append((method, url, pl))
+        live = do["droplets"]
         if method == "GET" and "/droplets?per_page=" in url:
-            return {"ok": True, "status": 200, "data": {"droplets": list(live_droplets)}}
+            return ok({"droplets": list(live)})
         if method == "GET" and "/tags/NAYAY" in url:
-            return {"ok": True, "status": 200, "data": {"tag": {"name": "NAYAY"}}}
+            return ok({"tag": {"name": "NAYAY"}})
+        if method == "GET" and ("/snapshots?" in url or url.endswith("/snapshots")):
+            return ok({"snapshots": list(do["snapshots"])})
+        if method == "GET" and "/actions/" in url:
+            return ok({"action": {"status": snapshot_status}})
+        if method == "GET" and "/droplets/" in url:
+            return ok({"droplet": dict(live[0])})
+        if method == "DELETE" and "/droplets/" in url:
+            live.clear()
+            return ok({}, 204)
         if method == "POST" and url.endswith("/droplets"):
-            created = {
-                "id": 888999000,
-                "name": pl["name"],
-                "status": "active",
-                "region": {"slug": pl["region"]},
-                "size_slug": pl["size"],
-                "vpc_uuid": pl["vpc_uuid"],
-                "tags": pl["tags"],
-                "networks": {
-                    "v4": [
-                        {"ip_address": "203.0.113.44", "type": "public"},
-                        {"ip_address": "10.122.0.15", "type": "private"},
-                    ]
-                },
-            }
-            live_droplets.append(created)
-            return {"ok": True, "status": 202, "data": {"droplet": created}}
+            created = {"id": 888999000, "name": pl["name"], "status": "active", "tags": pl["tags"], "networks": {"v4": []}}
+            live.append(created)
+            return ok({"droplet": created}, 202)
         if method == "POST" and "/actions" in url:
-            act_t = pl["type"]
-            live_droplets[0]["status"] = "off" if act_t == "power_off" else "active"
-            return {"ok": True, "status": 201, "data": {"action": {"type": act_t, "status": "in-progress"}}}
+            if pl["type"] == "snapshot":
+                if snapshot_status == "completed":
+                    do["snapshots"].append({"id": 5550001, "name": pl["name"], "created_at": "2026-12-24T00:00:00Z"})
+                return ok({"action": {"id": 77, "status": "in-progress"}}, 201)
+            live[0]["status"] = "off" if pl["type"] == "power_off" else "active"
+            return ok({"action": {"type": pl["type"]}}, 201)
         raise AssertionError(f"Unexpected DO call: {method} {url}")
 
-    client = DigitalOceanAPIClient(api_token="dop_v1_unit_test_nayay_12345678", http_fn=mock_http)
+    return DigitalOceanAPIClient(api_token="dop_v1_unit_test_nayay_12345678", http_fn=mock_http), do
+
+
+def _toggle(enabled: bool, client: DigitalOceanAPIClient, store: NyayaFlowFleetStateStore, tmp_path: Path) -> Dict[str, Any]:
+    return handle_admin_nyayaflow_module_toggle(
+        current_user=ADMIN, enabled=enabled, repo_root=REPO_ROOT, storage_root=tmp_path,
+        do_api_token="dop_v1_unit_test_nayay_12345678", do_client=client, state_store=store,
+        run_bootstrap_async=False,
+    )
+
+
+def _node3_env(monkeypatch) -> None:
+    monkeypatch.setenv("LOCALAI_NODE1_DROPLET_ID", "100000001")
+    monkeypatch.setenv("LOCALAI_FLEET_SSH_KEY_IDS", "100000011,100000012")
+    monkeypatch.setenv("LOCALAI_NYAYAFLOW_VPC_UUID", "00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr(
+        "services.nyayaflow_fleet_controller.bootstrap_and_deploy_nyayaflow_node3", lambda **_kw: {}
+    )
+
+
+def test_admin_toggle_off_snapshots_then_deletes_and_on_rebuilds_from_snapshot(tmp_path: Path, monkeypatch) -> None:
+    _node3_env(monkeypatch)
+    client, do = _fake_do()
     store = NyayaFlowFleetStateStore(db_path=tmp_path / "nyayaflow_fleet_state.db")
-    # Pre-mark bootstrapped=1 so unit test verifies API calls without launching background SSH thread
-    store.update_state(bootstrapped=1)
 
-    # 1. First ON -> creates exact `ubuntu-s-2vcpu-2gb-amd-blr1` droplet
-    r_on1 = handle_admin_nyayaflow_module_toggle(
-        current_user=ADMIN,
-        enabled=True,
-        repo_root=REPO_ROOT,
-        storage_root=tmp_path,
-        do_api_token="dop_v1_unit_test_nayay_12345678",
-        do_client=client,
-        state_store=store,
-        run_bootstrap_async=True,
-    )
-    # Wait: when created=True, `already_bootstrapped` is False, so let's mark bootstrapped=1 for subsequent toggles
-    assert r_on1["ok"] is True
-    assert r_on1["action"] == "created"
-    assert r_on1["droplet_id"] == "888999000"
-    create_calls = [c for c in calls if c[0] == "POST" and c[1].endswith("/droplets")]
-    assert len(create_calls) == 1
-    from services.do_api_client import build_nyayaflow_node3_blueprint
-    assert create_calls[0][2] == build_nyayaflow_node3_blueprint()
+    assert _toggle(True, client, store, tmp_path)["action"] == "created"
+    assert _toggle(False, client, store, tmp_path)["ok"] is True
+    assert do["droplets"] == []
+    assert store.get_state()["power_status"] == "not_created"
 
-    store.update_state(bootstrapped=1, power_status="active")
+    assert _toggle(True, client, store, tmp_path)["action"] == "created"
+    created = [c[2] for c in do["calls"] if c[0] == "POST" and c[1].endswith("/droplets")]
+    assert [p["image"] for p in created] == ["ubuntu-24-04-x64", 5550001]
+    methods = [(c[0], c[2].get("type")) for c in do["calls"]]
+    assert methods.index(("POST", "snapshot")) < methods.index(("DELETE", None))
 
-    # 2. Switch OFF -> issues `power_off` action
-    r_off = handle_admin_nyayaflow_module_toggle(
-        current_user=ADMIN,
-        enabled=False,
-        repo_root=REPO_ROOT,
-        storage_root=tmp_path,
-        do_api_token="dop_v1_unit_test_nayay_12345678",
-        do_client=client,
-        state_store=store,
-    )
-    assert r_off["ok"] is True
-    assert r_off["action"] == "power_off"
-    assert store.get_state()["power_status"] == "off"
 
-    # 3. Switch ON again -> issues `power_on` on existing droplet (ZERO duplicate POST /droplets!)
-    r_on2 = handle_admin_nyayaflow_module_toggle(
-        current_user=ADMIN,
-        enabled=True,
-        repo_root=REPO_ROOT,
-        storage_root=tmp_path,
-        do_api_token="dop_v1_unit_test_nayay_12345678",
-        do_client=client,
-        state_store=store,
-    )
-    assert r_on2["ok"] is True
-    assert r_on2["action"] == "power_on"
-    assert len([c for c in calls if c[0] == "POST" and c[1].endswith("/droplets")]) == 1
-    action_types = [c[2]["type"] for c in calls if c[0] == "POST" and "/actions" in c[1]]
-    assert action_types == ["power_off", "power_on"]
+def test_droplet_is_kept_when_the_snapshot_fails(tmp_path: Path, monkeypatch) -> None:
+    _node3_env(monkeypatch)
+    client, do = _fake_do(snapshot_status="errored")
+    store = NyayaFlowFleetStateStore(db_path=tmp_path / "nyayaflow_fleet_state.db")
+    _toggle(True, client, store, tmp_path)
+
+    _toggle(False, client, store, tmp_path)
+
+    assert len(do["droplets"]) == 1
+    assert not [c for c in do["calls"] if c[0] == "DELETE"]
+
+
+def test_delete_is_refused_without_a_snapshot_or_for_the_controller(monkeypatch) -> None:
+    _node3_env(monkeypatch)
+    client, do = _fake_do()
+    do["droplets"].append({"id": 888999000, "status": "off", "tags": ["NAYAY"]})
+    for droplet_id in ("888999000", "100000001"):
+        with pytest.raises(PermissionError):
+            client.delete_nyayaflow_droplet(current_user=ADMIN, droplet_id=droplet_id, snapshot_id=1)
+    assert not [c for c in do["calls"] if c[0] == "DELETE"]
 
 
 def test_graceful_4s_offline_banner_when_node3_is_powered_off_or_unreachable(tmp_path: Path) -> None:
