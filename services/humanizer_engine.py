@@ -73,7 +73,7 @@ TRANSLATION_QUALITY_MODES: Dict[str, Dict[str, Any]] = {
         "num_beams": 4,
         "enable_humanizer": True,
         "enable_fluency_retry": True,
-        "description": "Formal publisher prose via GPT-6.2 Sol (default), then a grammar proofread, on Node 1 after H100 finishes.",
+        "description": "Formal publisher prose via GPT-6.1 Terra (default), then a grammar proofread, on Node 1 after H100 finishes.",
     },
 }
 

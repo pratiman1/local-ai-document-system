@@ -74,7 +74,7 @@ def test_front_matter_guard_repairs_dropcaps_toc_imprint_and_preambles() -> None
 
 
 def test_publisher_transcreation_polishes_all_unlocked_and_allows_sentence_merge() -> None:
-    assert DEFAULT_FRONTIER_LITERARY_MODEL == "openai-gpt-6.2-sol"
+    assert DEFAULT_FRONTIER_LITERARY_MODEL == "openai-gpt-6.1-terra"
     assert "anthropic-claude-4.6-sonnet" in FRONTIER_LITERARY_MODELS
 
     prompt = build_publisher_transcreation_prompt("hin", source_lang="eng")

@@ -4,8 +4,10 @@ services/ai_model_catalog.py
 Which cloud models the publishing pipeline uses, and what each model accepts in a request.
 
 Chosen in December 2026 from the lingo.dev translation benchmark (22 models, scored out of 100):
-the default literary model scores 95.9 to 97.7 in Hindi, Bengali, Tamil, Telugu, Marathi and Gujarati. That benchmark translates product text with AI judges,
-not books, and does not list the other Indian languages.
+in Hindi, Bengali, Tamil, Telugu, Marathi and Gujarati GPT-6.2 Sol scores 95.9 to 97.7 and GPT-6.1 Terra,
+the default, 94.6 to 96.6 for less than half the cost, so a book's cost limit pays for about twice as many
+pages. That benchmark translates product text with AI judges, not books, and does not list the other Indian
+languages.
 
 100% pure-Python: zero PySide6 and zero `ui/` imports.
 """
@@ -16,8 +18,8 @@ import re
 from typing import Any, Dict, Tuple
 
 LITERARY_MODEL_LABELS: Dict[str, str] = {
-    "openai-gpt-6.2-sol": "GPT-6.2 Sol (Recommended · Best value for Indian languages)",
-    "openai-gpt-6.1-terra": "GPT-6.1 Terra (Half the price, slightly lower quality)",
+    "openai-gpt-6.1-terra": "GPT-6.1 Terra (Recommended · Improves the most pages within the cost limit)",
+    "openai-gpt-6.2-sol": "GPT-6.2 Sol (Highest scores, about half as many pages for the same money)",
     "anthropic-claude-opus-5.5": "Claude Opus 5.5 (Literary prose, weaker in Tamil)",
     "qwen3.8-max": "Qwen3.8 Max (Previous default)",
     "anthropic-claude-4.6-sonnet": "Claude Sonnet 4.6",
@@ -26,7 +28,7 @@ LITERARY_MODEL_LABELS: Dict[str, str] = {
 }
 FRONTIER_LITERARY_MODELS: Tuple[str, ...] = tuple(LITERARY_MODEL_LABELS)
 DEFAULT_FRONTIER_LITERARY_MODEL = FRONTIER_LITERARY_MODELS[0]
-# Translates and proofreads whole books within the cost limit: a twentieth of the price of the default
+# Translates and proofreads whole books within the cost limit: a tenth of the price of the default
 # above, 86 to 92 in the same benchmark (weakest in Telugu and Marathi).
 BUDGET_TRANSLATION_MODEL = "openai-gpt-6-luna"
 
@@ -44,7 +46,10 @@ def chat_request_options(model: str, temperature: float) -> Dict[str, Any]:
     """Reply limit and sampling settings for one chat request to a cloud model."""
     low = (model or "").lower()
     if _OPENAI_THINKING_RE.search(low):
-        return {"max_completion_tokens": _THINKING_REPLY_TOKENS, "reasoning_effort": "low"}
+        # Thinking is billed as output and did not improve translations in the benchmark. Terra only
+        # translates, so it does without. Sol cannot switch it off, and Luna also proofreads.
+        effort = "none" if "gpt-6.1-terra" in low else "low"
+        return {"max_completion_tokens": _THINKING_REPLY_TOKENS, "reasoning_effort": effort}
     if _CLAUDE_THINKING_RE.search(low):
         return {"max_completion_tokens": _THINKING_REPLY_TOKENS}
     limit = _LONG_REPLY_TOKENS if ("qwen3.8" in low or "deepseek-v4" in low) else _REPLY_TOKENS

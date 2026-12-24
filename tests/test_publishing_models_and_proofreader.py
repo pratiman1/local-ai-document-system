@@ -52,6 +52,7 @@ def test_every_offered_model_has_a_reply_limit_and_a_price(model):
 
 def test_thinking_models_get_no_temperature():
     assert chat_request_options("openai-gpt-6.2-sol", 0.2)["reasoning_effort"] == "low"
+    assert chat_request_options("openai-gpt-6.1-terra", 0.2)["reasoning_effort"] == "none"
     for model in ("openai-gpt-6.2-sol", "openai-gpt-6-1-sol", "anthropic-claude-opus-5.5", "anthropic-claude-5.5-haiku"):
         assert "temperature" not in chat_request_options(model, 0.2)
     for model in ("openai-gpt-4.1", "openai-gpt-oss-120b", "anthropic-claude-4.6-sonnet", "qwen3.8-max"):

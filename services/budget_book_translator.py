@@ -5,7 +5,7 @@ Publishing-quality translation of a whole book within its cost limit, without a 
 
 1. A low-cost model translates every page straight from the source.
 2. A second pass of that model proofreads every page.
-3. The money that is left pays a stronger model to redo the weakest pages, worst first.
+3. The money that is left pays a stronger model to redo pages, the weakest first, until it is used up.
 
 Pages that could not be translated, checked or paid for stay open for a person to review.
 
@@ -200,18 +200,17 @@ def translate_book_within_budget(
 
         repaired = 0
         if stronger_model and stronger_model != BUDGET_TRANSLATION_MODEL:
-            weak = [
+            redo = [
                 i
                 for i, p in enumerate(book)
                 if str(p.get("original_text") or "").strip()
                 and not p.get("is_human_locked")
-                and (page_state(p) != OK or float(p.get("readability_score", 100)) < GOOD_PAGE_SCORE)
             ]
-            weak.sort(key=lambda i: (page_state(book[i]) == OK, float(book[i].get("readability_score", 100))))
-            for start in range(0, len(weak), _REPAIR_BATCH_PAGES):
+            redo.sort(key=lambda i: (page_state(book[i]) == OK, float(book[i].get("readability_score", 100))))
+            for start in range(0, len(redo), _REPAIR_BATCH_PAGES):
                 if budget.refused:
                     break
-                chosen = weak[start : start + _REPAIR_BATCH_PAGES]
+                chosen = redo[start : start + _REPAIR_BATCH_PAGES]
                 # Without the old draft, so that its mistakes are not copied.
                 sources = [{**book[i], "translated_text": "", "literary_polished": False} for i in chosen]
                 redone = run(sources, stronger_model)
@@ -220,7 +219,9 @@ def translate_book_within_budget(
                 for i, new in zip(chosen, redone):
                     if not new.get("literary_polished") or page_state(new) != OK:
                         continue
-                    if page_state(book[i]) != OK or new["readability_score"] > book[i]["readability_score"]:
+                    # The score only finds visible faults, so between two good pages the stronger model wins.
+                    enough = min(GOOD_PAGE_SCORE, float(book[i].get("readability_score", 100)))
+                    if page_state(book[i]) != OK or new["readability_score"] >= enough:
                         book[i] = new
                         repaired += 1
     return {

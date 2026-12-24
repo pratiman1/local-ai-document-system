@@ -11828,7 +11828,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 "all_pages": "✨ Full Book Literary Rewrite (Every Page)",
                 "off": "⚡ Fast Draft (OCR Cleanup + Book Bible + Quality Score Only)",
             }[m],
-            help="Publisher Human-Translated translates every page with cloud AI, proofreads it, and redoes the weakest pages with a stronger model, all within a fixed cost limit.",
+            help="Publisher Human-Translated translates every page with cloud AI, proofreads it, and redoes pages with a stronger model, weakest first, all within a fixed cost limit.",
         )
         if literary_polish_mode in ("publisher_transcreation", "all_pages", "smart_flagged"):
             st.selectbox(
@@ -11839,7 +11839,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 format_func=lambda mid: LITERARY_MODEL_LABELS.get(mid, mid),
                 help=(
                     "Publisher Human-Translated uses a low-cost model for every page and this one for the weakest "
-                    "pages, as far as the cost limit allows. Studio AI rework uses it too."
+                    "pages and then for more pages, as far as the cost limit allows. Studio AI rework uses it too."
                 ),
             )
         if literary_polish_mode == "publisher_transcreation":

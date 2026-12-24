@@ -142,31 +142,32 @@ def test_every_page_is_translated_from_the_source_by_the_low_cost_model():
         calls.append(payload)
         return NO_ERRORS if _is_proofreading(payload) else GOOD
 
-    result = _translate(_pages(35), transport, on_pages_done=lambda new, done: progress.append((len(new), done)))
+    result = _translate(_pages(35), transport, stronger_model="", on_pages_done=lambda new, done: progress.append((len(new), done)))
     assert {c["model"] for c in calls} == {BUDGET_TRANSLATION_MODEL} and len(calls) == 70
     assert not any("draft_translation" in m["content"] for c in calls for m in c["messages"])
     assert result["book_quality"]["is_ready"] and result["proofread_pages"] == 35
     assert progress == [(30, 30), (5, 35)]
 
 
-def test_only_a_weak_page_goes_to_the_stronger_model():
-    pages = _pages(3)
-    pages[1]["original_text"] = SOURCE.replace("1995", "1871")
-    strong = []
+def test_the_stronger_model_starts_with_the_weak_page_and_stops_when_the_money_is_used_up():
+    pages = _pages(20)
+    pages[11]["original_text"] = SOURCE.replace("1995", "1871")
+    strong, budget = [], BookBudget(1.0)
 
     def transport(payload):
         if _is_proofreading(payload):
             return NO_ERRORS
-        if "1871" not in payload["messages"][1]["content"].split("<source_text>")[1]:
-            return GOOD
+        weak = "1871" in payload["messages"][1]["content"].split("<source_text>")[1]
         if payload["model"] == DEFAULT_FRONTIER_LITERARY_MODEL:
-            strong.append(payload)
-            return GOOD.replace("1995", "1871")
-        return GOOD.replace("1995", "1817")  # a wrong year, which the safety check rejects
+            strong.append(weak)
+            budget.refused = len(strong) >= 6
+            return GOOD.replace("1995", "1871") if weak else GOOD.replace("कई", "बहुत-सी")
+        return GOOD.replace("1995", "1817") if weak else GOOD  # a wrong year, which the safety check rejects
 
-    result = _translate(pages, transport)
-    assert len(strong) == 1 and result["stronger_model_pages"] == 1
-    assert "1871" in result["pages"][1]["translated_text"] and result["book_quality"]["is_ready"]
+    result = _translate(pages, transport, budget, max_workers=1)
+    assert strong == [True] + [False] * 5 and result["stronger_model_pages"] == 6
+    assert "1871" in result["pages"][11]["translated_text"] and result["book_quality"]["is_ready"]
+    assert sum("बहुत-सी" in p["translated_text"] for p in result["pages"]) == 5
 
 
 def test_a_dead_service_stops_the_book_with_the_reason():
@@ -206,7 +207,7 @@ def test_pages_finished_before_an_interruption_are_only_proofread():
         written.append(1)
         return GOOD
 
-    result = _translate(pages, transport, finished_pages={1})
+    result = _translate(pages, transport, finished_pages={1}, stronger_model="")
     assert len(written) == 1 and result["proofread_pages"] == 2
 
 
