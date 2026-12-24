@@ -167,6 +167,32 @@ def _bold_markup(text: str, target_lang: str) -> str:
     return "".join([*parts, html_lib.escape(text[at:])])
 
 
+_HTML_TOKEN = re.compile(r"<[^>]*>|&[#\w]+;|.", re.DOTALL)
+
+
+def with_visible_full_stops(html: str) -> str:
+    """
+    MuPDF draws "।" and "॥" in the font of the letter before them. After a Latin letter that font does not have them,
+    and a gap is printed. An unseen Indian letter before the sign brings the right font back.
+    """
+    if "।" not in html and "॥" not in html:
+        return html
+    letter = next((c for c in html if c.isalpha() and 0x0900 <= ord(c) < 0x0E00), "क")
+    out: List[str] = []
+    after_foreign_letter = False
+    for token in _HTML_TOKEN.findall(html):
+        if token[:2] in ("<p", "<h", "<d"):
+            after_foreign_letter = False
+        elif token in ("।", "॥"):
+            if after_foreign_letter:
+                out.append(f'<span style="font-size:0.01px">{letter}</span>')
+                after_foreign_letter = False
+        elif len(token) == 1 and token.isalpha():
+            after_foreign_letter = not 0x0900 <= ord(token) < 0x0E00
+        out.append(token)
+    return "".join(out)
+
+
 def check_indic_shaping_readiness() -> Dict[str, Any]:
     """
     Runtime readiness check for Indic/Urdu complex-script shaping & font availability.
@@ -258,7 +284,7 @@ def _stamp_htmlbox_with_exact_unicode(
         local_rect = pymupdf.Rect(0.0, 0.0, sp.rect.width, sp.rect.height)
         rc = sp.insert_htmlbox(
             local_rect,
-            html_body,
+            with_visible_full_stops(html_body),
             css=css,
             scale_low=scale_low,
             archive=archive,
@@ -1205,7 +1231,7 @@ def _draw_line_safe(
                     archive=archive,
                 ):
                     return
-                rc = page.insert_htmlbox(rect, safe_html, css=css, archive=archive)
+                rc = page.insert_htmlbox(rect, with_visible_full_stops(safe_html), css=css, archive=archive)
                 # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
                 if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
                     return
@@ -1374,7 +1400,7 @@ def _render_region_as_html_paragraphs(
     try:
         rc = page.insert_htmlbox(
             rect,
-            html_body,
+            with_visible_full_stops(html_body),
             css=css,
             scale_low=min_scale,
             archive=archive,

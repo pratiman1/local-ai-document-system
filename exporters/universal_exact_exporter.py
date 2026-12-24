@@ -1268,6 +1268,17 @@ def _without_printed_numbers(
     return blocks
 
 
+def _line_beside_page_number(page_text: str, regions: Sequence[Dict[str, Any]]) -> str:
+    """The short line that the saved text has directly above the printed page number: the running header."""
+    top = min((float(r["bbox"][1]) for r in regions), default=0.0)
+    numbers = {str(r["text"]).strip() for r in regions if _is_page_marker(r) and r["bbox"][1] <= top + 5.0}
+    lines = [line.strip() for line in page_text.splitlines() if line.strip()]
+    for line, below in zip(lines, lines[1:]):
+        if below in numbers and len(line) <= 80 and line[-1] not in ".!?।॥۔:,;":
+            return line
+    return ""
+
+
 def _share_page_text(
     page_text: str,
     page_layout: Dict[str, Any],
@@ -1308,9 +1319,14 @@ def _share_page_text(
                 _likeness(_without_page_number(block[0], source), wording) if len(block) == 1 or not i else 0.0
                 for i, block in enumerate(blocks)
             ]
-            i = max(range(len(alike)), key=alike.__getitem__, default=0)
+            beside_number = _line_beside_page_number(page_text, regions)
+            i = next((i for i, block in enumerate(blocks[:4]) if block == [beside_number]), None)
+            printed_beside_number = i is not None
+            if i is None:
+                i = max(range(len(alike)), key=alike.__getitem__, default=0)
             if i and not same_source and (
-                alike[i] >= 0.8 and i < 3
+                printed_beside_number
+                or alike[i] >= 0.8 and i < 3
                 or alike[i] >= 0.4 and _fits_without(blocks, i, regions, running_headers, _CLEARLY_WITHOUT)
             ):
                 blocks = [*blocks[:i], *blocks[i + 1 :]]
@@ -1628,6 +1644,8 @@ def export_exact_pdf_copy(
             deadline_monotonic=deadline_monotonic,
         )
 
+    # Later steps move sentences between the pages.
+    saved_text = {number: " ".join(text.split()) for number, text in text_by_page.items()}
     unsorted_index_pages: List[int] = []
     text_notes: List[str] = []
     if source_lang != target_lang and text_by_page:
@@ -1891,7 +1909,7 @@ def export_exact_pdf_copy(
         regs_pl = pl_chk.get("text_regions") or []
         if not regs_pl or pn_pl in already_translated_photo_pages:
             continue
-        saved = " ".join(text_by_page.get(pn_pl, "").split())
+        saved = saved_text.get(pn_pl, "")
         src_pl_parts: List[str] = []
         fin_pl_parts: List[str] = []
         for r_chk in regs_pl:

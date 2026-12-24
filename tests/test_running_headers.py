@@ -294,3 +294,16 @@ def test_header_saved_in_other_words_is_not_taken_for_the_heading(opening):
 def test_indented_paragraph_that_goes_on_overleaf_is_justified():
     assert infer_block_alignment((48, 0, 468, 24), 504, line_boxes=[(48, 0, 468, 11), (36, 13, 468, 24)]) == "justify"
     assert infer_block_alignment((300, 0, 468, 24), 504, line_boxes=[(300, 0, 468, 11), (380, 13, 468, 24)]) == "right"
+
+
+def test_header_above_the_saved_page_number_is_known_by_its_place():
+    layout = {"page_number": 117, "text_regions": [
+        {"region_id": "h", "text": "Hidden Roots", "bbox": [60, 40, 220, 50], "font_size": 9.0},
+        {"region_id": "n", "text": "109", "bbox": [360, 40, 380, 50], "font_size": 9.0},
+        {"region_id": "o", "text": REST + ".", "bbox": [60, 70, 380, 100], "font_size": 11.0},
+        {"region_id": "t", "text": "Search for the Roots", "bbox": [60, 110, 160, 124], "font_size": 11.0},
+        {"region_id": "b", "text": OPEN + " " + REST + ".", "bbox": [60, 130, 380, 200], "font_size": 11.0},
+    ]}  # fmt: skip
+    text = f"{SENTENCE}\n\nअंतर्निहित आधार\n\n109\n\nआधारों की खोज\n\n{SENTENCE} {SENTENCE}"
+    shares = _share_page_text(text, layout, {"h": "top"}, {}, {"hidden roots": "छिपे मूल"})
+    assert shares["o"] == SENTENCE and shares["t"] == "आधारों की खोज" and shares["b"] == f"{SENTENCE} {SENTENCE}"

@@ -76,3 +76,9 @@ def render_last_batch_report(batches_root: Path) -> None:
         st.download_button(
             "Download report", content, file_name="batch_report.csv", mime="text/csv", key="h100_batch_report_btn"
         )
+        defects = reports[-1].with_name("defect_map.csv")
+        if defects.is_file():
+            st.download_button(
+                "Download defect map", defects.read_bytes(), file_name="defect_map.csv", mime="text/csv",
+                key="h100_batch_defects_btn",
+            )

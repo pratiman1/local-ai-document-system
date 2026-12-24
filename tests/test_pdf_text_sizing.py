@@ -86,3 +86,20 @@ def test_a_bold_heading_stays_bold_in_an_indian_script_and_one_bold_word_changes
     regular = ink("helv", "Kinds of reading rooms and lamps")
     assert ink("hebo", "Kinds of reading rooms and lamps") > 1.15 * regular
     assert ink("helv", "Kinds of reading rooms and", "hebo") < 1.05 * regular
+
+
+@pytest.mark.parametrize("language, letter", [("hin", "क"), ("ben", "ক"), ("pan", "ਕ"), ("ori", "କ")])
+def test_full_stop_after_a_latin_word_is_printed(language, letter):
+    def ink(text):
+        page = pymupdf.open().new_page(width=300, height=60)
+        _render_region_as_html_paragraphs(
+            page, (10, 10, 290, 50), text, source_paragraphs=None, font_size=20, bold=False, color_rgb=(0, 0, 0),
+            target_lang=language, alignment="left",
+        )  # fmt: skip
+        assert text in page.get_text()
+        return sum(255 - v for v in page.get_pixmap(colorspace=pymupdf.csGRAY).samples)
+
+    sign = ink(f"{letter}।") - ink(letter)
+    assert sign > 1000
+    for word in ("PMEST", "[F96]", "p. 1)"):
+        assert abs(ink(f"{letter} {word}।") - ink(f"{letter} {word}") - sign) < 0.2 * sign

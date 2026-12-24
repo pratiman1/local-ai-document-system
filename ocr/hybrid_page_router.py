@@ -24,6 +24,7 @@ import re
 import time
 import unicodedata
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
@@ -187,17 +188,27 @@ def _align_single_lines_with_peers(regions: Sequence[Dict[str, Any]], tol: float
     A one-line block that shares an edge with its neighbours takes that alignment.
     """
     boxes = [r["bbox"] for r in regions]
+    sizes = [float(r.get("font_size") or 11.0) for r in regions for _ in range(len(str(r.get("text") or "")))]
+    body_size = median(sizes) if sizes else 11.0
+    paragraphs = [r["bbox"] for r in regions if r.get("line_count", 0) >= 3]
     for region in regions:
         if region.pop("line_count", 0) != 1 or TABLE_ROW in region:
             continue
         x0, _y0, x1, _y1 = region["bbox"]
         # A neighbour with the very same extent says nothing about which edge is aligned.
         others = [b for b in boxes if abs(b[0] - x0) > tol or abs(b[2] - x1) > tol]
-        if any(abs(b[0] - x0) <= tol for b in others):
+        # A line in large type that shares its middle with others is a title, also if it is as wide as the text.
+        centred = any(abs((b[0] + b[2]) - (x0 + x1)) <= 2 * tol for b in others)
+        widest = max((b for b in paragraphs if abs(b[2] - x1) <= 0.3), key=lambda b: b[2] - b[0], default=None)
+        if centred and float(region.get("font_size") or 0.0) >= 1.3 * body_size:
+            region["alignment"] = "center"
+        elif widest and 6.0 <= x0 - widest[0] <= 0.12 * (widest[2] - widest[0]):
+            region["alignment"] = "justify"  # the first line of a paragraph that goes on overleaf
+        elif any(abs(b[0] - x0) <= tol for b in others):
             region["alignment"] = "left"
         elif any(abs(b[2] - x1) <= tol for b in others):
             region["alignment"] = "right"
-        elif any(abs((b[0] + b[2]) - (x0 + x1)) <= 2 * tol for b in others):
+        elif centred:
             region["alignment"] = "center"
 
 

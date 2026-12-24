@@ -4,7 +4,7 @@ import pymupdf
 import pytest
 
 from exporters.layout_math import _render_region_as_html_paragraphs
-from ocr.hybrid_page_router import HybridPageRouter
+from ocr.hybrid_page_router import HybridPageRouter, _align_single_lines_with_peers
 
 TEXT = (
     "Students slowly learn Sanskrit and science and many other useful subjects. "
@@ -57,3 +57,14 @@ def test_urdu_paragraph_lands_on_the_reading_side(alignment, side):
         assert right_gap < 20 < left_gap
     else:
         assert abs(left_gap - right_gap) < 20
+
+
+def test_first_line_of_a_paragraph_that_goes_on_overleaf_and_a_wide_title():
+    regions = [
+        {"bbox": [240, 80, 264, 100], "font_size": 20.0, "text": "7", "line_count": 1, "alignment": "center"},
+        {"bbox": [36, 130, 468, 150], "font_size": 20.0, "text": "A title of full width", "line_count": 1, "alignment": "left"},
+        {"bbox": [36, 200, 468, 300], "font_size": 11.0, "text": TEXT, "line_count": 6, "alignment": "justify"},
+        {"bbox": [54, 602, 468, 613], "font_size": 11.0, "text": "The headings of", "line_count": 1, "alignment": "left"},
+    ]
+    _align_single_lines_with_peers(regions)
+    assert [r["alignment"] for r in regions] == ["center", "center", "justify", "justify"]

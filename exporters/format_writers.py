@@ -32,7 +32,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import pymupdf
 
-from exporters.layout_math import resolve_script_font_path
+from exporters.layout_math import resolve_script_font_path, with_visible_full_stops
 from services.document_model import build_structured_pages, is_rtl, split_paragraph_texts
 
 SUPPORTED_OUTPUT_FORMATS: Tuple[str, ...] = ("pdf", "docx", "xlsx", "html", "txt", "md")
@@ -544,7 +544,7 @@ def write_structured_pdf(
                 prev_xobjs = {int(x[0]) for x in page.get_xobjects()} if has_non_ascii else set()
                 page.insert_htmlbox(
                     body_rect,
-                    f'<div dir="{dir_attr}">{"".join(html_parts)}</div>',
+                    with_visible_full_stops(f'<div dir="{dir_attr}">{"".join(html_parts)}</div>'),
                     css=f"{font_css_rule}div,p,h2{{font-family:{font_family};color:#111827;}}",
                     archive=archive,
                     scale_low=0.45,

@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import pymupdf
 from PIL import Image
 
-from exporters.layout_math import is_rtl_language, resolve_script_font_path
+from exporters.layout_math import is_rtl_language, resolve_script_font_path, with_visible_full_stops
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.batch_optimizer import (
     TranslationMemoryCache,
@@ -963,7 +963,7 @@ def translate_image_bytes(
                     f"overflow-wrap:break-word;'>{escaped}</div>"
                 )
                 try:
-                    rc_val, _ = page.insert_htmlbox(rect, markup, css=css, archive=archive)
+                    rc_val, _ = page.insert_htmlbox(rect, with_visible_full_stops(markup), css=css, archive=archive)
                 except Exception:
                     rc_val = -1.0
                 if rc_val >= 0.0:
@@ -986,7 +986,7 @@ def translate_image_bytes(
                 )
                 markup = f"<div{dir_attr} style='text-align:center;'>{escaped}</div>"
                 try:
-                    page.insert_htmlbox(fallback_rect, markup, css=css, archive=archive)
+                    page.insert_htmlbox(fallback_rect, with_visible_full_stops(markup), css=css, archive=archive)
                 except Exception as _sup_exc:
                     from services.runtime_incident_store import record_runtime_incident as _rec_inc
                     _rec_inc("exporters.image_text_translator", "line_947", _sup_exc, severity="debug")
