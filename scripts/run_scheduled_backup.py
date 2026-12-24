@@ -79,6 +79,7 @@ def run_automated_backup(
             region=creds.get("do_spaces_region") or "blr1",
             bucket_name=creds.get("do_spaces_bucket") or "localai-doc-backups",
             subprocess_runner=subprocess_runner,
+            timeout=3600,  # the first copy of the whole library is far longer than the 300 s default
         )
         spaces_synced = bool(res.get("ok"))
         spaces_log = str(res.get("log") or "")

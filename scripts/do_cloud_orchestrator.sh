@@ -30,7 +30,7 @@ VOLUME_NAME="${DO_VOLUME_NAME:-localai-nvme-vol}"
 VOLUME_SIZE_GB="${DO_VOLUME_SIZE_GB:-50}"
 DB_NAME="${DO_PG_CLUSTER_NAME:-localai-nyayaflow-pg}"
 DOMAIN_NAME="${DO_DOMAIN_NAME:-}"
-APP_DIR="${LOCALAI_APP_DIR:-/root/local-ai-document-system}"
+APP_DIR="${LOCALAI_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 GIT_BRANCH="${LOCALAI_GIT_BRANCH:-pdf-export-fix_2}"
 SERVICE_NAME="${LOCALAI_SERVICE_NAME:-localai-streamlit}"
 
@@ -251,6 +251,26 @@ cmd_backup_spaces() {
     --host="${REGION}.digitaloceanspaces.com" \
     --host-bucket="%(bucket)s.${REGION}.digitaloceanspaces.com" \
     put "${snap_dir}/localai_app.db" "s3://${BUCKET_NAME}/backups/${ts}/localai_app.db"
+
+  # Books, outputs and the other databases. Incremental, and nothing is ever deleted from the bucket.
+  # Keys and the credential vault stay on this server.
+  if [[ -d "${APP_DIR}/storage" ]]; then
+    local s3=(s3cmd --access_key="${DO_SPACES_KEY}" --secret_key="${DO_SPACES_SECRET}"
+      --host="${REGION}.digitaloceanspaces.com" --host-bucket="%(bucket)s.${REGION}.digitaloceanspaces.com")
+    "${s3[@]}" sync --no-progress --quiet \
+      --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' \
+      --exclude '*.key' --exclude '*.pem' --exclude '*.env' --exclude '*admin_vault*' \
+      "${APP_DIR}/storage/" "s3://${BUCKET_NAME}/data/storage/"
+    local db rel
+    while IFS= read -r -d '' db; do
+      rel="${db#"${APP_DIR}/storage/"}"
+      mkdir -p "${snap_dir}/db/$(dirname "${rel}")"
+      sqlite3 "${db}" ".backup '${snap_dir}/db/${rel}'"
+    done < <(find -L "${APP_DIR}/storage" -type f -name '*.db' ! -name '*admin_vault*' -print0)
+    if [[ -d "${snap_dir}/db" ]]; then
+      "${s3[@]}" sync --no-progress --quiet "${snap_dir}/db/" "s3://${BUCKET_NAME}/data/databases/"
+    fi
+  fi
   rm -rf "${snap_dir}"
   log_info "Backup uploaded to s3://${BUCKET_NAME}/backups/${ts}/localai_app.db"
 }
