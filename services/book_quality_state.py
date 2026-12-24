@@ -102,6 +102,7 @@ def open_page_numbers(pages: Sequence[Dict[str, Any]]) -> List[int]:
 
 
 _REASON_TEXT = (
+    ("page_not_translated", "the translation model gave no usable text for the page"),
     ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),

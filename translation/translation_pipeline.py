@@ -1097,6 +1097,10 @@ def translate_page(
                 "bullet_char": u.get("bullet_char", ""),
             })
 
+        if not page_parts:
+            # A title page or a page of labels can consist of "headers" only. Without them it would look
+            # untranslated, which used to fail the whole book.
+            page_parts = [b["translated_text"] for b in translated_blocks if b["block_type"] == "header"]
         final_translated_text = "\n\n".join(page_parts)
         final_translated_text = re.sub(r"\n{3,}", "\n\n", final_translated_text).strip()
         quality_report = check_translation_quality(
@@ -2119,6 +2123,46 @@ def run_translation_job(
                             for u_i, pr_txt in enumerate(_ocr_paras)
                         ]
 
+        # One bad page must not cost a whole paid run, but a model that is not working must still stop the job.
+        failed_pages: set = set()
+        failed_pages_lock = threading.Lock()
+
+        def _keep_open_for_review(p_num_f: int, page_f: Dict[str, Any], reason: str) -> bool:
+            """Marks a page without a usable translation for review. False when too many pages (5%) are bad."""
+            with failed_pages_lock:
+                failed_pages.add(p_num_f)
+                too_many = len(failed_pages) > total_pages // 20
+            if too_many:
+                return False
+            page_f["needs_manual_review"] = True
+            page_f["manual_review_reason"] = "page_not_translated"
+            log_human_review_flag(p_num_f, "Page not translated", reason)
+            return True
+
+        def _untranslated_page(p_num_f: int, page_f: Dict[str, Any], reason: str) -> Optional[Dict[str, Any]]:
+            """The page to continue with when the engine failed on it alone, or None to stop the job."""
+            source_text = page_f.get("text") or ""
+            result = {
+                "page_number": p_num_f,
+                "original_text": source_text,
+                "translated_text": "",
+                "source_language": norm_source,
+                "target_language": norm_target,
+                "engine": primary_translator.get_name(),
+                "was_pivoted": False,
+                "pivot_notice": "",
+                "word_count": 0,
+                "char_count": 0,
+                "sanity_report": evaluate_translation_sanity(source_text, "", norm_source, norm_target),
+                "quality_report": HindiQualityReport(
+                    is_valid=False,
+                    issues=[QualityIssue("page_not_translated", reason, "", "error")],
+                    page_number=p_num_f,
+                ),
+                "comparison": None,
+            }
+            return result if _keep_open_for_review(p_num_f, result, reason) else None
+
         def _consume_single_page(
             idx: int,
             page: Dict[str, Any],
@@ -2175,7 +2219,7 @@ def run_translation_job(
                             norm_target,
                             min_ratio=0.05,
                         )
-                        if not script_chk["ok"]:
+                        if not script_chk["ok"] and not _keep_open_for_review(p_num, trans_p, script_chk["reason"]):
                             _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                             raise TranslationJobError(
                                 f"Translation script verification failed on page {p_num} "
@@ -2190,12 +2234,15 @@ def run_translation_job(
                     _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                     raise
                 except TranslationError as te:
-                    _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                    raise TranslationJobError(
-                        f"Translation engine error on page {p_num} ({norm_source} -> {norm_target}, "
-                        f"engine={primary_translator.get_name()}): {te}",
-                        "Verify model weights are installed or switch to another ready translation model.",
-                    ) from te
+                    untranslated = _untranslated_page(p_num, page, str(te))
+                    if untranslated is None:
+                        _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                        raise TranslationJobError(
+                            f"Translation engine error on page {p_num} ({norm_source} -> {norm_target}, "
+                            f"engine={primary_translator.get_name()}): {te}",
+                            "Verify model weights are installed or switch to another ready translation model.",
+                        ) from te
+                    trans_p = untranslated
                 except Exception as e:
                     from services.post_editor import _is_security_provider_error
                     if is_server_mode() and _is_security_provider_error(e):
@@ -2357,7 +2404,7 @@ def run_translation_job(
                         norm_target,
                         min_ratio=0.05,
                     )
-                    if not sc_w["ok"]:
+                    if not sc_w["ok"] and not _keep_open_for_review(p_num_w, tp_w, sc_w["reason"]):
                         raise TranslationJobError(
                             f"Translation script verification failed on page {p_num_w} "
                             f"({norm_source} -> {norm_target}, engine={primary_translator.get_name()}): "
@@ -2410,12 +2457,15 @@ def run_translation_job(
                             _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                             raise
                         except TranslationError as te_w:
-                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                            raise TranslationJobError(
-                                f"Translation engine error on page {pn_w} ({norm_source} -> {norm_target}, "
-                                f"engine={primary_translator.get_name()}): {te_w}",
-                                "Verify model weights are installed or switch to another ready translation model.",
-                            ) from te_w
+                            untranslated = _untranslated_page(pn_w, pg_w, str(te_w))
+                            if untranslated is None:
+                                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                                raise TranslationJobError(
+                                    f"Translation engine error on page {pn_w} ({norm_source} -> {norm_target}, "
+                                    f"engine={primary_translator.get_name()}): {te_w}",
+                                    "Verify model weights are installed or switch to another ready translation model.",
+                                ) from te_w
+                            ordered_outcomes.append((idx_w, pn_w, untranslated, False))
                         except Exception as exc_w:
                             from services.post_editor import _is_security_provider_error
                             if is_server_mode() and _is_security_provider_error(exc_w):

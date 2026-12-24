@@ -889,6 +889,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             page_entry["original_book_page"] = int(
                                 page_number_map.get(p_num, page_number_map.get(str(p_num), p_num))
                             )
+                        if p_a.get("needs_manual_review"):
+                            page_entry["needs_manual_review"] = True
+                            page_entry["manual_review_reason"] = str(p_a.get("manual_review_reason") or "")
                         if p_a.get("missing_line_warning"):
                             page_entry["missing_line_warning"] = True
                             page_entry["dropped_source_indices"] = list(p_a.get("dropped_source_indices") or [])
