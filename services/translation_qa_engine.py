@@ -30,7 +30,7 @@ import logging
 import re
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from config.language_profiles import (
@@ -41,6 +41,7 @@ from config.language_profiles import (
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.human_authenticity_gate import audit_page_sentence_parity
 from services.local_ai_formatter import _call_local_chat_completion_with_reason
+from services.number_fidelity import compare_numbers
 from services.originality_audit import detect_mt_patterns
 from services.runtime_incident_store import record_runtime_incident
 
@@ -63,7 +64,6 @@ QA_AUTHORSHIP_DISCLAIMER = (
     "never treat an AI quality score as proof of human or AI authorship."
 )
 
-_NUM_TOKEN_RE = re.compile(r"\b\d{1,4}(?:[.,]\d+)?%?\b")
 _URL_EMAIL_RE = re.compile(
     r"https?://\S+|\bwww\.\S+|[\w.+-]+@[\w.-]+\.\w+",
     re.IGNORECASE,
@@ -88,10 +88,6 @@ _INDIC_DIGIT_TRANS = str.maketrans(
     "۰۱۲۳۴۵۶۷۸۹",
     "0123456789" * 11,
 )
-
-
-def _ascii_digits(text: str) -> str:
-    return (text or "").translate(_INDIC_DIGIT_TRANS)
 
 
 def split_aligned_paragraphs(source_text: str, target_text: str) -> List[Tuple[int, str, str]]:
@@ -251,9 +247,7 @@ def _check_paragraph_deterministic(
             ))
 
     # Numbers & URLs/emails survival
-    src_nums = Counter(_NUM_TOKEN_RE.findall(_ascii_digits(src_p)))
-    tgt_nums = Counter(_NUM_TOKEN_RE.findall(_ascii_digits(tgt_p)))
-    missing_nums = [num for num, cnt in src_nums.items() if tgt_nums[num] < cnt and len(num) >= 2]
+    missing_nums = [n for n in compare_numbers(src_p, tgt_p, target_lang=tgt_code).missing if len(n) >= 2]
     if missing_nums:
         issues.append(_make_issue(
             page_number=page_number,

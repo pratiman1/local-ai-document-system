@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
+from services.book_quality_state import page_state
+
 
 STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "novel_book": {
@@ -124,7 +126,7 @@ def analyze_page_editing_recommendations(
         if not p.get("approved"):
             unapproved_pages.append(pn)
         sc = p.get("readability_score")
-        if sc is not None and int(sc) < flagged_threshold and not p.get("approved"):
+        if page_state(p) != "ok" or (sc is not None and int(sc) < flagged_threshold and not p.get("approved")):
             flagged_pages.append(pn)
 
     flagged_pages.sort()
@@ -214,9 +216,12 @@ def build_book_publish_summary(bundle: Dict[str, Any]) -> Dict[str, Any]:
     flagged = sum(
         1
         for p in pages
-        if p.get("readability_score") is not None
-        and int(p.get("readability_score", 100)) < 85
-        and not p.get("approved")
+        if page_state(p) != "ok"
+        or (
+            p.get("readability_score") is not None
+            and int(p.get("readability_score", 100)) < 85
+            and not p.get("approved")
+        )
     )
     unapproved = max(0, total - approved)
     ready_for_final = (total > 0 and flagged == 0 and unapproved == 0)

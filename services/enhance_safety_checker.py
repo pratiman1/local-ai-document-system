@@ -16,6 +16,8 @@ import difflib
 import html
 from typing import List, Dict, Any, Optional, Tuple, Set
 
+from services.number_fidelity import NumberDiff, compare_numbers
+
 
 def parse_page_ranges(range_str: str, total_pages: int) -> List[int]:
     """
@@ -58,25 +60,6 @@ def parse_page_ranges(range_str: str, total_pages: int) -> List[int]:
     return sorted(list(selected))
 
 
-def extract_numbers(text: str) -> List[str]:
-    """Extracts ASCII and Devanagari numerals, integers, decimals, and percentages."""
-    if not text:
-        return []
-    # ASCII numbers & percentages
-    ascii_nums = re.findall(r"\b\d+(?:[.,]\d+)?%?\b", text)
-    # Devanagari numerals (०-९)
-    deva_nums = re.findall(r"[\u0966-\u096F]+", text)
-    return ascii_nums + deva_nums
-
-
-def extract_dates(text: str) -> List[str]:
-    """Extracts date strings (years, DD/MM/YYYY, YYYY-MM-DD, month names with years)."""
-    if not text:
-        return []
-    pat = r"\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\b(?:19|20)\d{2}\b)\b"
-    return re.findall(pat, text)
-
-
 def extract_urls(text: str) -> List[str]:
     """Extracts web URLs and common domain patterns."""
     if not text:
@@ -91,14 +74,6 @@ def extract_emails(text: str) -> List[str]:
         return []
     pat = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
     return re.findall(pat, text)
-
-
-def extract_heading_numbers(text: str) -> List[str]:
-    """Extracts structured section numbers like '1.1', '1.2.3', 'Chapter 4'."""
-    if not text:
-        return []
-    pat = r"\b\d+\.\d+(?:\.\d+)?\b|\b(?:Chapter|Section|Unit|Part|अध्याय|भाग|इकाई)\s+\d+\b"
-    return re.findall(pat, text, flags=re.IGNORECASE)
 
 
 def has_repeated_loops(text: str, min_words: int = 3, min_repeats: int = 3) -> bool:
@@ -184,6 +159,26 @@ def compute_word_diff(current_text: str, enhanced_text: str) -> Tuple[float, str
     return change_pct, diff_html
 
 
+_DATE_RE = re.compile(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|(?:1\d|20)\d{2}")
+
+
+def _number_changes(source_text: str, current_text: str, enhanced_text: str, target_lang: str) -> NumberDiff:
+    """
+    Numbers that the enhanced text lost or invented. The current text is normally the reference, but it
+    may itself be a draft with a wrong number, so an output that agrees with the source is also correct.
+    """
+    diff = compare_numbers(current_text, enhanced_text, target_lang=target_lang)
+    source = (source_text or "").strip()
+    if not (diff.missing or diff.added) or not source or source == current_text:
+        return diff
+    from_source = compare_numbers(source, enhanced_text, target_lang=target_lang)
+    if not from_source.missing and not from_source.added and any(ch.isdigit() for ch in source):
+        return NumberDiff([], [])
+    # A number restored from the source is not an invention.
+    invented = set(from_source.added)
+    return NumberDiff(diff.missing, [n for n in diff.added if n in invented])
+
+
 class EnhanceSafetyChecker:
     """Comprehensive entity, safety, and regression checker for enhanced book pages."""
 
@@ -246,25 +241,20 @@ class EnhanceSafetyChecker:
                 is_flagged = True
                 flags.append(f"Enhanced text abnormally expanded (length ratio: {ratio:.2f}x).")
 
-        # 5. Number preservation check
-        c_nums = set(extract_numbers(c_text))
-        e_nums = set(extract_numbers(e_text))
-        missing_nums = c_nums - e_nums
-        added_nums = e_nums - c_nums
+        # 5. Number preservation check (dates and section numbers included)
+        missing_nums, added_nums = _number_changes(source_text, c_text, e_text, target_lang)
         if missing_nums:
             is_flagged = True
-            flags.append(f"Number mismatch: missing {', '.join(sorted(missing_nums))}")
-        elif added_nums and len(added_nums) > 2:
+            flags.append(f"Number mismatch: missing {', '.join(missing_nums)}")
+        if added_nums:
             is_flagged = True
-            flags.append(f"Unmatched new numbers added: {', '.join(sorted(added_nums))}")
+            flags.append(f"Unmatched new numbers added: {', '.join(added_nums)}")
 
         # 6. Date preservation check
-        c_dates = set(extract_dates(c_text))
-        e_dates = set(extract_dates(e_text))
-        missing_dates = c_dates - e_dates
+        missing_dates = [n for n in missing_nums if _DATE_RE.fullmatch(n)]
         if missing_dates:
             is_flagged = True
-            flags.append(f"Date mismatch: missing {', '.join(sorted(missing_dates))}")
+            flags.append(f"Date mismatch: missing {', '.join(missing_dates)}")
 
         # 7. URL & Email preservation check
         c_urls = set(extract_urls(c_text))
@@ -280,9 +270,7 @@ class EnhanceSafetyChecker:
             flags.append("E-mail address missing or modified in enhancement.")
 
         # 8. Heading numbering preservation check
-        c_headings = set(extract_heading_numbers(c_text))
-        e_headings = set(extract_heading_numbers(e_text))
-        if c_headings - e_headings:
+        if any(re.fullmatch(r"\d+(?:\.\d+)+", n) for n in missing_nums):
             is_flagged = True
             flags.append("Section/heading numbering altered in output.")
 

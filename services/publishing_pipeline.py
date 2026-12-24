@@ -35,20 +35,16 @@ logger = logging.getLogger(__name__)
 
 from config.language_profiles import get_language_profile
 from config.languages import SUPPORTED_LANGUAGES
+from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL, FRONTIER_LITERARY_MODELS  # noqa: F401
+from services.book_proofreader import ProofreadResult, proofread_pages
+from services.book_quality_state import mark_not_polished, mark_polished, mark_proofread, summarize_book_quality
 from services.front_matter_guard import (
     postclean_front_matter_translation,
     preclean_front_matter_source,
 )
 
-FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
-    "qwen3.8-max",
-    "anthropic-claude-4.6-sonnet",
-    "anthropic-claude-sonnet-5.5",
-    "openai-gpt-4.1",
-    "deepseek-v4-pro-0813",
-    "llama3.3-70b-instruct",
-)
-DEFAULT_FRONTIER_LITERARY_MODEL = "qwen3.8-max"
+# A full page takes a frontier model longer than the 45 s that suits short local requests.
+FRONTIER_TIMEOUT_SECONDS = 180.0
 PROVIDER_FAILURE_LIMIT = 8
 
 
@@ -59,10 +55,12 @@ def build_publisher_transcreation_prompt(
     domain_profile: str = "general",
     book_bible_block: str = "",
     glossary_block: str = "",
+    has_draft: bool = True,
 ) -> str:
     """
     Gate-0 validated Formal Publisher Register prompt (ChatGPT: 'A person's translation
     of an English textbook — Grammar: Clean, Faithful: High') across all 13 languages.
+    `has_draft=False` asks for a translation straight from the source.
     """
     profile = get_language_profile(target_lang)
     src_name = _resolve_language_name(source_lang) if source_lang else "source language"
@@ -73,8 +71,13 @@ def build_publisher_transcreation_prompt(
             f"producing final publication-ready {domain_profile} prose."
         ),
         (
-            "Compare <source_text> and <draft_translation> side-by-side and render the paragraph in crisp, formal, "
-            f"authoritative published-book {lang_name} — as written by a seasoned human translator working to a publisher's style guide."
+            (
+                "Compare <source_text> and <draft_translation> side-by-side and render the paragraph in crisp, formal, "
+                if has_draft
+                else "Translate all of <source_text>. <previous_page_ending>, when given, only shows how the previous "
+                "page ended: never translate it. Write crisp, formal, "
+            )
+            + f"authoritative published-book {lang_name} — as written by a seasoned human translator working to a publisher's style guide."
         ),
         profile.grammar_checklist,
         (
@@ -93,7 +96,11 @@ def build_publisher_transcreation_prompt(
             "Do NOT omit, summarize, invent facts, or complete unfinished opening clauses from the previous page. "
             f"Return ONLY the final {lang_name} text — zero intro preambles, zero markdown dividers (`---`), zero XML tags. "
             "NEVER output terminology mapping notes (`X => Y`), editorial checklists, or commentary. "
-            "If <draft_translation> contains stray text from another page, translate strictly from <source_text>."
+            + (
+                "If <draft_translation> contains stray text from another page, translate strictly from <source_text>."
+                if has_draft
+                else ""
+            )
         ),
     ]
     if book_bible_block.strip():
@@ -560,7 +567,7 @@ def _align_source_target_chunks(
     return [(clean_src if idx == 0 else "", tc) for idx, tc in enumerate(tgt_chunks)], join_sep
 
 
-def _tail_context(text: str, max_chars: int = 240) -> str:
+def page_tail(text: str, max_chars: int = 240) -> str:
     clean = (text or "").strip()
     if len(clean) <= max_chars:
         return clean
@@ -590,6 +597,8 @@ def run_literary_copy_editor_pass(
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     max_workers: Optional[int] = None,
+    proofreader_model: str = "",
+    previous_endings: Optional[Dict[int, str]] = None,
 ) -> Dict[str, Any]:
     """
     Scores every page for human readability and optionally runs the bilingual Pass 2
@@ -599,6 +608,11 @@ def run_literary_copy_editor_pass(
       - `mode="all_pages"`     : Polishes every page concurrently using sliding context tails.
     Every LLM rewrite is verified via `EnhanceSafetyChecker` + sentence parity; any failed
     or safety-rejected chunk is flagged `needs_manual_review = True` (never silently dropped).
+    A page that was due for polish but never reached the model gets `polish_status = "not_polished"`.
+    With `proofreader_model`, every fully polished page is then proofread by that model.
+    `previous_endings` (page number -> text) replaces the end of the previous draft page as context.
+    In `publisher_transcreation` mode a page without a draft is translated straight from its source.
+    `average_readability_score` is the book score: open pages lower it (see `book_quality_state`).
     """
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
@@ -637,13 +651,18 @@ def run_literary_copy_editor_pass(
             if llm_ready and pulled and (not model_name or model_name not in pulled):
                 model_name = pulled[0]
 
+    sys_prompt_no_draft = ""
     if is_pub_trans:
-        sys_prompt = build_publisher_transcreation_prompt(
-            target_lang,
-            source_lang=source_lang,
-            domain_profile=domain_profile,
-            book_bible_block=book_bible_block,
-            glossary_block=_format_glossary_block(glossary),
+        sys_prompt, sys_prompt_no_draft = (
+            build_publisher_transcreation_prompt(
+                target_lang,
+                source_lang=source_lang,
+                domain_profile=domain_profile,
+                book_bible_block=book_bible_block,
+                glossary_block=_format_glossary_block(glossary),
+                has_draft=has_draft,
+            )
+            for has_draft in (True, False)
         )
     else:
         sys_prompt = build_literary_rewrite_prompt(
@@ -657,9 +676,13 @@ def run_literary_copy_editor_pass(
     page_copies: List[Dict[str, Any]] = [dict(pg) for pg in pages]
     total_pgs = len(page_copies)
     draft_tails: List[str] = [
-        _tail_context(str(page_copies[i - 1].get("translated_text") or "")) if i > 0 else ""
+        page_tail(str(page_copies[i - 1].get("translated_text") or "")) if i > 0 else ""
         for i in range(total_pgs)
     ]
+    if previous_endings is not None:
+        draft_tails = [
+            str(previous_endings.get(int(p.get("page_number") or i + 1)) or "") for i, p in enumerate(page_copies)
+        ]
 
     from services.human_authenticity_gate import audit_page_sentence_parity
     from services.originality_audit import detect_mt_patterns
@@ -672,16 +695,19 @@ def run_literary_copy_editor_pass(
         trans = str(p_copy.get("translated_text") or "")
         q_before = score_human_readability(orig, trans, target_lang=target_lang)
         pre_scores.append(q_before)
-        if not llm_ready or bool(p_copy.get("is_human_locked")) or not (trans.strip() or (is_pub_trans and orig.strip())):
+        if bool(p_copy.get("is_human_locked")) or not (trans.strip() or (is_pub_trans and orig.strip())):
             continue
         if norm_mode in ("all_pages", "publisher_transcreation"):
             candidate_polish_items.append((q_before["score"], i, orig, trans, draft_tails[i]))
-        elif norm_mode == "smart_flagged":
+        else:
             calque_cnt = len(detect_mt_patterns([{"id": str(i + 1), "source": orig, "target": trans}]))
             dropped_cnt = len(audit_page_sentence_parity(orig, trans, target_lang=target_lang)["dropped_source_indices"])
             if q_before["score"] < int(quality_threshold) or calque_cnt > 0 or dropped_cnt > 0:
                 priority_score = q_before["score"] - (calque_cnt * 6) - (dropped_cnt * 15)
                 candidate_polish_items.append((priority_score, i, orig, trans, draft_tails[i]))
+    due_for_polish = {it[1] for it in candidate_polish_items}
+    if not llm_ready or norm_mode == "off":
+        candidate_polish_items = []
 
     if norm_mode == "smart_flagged" and max_polish_pages > 0 and len(candidate_polish_items) > int(max_polish_pages):
         candidate_polish_items.sort(key=lambda it: (it[0], it[1]))
@@ -694,16 +720,23 @@ def run_literary_copy_editor_pass(
     chunk_tasks: List[Tuple[int, int, str, str, str]] = []
     page_raw_chunks: Dict[int, Tuple[List[Tuple[str, str]], str]] = {}
     for i, orig_i, trans_i, page_prev_tail in polish_jobs:
-        paired_chunks, p_sep = _align_source_target_chunks(orig_i, trans_i, max_chunk_chars=eff_chunk_chars)
+        if is_pub_trans and not trans_i.strip():
+            source_chunks, p_sep = _split_into_chunks(orig_i, max_chunk_chars=eff_chunk_chars)
+            paired_chunks = [(chunk, "") for chunk in source_chunks]
+        else:
+            paired_chunks, p_sep = _align_source_target_chunks(orig_i, trans_i, max_chunk_chars=eff_chunk_chars)
         if not paired_chunks:
             continue
         page_raw_chunks[i] = (paired_chunks, p_sep)
         for c_idx, (src_c, tgt_c) in enumerate(paired_chunks):
-            c_prev = page_prev_tail if c_idx == 0 else _tail_context(paired_chunks[c_idx - 1][1])
+            prev_src, prev_tgt = paired_chunks[c_idx - 1]
+            c_prev = page_prev_tail if c_idx == 0 else page_tail(prev_tgt or prev_src)
             chunk_tasks.append((i, c_idx, src_c, tgt_c, c_prev))
 
     # Circuit breaker: if the provider has not answered once and keeps failing, stop calling it.
     # Without this a dead provider costs one timeout per chunk (hours on a whole book).
+    cloud_only = is_pub_trans and transport_fn is None and base_url is None and active_provider == "do_inference"
+    frontier_timeout = FRONTIER_TIMEOUT_SECONDS if cloud_only else None
     breaker_lock = threading.Lock()
     breaker = {"answered": False, "failures": 0, "reason": ""}
 
@@ -714,7 +747,8 @@ def run_literary_copy_editor_pass(
             prompt_parts.append(f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>")
         if src_chunk.strip():
             prompt_parts.append(f"<source_text>\n{src_chunk}\n</source_text>")
-        prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
+        if tgt_chunk.strip() or not is_pub_trans:
+            prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
         user_prompt = "\n\n".join(prompt_parts)
 
         with breaker_lock:
@@ -725,12 +759,14 @@ def run_literary_copy_editor_pass(
         last_reason = ""
         for attempt in range(3):
             cand, last_reason = _call_local_chat_completion_with_reason(
-                system_prompt=sys_prompt,
+                system_prompt=sys_prompt if tgt_chunk.strip() or not is_pub_trans else sys_prompt_no_draft,
                 user_prompt=user_prompt,
                 model_name=model_name,
                 base_url=base_url,
                 temperature=0.2 if is_pub_trans else 0.1,
+                timeout=frontier_timeout,
                 transport_fn=transport_fn,
+                cloud_only=cloud_only,
             )
             if cand:
                 break
@@ -781,7 +817,7 @@ def run_literary_copy_editor_pass(
         if is_pub_trans:
             # In publisher_transcreation mode allow natural human sentence merging/splitting
             # and restoring numbers from precleaned English `<source_text>`; reject dropped or
-            # >2 hallucinated numbers, safety failures, and word-count ratio outside [0.55, 2.0].
+            # invented numbers, safety failures, and word-count ratio outside [0.55, 2.0].
             c_num_bad = any(
                 ("Number mismatch" in f or "Unmatched new numbers" in f)
                 for f in c_safety.get("flags", [])
@@ -863,24 +899,47 @@ def run_literary_copy_editor_pass(
                 page_safety_ref = trans_i
                 page_safety_enh = merged_cand
             safety = EnhanceSafetyChecker.check_safety(
-                source_text=page_safety_ref,
+                source_text=page_safety_ref if is_pub_trans else _strip_standalone_folio_lines(orig_i),
                 current_text=page_safety_ref,
                 enhanced_text=page_safety_enh,
                 target_lang=target_lang,
             )
-            num_corrupted = (
-                any(("Number mismatch" in f or "Unmatched new numbers" in f) for f in safety.get("flags", []))
-                if is_pub_trans
-                else any("Number mismatch" in f for f in safety.get("flags", []))
+            num_corrupted = any(
+                ("Number mismatch" in f or "Unmatched new numbers" in f) for f in safety.get("flags", [])
             )
             if safety.get("is_valid") and not num_corrupted and merged_cand:
                 polish_results[i] = (merged_cand, any_rejected_c, reason_summary)
             else:
                 polish_results[i] = (None, True, "page_safety_or_number_mismatch")
 
+    def _ask_proofreader(system_prompt: str, user_prompt: str) -> Tuple[Optional[str], str]:
+        return _call_local_chat_completion_with_reason(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model_name=proofreader_model,
+            base_url=base_url,
+            temperature=0.0,
+            timeout=frontier_timeout,
+            transport_fn=transport_fn,
+            cloud_only=cloud_only,
+        )
+
+    proofread: Dict[int, ProofreadResult] = {}
+    if proofreader_model:
+        proofread = proofread_pages(
+            {
+                i: (str(page_copies[i].get("original_text") or ""), text)
+                for i, (text, _rejected, reason) in polish_results.items()
+                if text and not reason
+            },
+            target_lang=target_lang,
+            ask=_ask_proofreader,
+            glossary=glossary,
+            max_workers=max_workers or 10,
+        )
+
     out_pages: List[Dict[str, Any]] = []
     polished_count = 0
-    flagged_count = 0
     safety_rejected_count = 0
     manual_review_needed_pages: List[int] = []
 
@@ -899,9 +958,22 @@ def run_literary_copy_editor_pass(
             if rsn_txt and not p_copy.get("is_human_locked"):
                 p_copy["needs_manual_review"] = True
                 p_copy["manual_review_reason"] = rsn_txt
+                p_copy["polish_status"] = "partly_polished" if acc_txt else "not_polished"
                 manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
+            elif acc_txt:
+                mark_polished(p_copy)
+                if i in proofread:
+                    trans = proofread[i].text
+                    p_copy["translated_text"] = trans
+                    mark_proofread(p_copy, proofread[i])
+                    if p_copy.get("needs_manual_review"):
+                        manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             q_after = score_human_readability(orig, trans, target_lang=target_lang)
         else:
+            if i in due_for_polish:
+                mark_not_polished(p_copy)
+            elif p_copy.get("polish_status") == "not_polished":
+                p_copy.pop("polish_status")  # an earlier run wanted to polish it, this one does not
             q_after = pre_scores[i]
         if norm_mode != "off" and not p_copy.get("is_human_locked") and trans.strip():
             cleaned_final = postclean_front_matter_translation(
@@ -917,14 +989,9 @@ def run_literary_copy_editor_pass(
         p_copy["readability_score"] = q_after["score"]
         p_copy["readability_grade"] = q_after["grade"]
         p_copy["readability_flags"] = q_after["flags"]
-        if q_after["score"] < int(quality_threshold):
-            flagged_count += 1
         out_pages.append(p_copy)
 
-    avg_score = round(
-        sum(int(p.get("readability_score", 0)) for p in out_pages) / max(1, len(out_pages)),
-        1,
-    )
+    book_quality = summarize_book_quality(out_pages)
     human_review_pages = sorted(
         set(
             int(p.get("page_number", idx + 1))
@@ -932,12 +999,17 @@ def run_literary_copy_editor_pass(
             if int(p.get("readability_score", 100)) < int(quality_threshold)
         )
         | set(manual_review_needed_pages)
+        | set(book_quality["open_pages"])
     )
     return {
         "pages": out_pages,
-        "average_readability_score": avg_score,
+        "average_readability_score": book_quality["book_score"],
+        "text_readability_score": book_quality["text_score"],
+        "book_quality": book_quality,
         "polished_pages": polished_count,
-        "flagged_pages": flagged_count,
+        "proofread_pages": sum(1 for r in proofread.values() if r.done),
+        "proofread_corrections": sum(len(r.corrections) for r in proofread.values()),
+        "flagged_pages": len(human_review_pages),
         "safety_rejected": safety_rejected_count,
         "mode_used": norm_mode,
         "llm_available": llm_ready,
@@ -946,3 +1018,20 @@ def run_literary_copy_editor_pass(
         "human_review_pages": human_review_pages,
         "manual_review_needed_pages": sorted(set(manual_review_needed_pages)),
     }
+
+
+def apply_polish_result_to_payload(payload: Dict[str, Any], polish_result: Dict[str, Any]) -> None:
+    """Puts the pages of a later polish pass, and the score that belongs to them, into a saved book."""
+    payload["pages"] = polish_result["pages"]
+    payload["publishing_quality"] = {
+        **(payload.get("publishing_quality") or {}),
+        **{
+            key: polish_result[key]
+            for key in (
+                "average_readability_score", "text_readability_score", "polished_pages", "flagged_pages",
+                "proofread_pages", "proofread_corrections", "stronger_model_pages", "ai_cost_inr", "ai_cost_limit_inr",
+            )
+            if key in polish_result
+        },
+    }
+    payload["step_human_polished"] = polish_result["book_quality"]["is_ready"]

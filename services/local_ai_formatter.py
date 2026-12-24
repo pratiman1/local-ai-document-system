@@ -32,6 +32,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config.languages import SUPPORTED_LANGUAGES
+from services.book_quality_state import OK, mark_not_polished, mark_polished, page_state, summarize_book_quality
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.offline_enhancer import OfflineEnhancer
 from services.proofreading_suggester import generate_offline_suggestions
@@ -413,10 +414,12 @@ def _call_local_chat_completion_with_reason(
     timeout: Optional[float] = None,
     temperature: float = 0.1,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    cloud_only: bool = False,
 ) -> Tuple[Optional[str], str]:
     """
     Calls the admin-configured loopback OpenAI-compatible `/chat/completions` endpoint
     (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
+    `cloud_only=True` fails instead of answering with a small local model.
     """
     _core_body = (user_prompt or "").split("<page_to_polish>")[-1]
     max_tok_cap = min(2400, max(320, int(len(_core_body) * 1.35) + 128))
@@ -465,12 +468,15 @@ def _call_local_chat_completion_with_reason(
                     preferred_model=pref_m,
                     prefer_do_inference=bool(do_cfg.get("configured")),
                     timeout=eff_timeout,
+                    **({"allow_local": False} if cloud_only else {}),
                 )
                 if not vres.get("used_fallback") and vres.get("text"):
                     return str(vres["text"]).strip(), ""
                 cloud_reason = str(vres.get("fallback_reason") or "")
         except Exception as exc:
             cloud_reason = type(exc).__name__
+    if cloud_only:
+        return None, f"cloud AI: {cloud_reason or 'not configured'}"
 
     url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
     if not url:
@@ -501,6 +507,8 @@ def _call_local_chat_completion_with_reason(
             data = json.loads(raw)
             choices = data.get("choices") or []
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason") == "length":
+                    return _local_failure("Local LLM reply was cut off at the length limit.")
                 msg = choices[0].get("message") or {}
                 content = msg.get("content")
                 if isinstance(content, str) and content.strip():
@@ -1121,17 +1129,18 @@ def humanize_literary_entire_book(
         f"STRICTLY preserve all facts, numbers, dates, names, and paragraph structure from the source.{bible_clause} "
         "Do NOT add new facts or commentary. Return ONLY the polished page text."
     )
-    def _hum_page_worker(pg_h: Dict[str, Any]) -> Optional[Tuple[str, str, bool]]:
+    # The last item is True for an accepted AI polish, False for a failed one, None when none was needed.
+    def _hum_page_worker(pg_h: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[bool]]]:
         orig_h = str(pg_h.get("original_text") or "").strip()
         trans_h = str(pg_h.get("translated_text") or "").strip()
         if not trans_h or pg_h.get("is_human_locked"):
             return None
-        if skip_clean_pages:
+        if skip_clean_pages and page_state(pg_h) == OK:
             det_clean = fix_indic_punctuation_and_spacing(trans_h, target_lang=target_lang)
             if _is_page_already_publication_clean(
                 orig_h, det_clean, target_lang=target_lang, threshold=clean_score_threshold
             ):
-                return trans_h, det_clean, False
+                return trans_h, det_clean, None
         user_p = f"Source:\n{orig_h}\n\nDraft {lang_name} Translation:\n{trans_h}" if orig_h else trans_h
         cand, _reason = _call_local_chat_completion_with_reason(
             system_prompt=sys_prompt,
@@ -1165,12 +1174,15 @@ def humanize_literary_entire_book(
             continue
         trans, new_txt, was_llm = h_out
         if was_llm:
+            mark_polished(pg)
             if new_txt != trans:
                 pg["translated_text"] = new_txt
                 pg["literary_polished"] = True
                 polished += 1
             llm_pages += 1
         else:
+            if was_llm is False:
+                mark_not_polished(pg)
             if new_txt != trans:
                 pg["translated_text"] = new_txt
                 polished += 1
@@ -1206,14 +1218,15 @@ def compute_book_quality_scorecard(bundle: Dict[str, Any]) -> Dict[str, Any]:
         score_human_readability(str(p.get("original_text") or ""), str(p.get("translated_text") or ""), target_lang=target_lang)["score"]
         for p in pages
     ]
-    avg_read = int(round(sum(scores) / float(max(1, len(scores)))))
+    book_quality = summarize_book_quality(pages, scores)
+    avg_read = int(round(book_quality["book_score"]))
     approved = sum(1 for p in pages if p.get("approved"))
 
     steps_done = {
         "translate": bool(bundle.get("step_translation_checked")),
         "grammar": bool(bundle.get("step_grammar_checked")),
         "align": bool(bundle.get("step_aligned_to_input")),
-        "humanize": bool(bundle.get("step_human_polished")),
+        "humanize": bool(bundle.get("step_human_polished")) and book_quality["is_ready"],
         "saved": bool(bundle.get("proofreading_complete")),
     }
     if not steps_done["translate"]:
@@ -1233,6 +1246,7 @@ def compute_book_quality_scorecard(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "total_pages": total,
         "human_readability": avg_read,
         "approved_pages": approved,
+        "book_quality": book_quality,
         "steps_done": steps_done,
         "next_step_key": nxt_k,
         "next_step_label": nxt_l,
@@ -1315,7 +1329,7 @@ def run_complete_book_ai_pipeline(
                 if not trans_p or pg_p.get("is_human_locked"):
                     continue
                 det_p = fix_indic_punctuation_and_spacing(trans_p, target_lang=target_lang)
-                if _is_page_already_publication_clean(
+                if page_state(pg_p) == OK and _is_page_already_publication_clean(
                     orig_p, det_p, target_lang=target_lang, threshold=clean_score_threshold
                 ):
                     pre_cleaned_by_idx[idx_p] = det_p
@@ -1378,12 +1392,12 @@ def run_complete_book_ai_pipeline(
                 except Exception:
                     pass
 
-        uni_by_idx: Dict[int, Optional[Tuple[str, str, bool]]] = {
+        uni_by_idx: Dict[int, Optional[Tuple[str, str, Optional[bool]]]] = {
             f_idx: u_out for f_idx, u_out in zip(flagged_indices, flagged_outs)
         }
         for c_idx, det_txt in pre_cleaned_by_idx.items():
             orig_tr_c = str(pages[c_idx].get("translated_text") or "").strip()
-            uni_by_idx[c_idx] = (orig_tr_c, det_txt, False)
+            uni_by_idx[c_idx] = (orig_tr_c, det_txt, None)
 
         for idx0, pg in enumerate(pages):
             u_out = uni_by_idx.get(idx0)
@@ -1391,12 +1405,15 @@ def run_complete_book_ai_pipeline(
                 continue
             trans, new_txt, accepted = u_out
             if accepted:
+                mark_polished(pg)
                 if new_txt != trans:
                     pg["translated_text"] = new_txt
                     pg["literary_polished"] = True
                     improved_n += 1
                 llm_n += 1
             else:
+                if accepted is False:
+                    mark_not_polished(pg)
                 if new_txt != trans:
                     pg["translated_text"] = new_txt
                     improved_n += 1

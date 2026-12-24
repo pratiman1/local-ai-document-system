@@ -153,6 +153,11 @@ jobs:
             tests/test_editorial_do_pipeline.py \
             tests/test_editorial_book_studio.py \
             tests/test_book_quality_benchmark.py \
+            tests/test_book_quality_state.py \
+            tests/test_publishing_models_and_proofreader.py \
+            tests/test_book_cost_limit.py \
+            tests/test_number_fidelity.py \
+            tests/test_human_grade_publishing_pipeline.py \
             tests/test_book_lineage.py \
             tests/test_book_library_dedup.py \
             tests/test_admin_vault_and_ai_polish.py \

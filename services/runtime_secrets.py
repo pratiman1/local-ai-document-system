@@ -41,6 +41,7 @@ from services.admin_vault import (
     VAULT_KEY_SPECS,
     assert_vault_admin,
 )
+from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL, chat_request_options, native_model_name
 from services.ai_provider import get_secure_ssl_context
 from services.ollama_manager import (
     get_ollama_status,
@@ -50,6 +51,15 @@ from services.ollama_manager import (
 from services.spaces_storage import DigitalOceanSpacesClient
 
 logger = logging.getLogger(__name__)
+
+
+class TruncatedReplyError(Exception):
+    """The model stopped at its length limit, so the end of the text is missing."""
+
+    def __init__(self, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        super().__init__("reply was cut off at the length limit")
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 class RuntimeSecretsService:
@@ -188,7 +198,7 @@ class RuntimeSecretsService:
         legal_model, _ = self.resolve("do_legal_model", require_enabled=False)
         rec = self._vault.get_internal_record("do_model_access_key")
         models_cached = list((rec or {}).get("metadata", {}).get("available_models") or [])
-        best_default = self._pick_best_do_model(models_cached) or "qwen3.8-max"
+        best_default = self._pick_best_do_model(models_cached) or DEFAULT_FRONTIER_LITERARY_MODEL
         eff_polish = polish_model if (polish_model and not self._is_non_chat_do_model(polish_model)) else best_default
         eff_legal = legal_model if (legal_model and not self._is_non_chat_do_model(legal_model)) else eff_polish
         return {
@@ -432,8 +442,11 @@ class RuntimeSecretsService:
             return ""
         chat_models = [m for m in models if not cls._is_non_chat_do_model(m)]
         pool = chat_models or list(models)
-        # Prefer Gate-0 validated frontier literary models for Indian languages
+        # Best measured models for Indian languages first (see `ai_model_catalog`)
         preferred_subs = (
+            "openai-gpt-6.2-sol",
+            "openai-gpt-6-1-sol",
+            "openai-gpt-6.1-terra",
             "qwen3.8-max",
             "anthropic-claude-4.6-sonnet",
             "anthropic-claude-sonnet-5",
@@ -488,13 +501,15 @@ class RuntimeSecretsService:
         action_label: str = "AI Polish",
         book_title: str = "",
         consent_accepted: bool = True,
+        allow_local: bool = True,
         usage_ledger: Optional[Any] = None,
         transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
     ) -> Dict[str, Any]:
         """
         Executes a chat completion across the Admin-configured Provider Priority Chain
         with zero restart lag, strict RBAC monthly budget enforcement, and automatic
-        token/cost logging to `AIUsageLedger`.
+        token/cost logging to `AIUsageLedger`. `allow_local=False` never falls back to the small
+        local Ollama model, for work that must be publishing grade.
         """
         from services.ai_usage_ledger import (
             compute_cost_usd,
@@ -504,6 +519,7 @@ class RuntimeSecretsService:
             get_current_ai_actor,
             unattributed_paid_ai_blocked,
         )
+        from services.book_cost_budget import BUDGET_REACHED, get_current_book_budget
 
         eff_actor = actor if actor is not None else get_current_ai_actor()
         ledger = usage_ledger if usage_ledger is not None else get_ai_usage_ledger()
@@ -588,6 +604,7 @@ class RuntimeSecretsService:
                             pass
             return cost_v
 
+        book_budget = get_current_book_budget()
         priority = list(self.get_provider_priority())
         if prefer_do_inference and "do_inference" in priority:
             priority.remove("do_inference")
@@ -599,6 +616,9 @@ class RuntimeSecretsService:
             _release_pending()  # a previous provider that failed must not keep its reservation
             if prov == "human_only":
                 break
+
+            if book_budget is not None and prov != "do_inference":
+                continue  # the cost limit is only enforced there
 
             if prov == "do_inference":
                 cfg = self.get_do_inference_config()
@@ -616,24 +636,33 @@ class RuntimeSecretsService:
                     "Authorization": f"Bearer {cfg['api_key']}",
                     "Content-Type": "application/json",
                 }
-                payload = {
-                    "model": model,
-                    "temperature": float(temperature),
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                }
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                payload = {"model": model, "messages": messages, **chat_request_options(model, temperature)}
+                book_hold = book_cost = 0.0
+                if book_budget is not None:
+                    room = book_budget.reserve(model, system_prompt, user_prompt, payload["max_completion_tokens"])
+                    if room is None:
+                        budget_blocked = True
+                        reasons.append(BUDGET_REACHED)
+                        continue
+                    payload["max_completion_tokens"], book_hold = room
+                    book_cost = book_hold  # a request without an answer may still have been billed
                 t0 = time.monotonic()
                 try:
-                    content, in_t, out_t = self._post_openai_chat_with_usage(
+                    content, in_t, out_t = self._post_cloud_chat(
                         url, headers, payload, timeout=timeout, transport_fn=transport_fn
+                    )
+                    book_cost, _, _ = compute_cost_usd(
+                        model=model, provider="do_inference", input_tokens=in_t, output_tokens=out_t
                     )
                     if content:
                         lat = int(round((time.monotonic() - t0) * 1000))
                         in_t = in_t or estimate_tokens(len(system_prompt) + len(user_prompt))
                         out_t = out_t or estimate_tokens(content)
-                        cost_v = _log_usage("do_inference", model, in_t, out_t, lat)
+                        cost_v = book_cost = _log_usage("do_inference", model, in_t, out_t, lat)
                         return {
                             "text": content,
                             "provider": "do_inference",
@@ -648,19 +677,25 @@ class RuntimeSecretsService:
                             "fallback_reason": "",
                         }
                 except urllib.error.HTTPError as he:
+                    book_cost = 0.0
                     err_body = ""
                     try:
                         err_body = he.read().decode("utf-8", errors="replace").strip()[:220]
                     except Exception:
                         pass
-                    # Self-heal HTTP 404 model-not-found by discovering live /v1/models and retrying once
-                    if he.code == 404 and transport_fn is None:
+                    # Self-heal a model this account does not have (404) or may not use (403): discover the
+                    # live /v1/models and retry once. Not within a book budget: the other model may cost far more.
+                    if he.code in (403, 404) and transport_fn is None and book_budget is None:
                         live_models = self.fetch_live_do_models(timeout=min(10.0, float(timeout)))
                         alt_model = self._pick_best_do_model([m for m in live_models if m != model])
                         if alt_model:
                             try:
-                                retry_payload = dict(payload, model=alt_model)
-                                content, in_t, out_t = self._post_openai_chat_with_usage(
+                                retry_payload = {
+                                    "model": alt_model,
+                                    "messages": messages,
+                                    **chat_request_options(alt_model, temperature),
+                                }
+                                content, in_t, out_t = self._post_cloud_chat(
                                     url, headers, retry_payload, timeout=timeout, transport_fn=transport_fn
                                 )
                                 if content:
@@ -685,10 +720,18 @@ class RuntimeSecretsService:
                                 pass
                     detail = f"DO Inference HTTP {he.code} (model={model})" + (f": {err_body}" if err_body else "")
                     reasons.append(self._vault.redact_secrets(detail))
+                except TruncatedReplyError as cut:
+                    book_cost = _log_usage("do_inference", model, cut.input_tokens, cut.output_tokens, int((time.monotonic() - t0) * 1000))
+                    reasons.append(f"DO Inference {cut} (model={model})")
                 except Exception as exc:
                     reasons.append(self._vault.redact_secrets(f"DO Inference error: {type(exc).__name__}"))
+                finally:
+                    if book_budget is not None:
+                        book_budget.settle(book_hold, book_cost)
 
             elif prov == "ollama":
+                if not allow_local:
+                    continue
                 ol_host, ol_src = self.resolve("ollama_host_url", require_enabled=True)
                 if ol_src == "disabled":
                     reasons.append("Local Ollama disabled in Admin Vault")
@@ -742,7 +785,7 @@ class RuntimeSecretsService:
                 api_key, _ = self.resolve("openai_api_key", require_enabled=True)
                 if not api_key:
                     continue
-                model = preferred_model or "gpt-4o-mini"
+                model = native_model_name(preferred_model, "openai", "gpt-6.1-terra")
                 ok_b, b_reason = _check_budget("openai", model)
                 if not ok_b:
                     budget_blocked = True
@@ -752,7 +795,7 @@ class RuntimeSecretsService:
                 headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                 payload = {
                     "model": model,
-                    "temperature": float(temperature),
+                    **chat_request_options(model, temperature),
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -760,7 +803,7 @@ class RuntimeSecretsService:
                 }
                 t0 = time.monotonic()
                 try:
-                    content, in_t, out_t = self._post_openai_chat_with_usage(
+                    content, in_t, out_t = self._post_cloud_chat(
                         url, headers, payload, timeout=timeout, transport_fn=transport_fn
                     )
                     if content:
@@ -788,7 +831,7 @@ class RuntimeSecretsService:
                 api_key, _ = self.resolve("gemini_api_key", require_enabled=True)
                 if not api_key:
                     continue
-                model = preferred_model or "gemini-2.0-flash"
+                model = native_model_name(preferred_model, "gemini", "gemini-3.8-flash")
                 ok_b, b_reason = _check_budget("gemini", model)
                 if not ok_b:
                     budget_blocked = True
@@ -845,6 +888,28 @@ class RuntimeSecretsService:
             "fallback_reason": "; ".join(reasons) if reasons else "No AI provider configured or enabled — Human Review recommended.",
         }
 
+    @classmethod
+    def _post_cloud_chat(
+        cls,
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        *,
+        timeout: float,
+        transport_fn: Optional[Callable[[str, Dict[str, str], Dict[str, Any]], str]] = None,
+    ) -> Tuple[str, int, int]:
+        """Posts a chat request. A model that rejects a setting is asked once more without the optional ones."""
+        try:
+            return cls._post_openai_chat_with_usage(url, headers, payload, timeout=timeout, transport_fn=transport_fn)
+        except urllib.error.HTTPError as err:
+            if err.code not in (400, 422):
+                raise
+            reply_limit = min(8192, payload.get("max_completion_tokens", 8192))
+            plain = {"model": payload["model"], "messages": payload["messages"], "max_completion_tokens": reply_limit}
+            if plain == payload:
+                raise
+            return cls._post_openai_chat_with_usage(url, headers, plain, timeout=timeout, transport_fn=transport_fn)
+
     @staticmethod
     def _post_openai_chat_with_usage(
         url: str,
@@ -871,6 +936,8 @@ class RuntimeSecretsService:
         out_tok = int((usage or {}).get("completion_tokens") or 0)
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
+            if choices[0].get("finish_reason") == "length":
+                raise TruncatedReplyError(in_tok, out_tok)
             msg = choices[0].get("message") or {}
             return (str(msg.get("content") or "").strip(), in_tok, out_tok)
         return ("", in_tok, out_tok)

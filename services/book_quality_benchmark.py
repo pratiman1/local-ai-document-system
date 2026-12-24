@@ -29,6 +29,7 @@ import json
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from services.book_quality_state import OPEN_BOOK_SCORE_LIMIT, open_page_numbers
 from services.local_ai_formatter import (
     _call_local_chat_completion_with_reason,
     _resolve_language_name,
@@ -38,6 +39,7 @@ from services.local_ai_formatter import (
     humanize_literary_entire_book,
 )
 from services.originality_audit import compute_burstiness, detect_mt_patterns
+from services.number_fidelity import compare_numbers
 from services.publishing_pipeline import score_human_readability
 
 BENCHMARK_PASS_SCORE = 85
@@ -168,17 +170,7 @@ def analyze_page_word_readability(
     completeness = max(0, min(100, completeness))
 
     # 3. Factual & Numeric Integrity
-    src_nums = _extract_numbers(src)
-    tgt_nums = _extract_numbers(tgt)
-    missing_nums: List[str] = []
-    if src_nums:
-        # Compare normalized digit counts
-        tgt_num_pool = list(tgt_nums)
-        for n in src_nums:
-            if n in tgt_num_pool:
-                tgt_num_pool.remove(n)
-            else:
-                missing_nums.append(n)
+    missing_nums = compare_numbers(src, tgt, target_lang=lang).missing
     factual = 100
     if missing_nums:
         factual = max(20, 100 - len(missing_nums) * 18)
@@ -519,6 +511,10 @@ def run_book_deliverable_benchmark(
     else:
         overall_score = int(round(sys_score))
 
+    open_pages = open_page_numbers(pages)
+    if open_pages:
+        overall_score = min(overall_score, OPEN_BOOK_SCORE_LIMIT)
+
     grade, grade_label = _grade_from_score(overall_score)
 
     total_critical = sum(len(r["critical_issues"]) for r in page_reports)
@@ -527,7 +523,7 @@ def run_book_deliverable_benchmark(
     coverage_ratio = round(translated_pages_count / float(max(1, total_pages)), 4)
     total_input_words = sum(r["src_words"] for r in page_reports)
     total_output_words = sum(r["tgt_words"] for r in page_reports)
-    flagged_pages = [int(r["page_number"]) for r in page_reports if r["needs_fix"]]
+    flagged_pages = sorted({int(r["page_number"]) for r in page_reports if r["needs_fix"]} | set(open_pages))
 
     is_catastrophic_empty = bool(
         (total_input_words >= 50 and total_output_words == 0)
@@ -566,6 +562,12 @@ def run_book_deliverable_benchmark(
             "detail": f"{total_critical} critical issue(s) detected",
         },
         {
+            "key": "zero_open_pages",
+            "label": "Every Page Polished or Reviewed",
+            "passed": not open_pages,
+            "detail": f"{total_pages - len(open_pages)}/{total_pages} pages settled",
+        },
+        {
             "key": "word_readability",
             "label": f"Word-by-Word Human Readability (>= {BENCHMARK_READABILITY_MIN}/100)",
             "passed": avg_readability >= BENCHMARK_READABILITY_MIN,
@@ -590,6 +592,7 @@ def run_book_deliverable_benchmark(
         and overall_score >= pass_threshold
         and untranslated_pages == 0
         and total_critical == 0
+        and not open_pages
         and avg_readability >= BENCHMARK_READABILITY_MIN
     )
 

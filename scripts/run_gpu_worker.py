@@ -935,11 +935,12 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     "step_translation_checked": True,
                     "step_grammar_checked": True,
                     "step_aligned_to_input": True,
-                    "step_human_polished": True,
+                    "step_human_polished": pub_qual["book_quality"]["is_ready"],
                     "pages": aligned_pages,
                     "suggestions": all_suggestions,
                     "publishing_quality": {
                         "average_readability_score": pub_qual["average_readability_score"],
+                        "text_readability_score": pub_qual["text_readability_score"],
                         "polished_pages": pub_qual["polished_pages"],
                         "flagged_pages": pub_qual["flagged_pages"],
                         "ocr_repairs": ocr_clean_res["ocr_repairs"],
