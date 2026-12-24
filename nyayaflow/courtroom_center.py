@@ -288,9 +288,11 @@ def get_daily_courtroom_queues(
         "SELECT * FROM nf_cases WHERE tenant_id = ? AND status = 'active' ORDER BY next_date ASC, case_number ASC",
         (tenant_id,),
     )
-    if redact_strategy:
-        for c in all_cases:
+    for c in all_cases:
+        if redact_strategy:
             c["strategy_notes"] = "[Restricted — Advocate Only]"
+        elif int(c.get("is_sensitive_pin_locked") or 0):
+            c["strategy_notes"] = "[PIN locked — unlock the matter to read]"
 
     today_cases = [c for c in all_cases if c.get("next_date") == today_iso]
     tomorrow_cases = [c for c in all_cases if c.get("next_date") == tomorrow_iso]
