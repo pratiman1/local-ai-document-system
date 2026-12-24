@@ -9,7 +9,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from services.book_quality_state import describe_open_pages, page_state
 from services.publishing_pipeline import run_literary_copy_editor_pass
-from translation.script_guard import words_in_foreign_letters
+from translation.script_guard import without_model_notes, words_in_foreign_letters
 
 SOURCE = "The idea of the fort was born in 1756 and it still stands today."
 DRAFT = "किले का विचार 1756 में आया और वह आज भी खड़ा है।"
@@ -50,3 +50,16 @@ def test_page_that_keeps_the_foreign_word_stays_open():
     page = result["pages"][0]
     assert page["foreign_words"] == ["アイडिया"] and result["human_review_pages"] == [1]
     assert "letters of another language" in describe_open_pages(result["book_quality"])
+
+
+def test_notes_of_the_model_are_left_out():
+    note = " (no stray English\u2014final only)"
+    assert without_model_notes(SOURCE, DRAFT + note) == DRAFT
+    assert without_model_notes(SOURCE, "किला [no Korean stray! rewrite] खड़ा है।") == "किला खड़ा है।"
+    result, _ = _polish([DRAFT + note])
+    assert result["pages"][0]["translated_text"] == DRAFT
+
+
+def test_brackets_that_belong_to_the_book_stay():
+    for text in ("(translated into English by A. Rao)", "(final draft, हिंदी output)", "(Oxford English Dictionary, 1989)"):
+        assert without_model_notes("translated into English by A. Rao", text) == text

@@ -101,5 +101,6 @@ def test_full_stop_after_a_latin_word_is_printed(language, letter):
 
     sign = ink(f"{letter}।") - ink(letter)
     assert sign > 1000
+    assert ink("2014।") - ink("2014") > 0.5 * sign  # may be the sign of another Indian font
     for word in ("PMEST", "[F96]", "p. 1)"):
         assert abs(ink(f"{letter} {word}।") - ink(f"{letter} {word}") - sign) < 0.2 * sign

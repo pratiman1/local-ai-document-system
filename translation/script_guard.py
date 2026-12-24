@@ -385,6 +385,29 @@ def words_in_foreign_letters(source_text: str, translated_text: str, target_lang
     return list(dict.fromkeys(word for word in words if any(map(is_foreign, word))))
 
 
+_BRACKETED = re.compile(r"[ \t]*(?:\([^()\n]{8,200}\)|\[[^\[\]\n]{8,200}\])")
+_NOTE_WORDS = {
+    "stray", "rewrite", "rewritten", "redo", "final", "draft", "output", "translate", "translated", "translation",
+    "english", "hindi", "korean", "chinese", "japanese", "arabic", "russian", "typo", "fix", "retry", "correction",
+}  # fmt: skip
+
+
+def without_model_notes(source_text: str, translated_text: str) -> str:
+    """
+    The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)".
+    A note is in brackets, has no letter of another script, and holds two such words that the source does not have.
+    """
+    in_source = set(re.findall(r"[a-z]+", (source_text or "").lower()))
+
+    def drop(match: "re.Match[str]") -> str:
+        note = match.group()
+        words = re.findall(r"[a-z]+", note.lower())
+        is_note = len(words) >= 3 and len(_NOTE_WORDS.intersection(words) - in_source) >= 2
+        return "" if is_note and not any(c.isalpha() and ord(c) > 0x24F for c in note) else note
+
+    return _BRACKETED.sub(drop, translated_text or "")
+
+
 def audit_pdf_target_script(
     pdf_bytes: bytes,
     target_lang: str,

@@ -141,7 +141,7 @@ from services.local_ai_formatter import (
     _resolve_language_name,
     check_local_llm_health,
 )
-from translation.script_guard import is_target_script_clean, words_in_foreign_letters
+from translation.script_guard import is_target_script_clean, without_model_notes, words_in_foreign_letters
 
 # Common English stopwords / sentence-starters excluded from Book Bible proper-noun extraction
 _STOP_CAPS = frozenset({
@@ -867,6 +867,7 @@ def run_literary_copy_editor_pass(
         )
         cleaned_cand = re.sub(r"<source_text>[\s\S]*?</source_text>", "", cleaned_cand)
         cleaned_cand = re.sub(r"</?(?:page_to_polish|draft_translation)>", "", cleaned_cand).strip()
+        cleaned_cand = without_model_notes(src_chunk, cleaned_cand).strip()
         pn_eff = int(page_copies[p_idx].get("page_number") or (p_idx + 1))
         cleaned_cand = postclean_front_matter_translation(
             src_chunk, cleaned_cand, target_lang=target_lang, page_number=pn_eff

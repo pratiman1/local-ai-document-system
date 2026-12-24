@@ -172,17 +172,17 @@ _HTML_TOKEN = re.compile(r"<[^>]*>|&[#\w]+;|.", re.DOTALL)
 
 def with_visible_full_stops(html: str) -> str:
     """
-    MuPDF draws "।" and "॥" in the font of the letter before them. After a Latin letter that font does not have them,
-    and a gap is printed. An unseen Indian letter before the sign brings the right font back.
+    MuPDF draws "।" and "॥" in the font of the letter before them. After a Latin letter, or in a line of digits, that
+    font does not have them, and a gap is printed. An unseen Indian letter before the sign brings the right font back.
     """
     if "।" not in html and "॥" not in html:
         return html
     letter = next((c for c in html if c.isalpha() and 0x0900 <= ord(c) < 0x0E00), "क")
     out: List[str] = []
-    after_foreign_letter = False
+    after_foreign_letter = True
     for token in _HTML_TOKEN.findall(html):
         if token[:2] in ("<p", "<h", "<d"):
-            after_foreign_letter = False
+            after_foreign_letter = True
         elif token in ("।", "॥"):
             if after_foreign_letter:
                 out.append(f'<span style="font-size:0.01px">{letter}</span>')

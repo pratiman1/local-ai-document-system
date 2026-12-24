@@ -68,7 +68,13 @@ from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.book_glossary import unify_terms
-from translation.script_guard import _TARGET_SCRIPT_RANGES, _in_ranges, _norm_lang, words_in_foreign_letters
+from translation.script_guard import (
+    _TARGET_SCRIPT_RANGES,
+    _in_ranges,
+    _norm_lang,
+    without_model_notes,
+    words_in_foreign_letters,
+)
 from translation.batch_optimizer import (
     TranslationMemoryCache,
     compute_tm_key,
@@ -1320,7 +1326,11 @@ def _share_page_text(
                 for i, block in enumerate(blocks)
             ]
             beside_number = _line_beside_page_number(page_text, regions)
-            i = next((i for i, block in enumerate(blocks[:4]) if block == [beside_number]), None)
+            i = next((i for i, block in enumerate(blocks[:4]) if block[0] == beside_number), None)
+            if i and len(blocks[i]) > 1:
+                # Saved without an empty line below the page number: the header holds the heading in its block.
+                blocks = [*blocks[:i], blocks[i][:1], blocks[i][1:], *blocks[i + 1 :]]
+                alike.insert(i, 0.0)
             printed_beside_number = i is not None
             if i is None:
                 i = max(range(len(alike)), key=alike.__getitem__, default=0)
@@ -1644,8 +1654,6 @@ def export_exact_pdf_copy(
             deadline_monotonic=deadline_monotonic,
         )
 
-    # Later steps move sentences between the pages.
-    saved_text = {number: " ".join(text.split()) for number, text in text_by_page.items()}
     unsorted_index_pages: List[int] = []
     text_notes: List[str] = []
     if source_lang != target_lang and text_by_page:
@@ -1653,6 +1661,17 @@ def export_exact_pdf_copy(
             int(pl["page_number"]): " ".join(str(r.get("text") or "") for r in pl.get("text_regions", []))
             for pl in page_layouts
         }
+        with_notes = []
+        for number, text in sorted(text_by_page.items()):
+            cleaned = without_model_notes(layout_text[number], text) if number in layout_text else text
+            if cleaned != text:
+                text_by_page[number] = cleaned
+                with_notes.append(str(number))
+        if with_notes:
+            text_notes.append(
+                f"Page(s) {', '.join(with_notes)} held notes of the translation program in brackets. They were left "
+                "out. Please read the sentences around them."
+            )
         foreign = {
             number: words_in_foreign_letters(layout_text[number], text, target_lang)
             for number, text in sorted(text_by_page.items())
@@ -1663,6 +1682,8 @@ def export_exact_pdf_copy(
             text_notes.append(
                 f"Words in the letters of another language stand on page(s) {'; '.join(listed)}. Please correct them."
             )
+    # Later steps move sentences between the pages.
+    saved_text = {number: " ".join(text.split()) for number, text in text_by_page.items()}
     index_terms: List[Tuple[str, str]] = []
     if source_lang != target_lang:
         with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as front_doc:
