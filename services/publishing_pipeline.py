@@ -38,7 +38,6 @@ from config.languages import SUPPORTED_LANGUAGES
 from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL, FRONTIER_LITERARY_MODELS  # noqa: F401
 from services.book_proofreader import ProofreadResult, proofread_pages
 from services.book_quality_state import mark_not_polished, mark_polished, mark_proofread, summarize_book_quality
-from services.book_style_guide import terms_for_page
 from services.front_matter_guard import (
     postclean_front_matter_translation,
     preclean_front_matter_source,
@@ -57,55 +56,35 @@ def build_publisher_transcreation_prompt(
     book_bible_block: str = "",
     glossary_block: str = "",
     has_draft: bool = True,
-    style: str = "",
 ) -> str:
     """
     Gate-0 validated Formal Publisher Register prompt (ChatGPT: 'A person's translation
     of an English textbook — Grammar: Clean, Faithful: High') across all 13 languages.
-    `has_draft=False` asks for a translation straight from the source. `style` is the brief of the book's
-    style guide: with it the tone follows the book, because a novel must not sound like a textbook.
+    `has_draft=False` asks for a translation straight from the source.
     """
     profile = get_language_profile(target_lang)
     src_name = _resolve_language_name(source_lang) if source_lang else "source language"
     lang_name = profile.name or _resolve_language_name(target_lang)
-    tone = "crisp, formal, authoritative" if not style else "publication-ready"
-    house = "a premier academic publishing house" if not style else "a leading publishing house"
-    context_rule = (
-        "<previous_page_ending> and <next_page_beginning>, when given, only show the text around this page: never "
-        "translate them. When the page starts or stops in the middle of a sentence, translate only the part on this "
-        "page, worded so that it continues the sentence across the page break. "
-    )
-    calques = ", ".join(quote for label, _ in profile.common_calques for quote in re.findall(r"\('(.+)'\)", label))
     parts = [
         (
-            f"You are a senior {src_name}-to-{lang_name} literary book translator for {house}, "
+            f"You are a senior {src_name}-to-{lang_name} literary book translator for a premier academic publishing house, "
             f"producing final publication-ready {domain_profile} prose."
         ),
         (
             (
-                "Compare <source_text> and <draft_translation> side-by-side and render the paragraph in "
+                "Compare <source_text> and <draft_translation> side-by-side and render the paragraph in crisp, formal, "
                 if has_draft
-                else "Translate all of <source_text>. Write "
+                else "Translate all of <source_text>. <previous_page_ending>, when given, only shows how the previous "
+                "page ended: never translate it. Write crisp, formal, "
             )
-            + f"{tone} published-book {lang_name} — as written by a seasoned human translator working to a publisher's style guide."
+            + f"authoritative published-book {lang_name} — as written by a seasoned human translator working to a publisher's style guide."
         ),
-        context_rule,
         profile.grammar_checklist,
-        (
-            f"Take in the whole paragraph first, then say it the way a good {lang_name} author would. "
-            f"Follow the thought and emphasis of {lang_name}, not the clause order of the source: split or join sentences, "
-            "vary their length, and use the connecting words, verbs and idioms that the language really uses. "
-            "Replace an idiom or image by one that has the same effect. Dialogue sounds spoken, and humour, irony and "
-            "feeling stay as strong as in the source. Prefer living, well-known words to rare or bookish ones, unless "
-            "the subject needs the technical term. Keep the paragraph breaks."
-        ),
         (
             "Keep sentences crisp with proper terminators (no comma-splice run-ons). "
             "Avoid stacking English introductory transitions (such as literal 'As a result, for example') "
-            "and avoid mechanically repeating comparative fillers"
-            + (" (such as 'अधिक' more than twice per paragraph). " if profile.code == "hin" else ". ")
-            + (f"Avoid phrases that give away a machine translation: {calques}. " if calques else "")
-            + "Restructure stiff word-for-word syntax naturally while keeping all scholarly terminology accurate."
+            "and avoid mechanically repeating comparative fillers (such as 'अधिक' more than twice per paragraph). "
+            "Restructure stiff word-for-word syntax naturally while keeping all scholarly terminology accurate."
         ),
         (
             "For front-matter, imprint, and TOC pages: keep standalone alphabet index headings (`A`..`Z`, `I`, `J`, `K`) "
@@ -124,16 +103,10 @@ def build_publisher_transcreation_prompt(
             )
         ),
     ]
-    if style:
-        parts.append(
-            f"Style guide of this book, which decides tone, register and forms of address: {style} "
-            "Where it asks for a warmer or simpler voice than the grammar notes above, follow the style guide."
-        )
     if book_bible_block.strip():
         parts.append(book_bible_block.strip())
     if glossary_block.strip():
         parts.append(glossary_block.strip())
-    parts.append("Use every term listed in <terms> in exactly that form, adding only the case endings the sentence needs.")
     return " ".join(parts)
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.local_ai_formatter import (
@@ -353,13 +326,10 @@ def extract_book_bible_entities(
                     continue
             counts[phrase] += 1
 
-    book_text = "\n".join(str(pg.get("original_text") or pg.get("cleaned_text") or pg.get("text") or "") for pg in pages)
-    small = Counter(re.findall(r"\b[a-z]{2,}\b", book_text))
     ranked = [
         {"term": term, "count": cnt}
-        for term, cnt in counts.most_common(max_terms * 4)
-        # A word that is as common in small letters only stood at the start of a sentence or in a title.
-        if cnt >= max(1, int(min_freq)) and small[term.lower()] < cnt
+        for term, cnt in counts.most_common(max_terms * 2)
+        if cnt >= max(1, int(min_freq))
     ]
     return ranked[:max_terms]
 
@@ -378,7 +348,7 @@ def format_book_bible_prompt_block(
             lines.append(f"- {g.get('source_term', '')} => {g.get('target_term', '')}")
     if entities:
         top_terms = ", ".join(str(e["term"]) for e in list(entities)[:20])
-        lines.append(f"Key Recurring Names & Historical Terms (write each in the script of the translation, spelled the same way on all pages): {top_terms}")
+        lines.append(f"Key Recurring Names & Historical Terms (keep spelling consistent across all pages): {top_terms}")
     block = "\n".join(lines).strip()
     if len(block) > max_chars:
         block = block[: max_chars - 3].rstrip() + "..."
@@ -439,14 +409,12 @@ def score_human_readability(
             score -= 12
             flags.append("stray_latin_tokens")
 
-    # 4. Literal calques. Hindi has its own list, the other languages use the one in their profile.
+    # 4. Literal English-to-Hindi calques
     if lang in ("hin", "mar", "nep"):
         calque_hits = sum(1 for pat in _HINDI_CALQUE_PATTERNS if pat.search(trans))
-    else:
-        calque_hits = sum(1 for _label, pat in get_language_profile(lang).common_calques if re.search(pat, trans))
-    if calque_hits > 0:
-        score -= min(18, calque_hits * 6)
-        flags.append(f"literal_calques:{calque_hits}")
+        if calque_hits > 0:
+            score -= min(18, calque_hits * 6)
+            flags.append(f"literal_calques:{calque_hits}")
 
     # 5. Severe length ratio anomaly (relative to non-empty source)
     if len(orig) >= 40:
@@ -607,14 +575,6 @@ def page_tail(text: str, max_chars: int = 240) -> str:
     return clean[-max_chars:].lstrip()
 
 
-def unfinished_page_continuation(text: str, next_text: str, max_chars: int = 240) -> str:
-    """The start of the next page when `text` stops in the middle of a sentence, otherwise nothing."""
-    text = _strip_standalone_folio_lines(text)
-    if not text or re.search(r"[.!?।॥۔:]['\"’”)\]]*$", text):
-        return ""
-    return _strip_standalone_folio_lines(next_text)[:max_chars].rstrip()
-
-
 def _strip_standalone_folio_lines(text: str) -> str:
     """Strips only bare leading/trailing 1-4 digit running page-number lines for safety checks."""
     t = (text or "").strip()
@@ -640,9 +600,6 @@ def run_literary_copy_editor_pass(
     max_workers: Optional[int] = None,
     proofreader_model: str = "",
     previous_endings: Optional[Dict[int, str]] = None,
-    next_beginnings: Optional[Dict[int, str]] = None,
-    style: str = "",
-    guide_terms: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Scores every page for human readability and optionally runs the bilingual Pass 2
@@ -655,8 +612,6 @@ def run_literary_copy_editor_pass(
     A page that was due for polish but never reached the model gets `polish_status = "not_polished"`.
     With `proofreader_model`, every fully polished page is then proofread by that model.
     `previous_endings` (page number -> text) replaces the end of the previous draft page as context.
-    `next_beginnings` (page number -> text) shows how a page that stops in mid-sentence goes on.
-    `style` and `guide_terms` come from the book's style guide (`book_style_guide`).
     In `publisher_transcreation` mode a page without a draft is translated straight from its source.
     `average_readability_score` is the book score: open pages lower it (see `book_quality_state`).
     """
@@ -705,8 +660,8 @@ def run_literary_copy_editor_pass(
                 source_lang=source_lang,
                 domain_profile=domain_profile,
                 book_bible_block=book_bible_block,
+                glossary_block=_format_glossary_block(glossary),
                 has_draft=has_draft,
-                style=style,
             )
             for has_draft in (True, False)
         )
@@ -786,33 +741,15 @@ def run_literary_copy_editor_pass(
     breaker_lock = threading.Lock()
     breaker = {"answered": False, "failures": 0, "reason": ""}
 
-    number_problems: Dict[int, str] = {}
-
-    def _polish_one_chunk(
-        task_item: Tuple[int, int, str, str, str], number_problem: str = ""
-    ) -> Tuple[int, int, Optional[str], str]:
+    def _polish_one_chunk(task_item: Tuple[int, int, str, str, str]) -> Tuple[int, int, Optional[str], str]:
         p_idx, c_idx, src_chunk, tgt_chunk, prev_tail_c = task_item
         prompt_parts: List[str] = []
         if prev_tail_c:
             prompt_parts.append(f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>")
         if src_chunk.strip():
             prompt_parts.append(f"<source_text>\n{src_chunk}\n</source_text>")
-        if is_pub_trans:
-            following = str((next_beginnings or {}).get(int(page_copies[p_idx].get("page_number") or p_idx + 1)) or "")
-            if following and c_idx == len(page_raw_chunks[p_idx][0]) - 1:
-                prompt_parts.append(f"<next_page_beginning>\n{following}\n</next_page_beginning>")
-            terms = terms_for_page(src_chunk or tgt_chunk, approved=glossary, guide_terms=guide_terms)
-            if terms:
-                listed = "\n".join(f"{source} => {target}" for source, target in terms.items())
-                prompt_parts.append(f"<terms>\n{listed}\n</terms>")
         if tgt_chunk.strip() or not is_pub_trans:
             prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
-        if number_problem:
-            prompt_parts.append(
-                f"<rejected_attempt>\nAn earlier translation of this page failed the number check. {number_problem}. "
-                "Translate the page again. Keep each number that <source_text> writes in digits in digits, and add no other digits.\n"
-                "</rejected_attempt>"
-            )
         user_prompt = "\n\n".join(prompt_parts)
 
         with breaker_lock:
@@ -856,9 +793,7 @@ def run_literary_copy_editor_pass(
             logger.warning("Pass-2 chunk failed on page_idx=%d chunk=%d: %s", p_idx, c_idx, last_reason or "empty")
             return p_idx, c_idx, None, (last_reason or "llm_empty_response")
 
-        cleaned_cand = re.sub(
-            r"<(previous_page_ending|next_page_beginning|terms|rejected_attempt)>[\s\S]*?</\1>", "", cand
-        )
+        cleaned_cand = re.sub(r"<previous_page_ending>[\s\S]*?</previous_page_ending>", "", cand)
         cleaned_cand = re.sub(r"<source_text>[\s\S]*?</source_text>", "", cleaned_cand)
         cleaned_cand = re.sub(r"</?(?:page_to_polish|draft_translation)>", "", cleaned_cand).strip()
         pn_eff = int(page_copies[p_idx].get("page_number") or (p_idx + 1))
@@ -884,10 +819,10 @@ def run_literary_copy_editor_pass(
             # In publisher_transcreation mode allow natural human sentence merging/splitting
             # and restoring numbers from precleaned English `<source_text>`; reject dropped or
             # invented numbers, safety failures, and word-count ratio outside [0.55, 2.0].
-            number_flags = [
-                f for f in c_safety.get("flags", []) if "Number mismatch" in f or "Unmatched new numbers" in f
-            ]
-            c_num_bad = bool(number_flags)
+            c_num_bad = any(
+                ("Number mismatch" in f or "Unmatched new numbers" in f)
+                for f in c_safety.get("flags", [])
+            )
             base_wc = max(1, len((src_chunk or tgt_chunk).split()))
             cand_wc = len(cleaned_cand.split())
             cov_ratio = cand_wc / float(base_wc)
@@ -896,10 +831,6 @@ def run_literary_copy_editor_pass(
                 return p_idx, c_idx, "__SAFETY_REJECTED__", "wrong_script"
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, ""
-            if c_num_bad and not c_cov_bad:
-                if not number_problem:
-                    return _polish_one_chunk(task_item, "; ".join(number_flags))
-                number_problems[p_idx] = "; ".join(number_flags)
             rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
             return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
 
@@ -1007,7 +938,6 @@ def run_literary_copy_editor_pass(
             target_lang=target_lang,
             ask=_ask_proofreader,
             glossary=glossary,
-            guide_terms=guide_terms,
             max_workers=max_workers or 10,
         )
 
@@ -1032,8 +962,6 @@ def run_literary_copy_editor_pass(
                 p_copy["needs_manual_review"] = True
                 p_copy["manual_review_reason"] = rsn_txt
                 p_copy["polish_status"] = "partly_polished" if acc_txt else "not_polished"
-                if i in number_problems:
-                    p_copy["number_problem"] = number_problems[i]
                 manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             elif acc_txt:
                 mark_polished(p_copy)

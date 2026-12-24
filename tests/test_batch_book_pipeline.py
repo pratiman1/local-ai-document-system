@@ -135,7 +135,7 @@ def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path):
     rest = _Model()
     translate_all(batch, rest, quiet)
     assert set(_statuses(batch).values()) == {"ready"}
-    assert len(rest.asked) <= 2 * len(left) + 1  # and one request for the style guide
+    assert len(rest.asked) <= 2 * len(left)
 
 
 def test_a_page_that_the_model_gets_wrong_goes_to_the_stronger_cloud_model(batch):
