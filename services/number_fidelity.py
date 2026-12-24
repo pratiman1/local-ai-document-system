@@ -32,6 +32,9 @@ from config.number_words import (
     NOT_UNIT_ENDINGS,
     ORDINALS,
     QUARTER_WORDS,
+    TELUGU_JOINED_UNITS,
+    TELUGU_NUMBER_ENDINGS,
+    TELUGU_YEARS,
     UNIT_STEMS,
     UNIT_WORDS,
     VERSE_STEMS,
@@ -189,6 +192,40 @@ def _unit_size(word: str) -> Optional[int]:
     return None
 
 
+@lru_cache(maxsize=None)
+def _telugu_joined_forms() -> Tuple[Tuple[str, ...], Dict[str, str], Tuple[str, ...], Tuple[str, ...]]:
+    """Number words, the same words as they look before "years", the units and the endings, all folded."""
+    numbers = tuple(sorted((*_word_values("tel"), _fold("వంద")), key=len, reverse=True))
+    before_years: Dict[str, str] = {}
+    for number in numbers:
+        for vowel in ("ు", "ి"):
+            before_years.setdefault(number.removesuffix(vowel), number)
+        if number.endswith(_fold("ై")):
+            before_years.setdefault(number.removesuffix(_fold("ై")) + _fold("య్య"), number)
+    return numbers, before_years, tuple(map(_fold, TELUGU_JOINED_UNITS)), tuple(map(_fold, TELUGU_NUMBER_ENDINGS))
+
+
+@lru_cache(maxsize=4096)
+def _split_joined_telugu(word: str) -> Tuple[str, ...]:
+    """The number words inside one joined Telugu word, or the word itself."""
+    if not "\u0c00" <= word[0] <= "\u0c7f" or _unit_size(word) or word in _word_values("tel"):
+        return (word,)
+    numbers, before_years, units, endings = _telugu_joined_forms()
+    for years in map(_fold, TELUGU_YEARS):
+        stem, found, _ = word.partition(years)
+        if found and stem in before_years:
+            return (before_years[stem],)
+    for number in numbers:
+        if word.startswith(number):
+            rest = word[len(number) :]
+            if rest in endings:
+                return (number,)
+            for unit in units:
+                if rest.startswith(unit) and _unit_size(rest):
+                    return (number, rest)
+    return (word,)
+
+
 def _count_number_words(text: str, langs: Tuple[str, ...]) -> Counter:
     """Values written in words, with their counts. `text` must have its digits blanked out."""
     found: Counter = Counter()
@@ -205,8 +242,7 @@ def _count_number_words(text: str, langs: Tuple[str, ...]) -> Counter:
                 found[total + (current or 0)] += 1
             total, current, last_unit, quarter = Decimal(0), None, 0, Decimal(0)
 
-        for raw_word in _WORD_RE.findall(segment):
-            word = _fold(raw_word)
+        for word in (part for raw in _WORD_RE.findall(segment) for part in _split_joined_telugu(_fold(raw))):
             if word == "and" and (last_unit or (current is not None and current % 100 == 0)):
                 continue
             if word in _QUARTERS:

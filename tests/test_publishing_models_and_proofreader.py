@@ -232,5 +232,6 @@ def test_a_book_that_was_not_proofread_is_not_ready():
     assert result["polished_pages"] == 1
     assert not result["book_quality"]["is_ready"] and result["average_readability_score"] <= 84
     assert "not proofread" in describe_open_pages(result["book_quality"])
+    assert result["pages"][0]["proofread_problem"]
     result["pages"][0]["review_approved"] = True
     assert summarize_book_quality(result["pages"])["is_ready"]
