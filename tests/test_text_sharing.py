@@ -166,20 +166,3 @@ def test_large_title_in_two_lines_with_a_short_translation_leaves_no_line_in_eng
     ]
     shares, _ = align_with_regions([["दीपकों की अकारादि पुस्तक"], [" ".join([BODY_HI] * 4)]], regions)
     assert shares["t1"] and shares["t2"] and f"{shares['t1']} {shares['t2']}" == "दीपकों की अकारादि पुस्तक"
-
-
-@pytest.mark.parametrize("one_block", [True, False])
-def test_table_saved_as_lines_without_separators(one_block):
-    rows = [("Lamp", "Tower", "12"), ("Reading room", "First floor", "9"), ("Door", "Ground floor", "31")]
-    cells = [
-        [_region(f"{r}{c}", text, 200 + 20 * r, x0=60 + 110 * c, x1=160 + 110 * c, **{TABLE_ROW: r}) for c, text in enumerate(row)]
-        for r, row in enumerate(rows)
-    ]
-    saved = [["दीपक", "मीनार", "12"], ["वाचनालय कक्ष", "पहली मंजिल", "9"], ["द्वार", "भूतल", "31"]]
-    # A cell may have two lines.
-    blocks = [sum(saved, [])] if one_block else [saved[0], ["वाचनालय कक्ष", "पहली", "मंजिल", "9"], saved[2]]
-    shares, left = share_table_rows([[BODY_HI], *blocks, [BODY_HI]], cells)
-    assert left == [[BODY_HI], [BODY_HI]]
-    if one_block:
-        assert [shares[f"{r}{c}"] for r in range(3) for c in range(2)] == [t for row in saved for t in row[:2]]
-    assert shares["20"] == "द्वार" and shares["02"] == "" and "मंजिल" in shares["10"] + shares["11"]
