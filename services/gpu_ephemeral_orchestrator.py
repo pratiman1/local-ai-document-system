@@ -62,9 +62,9 @@ from services.fleet_code_deployer import (
     resolve_local_git_sha,
 )
 from services.runtime_incident_store import record_runtime_incident
+from translation.book_glossary import load_term_variants
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
 from services.tenant_context import TenantJobContext
-from translation.book_glossary import load_book_glossary
 from translation.batch_optimizer import TranslationMemoryCache
 from translation.quality_checker import looks_truncated
 
@@ -924,13 +924,13 @@ def run_ephemeral_gpu_translation_job(
             "translate_images": bool(translate_images),
             "selected_model_id": selected_model_id,
             "page_number_map": dict(page_number_map or {}),
-            # Optional approved terms: storage/tenants/<tenant>/glossaries/<file name stem>.json
-            "book_glossary": load_book_glossary(
-                resolve_within(
-                    tenant_root, "glossaries", f"{sanitize_stem(Path(original_filename or 'document').stem)}.json"
-                )
-            ),
         }
+        # Optional preferred words: storage/tenants/<tenant>/glossaries/<file name stem>.json
+        spec_payload["term_variants"] = load_term_variants(
+            resolve_within(
+                tenant_root, "glossaries", f"{sanitize_stem(Path(original_filename or 'document').stem)}.json"
+            )
+        )
         if tuning_overrides:
             spec_payload.update(tuning_overrides)
 

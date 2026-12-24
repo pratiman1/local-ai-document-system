@@ -55,7 +55,6 @@ from services.storage_manager import (
     atomic_write_json,
     path_lock,
 )
-from translation.book_glossary import with_possessives
 from translation.base_translator import (
     Translator,
     TranslationError,
@@ -1865,7 +1864,6 @@ def run_translation_job(
     progress_cb: Optional[Callable[[Dict[str, Any], int, int, float], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
-    extra_glossary: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Headless, PySide6-free document translation runner reusable by desktop QThread
@@ -1979,10 +1977,7 @@ def run_translation_job(
         any_pivoted = False
         pivot_notes = set()
         start_time = time.time()
-        gm = GlossaryManager(
-            domain_profile=norm_profile,
-            extra_terms=with_possessives(extra_glossary or {}),
-        )
+        gm = GlossaryManager(domain_profile=norm_profile)
         cm = ConsistencyMemory(
             glossary_manager=gm,
             source_lang=norm_source,

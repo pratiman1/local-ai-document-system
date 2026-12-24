@@ -1,78 +1,38 @@
+"""One book, one word per term, without hiding anything from the translation model."""
+
 import json
 
-from translation.book_glossary import glossary_locked_translate, load_book_glossary
-from translation.base_translator import TranslationOutput, Translator
-from translation.translation_pipeline import run_translation_job
+import pymupdf
 
-TERMS = {"Allah": "அல்லாஹ்", "Holy Quran": "திருக்குர்ஆன்"}
+from exporters.universal_exact_exporter import export_exact_pdf_copy
+from translation.book_glossary import load_term_variants, unify_terms
+
+VARIANTS = {"भगवान": "ईश्वर", "भगवानों": "ईश्वरों"}
 
 
-def test_load_book_glossary(tmp_path):
+def test_load_term_variants(tmp_path):
     path = tmp_path / "book.json"
-    assert load_book_glossary(path) == {}
+    assert load_term_variants(path) == {}
     path.write_text("not json", encoding="utf-8")
-    assert load_book_glossary(path) == {}
-    path.write_text(json.dumps({"terms": {"tam": {**TERMS, " ": "x"}}}), encoding="utf-8")
-    assert load_book_glossary(path) == {"tam": TERMS}
+    assert load_term_variants(path) == {}
+    path.write_text(json.dumps({"terms": {"tam": {"Allah": "x"}}}), encoding="utf-8")
+    assert load_term_variants(path) == {}
+    path.write_text(json.dumps({"variants": {"hin": {**VARIANTS, " ": "x"}}}), encoding="utf-8")
+    assert load_term_variants(path) == {"hin": VARIANTS}
 
 
-def test_locked_translate_restores_terms_and_possessives():
-    seen = []
-
-    def fake(texts):
-        seen.extend(texts)
-        return [f"<{t}>" for t in texts]
-
-    out = glossary_locked_translate(fake, TERMS)(["Allah's word in the Holy Quran."])
-
-    assert "Allah" not in seen[0] and "Holy Quran" not in seen[0]
-    assert "அல்லாஹ்" in out[0] and "திருக்குர்ஆன்" in out[0]
-    assert "'s" not in out[0]
+def test_only_whole_words_are_replaced():
+    assert unify_terms("भगवान की कृपा। भगवान।", VARIANTS) == "ईश्वर की कृपा। ईश्वर।"
+    assert unify_terms("भगवानदास और भगवानों", VARIANTS) == "भगवानदास और ईश्वरों"
 
 
-def test_locked_translate_falls_back_when_a_placeholder_is_dropped():
-    out = glossary_locked_translate(lambda texts: ["dropped" if "⟦" in t else "plain" for t in texts], TERMS)(
-        ["Allah is one."]
+def test_exact_pdf_uses_the_preferred_word():
+    doc = pymupdf.open()
+    doc.new_page().insert_text((100, 200), "God is merciful to every one of His creatures.", fontsize=11)
+
+    result = export_exact_pdf_copy(
+        doc.tobytes(), translate_texts_fn=lambda texts: ["भगवान दयालु है" for _ in texts],
+        target_lang="hin", term_variants=VARIANTS,
     )
-    assert out == ["plain"]
 
-
-class _EchoTranslator(Translator):
-    """Prefixes Tamil text and keeps the input, like a model that copies placeholders through."""
-
-    def __init__(self):
-        self.inputs = []
-
-    def get_installation_instructions(self, source="eng", target="tam"):
-        return ""
-
-    def get_name(self):
-        return "echo"
-
-    def is_available(self):
-        return True
-
-    def supported_pairs(self):
-        return [("eng", "tam")]
-
-    def is_pair_supported(self, source, target):
-        return True
-
-    def translate(self, text, source="eng", target="tam"):
-        self.inputs.append(text)
-        return TranslationOutput(f"தமிழ் {text}", source, target)
-
-
-def test_translation_job_locks_book_terms():
-    translator = _EchoTranslator()
-    result = run_translation_job(
-        pages=[{"page_number": 1, "text": "They read the Holy Quran and praise Allah every day."}],
-        source_lang="eng",
-        target_lang="tam",
-        translator=translator,
-        resume_from_recovery=False,
-        extra_glossary=TERMS,
-    )
-    text = result["translated_pages"][0]["translated_text"]
-    assert "அல்லாஹ்" in text and "திருக்குர்ஆன்" in text
-    assert not any("Allah" in t for t in translator.inputs if len(t.split()) > 3)
+    assert list(result["translated_regions"].values()) == ["ईश्वर दयालु है"]
