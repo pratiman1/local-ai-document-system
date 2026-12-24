@@ -35,7 +35,7 @@ import time
 import zipfile
 from pathlib import Path
 from services.file_naming import build_standard_output_filename
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 from xml.etree import ElementTree as ET
 
 import pymupdf
@@ -53,6 +53,7 @@ from exporters.layout_math import (
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.book_glossary import unify_terms
+from translation.script_guard import _TARGET_SCRIPT_RANGES, _in_ranges, _norm_lang
 from translation.batch_optimizer import (
     TranslationMemoryCache,
     compute_tm_key,
@@ -938,6 +939,113 @@ def _is_stacked_fraction(region: Dict[str, Any], graphics: Sequence[Dict[str, An
     )
 
 
+def _header_key(text: str) -> str:
+    """The same running header on every page, whatever page number is printed inside it."""
+    return re.sub(r"[\W\d_]+", " ", text).strip().casefold()
+
+
+def _running_header_keys(page_layouts: Sequence[Dict[str, Any]]) -> set:
+    """Short one-line texts that repeat in the top or bottom margin of at least three pages."""
+    pages_by_key: Dict[str, set] = {}
+    for pl in page_layouts:
+        for reg in pl.get("text_regions", []):
+            key = _header_key(str(reg.get("text") or ""))
+            if key and _is_margin_line(reg, float(pl["height"])):
+                pages_by_key.setdefault(key, set()).add(int(pl["page_number"]))
+    return {key for key, pages in pages_by_key.items() if len(pages) >= 3}
+
+
+def _is_margin_line(region: Dict[str, Any], page_height: float) -> bool:
+    text = str(region.get("text") or "").strip()
+    _, y0, _, y1 = region["bbox"]
+    return len(text) <= 90 and "\n" not in text and (y1 <= page_height * 0.13 or y0 >= page_height * 0.88)
+
+
+def _share_page_text(
+    page_text: str,
+    page_layout: Dict[str, Any],
+    header_keys: set,
+    header_translations: Dict[str, str],
+) -> Dict[str, str]:
+    """
+    Gives every text region of a page its part of the translated page text. "" keeps a region as printed.
+
+    Page text holds no running headers and often no page numbers. Counting their regions in shifts every
+    paragraph by one and puts a body sentence into the small header box, where it does not fit.
+    """
+    regions = page_layout.get("text_regions", [])
+    shares = {str(r["region_id"]): "" for r in regions}
+    paragraphs = [p.strip() for p in page_text.split("\n\n") if p.strip()]
+    lines = [p.strip() for p in page_text.splitlines() if p.strip()]
+
+    def source(region: Dict[str, Any]) -> str:
+        return str(region.get("text") or "").strip()
+
+    markers = {source(r) for r in regions if _PAGE_MARKER_RE.fullmatch(source(r))}
+    paragraphs = [p for p in paragraphs if p not in markers]
+    lines = [p for p in lines if p not in markers]
+    body = [
+        r for r in regions
+        if source(r) not in markers and not _is_stacked_fraction(r, page_layout.get("graphics", []))
+    ]
+    headers = [
+        r for r in body
+        if _is_margin_line(r, float(page_layout["height"])) and _header_key(source(r)) in header_keys
+    ]
+    if len(headers) < len(body):
+        for header in headers:
+            body.remove(header)
+            limit = max(40, 2 * len(source(header)))
+            at_top = header["bbox"][1] < float(page_layout["height"]) / 2.0
+            known = header_translations.get(_header_key(source(header)), "")
+            edge = lines[0 if at_top else -1] if len(lines) > 1 else ""
+            # Some pages do carry the translated header, as their first or last line.
+            if edge and (edge == known or (not known and len(edge) <= limit and edge[-1] not in ".!?।॥۔:,;")):
+                known = edge
+                for parts in (lines, paragraphs):
+                    if parts and parts[0 if at_top else -1] == edge:
+                        parts.pop(0 if at_top else -1)
+            shares[str(header["region_id"])] = known
+
+    if len(paragraphs) < len(body) and len(lines) > len(paragraphs):
+        paragraphs = lines
+    if len(paragraphs) != len(body):
+        # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is
+        # stamped on top of the lines around them.
+        body = [r for r in body if any(c.isalpha() for c in source(r))] or body
+        paragraphs = _split_text_by_region_size(paragraphs, [source(r) for r in body])
+    for region, text in zip(body, paragraphs):
+        shares[str(region["region_id"])] = text
+    return shares
+
+
+def _script_letters(text: str, target_lang: str) -> int:
+    spec = _TARGET_SCRIPT_RANGES.get(_norm_lang(target_lang))
+    if spec is None:
+        return sum(1 for c in text if c.isalnum())
+    return sum(1 for c in text if _in_ranges(ord(c), spec[1]))
+
+
+def find_pages_missing_text(
+    pdf_bytes: bytes,
+    text_by_page: Dict[int, str],
+    target_lang: str,
+    *,
+    skip_pages: Collection[int] = (),
+) -> List[int]:
+    """Pages of the finished PDF that hold clearly less translated text than was saved for them."""
+    missing: List[int] = []
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page_number, text in sorted(text_by_page.items()):
+            if page_number in skip_pages or not 1 <= page_number <= len(doc):
+                continue
+            expected = _script_letters(text, target_lang)
+            drawn = _script_letters(doc[page_number - 1].get_text("text"), target_lang)
+            if expected - drawn > max(20, expected * 0.05):
+                missing.append(page_number)
+    return missing
+
+
 def _split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequence[str]) -> List[str]:
     """
     Shares translated page text across regions in reading order, in proportion to how much source text
@@ -1306,6 +1414,13 @@ def export_exact_pdf_copy(
     # (either no live translator callback was supplied, or Step B hit its time budget).
     # CRITICAL: NEVER overwrite regions already translated into `region_map`!
     if text_by_page:
+        header_translations = {
+            _header_key(str(src)): str(tr).strip()
+            for p in translated_pages or []
+            for src, tr in (p.get("running_headers") or {}).items()
+            if str(tr).strip()
+        }
+        header_keys = _running_header_keys(page_layouts) | set(header_translations)
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
@@ -1319,28 +1434,9 @@ def export_exact_pdf_copy(
                 rid = str(regs[0]["region_id"])
                 region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
             else:
-                paras = [pr.strip() for pr in page_txt.split("\n\n") if pr.strip()]
-                if len(paras) < len(regs):
-                    lines_alt = [pr.strip() for pr in page_txt.splitlines() if pr.strip()]
-                    if len(lines_alt) > len(paras):
-                        paras = lines_alt
-                targets = regs
-                if len(paras) != len(regs):
-                    # Regions without a single letter (equation rules, bare numbers) get no share: "" leaves
-                    # them un-redacted and undrawn, so no prose is stamped on top of the lines around them.
-                    targets = [
-                        r for r in regs
-                        if any(c.isalpha() for c in str(r.get("text") or ""))
-                        and not _is_stacked_fraction(r, pl.get("graphics", []))
-                    ] or regs
-                    paras = _split_text_by_region_size(paras, [str(r.get("text") or "") for r in targets])
-                    for reg in regs:
-                        if str(reg["region_id"]) in missing_rids:
-                            region_map[str(reg["region_id"])] = ""
-                for r_idx, reg in enumerate(targets):
-                    rid = str(reg["region_id"])
-                    if rid in missing_rids:
-                        region_map[rid] = paras[r_idx]
+                shares = _share_page_text(page_txt, pl, header_keys, header_translations)
+                for rid in missing_rids:
+                    region_map[rid] = shares[rid]
 
     # Page numbers and list markers need no translation, and their boxes are often too narrow to redraw
     # them in, so they are left exactly as printed.
@@ -1469,6 +1565,31 @@ def export_exact_pdf_copy(
         from services.runtime_incident_store import record_runtime_incident as _rec_inc
         _rec_inc("exporters.universal_exact_exporter", "line_837", _sup_exc, severity="debug")
 
+    missing_text_pages = find_pages_missing_text(
+        final_pdf_bytes, text_by_page, target_lang, skip_pages=already_translated_photo_pages
+    )
+    if missing_text_pages:
+        pg_csv = ", ".join(str(p) for p in missing_text_pages)
+        missing_warning = f"⚠️ The PDF leaves out part of the saved translation on page(s) {pg_csv}. Do not publish it yet."
+        truncation_warning = f"{truncation_warning} {missing_warning}".strip()
+        truncated_pages_sorted = sorted({*truncated_pages_sorted, *missing_text_pages})
+        from services.runtime_incident_store import record_runtime_incident as _rec_missing_inc
+
+        _rec_missing_inc(
+            "exporters.universal_exact_exporter",
+            "exact_draft_missing_text",
+            RuntimeError(f"EXACT-DRAFT PDF is missing translated text on {len(missing_text_pages)} page(s)"),
+            context=f"tenant_id={tenant_id},doc_stem={doc_stem},target_lang={target_lang},pages={missing_text_pages}",
+            severity="error",
+        )
+
+    very_small_type_pages = list(rec.get("very_small_type_pages") or [])
+    if very_small_type_pages:
+        pg_csv = ", ".join(str(p) for p in very_small_type_pages)
+        truncation_warning = (
+            f"{truncation_warning} ⚠️ Some text on page(s) {pg_csv} only fits in very small type. Please check it."
+        ).strip()
+
     from translation.script_guard import audit_pdf_target_script
 
     script_audit = audit_pdf_target_script(final_pdf_bytes, target_lang)
@@ -1489,6 +1610,8 @@ def export_exact_pdf_copy(
         "translated_image_labels_count": translated_image_labels_count,
         "script_audit": script_audit,
         "truncated_pages": truncated_pages_sorted,
+        "missing_text_pages": missing_text_pages,
+        "very_small_type_pages": very_small_type_pages,
         "truncation_warning": truncation_warning,
     }
 

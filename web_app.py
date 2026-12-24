@@ -142,6 +142,7 @@ from services.book_quality_state import (
     PAGE_STATE_KEYS,
     describe_open_pages,
     mark_not_polished,
+    mark_pdf_problems,
     open_page_numbers,
     page_state,
     summarize_book_quality,
@@ -2195,8 +2196,10 @@ def run_multilang_processing_stages(
                     str(literary_polish_mode or "").strip().lower() == "publisher_transcreation"
                     or str(quality_mode or "").strip().lower() == "publisher_human"
                 )
+                _pdf_rebuilt_b = False
                 if _want_pub_trans and _pgs_b:
                     _pt_res = None
+                    _texts_in_pdf = [str(_p_b.get("translated_text") or "") for _p_b in _pgs_b]
                     try:
                         # Without this the screen keeps showing the last H100 message while the server works.
                         _emit(0.97, "GPU finished and released. Running AI polish on the server...", stage_num=5)
@@ -2232,7 +2235,8 @@ def run_multilang_processing_stages(
                                 Path(_draft_p),
                                 _json_pt.dumps(_ed_pl, ensure_ascii=False, indent=2).encode("utf-8"),
                             )
-                        if _deliv_p and _pgs_b:
+                        # The GPU server's PDF stays when the polish changed nothing.
+                        if _deliv_p and _texts_in_pdf != [str(_p_b.get("translated_text") or "") for _p_b in _pgs_b]:
                             _rb_art = render_job_final_pdf_from_pages(
                                 {
                                     "original_filename": original_filename or "document.pdf",
@@ -2247,6 +2251,18 @@ def run_multilang_processing_stages(
                             )
                             if _rb_art and _rb_art.get("bytes"):
                                 atomic_write_bytes(Path(_deliv_p), bytes(_rb_art["bytes"]))
+                                # What the worker reported describes the PDF that was just replaced.
+                                _deliv_meta = {
+                                    **_deliv_meta,
+                                    **{
+                                        k: _rb_art.get(k)
+                                        for k in (
+                                            "truncated_pages", "missing_text_pages", "very_small_type_pages",
+                                            "truncation_warning",
+                                        )
+                                    },
+                                }
+                                _pdf_rebuilt_b = True
                     except JobCancelledByUser:
                         raise
                     except Exception as _pt_exc:
@@ -2255,8 +2271,14 @@ def run_multilang_processing_stages(
                                 mark_not_polished(_pg_b)
                         from services.runtime_incident_store import record_runtime_incident as _rec_pt
                         _rec_pt("web_app", "post_handoff_publisher_transcreation", _pt_exc, context=f"{ctx.job_id}:{_tl_b}", severity="warning")
+                mark_pdf_problems(_pgs_b, _deliv_meta)
+                _record_pdf_state_in_draft(_draft_p, _deliv_meta)
                 _deliv_bytes = Path(_deliv_p).read_bytes() if _deliv_p and Path(_deliv_p).is_file() else b""
-                _trunc_b = list(_deliv_meta.get("truncated_pages") or _lrec.get("truncated_pages") or [])
+                _trunc_b = list(
+                    (_deliv_meta.get("truncated_pages") or [])
+                    if _pdf_rebuilt_b
+                    else (_deliv_meta.get("truncated_pages") or _lrec.get("truncated_pages") or [])
+                )
                 _trunc_w_b = str(_deliv_meta.get("truncation_warning") or "")
 
                 _exact_art_b = {
@@ -3408,6 +3430,8 @@ def run_multilang_processing_stages(
                         translated_regions_out = exact_res.get("translated_regions")
                         _trunc_pgs_ex = list(exact_res.get("truncated_pages") or [])
                         _trunc_warn_ex = str(exact_res.get("truncation_warning") or "")
+                        mark_pdf_problems(aligned_pages, exact_res)
+                        _record_pdf_state_in_draft(draft_saved_path, exact_res)
                         exact_copy_artifact = {
                             "filename": exact_saved_name,
                             "path": exact_saved_path,
@@ -11166,6 +11190,31 @@ def resolve_preferred_job_bundle_or_pages(
     return chosen_fallback
 
 
+def _record_pdf_state_in_draft(draft_path: str | Path, pdf_result: Dict[str, Any]) -> None:
+    """
+    Saves which pages of the new PDF lost text into the book's `*_editable.json`, so that the book counts as
+    not ready to publish after a restart too, and as ready again once a complete PDF replaces it.
+    """
+    import json as _json_state
+
+    path = Path(draft_path) if draft_path else None
+    if path is None or not path.is_file():
+        return
+    try:
+        draft = _json_state.loads(path.read_text(encoding="utf-8"))
+        pages = draft.get("pages") or []
+        before = [p.get("pdf_problem") for p in pages]
+        has_problem = mark_pdf_problems(pages, pdf_result)
+        if before == [p.get("pdf_problem") for p in pages]:
+            return
+        draft["step_human_polished"] = not has_problem and not open_page_numbers(pages)
+        atomic_write_bytes(path, _json_state.dumps(draft, ensure_ascii=False, indent=2).encode("utf-8"))
+    except Exception as exc:
+        from services.runtime_incident_store import record_runtime_incident
+
+        record_runtime_incident("web_app", "record_pdf_state_in_draft", exc, severity="warning")
+
+
 def render_job_final_pdf_from_pages(
     job: Dict[str, Any],
     pages: List[Dict[str, Any]],
@@ -12656,6 +12705,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _dest_dir.mkdir(parents=True, exist_ok=True)
             _dest_path = resolve_within(_dest_dir, _rendered["filename"])
             atomic_write_bytes(_dest_path, _rendered["bytes"])
+            mark_pdf_problems(_pgs, _rendered)
+            _record_pdf_state_in_draft(_dest_dir / f"{Path(_fn).stem}_{_lg}_editable.json", _rendered)
             if _durable_store is not None and jrec.get("id"):
                 try:
                     _durable_store.save_final_artifact(
@@ -16051,6 +16102,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     _dir_bl.mkdir(parents=True, exist_ok=True)
                                     _out_bl = resolve_within(_dir_bl, _rend_bl["filename"])
                                     atomic_write_bytes(_out_bl, _rend_bl["bytes"])
+                                    mark_pdf_problems(_pgs_bl, _rend_bl)
+                                    _record_pdf_state_in_draft(_dir_bl / f"{_stem_bl}_{_t_lg_bl}_editable.json", _rend_bl)
                                     if bg_runner.durable_store is not None:
                                         try:
                                             bg_runner.durable_store.save_final_artifact(
