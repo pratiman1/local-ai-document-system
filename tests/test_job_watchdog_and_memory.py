@@ -158,6 +158,22 @@ def test_slow_job_that_still_checks_for_stop_is_left_alone(runner, store, coordi
     assert _status(store, "hung") == "RUNNING"
 
 
+def test_a_quiet_job_keeps_its_saved_time_fresh(runner, store, coordinator, gate, monkeypatch):
+    _start_hung_job(runner, coordinator, gate)
+    before = store.get_job(**OWNER, job_id="hung")
+    time.sleep(1.1)
+    runner.sweep_stalled_work()
+    after = store.get_job(**OWNER, job_id="hung")
+    assert after["updated_at"] > before["updated_at"]
+    assert (after["status"], after["progress_percent"]) == (before["status"], before["progress_percent"])
+    # Once in five minutes is enough, and the mark must not keep a hung job alive.
+    time.sleep(1.1)
+    runner.sweep_stalled_work()
+    assert store.get_job(**OWNER, job_id="hung")["updated_at"] == after["updated_at"]
+    monkeypatch.setenv("LOCALAI_JOB_STALL_MINUTES", "0.0001")
+    assert runner.sweep_stalled_work()["stalled"] == ["hung"]
+
+
 def test_paused_job_is_not_treated_as_stalled(runner, coordinator, gate, monkeypatch):
     monkeypatch.setenv("LOCALAI_JOB_STALL_MINUTES", "30")
     _start_hung_job(runner, coordinator, gate)
