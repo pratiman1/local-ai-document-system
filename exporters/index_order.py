@@ -101,6 +101,23 @@ def _separate_lines(page_text: str) -> List[str]:
     return lines
 
 
+def _rejoin_wrapped(page_text: str) -> str:
+    """A translation that kept the printed line breaks: page numbers that run on join the line of their entry."""
+    lines: List[str] = []
+    for line in filter(None, (" ".join(ln.split()) for ln in page_text.splitlines())):
+        if lines and line[0].isdigit() and lines[-1].endswith((",", "\u060c")):
+            lines[-1] = f"{lines[-1]} {line}"
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _first_pages(line: str) -> Tuple[int, ...]:
+    """The first five page numbers of an entry, or none when it has fewer."""
+    numbers = re.findall(r"\d+", line)
+    return tuple(map(int, numbers[:5])) if len(numbers) >= 5 else ()
+
+
 def match_translations(entries: Sequence[IndexEntry], page_text: str) -> Tuple[List[str], str]:
     """
     The translation of each entry, found by its page numbers, and the text of the page that belongs to none.
@@ -119,10 +136,25 @@ def match_translations(entries: Sequence[IndexEntry], page_text: str) -> Tuple[L
 
     whole = [" ".join(ln.split()) for ln in page_text.splitlines() if ln.strip()]
     found, left = pair(whole)
-    if not all(found):
-        other, other_left = pair(_separate_lines(page_text))
+    for split in (_separate_lines(page_text), _separate_lines(_rejoin_wrapped(page_text))):
+        if all(found):
+            break
+        other, other_left = pair(split)
         if sum(map(bool, other)) > sum(map(bool, found)):
             found, left = other, other_left
+    for i, entry in enumerate(entries):
+        if found[i]:
+            continue
+        if not any(c.isalpha() for c in entry.text):
+            found[i] = entry.text  # page numbers only: they read the same in every language
+            continue
+        # A long entry that was divided in print but not in the translation: the same first pages name it.
+        start = _first_pages(entry.text)
+        same = [ln for ln in _separate_lines(_rejoin_wrapped(page_text)) if start and _first_pages(ln) == start]
+        if len(same) == 1:
+            found[i] = same[0]
+            if same[0] in left:
+                left.remove(same[0])
     for i, (entry, text) in enumerate(zip(entries, found)):
         # The numbers of the source are right, whatever the translation did to them.
         if text and number_run(text) != number_run(entry.text):
