@@ -22,6 +22,7 @@ import re
 import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+from extractors.hidden_text import visible_text
 from extractors.index_pages import read_index_page, without_index_lines
 from extractors.table_cells import TABLE_PLACE, TABLE_ROW, split_table_rows
 from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, JOINED_TYPE, OWN_TEXT
@@ -292,7 +293,7 @@ class BlockPreparer:
         width = p_rect.width
         height = p_rect.height
 
-        raw_dict = page.get_text("dict")
+        raw_dict = visible_text(page)
         text_blocks = [b for b in raw_dict.get("blocks", []) if b.get("type") == 0]
         index = read_index_page(raw_dict)
         if index:

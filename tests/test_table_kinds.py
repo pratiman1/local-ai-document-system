@@ -209,3 +209,21 @@ def test_page_header_above_a_table_is_no_row(tmp_path):
         page.insert_text((230, 110 + 16 * i), trade, fontsize=9)
     page.insert_textbox(pymupdf.Rect(60, 260, 400, 320), AFTER, fontsize=11)
     assert _table_cells(_units(doc, tmp_path))[:4] == ["Town", "Trade", "Delhi", "Paper"]
+
+
+def test_figures_beside_the_second_line_of_a_label_belong_to_the_same_row():
+    def row_block(y, *cells):
+        lines = [{"bbox": (x, y, x + 5 * len(t), y + 10), "spans": [{"text": t}]} for x, t in cells]
+        return {"type": 0, "bbox": (cells[0][0], y, lines[-1]["bbox"][2], y + 10), "lines": lines}
+
+    blocks = []
+    for i, name in enumerate(NAMES):
+        y, figures = 100 + 30 * i, [(200, str(311 + i)), (260, str(2 + i))]
+        if i == 2:
+            blocks += [row_block(y, (40, "3"), (70, name)), row_block(y + 12, (70, "and around"), *figures)]
+        else:
+            blocks.append(row_block(y, (40, str(i + 1)), (70, name), *figures))
+    rows = {}
+    for block in split_table_rows(blocks):
+        rows.setdefault(block.get(TABLE_ROW), []).append(" ".join(ln["spans"][0]["text"] for ln in block["lines"]))
+    assert ["3", "Jhansi and around", "313", "4"] in rows.values() and len(rows) == len(NAMES)

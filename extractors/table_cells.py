@@ -346,20 +346,23 @@ def _without_page_header(group: List[_Piece], pieces: Sequence[_Piece]) -> List[
 
 
 def _join_label_lines(rows: List[_Piece]) -> List[_Piece]:
-    """A line of its own in the first column that starts with a small letter ends the label of the row above it."""
+    """
+    Joins the two halves of a row whose label is printed in two lines. The second line starts with a small letter
+    below the first one, and the figures of the row may stand beside either of them.
+    """
     joined: List[_Piece] = []
     for row in rows:
-        cell = row.cells[0]
-        above = joined[-1] if joined else None
+        above, cell = joined[-1] if joined else None, row.cells[0]
         if (
             above is not None
-            and len(row.cells) == 1
-            and row.columns == [0]
-            and above.columns[0] == 0
+            and row.columns[0] in above.columns
+            and not set(row.columns[1:]) & set(above.columns)
             and _text(cell[0])[:1].islower()
-            and row.top - _bottom(above.cells[0]) < 0.6 * _height(cell[0])
+            and -2.0 < row.top - _bottom(above.cells[above.columns.index(row.columns[0])]) < 0.6 * _height(cell[0])
         ):
-            above.cells[0].extend(cell)
+            above.cells[above.columns.index(row.columns[0])].extend(cell)
+            cells = sorted(zip(above.columns + row.columns[1:], above.cells + row.cells[1:]), key=lambda pair: pair[0])
+            above.columns, above.cells = [at for at, _ in cells], [c for _, c in cells]
             row.joined = True
         else:
             joined.append(row)

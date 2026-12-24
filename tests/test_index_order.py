@@ -9,7 +9,7 @@ from exporters.index_matching import match_index
 from exporters.index_order import collation_key, find_index_pages
 from exporters.universal_exact_exporter import export_exact_pdf_copy
 from extractors.block_preparer import BlockPreparer
-from extractors.index_pages import read_index_page
+from extractors.index_pages import IndexEntry, read_index_page
 
 # English entry, level, Hindi
 ENTRIES = [
@@ -314,3 +314,17 @@ def test_same_page_numbers_that_nothing_tells_apart_are_reported():
     result, _ = _sorted_wrapped(blocks, 8)
 
     assert "may be exchanged" in result["truncation_warning"]
+
+
+def test_entry_whose_two_lines_were_translated_far_apart_is_whole_again():
+    def entry(*lines):
+        text = " ".join(lines)
+        return IndexEntry(**{**{f: getattr(sample, f) for f in sample.__dataclass_fields__}, "text": text,
+                             "lines": list(lines)})  # fmt: skip
+
+    sample = read_index_page(_wrapped_pdf(headers=False)[0].get_text("dict")).entries[0]
+    entries = [entry("canal, 7, 9."), entry("lamp makers and the keepers of the", "towers, 65."), entry("river, 12, 40.")]
+    text = "नहर, 7, 9।\nदीपक बनाने वाले और रखवाले\nनदी, 12, 40।\nमीनार, 65।"
+    match = match_index([(1, e) for e in entries], {1: text})
+    assert match.texts == ["नहर, 7, 9।", "दीपक बनाने वाले और रखवाले मीनार, 65।", "नदी, 12, 40।"]
+    assert match.rest[1] == []

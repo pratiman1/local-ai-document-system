@@ -8,6 +8,7 @@ Here those lines go back to the page they are printed on.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -65,11 +66,12 @@ def _cut_after(whole: str, own_text: str, share: float) -> Tuple[str, str]:
     words = whole.split()
     expected = share * len(words)
     left = Counter(_bare(word) for word in own_text.split())
+    last = {_bare(word) for word in own_text.split()[-6:]}
     score, best = 0.0, (float("-inf"), 0)
     for i, word in enumerate(words[:-1], start=1):
         known = left[_bare(word)] > 0
         left[_bare(word)] -= known
-        score += 1.0 if known else -0.6
+        score += (1.5 if _bare(word) in last else 1.0) if known else -0.5
         end = 1.5 if word[-1] in ".!?।॥۔" else 1.0 if word[-1] in ",;:،؛" else 0.0
         best = max(best, (score + end - 0.15 * abs(i - expected), i))
     return " ".join(words[: best[1]]), " ".join(words[best[1] :])
@@ -88,12 +90,22 @@ def _joined_part(text: str, units: Sequence[Unit], at: int) -> str:
     return _paragraph(shares, at)
 
 
-def _holds(text: str, passage: str) -> bool:
+def _word_weights(texts: Sequence[str]) -> Dict[str, float]:
+    """How much a word tells about a passage: little if it stands on every page of the book."""
+    pages = Counter(word for text in texts for word in {_bare(w) for w in text.split()})
+    return {word: math.log((len(texts) + 1) / count) for word, count in pages.items()}
+
+
+def _holds(text: str, passage: str, weights: Mapping[str, float]) -> bool:
     """Whether a part of a text says the same as a passage, perhaps in other words."""
     words, passage_words = [_bare(w) for w in text.split()], Counter(_bare(w) for w in passage.split())
-    size = sum(passage_words.values())
+    size, rare = sum(passage_words.values()), max(weights.values(), default=1.0)
+
+    def weight(counted: Counter) -> float:
+        return sum(n * weights.get(word, rare) for word, n in counted.items())
+
     return any(
-        sum((Counter(words[i : i + size + size // 4]) & passage_words).values()) >= _SAME_CONTENT * size
+        weight(Counter(words[i : i + size + size // 4]) & passage_words) >= _SAME_CONTENT * weight(passage_words)
         for i in range(0, max(1, len(words) - size + 1), max(1, size // 5))
     )
 
@@ -108,6 +120,7 @@ def restore_page_openings(
     """
     moved: List[int] = []
     from_draft: List[int] = []
+    weights = _word_weights([text for text in text_by_page.values() if text.strip()])
     units_of = {int(n): units for n, units in build_document_translation_units(doc)["pages"].items()}
     for number, units in sorted(units_of.items()):
         at: Optional[int] = next((i for i, u in enumerate(units) if (u.get("meta") or {}).get(CONTINUES_ON_PAGE)), None)
@@ -138,7 +151,7 @@ def restore_page_openings(
         rest = _cut_after(whole, polished, share)[1] if whole else ""
         # The first lines of the next page and the last ones of this page may hold it in other words.
         near = 2 * len(rest.split())
-        if rest and not _holds(" ".join(next_text.split()[:near]), rest) and not _holds(polished, rest):
+        if rest and not _holds(" ".join(next_text.split()[:near]), rest, weights) and not _holds(polished, rest, weights):
             text_by_page[following] = f"{rest}\n\n{next_text}"
             from_draft.append(following)
     return moved, from_draft

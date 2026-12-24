@@ -7,6 +7,7 @@ from typing import Any, List
 import pymupdf
 import pytest
 
+from extractors.hidden_text import visible_text
 from extractors.block_preparer import build_document_translation_units_from_path
 from exporters.universal_exact_exporter import (
     _find_running_headers,
@@ -234,3 +235,32 @@ def test_heading_at_the_top_of_a_page_is_not_taken_for_the_header():
     assert shares["t"] == "दीपकों के प्रकार" and shares["h"] == ""
     shares = _share_page_text(f"परिचय\n\nदीपकों के प्रकार\n\n{SENTENCE} {SENTENCE}", layout, {"h": "top"}, {}, {})
     assert shares["t"] == "दीपकों के प्रकार" and shares["h"] == "परिचय"
+
+
+def test_header_saved_below_a_restored_opening_is_not_drawn_as_text():
+    layout = {"page_number": 9, "text_regions": [
+        {"region_id": "h", "text": "The Lamps", "bbox": [60, 40, 120, 50], "font_size": 9.0},
+        {"region_id": "o", "text": REST + ".", "bbox": [60, 70, 380, 100], "font_size": 11.0},
+        {"region_id": "t", "text": "Kinds of rooms", "bbox": [60, 110, 160, 124], "font_size": 11.0},
+        {"region_id": "b", "text": OPEN + " " + REST + ".", "bbox": [60, 130, 380, 200], "font_size": 11.0},
+    ]}  # fmt: skip
+    text = f"{SENTENCE}\n\n{HEADER_HI}\n\nकमरों के प्रकार\n\n{SENTENCE} {SENTENCE}"
+    shares = _share_page_text(text, layout, {"h": "top"}, {}, {"the lamps": HEADER_HI})
+    assert shares == {"h": HEADER_HI, "o": SENTENCE, "t": "कमरों के प्रकार", "b": f"{SENTENCE} {SENTENCE}"}
+
+
+@pytest.mark.parametrize("box_on_top", [True, False])
+def test_text_under_a_white_box_stays_hidden(box_on_top):
+    doc = pymupdf.open()
+    page = doc.new_page(width=432, height=648)
+    draw = [
+        lambda: page.insert_text((36, 45), "Hidden header", fontsize=11),
+        lambda: page.draw_rect(pymupdf.Rect(25, 28, 400, 58), color=None, fill=(1, 1, 1)),
+    ]
+    for step in draw if box_on_top else reversed(draw):
+        step()
+    page.insert_textbox(pymupdf.Rect(36, 100, 380, 200), OPEN, fontsize=11)
+    text = page.parent.tobytes()
+    with pymupdf.open(stream=text) as saved:
+        words = str(visible_text(saved[0]))
+    assert ("Hidden header" in words) != box_on_top and "manager" in words

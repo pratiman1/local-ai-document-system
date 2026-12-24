@@ -5,7 +5,7 @@ from __future__ import annotations
 import pymupdf
 
 from exporters.page_openings import restore_page_openings
-from exporters.text_sharing import align_with_regions, share_among_regions, split_text_by_region_size
+from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, split_text_by_region_size
 from extractors.block_preparer import build_document_translation_units
 from extractors.table_cells import TABLE_ROW
 
@@ -136,3 +136,12 @@ def test_a_narrow_heading_is_no_margin_note_but_a_text_beside_the_page_is():
     kinds = {u["english_text"]: u["block_type"] for u in units}
     assert kinds["Lamps burn"] == "side_box" and kinds["Reading rooms"] != "side_box"
     assert [u["english_text"] for u in units].index("Reading rooms") == 1
+
+
+def test_table_rows_are_paired_by_their_figures_when_the_heading_has_other_cells():
+    rows = [["Points", "for each lamp"], ["1", "Oil", "42"], ["2", "Wick", "7"], ["3", "Glass", "19"]]
+    regions = [[_region(f"{r}{c}", t, 100 + 20 * r, **{TABLE_ROW: r}) for c, t in enumerate(row)] for r, row in enumerate(rows)]
+    text = [["बिंदु | हर | दीपक के लिए"], ["1 | तेल | 42"], ["2 | बत्ती | 7"], ["3 | काँच | 19"], ["अंत"]]
+    shares, left = share_table_rows(text, regions)
+    assert [shares[f"{r}1"] for r in (1, 2, 3)] == ["तेल", "बत्ती", "काँच"]
+    assert f"{shares['00']} {shares['01']}" == "बिंदु हर दीपक के लिए" and left == [["अंत"]]

@@ -1255,6 +1255,14 @@ def _share_page_text(
         known = _header_translation(header_translations, source)
         learned = _header_translation(learned_headers, source)
         at = 0 if running_headers[rid] == "top" else -1
+        wording = known or learned
+        if wording and running_headers[rid] == "top":
+            # Lines that were given back to the top of the page stand above a header that was saved with its text.
+            for i, block in enumerate(blocks[1:3], start=1):
+                if len(block) == 1 and _likeness(_without_page_number(block[0], source), wording) >= 0.8:
+                    if not any(_translation_key(str(r.get("text") or "")) == _translation_key(source) for r in body):
+                        blocks = [*blocks[:i], *blocks[i + 1 :]]
+                    break
         line = _header_line(blocks, running_headers[rid], source) if blocks else ""
         if line and _translation_key(line) == _translation_key(source):
             # The header was left untranslated in the page text: it is dropped, not drawn as a body paragraph.

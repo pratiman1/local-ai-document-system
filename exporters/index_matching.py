@@ -13,6 +13,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from itertools import permutations
+from statistics import median
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from extractors.index_pages import IndexEntry, heading_of, number_run
@@ -131,6 +132,7 @@ def match_index(entries: Sequence[Tuple[int, IndexEntry]], text_by_page: Dict[in
     doubtful = _settle_same_numbers(entries, lines, found)
 
     texts = [_entry_text(entry, lines, at) for (_, entry), at in zip(entries, found)]
+    _add_separated_halves(entries, lines, found, texts)
     # Page numbers that run over from another page read the same in every language.
     texts = [text or ("" if any(map(str.isalpha, e.text)) else e.text) for text, (_, e) in zip(texts, entries)]
     rest: Dict[int, List[str]] = {page: [] for page in pages}
@@ -271,6 +273,26 @@ def _entry_text(entry: IndexEntry, lines: List[_Line], at: Optional[int]) -> str
     # The numbers of the source are right, whatever the translation did to them.
     tail = entry.text[len(entry.heading) :]
     return heading_of(text) + tail if heading_of(text) and not any(c.isalpha() for c in tail) else ""
+
+
+def _add_separated_halves(
+    entries: Sequence[Tuple[int, IndexEntry]], lines: List[_Line], found: Sequence[Optional[int]], texts: List[str]
+) -> None:
+    """An entry in two printed lines may have been translated as two, which then stand far apart on the page."""
+    ratios = [len(heading_of(t)) / len(e.heading) for t, (_, e) in zip(texts, entries) if t and e.heading]
+    scale = median(ratios) if ratios else 1.0
+    for i, (page, entry) in enumerate(entries):
+        expected = scale * len(entry.heading)
+        if not texts[i] or len(entry.lines) < 2 or number_run(entry.lines[0]):
+            continue
+        if len(heading_of(texts[i])) > 0.6 * expected:
+            continue
+        free = [ln for ln in lines if ln.page == page and not ln.used and ln.has_words and not ln.numbers]
+        missing = expected - len(heading_of(texts[i]))
+        fitting = [ln for ln in free if 0.5 * missing <= len(ln.text) <= 2.0 * missing]
+        if len(fitting) == 1:
+            texts[i] = f"{fitting[0].text} {texts[i]}"
+            fitting[0].used = True
 
 
 def settle_with_translation(

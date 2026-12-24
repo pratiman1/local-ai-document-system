@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
+from extractors.hidden_text import visible_text
 from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
 from ocr.paragraph_structure import extract_paragraphs, is_mostly_bold
 
@@ -331,7 +332,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     """Fast-path (< 15 ms/page) deterministic extraction of text blocks + graphic obstacles."""
     page_w = round(float(page.rect.width), 2)
     page_h = round(float(page.rect.height), 2)
-    raw_dict = page.get_text("dict")
+    raw_dict = visible_text(page)
     raw_dict["blocks"] = split_table_rows(raw_dict.get("blocks", []))
     text_regions: List[Dict[str, Any]] = []
     formula_obstacles: List[Dict[str, Any]] = []

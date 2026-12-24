@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from difflib import SequenceMatcher
 from typing import Any, Dict, List, Sequence, Tuple
 
 from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
@@ -281,27 +282,61 @@ def _divide_words(words: List[str], sizes: Sequence[int]) -> List[str]:
     return [" ".join(part) for part in parts]
 
 
+def _cells_of(line: str) -> List[str]:
+    return [cell.strip() for cell in line.split(CELL_SEPARATOR.strip())]
+
+
 def share_table_rows(
-    blocks: List[List[str]], rows: List[List[Dict[str, Any]]]
+    blocks: List[List[str]], rows: List[List[Region]]
 ) -> Tuple[Dict[str, str], List[List[str]]]:
     """
-    Puts each cell of the page text into its own cell of the page, and returns the text that is left. If the
-    rows do not match, for example after an edit, the cells go back into the text as ordinary pieces.
+    Puts each cell of the page text into its own cell of the page, and returns the text that is left. If too few
+    rows match, for example after an edit, the cells go back into the text as ordinary pieces.
     """
-
-    def split(line: str) -> List[str]:
-        return [cell.strip() for cell in line.split(CELL_SEPARATOR.strip())]
-
     if not rows:
         return {}, blocks
-    text_rows = [split(line) for block in blocks for line in block if CELL_SEPARATOR in line]
-    if [len(row) for row in text_rows] != [len(row) for row in rows]:
-        return {}, [[" ".join(split(line)) if CELL_SEPARATOR in line else line for line in block] for block in blocks]
-    shares = {
-        # Numbers stay as printed.
-        str(region["region_id"]): cell if any(c.isalpha() for c in str(region.get("text") or "")) else ""
-        for row, text_row in zip(rows, text_rows)
-        for region, cell in zip(row, text_row)
-    }
-    left = [[line for line in block if CELL_SEPARATOR not in line] for block in blocks]
+    text_rows = [_cells_of(line) for block in blocks for line in block if CELL_SEPARATOR in line]
+    pairs = _pair_rows(text_rows, rows)
+    if sum(len(text_rows[a]) == len(rows[b]) for a, b in pairs) < 0.5 * max(len(rows), len(text_rows)):
+        pairs = []
+    shares: Dict[str, str] = {}
+    for a, b in pairs:
+        cells, row = text_rows[a], rows[b]
+        if len(cells) != len(row):
+            # A heading that was read with other cells than those of the page.
+            worded = [r for r in row if any(map(str.isalpha, _source(r)))]
+            divided = _divide_words(" ".join(cells).split(), [len(_source(r)) for r in worded])
+            shares.update({str(r["region_id"]): "" for r in row})
+            shares.update({str(r["region_id"]): part for r, part in zip(worded, divided)})
+            continue
+        for region, cell in zip(row, cells):
+            # Numbers stay as printed.
+            shares[str(region["region_id"])] = cell if any(map(str.isalpha, _source(region))) else ""
+    placed, at, left = {a for a, _ in pairs}, -1, []
+    for block in blocks:
+        lines = []
+        for line in block:
+            if CELL_SEPARATOR in line:
+                at += 1
+                if at in placed:
+                    continue
+                line = " ".join(_cells_of(line))
+            lines.append(line)
+        left.append(lines)
     return shares, [block for block in left if block]
+
+
+def _pair_rows(text_rows: Sequence[Sequence[str]], rows: Sequence[Sequence[Region]]) -> List[Tuple[int, int]]:
+    """The rows of the page text with those of the page, in order: by their numbers of cells and their figures."""
+    if [len(row) for row in text_rows] == [len(row) for row in rows]:
+        return [(i, i) for i in range(len(rows))]
+
+    def key(cells: Sequence[str]) -> Tuple[int, Tuple[str, ...]]:
+        return len(cells), tuple(cell for cell in cells if not any(map(str.isalpha, cell)))
+
+    matcher = SequenceMatcher(None, [key(r) for r in text_rows], [key([_source(c).strip() for c in r]) for r in rows], False)
+    pairs: List[Tuple[int, int]] = []
+    for _, a0, a1, b0, b1 in matcher.get_opcodes():
+        if a1 - a0 == b1 - b0:
+            pairs += zip(range(a0, a1), range(b0, b1))
+    return pairs
