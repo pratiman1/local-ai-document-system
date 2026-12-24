@@ -22,6 +22,7 @@ import re
 import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+from extractors.table_cells import TABLE_PLACE, TABLE_ROW, split_table_rows
 from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, JOINED_TYPE, OWN_TEXT
 
 
@@ -31,7 +32,7 @@ SIDEBOX_LABELS = {
 
 
 # Raised when saved units can no longer be read as they are, so that they are built again.
-UNIT_FORMAT = 3
+UNIT_FORMAT = 4
 
 
 @dataclass
@@ -291,7 +292,7 @@ class BlockPreparer:
         height = p_rect.height
 
         raw_dict = page.get_text("dict")
-        raw_blocks = [b for b in raw_dict.get("blocks", []) if b.get("type") == 0]
+        raw_blocks = split_table_rows([b for b in raw_dict.get("blocks", []) if b.get("type") == 0])
 
         prepared_blocks: List[PreparedBlock] = []
         order = 1
@@ -329,6 +330,20 @@ class BlockPreparer:
             line_texts_raw = [_join_line_spans(l.get("spans", [])).strip() for l in lines]
             raw_text = "\n".join(lt for lt in line_texts_raw if lt).strip()
             if not raw_text:
+                continue
+
+            if TABLE_ROW in b:
+                body_blocks.append({
+                    "raw_block": b,
+                    "bbox": bbox,
+                    "rect": rect,
+                    "lines": lines,
+                    "avg_fs": avg_fs,
+                    "is_bold": is_bold,
+                    "raw_text": raw_text,
+                    TABLE_ROW: b[TABLE_ROW],
+                    TABLE_PLACE: b[TABLE_PLACE],
+                })
                 continue
 
             # -------------------------------------------------------------
@@ -483,7 +498,13 @@ class BlockPreparer:
         # -------------------------------------------------------------
         # Process Body Blocks (Headings, Paragraphs, Bullets, TOC, MCQs)
         # -------------------------------------------------------------
-        body_blocks.sort(key=lambda b: (round(b["rect"].y0 / 15.0), b["rect"].x0))
+        def _reading_order(b: Dict[str, Any]) -> Tuple[float, ...]:
+            if TABLE_ROW in b:
+                top, left = b[TABLE_PLACE]
+                return (round(top / 15.0), left, b[TABLE_ROW], b["rect"].x0)
+            return (round(b["rect"].y0 / 15.0), b["rect"].x0, 0, 0)
+
+        body_blocks.sort(key=_reading_order)
 
         # Merge standalone list-marker blocks (e.g. "1." in its own block) with adjacent same-row text block
         merged_body_blocks: List[Dict[str, Any]] = []
@@ -494,6 +515,7 @@ class BlockPreparer:
             m_standalone = _match_list_line_start(cur_rt)
             if (
                 m_standalone is not None
+                and TABLE_ROW not in cur_b
                 and m_standalone[1] == ""
                 and (b_idx + 1) < len(body_blocks)
             ):
@@ -525,6 +547,21 @@ class BlockPreparer:
             bbox = bb["bbox"]
             avg_fs = bb["avg_fs"]
             is_bold = bb["is_bold"]
+
+            if TABLE_ROW in bb:
+                prepared_blocks.append(PreparedBlock(
+                    type="table_cell",
+                    text=clean_block_text(raw_text),
+                    page=page_number,
+                    bbox=list(bbox),
+                    font_size=avg_fs,
+                    is_bold=is_bold,
+                    order=order,
+                    is_translatable=any(c.isalpha() for c in raw_text),
+                    meta={TABLE_ROW: bb[TABLE_ROW]},
+                ))
+                order += 1
+                continue
 
             # A. Table of Contents Line Processing
             if is_toc:
@@ -1010,7 +1047,7 @@ def _mark_running_headers(doc_blocks: Dict[int, List[PreparedBlock]]) -> None:
     paragraph nor left inside the page text. A line is one when it repeats on three pages at one height, or
     when it stands at that height in the same type size (the header of a short chapter may appear once).
     """
-    not_header = ("page_number", "side_box", "side_box_label")
+    not_header = ("page_number", "side_box", "side_box_label", "table_cell")
     edges: List[Tuple[str, int, PreparedBlock]] = []
     for page, blocks in doc_blocks.items():
         worded = [b for b in blocks if b.type not in not_header and any(c.isalpha() for c in b.text)]
@@ -1080,7 +1117,7 @@ def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_p
         following = next(
             (b for b in doc_blocks.get(p_num + 1, []) if b.is_translatable and b.type not in not_body), None
         )
-        if last is None or following is None or following.type == "heading":
+        if last is None or following is None or following.type in ("heading", "table_cell") or last.type == "table_cell":
             continue
         last_text, next_text = last.text.strip(), following.text.strip()
         ends_mid_sentence = bool(re.search(r"[a-zA-Z0-9,\s\-]$", last_text))

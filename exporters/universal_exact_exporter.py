@@ -52,6 +52,7 @@ from exporters.layout_math import (
     is_rtl_language,
     reconstruct_pdf_deterministic,
 )
+from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.book_glossary import unify_terms
@@ -956,7 +957,7 @@ def _edge_lines(page_layout: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]
     Measured from the text and not from the paper edge, because margins differ a lot between books.
     """
     regions = [r for r in page_layout.get("text_regions", []) if str(r.get("text") or "").strip()]
-    worded = [r for r in regions if not _is_page_marker(r)]
+    worded = [r for r in regions if not _is_page_marker(r) and TABLE_ROW not in r]
     if len(worded) < 2:
         return []
     top = min(r["bbox"][1] for r in worded)
@@ -1149,13 +1150,80 @@ def _share_page_text(
             translation = "   ".join([*numbers, translation] if number_leads else [translation, *numbers])
         shares[rid] = translation
 
+    rows: Dict[int, List[Dict[str, Any]]] = {}
+    for reg in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], r["bbox"][0])):
+        rows.setdefault(reg[TABLE_ROW], []).append(reg)
+    table_shares, blocks = _share_table_rows(blocks, list(rows.values()))
+    shares.update(table_shares)
+    body = [r for r in body if str(r["region_id"]) not in table_shares]
+
     # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is stamped
     # on top of the lines around them.
     body = [r for r in body if any(c.isalpha() for c in str(r.get("text") or ""))] or body
     paragraphs = ["\n".join(block) for block in blocks]
-    for region, text in zip(body, _split_text_by_region_size(paragraphs, [str(r.get("text") or "") for r in body])):
-        shares[str(region["region_id"])] = text
+    # Older translations hold a table row as one paragraph, so its cells first share a part and then divide it.
+    # Cells without letters stay as printed, so their numbers are taken out of that part.
+    units: List[List[Dict[str, Any]]] = []
+    for reg in body:
+        if TABLE_ROW in reg and units and units[-1][0].get(TABLE_ROW) == reg[TABLE_ROW]:
+            units[-1].append(reg)
+        else:
+            units.append([reg])
+    sizes = [" ".join(str(r.get("text") or "") for r in unit) for unit in units]
+    for unit, text in zip(units, _split_text_by_region_size(paragraphs, sizes)):
+        parts = [text]
+        if TABLE_ROW in unit[0]:
+            printed = Counter(
+                str(r.get("text") or "").strip() for r in rows[unit[0][TABLE_ROW]] if all(r is not cell for cell in unit)
+            )
+            words = []
+            for word in text.split():
+                if printed[word] > 0:
+                    printed[word] -= 1
+                else:
+                    words.append(word)
+            parts = _divide_words(words, [len(str(r.get("text") or "")) for r in unit])
+        for region, part in zip(unit, parts):
+            shares[str(region["region_id"])] = part
     return shares
+
+
+def _divide_words(words: List[str], sizes: Sequence[int]) -> List[str]:
+    """Deals the words out in order, in proportion to the sizes."""
+    parts: List[List[str]] = [[] for _ in sizes]
+    ends = [sum(sizes[: i + 1]) / max(1, sum(sizes)) for i in range(len(sizes))]
+    length, done = sum(len(w) for w in words), 0
+    for word in words:
+        middle = (done + len(word) / 2) / max(1, length)
+        parts[next((i for i, end in enumerate(ends) if middle <= end), len(sizes) - 1)].append(word)
+        done += len(word)
+    return [" ".join(part) for part in parts]
+
+
+def _share_table_rows(
+    blocks: List[List[str]], rows: List[List[Dict[str, Any]]]
+) -> Tuple[Dict[str, str], List[List[str]]]:
+    """
+    Puts each cell of the page text into its own cell of the page, and returns the text that is left. If the
+    rows do not match, for example after an edit, the cells go back into the text as ordinary pieces.
+    """
+
+    def split(line: str) -> List[str]:
+        return [cell.strip() for cell in line.split(CELL_SEPARATOR.strip())]
+
+    if not rows:
+        return {}, blocks
+    text_rows = [split(line) for block in blocks for line in block if CELL_SEPARATOR in line]
+    if [len(row) for row in text_rows] != [len(row) for row in rows]:
+        return {}, [[" ".join(split(line)) if CELL_SEPARATOR in line else line for line in block] for block in blocks]
+    shares = {
+        # Numbers stay as printed.
+        str(region["region_id"]): cell if any(c.isalpha() for c in str(region.get("text") or "")) else ""
+        for row, text_row in zip(rows, text_rows)
+        for region, cell in zip(row, text_row)
+    }
+    left = [[line for line in block if CELL_SEPARATOR not in line] for block in blocks]
+    return shares, [block for block in left if block]
 
 
 def _script_letters(text: str, target_lang: str) -> int:

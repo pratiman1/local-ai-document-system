@@ -9,6 +9,7 @@ the text that is printed on them.
 from __future__ import annotations
 
 import re
+from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 # The rest of a paragraph that was joined to the page before. Its unit keeps the place on the page.
@@ -30,11 +31,18 @@ def page_text_from_units(units: Sequence[Dict[str, Any]]) -> str:
     """Page text without running headers, page numbers and the rest of a paragraph from the page before."""
     parts: List[str] = []
     headers: List[str] = []
+    row: Any = None
     for unit in units:
         text = (unit.get("translated_text") or unit.get("hindi_text") or unit.get("english_text", "")).strip()
         block_type = unit.get("block_type")
         if not text or block_type in ("page_number", CONTINUATION):
             continue
+        previous_row, row = row, (unit.get("meta") or {}).get(TABLE_ROW)
+        if row is not None:
+            text = " ".join(text.replace("|", "/").split())
+            if row == previous_row:
+                parts[-1] += CELL_SEPARATOR + text
+                continue
         if block_type == "header":
             headers.append(text)
         elif block_type == "bullet_item":
