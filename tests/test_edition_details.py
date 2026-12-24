@@ -145,3 +145,14 @@ def test_form_and_print_file(tmp_path):
     made = app.session_state["k_print_file"][1]
     with pymupdf.open(stream=made.pdf_bytes) as doc:
         assert "ISBN 978-0-306-40615-7" in doc[1].get_text()
+
+
+def test_title_in_an_indian_script_can_be_searched():
+    from services.edition_store import Edition
+
+    edition = Edition(title="पुस्तकों का वर्गीकरण", publisher="हिन्दी प्रकाशन", year="2026", copyright_holder="हिन्दी न्यास",
+                      rights="All rights reserved.")  # fmt: skip
+    with pymupdf.open(stream=add_edition_to_pdf(_book(), edition, language="hin", replace_page=2)) as doc:
+        text = " ".join(doc[1].get_text().split())
+        for part in ("पुस्तकों का वर्गीकरण", "Published by हिन्दी प्रकाशन", "© हिन्दी न्यास", "All rights reserved."):
+            assert part in text, text
