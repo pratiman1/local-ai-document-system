@@ -123,6 +123,12 @@ from services.auth_db import (
     get_default_auth_db_path,
     require_admin,
 )
+from services.ai_model_catalog import (
+    DEFAULT_FRONTIER_LITERARY_MODEL,
+    DEFAULT_PROOFREADER_MODEL,
+    FRONTIER_LITERARY_MODELS,
+    LITERARY_MODEL_LABELS,
+)
 from services.background_job_runner import BackgroundJobRunner, get_default_background_job_runner
 from services.book_quality_state import (
     describe_open_pages,
@@ -2145,12 +2151,11 @@ def run_multilang_processing_stages(
                     _pt_res = None
                     try:
                         from services.publishing_pipeline import (
-                            DEFAULT_FRONTIER_LITERARY_MODEL as _DEF_FR_M,
                             apply_polish_result_to_payload as _apply_polish_result,
                             run_literary_copy_editor_pass as _run_pub_trans,
                         )
                         from services.terminology_store import get_terminology_store as _get_ts_b
-                        _fr_model = str(frontier_literary_model or "").strip() or _DEF_FR_M
+                        _fr_model = str(frontier_literary_model or "").strip() or DEFAULT_FRONTIER_LITERARY_MODEL
                         _ts_b = _get_ts_b(storage_manager.base_dir / "book_terminology.db")
                         _gloss_b = _ts_b.export_approved_glossary(
                             tenant_id=ctx.tenant_id,
@@ -2167,6 +2172,7 @@ def run_multilang_processing_stages(
                             domain_profile=domain_profile,
                             glossary=_gloss_b,
                             max_workers=10,
+                            proofreader_model=DEFAULT_PROOFREADER_MODEL,
                         )
                         _pgs_b = list(_pt_res.get("pages") or _pgs_b)
                         # The worker scored the draft before this polish ran, so its summary is out of date.
@@ -5965,7 +5971,7 @@ def _render_word_studio_tab(
         _sd = _scard["steps_done"]
         _steps_done_n = sum(1 for v in _sd.values() if v)
         _default_studio_ai_m = (
-            str(st.session_state.get("sidebar_frontier_literary_model") or _rts_top_sum.get("do_polish_model") or "qwen3.8-max")
+            str(st.session_state.get("sidebar_frontier_literary_model") or _rts_top_sum.get("do_polish_model") or DEFAULT_FRONTIER_LITERARY_MODEL)
             if isinstance(_rts_top_sum, dict) and _rts_top_sum.get("do_inference_configured")
             else "qwen2.5:1.5b-instruct"
         )
@@ -11707,25 +11713,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
             help="Publisher Human-Translated runs H100 Pass-1 first, auto-destroys the H100 ($0/hr), then runs Gate-0 verified formal literary transcreation on Node 1 CPU.",
         )
         if literary_polish_mode in ("publisher_transcreation", "all_pages", "smart_flagged"):
-            _frontier_opts = [
-                "qwen3.8-max",
-                "anthropic-claude-4.6-sonnet",
-                "openai-gpt-4.1",
-                "deepseek-v4-pro-0813",
-                "llama3.3-70b-instruct",
-            ]
             st.selectbox(
                 "✍️ Frontier Literary Model",
-                options=_frontier_opts,
+                options=list(FRONTIER_LITERARY_MODELS),
                 index=0,
                 key="sidebar_frontier_literary_model",
-                format_func=lambda mid: {
-                    "qwen3.8-max": "qwen3.8-max (Recommended · Fast Formal Publisher)",
-                    "anthropic-claude-4.6-sonnet": "anthropic-claude-4.6-sonnet (VIP Literary Prose)",
-                    "openai-gpt-4.1": "openai-gpt-4.1 (Fast General)",
-                    "deepseek-v4-pro-0813": "deepseek-v4-pro-0813 (Budget)",
-                    "llama3.3-70b-instruct": "llama3.3-70b-instruct (Legacy Fallback)",
-                }.get(mid, mid),
+                format_func=lambda mid: LITERARY_MODEL_LABELS.get(mid, mid),
                 help="Select the literary writer model used for Publisher Human-Translated transcreation and Studio AI rework.",
             )
 
@@ -13607,7 +13600,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 "max_workers": int(selected_max_workers),
                                 "preferred_output_format": preferred_output_format,
                                 "literary_polish_mode": literary_polish_mode,
-                                "frontier_literary_model": str(st.session_state.get("sidebar_frontier_literary_model") or "qwen3.8-max"),
+                                "frontier_literary_model": str(st.session_state.get("sidebar_frontier_literary_model") or DEFAULT_FRONTIER_LITERARY_MODEL),
                                 "translate_images": bool(translate_images),
                                 "quality_mode": _bg_q_mode,
                                 "tone_profile": _bg_tone,

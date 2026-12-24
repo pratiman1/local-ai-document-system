@@ -74,7 +74,7 @@ def test_front_matter_guard_repairs_dropcaps_toc_imprint_and_preambles() -> None
 
 
 def test_publisher_transcreation_polishes_all_unlocked_and_allows_sentence_merge() -> None:
-    assert DEFAULT_FRONTIER_LITERARY_MODEL == "qwen3.8-max"
+    assert DEFAULT_FRONTIER_LITERARY_MODEL == "openai-gpt-6.2-sol"
     assert "anthropic-claude-4.6-sonnet" in FRONTIER_LITERARY_MODELS
 
     prompt = build_publisher_transcreation_prompt("hin", source_lang="eng")
@@ -183,8 +183,8 @@ def test_model_priority_and_web_app_ui_wiring() -> None:
     web_src = Path("web_app.py").read_text(encoding="utf-8")
     assert '"publisher_transcreation"' in web_src
     assert '"sidebar_frontier_literary_model"' in web_src
-    assert '"anthropic-claude-4.6-sonnet"' in web_src
-    assert '"qwen3.8-max"' in web_src
+    assert "options=list(FRONTIER_LITERARY_MODELS)" in web_src
+    assert {"openai-gpt-6.2-sol", "qwen3.8-max", "anthropic-claude-4.6-sonnet"} <= set(FRONTIER_LITERARY_MODELS)
     # Anti-regression: single final-PDF rebuild door invariant
     assert web_src.count("build_universal_exact_copy(") == 2
 

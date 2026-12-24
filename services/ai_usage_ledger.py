@@ -49,6 +49,17 @@ MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float]] = {
     "mistral-nemo-instruct-2407": (0.30, 0.30),
     "qwen3-32b": (0.40, 0.80),
     "anthropic-claude-3.5-sonnet": (3.00, 15.00),
+    # docs.digitalocean.com/products/inference/details/pricing, December 2026
+    "openai-gpt-6.2-sol": (2.00, 10.00),
+    "openai-gpt-6-1-sol": (2.00, 10.00),
+    "openai-gpt-6.1-terra": (1.00, 5.00),
+    "openai-gpt-6-luna": (0.10, 0.50),
+    "openai-gpt-4.1": (2.00, 8.00),
+    "anthropic-claude-opus-5.5": (4.00, 20.00),
+    "anthropic-claude-sonnet-5.5": (2.00, 10.00),
+    "anthropic-claude-4.6-sonnet": (3.00, 15.00),
+    "qwen3.8-max": (2.00, 6.00),
+    "deepseek-v4-pro-0813": (1.32, 3.96),
     # External cloud fallbacks
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),

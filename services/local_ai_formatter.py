@@ -414,10 +414,12 @@ def _call_local_chat_completion_with_reason(
     timeout: Optional[float] = None,
     temperature: float = 0.1,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+    cloud_only: bool = False,
 ) -> Tuple[Optional[str], str]:
     """
     Calls the admin-configured loopback OpenAI-compatible `/chat/completions` endpoint
     (or injected `transport_fn` in tests). Returns `(content_or_none, failure_reason)`.
+    `cloud_only=True` fails instead of answering with a small local model.
     """
     _core_body = (user_prompt or "").split("<page_to_polish>")[-1]
     max_tok_cap = min(2400, max(320, int(len(_core_body) * 1.35) + 128))
@@ -466,12 +468,15 @@ def _call_local_chat_completion_with_reason(
                     preferred_model=pref_m,
                     prefer_do_inference=bool(do_cfg.get("configured")),
                     timeout=eff_timeout,
+                    **({"allow_local": False} if cloud_only else {}),
                 )
                 if not vres.get("used_fallback") and vres.get("text"):
                     return str(vres["text"]).strip(), ""
                 cloud_reason = str(vres.get("fallback_reason") or "")
         except Exception as exc:
             cloud_reason = type(exc).__name__
+    if cloud_only:
+        return None, f"cloud AI: {cloud_reason or 'not configured'}"
 
     url = validate_local_llm_url(base_url) if base_url is not None else get_configured_local_llm_url()
     if not url:
@@ -502,6 +507,8 @@ def _call_local_chat_completion_with_reason(
             data = json.loads(raw)
             choices = data.get("choices") or []
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason") == "length":
+                    return _local_failure("Local LLM reply was cut off at the length limit.")
                 msg = choices[0].get("message") or {}
                 content = msg.get("content")
                 if isinstance(content, str) and content.strip():

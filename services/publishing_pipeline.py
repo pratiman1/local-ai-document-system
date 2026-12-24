@@ -35,21 +35,16 @@ logger = logging.getLogger(__name__)
 
 from config.language_profiles import get_language_profile
 from config.languages import SUPPORTED_LANGUAGES
-from services.book_quality_state import mark_not_polished, mark_polished, summarize_book_quality
+from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL, FRONTIER_LITERARY_MODELS  # noqa: F401
+from services.book_proofreader import ProofreadResult, proofread_pages
+from services.book_quality_state import mark_not_polished, mark_polished, mark_proofread, summarize_book_quality
 from services.front_matter_guard import (
     postclean_front_matter_translation,
     preclean_front_matter_source,
 )
 
-FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
-    "qwen3.8-max",
-    "anthropic-claude-4.6-sonnet",
-    "anthropic-claude-sonnet-5.5",
-    "openai-gpt-4.1",
-    "deepseek-v4-pro-0813",
-    "llama3.3-70b-instruct",
-)
-DEFAULT_FRONTIER_LITERARY_MODEL = "qwen3.8-max"
+# A full page takes a frontier model longer than the 45 s that suits short local requests.
+FRONTIER_TIMEOUT_SECONDS = 180.0
 PROVIDER_FAILURE_LIMIT = 8
 
 
@@ -591,6 +586,7 @@ def run_literary_copy_editor_pass(
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     max_workers: Optional[int] = None,
+    proofreader_model: str = "",
 ) -> Dict[str, Any]:
     """
     Scores every page for human readability and optionally runs the bilingual Pass 2
@@ -601,6 +597,7 @@ def run_literary_copy_editor_pass(
     Every LLM rewrite is verified via `EnhanceSafetyChecker` + sentence parity; any failed
     or safety-rejected chunk is flagged `needs_manual_review = True` (never silently dropped).
     A page that was due for polish but never reached the model gets `polish_status = "not_polished"`.
+    With `proofreader_model`, every fully polished page is then proofread by that model.
     `average_readability_score` is the book score: open pages lower it (see `book_quality_state`).
     """
     import contextvars
@@ -710,6 +707,8 @@ def run_literary_copy_editor_pass(
 
     # Circuit breaker: if the provider has not answered once and keeps failing, stop calling it.
     # Without this a dead provider costs one timeout per chunk (hours on a whole book).
+    cloud_only = is_pub_trans and transport_fn is None and base_url is None and active_provider == "do_inference"
+    frontier_timeout = FRONTIER_TIMEOUT_SECONDS if cloud_only else None
     breaker_lock = threading.Lock()
     breaker = {"answered": False, "failures": 0, "reason": ""}
 
@@ -736,7 +735,9 @@ def run_literary_copy_editor_pass(
                 model_name=model_name,
                 base_url=base_url,
                 temperature=0.2 if is_pub_trans else 0.1,
+                timeout=frontier_timeout,
                 transport_fn=transport_fn,
+                cloud_only=cloud_only,
             )
             if cand:
                 break
@@ -873,6 +874,32 @@ def run_literary_copy_editor_pass(
             else:
                 polish_results[i] = (None, True, "page_safety_or_number_mismatch")
 
+    def _ask_proofreader(system_prompt: str, user_prompt: str) -> Tuple[Optional[str], str]:
+        return _call_local_chat_completion_with_reason(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model_name=proofreader_model,
+            base_url=base_url,
+            temperature=0.0,
+            timeout=frontier_timeout,
+            transport_fn=transport_fn,
+            cloud_only=cloud_only,
+        )
+
+    proofread: Dict[int, ProofreadResult] = {}
+    if proofreader_model:
+        proofread = proofread_pages(
+            {
+                i: (str(page_copies[i].get("original_text") or ""), text)
+                for i, (text, _rejected, reason) in polish_results.items()
+                if text and not reason
+            },
+            target_lang=target_lang,
+            ask=_ask_proofreader,
+            glossary=glossary,
+            max_workers=max_workers or 10,
+        )
+
     out_pages: List[Dict[str, Any]] = []
     polished_count = 0
     safety_rejected_count = 0
@@ -897,6 +924,12 @@ def run_literary_copy_editor_pass(
                 manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             elif acc_txt:
                 mark_polished(p_copy)
+                if i in proofread:
+                    trans = proofread[i].text
+                    p_copy["translated_text"] = trans
+                    mark_proofread(p_copy, proofread[i])
+                    if p_copy.get("needs_manual_review"):
+                        manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             q_after = score_human_readability(orig, trans, target_lang=target_lang)
         else:
             if i in due_for_polish:
@@ -936,6 +969,8 @@ def run_literary_copy_editor_pass(
         "text_readability_score": book_quality["text_score"],
         "book_quality": book_quality,
         "polished_pages": polished_count,
+        "proofread_pages": sum(1 for r in proofread.values() if r.done),
+        "proofread_corrections": sum(len(r.corrections) for r in proofread.values()),
         "flagged_pages": len(human_review_pages),
         "safety_rejected": safety_rejected_count,
         "mode_used": norm_mode,
@@ -954,7 +989,10 @@ def apply_polish_result_to_payload(payload: Dict[str, Any], polish_result: Dict[
         **(payload.get("publishing_quality") or {}),
         **{
             key: polish_result[key]
-            for key in ("average_readability_score", "text_readability_score", "polished_pages", "flagged_pages")
+            for key in (
+                "average_readability_score", "text_readability_score", "polished_pages", "flagged_pages",
+                "proofread_pages", "proofread_corrections",
+            )
         },
     }
     payload["step_human_polished"] = polish_result["book_quality"]["is_ready"]

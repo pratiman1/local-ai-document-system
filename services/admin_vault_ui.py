@@ -24,6 +24,7 @@ from services.admin_vault import (
     DO_SPACES_REGIONS,
     assert_vault_admin,
 )
+from services.ai_model_catalog import FRONTIER_LITERARY_MODELS
 from services.ollama_manager import (
     get_ollama_status,
     pull_ollama_model,
@@ -120,9 +121,9 @@ def render_admin_access_keys_vault(current_user: Any) -> None:
     do_leg_rec = masked["do_legal_model"]
     do_models: List[str] = list((do_key_rec.get("metadata") or {}).get("available_models") or [])
     if not do_models:
-        do_models = ["qwen3.8-max", "anthropic-claude-4.6-sonnet", "openai-gpt-4.1", "deepseek-v4-pro-0813", "llama3.3-70b-instruct"]
-    # Always float Gate-0 validated frontier literary models to the top
-    for _prio_m in ("anthropic-claude-4.6-sonnet", "qwen3.8-max"):
+        do_models = list(FRONTIER_LITERARY_MODELS)
+    # Always float the recommended literary models to the top, best first
+    for _prio_m in reversed(FRONTIER_LITERARY_MODELS[:3]):
         if _prio_m in do_models:
             do_models.remove(_prio_m)
             do_models.insert(0, _prio_m)

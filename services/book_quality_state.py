@@ -11,20 +11,27 @@ score must also take the page's polish and review state into account.
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+
+if TYPE_CHECKING:
+    from services.book_proofreader import ProofreadResult
 
 OK = "ok"
 NEEDS_REVIEW = "needs_review"
 NOT_POLISHED = "not_polished"
+NOT_PROOFREAD = "not_proofread"
 
 # The most an open page can contribute to the book score, whatever its text looks like.
-_PAGE_SCORE_LIMIT = {NEEDS_REVIEW: 60, NOT_POLISHED: 75}
+_PAGE_SCORE_LIMIT = {NEEDS_REVIEW: 60, NOT_POLISHED: 75, NOT_PROOFREAD: 84}
 # "Publish-Ready" starts at 85, so a book with even one open page stays below it.
 OPEN_BOOK_SCORE_LIMIT = 84
 
 
 def page_state(page: Dict[str, Any]) -> str:
-    """`ok`, `needs_review` (polish failed or was rejected) or `not_polished` (polish was due, never ran)."""
+    """
+    `ok`, `needs_review` (polish failed or was rejected), `not_polished` (polish was due, never ran)
+    or `not_proofread` (polished, but the proofreader that was due did not answer).
+    """
     # `approved` is not evidence of a review: the AI pipelines set it on every page.
     if page.get("is_human_locked") or page.get("review_approved"):
         return OK
@@ -32,6 +39,8 @@ def page_state(page: Dict[str, Any]) -> str:
         return NEEDS_REVIEW
     if page.get("polish_status") == NOT_POLISHED:
         return NOT_POLISHED
+    if page.get("proofread_status") == NOT_PROOFREAD:
+        return NOT_PROOFREAD
     return OK
 
 
@@ -40,6 +49,19 @@ def mark_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = "polished"
     page.pop("needs_manual_review", None)
     page.pop("manual_review_reason", None)
+    for key in ("proofread_status", "proofread_corrections", "proofread_missing_text"):
+        page.pop(key, None)
+
+
+def mark_proofread(page: Dict[str, Any], result: "ProofreadResult") -> None:
+    """Records the proofreading of a page that was just polished."""
+    page["proofread_status"] = "proofread" if result.done else NOT_PROOFREAD
+    if result.corrections:
+        page["proofread_corrections"] = result.corrections
+    if result.missing_text:
+        page["proofread_missing_text"] = result.missing_text
+        page["needs_manual_review"] = True
+        page["manual_review_reason"] = "proofreader_missing_text"
 
 
 def mark_not_polished(page: Dict[str, Any]) -> None:
@@ -51,6 +73,8 @@ def open_page_numbers(pages: Sequence[Dict[str, Any]]) -> List[int]:
 
 
 _REASON_TEXT = (
+    ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
+    ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),
     ("sentence_parity_drop", "the polished text lost a sentence, so the draft was kept"),
     ("coverage_ratio", "the polished text was much shorter or longer, so the draft was kept"),
@@ -70,6 +94,8 @@ def describe_open_pages(summary: Dict[str, Any]) -> str:
         parts.append(f"{review} need a manual review, mostly because {text}.")
     if waiting:
         parts.append(f"{waiting} were due for AI polish but it did not run.")
+    if summary["not_proofread_pages"]:
+        parts.append(f"{summary['not_proofread_pages']} were polished but not proofread.")
     return " ".join(parts)
 
 
@@ -97,6 +123,7 @@ def summarize_book_quality(
         "polished_pages": sum(1 for p in pages if p.get("literary_polished")),
         "needs_review_pages": states.count(NEEDS_REVIEW),
         "not_polished_pages": states.count(NOT_POLISHED),
+        "not_proofread_pages": states.count(NOT_PROOFREAD),
         "open_pages": open_pages,
         "review_reasons": dict(
             Counter(
