@@ -1,6 +1,7 @@
 """Numbers must count as equal however they are written, and a real change must never pass."""
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -141,3 +142,23 @@ def test_benchmark_no_longer_reports_native_digits_as_missing():
     bad = analyze_page_word_readability("The fort fell in 1756.", "किला १७६५ में गिर गया।", target_lang="hin")
     assert good["missing_numbers"] == []
     assert bad["missing_numbers"] == ["1756"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["5" + "\t" * 20000 + ".", "5 lakh 3" + "\t" * 20000 + ".", "5" + "\t" * 20000 + "-5", "00," * 20000, "0" * 20000 + ","],
+    ids=["tabs", "tabs-after-unit", "tabs-before-dash", "comma-groups", "zeros"],
+)
+def test_long_runs_do_not_make_the_check_slow(text):
+    # Took over 10 seconds each for tabs and comma groups when the patterns could backtrack.
+    started = time.perf_counter()
+    compare_numbers(text, "6")
+    compare_numbers("6", text)
+    assert time.perf_counter() - started < 4
+
+
+def test_a_changed_digit_in_a_very_long_number_is_still_found():
+    number = "1234567890" * 10
+    assert not compare_numbers(number, number)[0]
+    changed = number[:70] + "9" + number[71:]
+    assert compare_numbers(number, changed)[0]

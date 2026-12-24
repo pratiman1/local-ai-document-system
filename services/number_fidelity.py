@@ -250,12 +250,13 @@ def _count_number_words(text: str, langs: Tuple[str, ...]) -> Counter:
 # ------------------------------------------------------------------
 
 _FORMULA_RE = re.compile(r"\b(?:CO2|H2O|O2|O3|N2|H2|N2O|CH4|SO2|NO2|H2SO4|NH3|HNO3|CaCO3)\b")
+# Repeats are bounded so that a long run of digits, commas or tabs cannot make the search quadratic.
 _NUMBER_RE = re.compile(
     r"(?P<iso>(?<![\d.])\d{4}([-/.])\d{1,2}\2\d{1,2}(?![\d]|[-/.]\d))"
     r"|(?P<dmy>(?<![\d.])\d{1,2}([-/.])\d{1,2}\4(?:\d{4}|\d{2})(?![\d]|[-/.]\d))"
-    r"|(?P<section>\d+(?:\.\d+){2,})"
-    r"|(?P<grouped>(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)|(?<!\d)\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?(?!\d))"
-    r"|(?P<plain>\d+(?:\.\d+)?)"
+    r"|(?P<section>\d{1,40}(?:\.\d{1,40}){2,20})"
+    r"|(?P<grouped>(?<!\d)\d{1,3}(?:,\d{3}){1,10}(?:\.\d{1,40})?(?!\d)|(?<!\d)\d{1,2}(?:,\d{2}){1,15},\d{3}(?:\.\d{1,40})?(?!\d))"
+    r"|(?P<plain>\d{1,40}(?:\.\d{1,40})?)"
 )
 _YEAR_RANGE_RE = re.compile(r"(?<![\d/.-])(\d{2})(\d{2})([-–/])(\d{2})(?![\d]|[-–/.]\d)")
 _ROMAN_RE = re.compile(r"\b(?=[MDCLXVI])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})\b")
@@ -351,14 +352,14 @@ def _read_units(text: str, raw: str, end: int) -> Tuple[Optional[Decimal], int]:
     total: Optional[Decimal] = None
     coefficient, last_size = Decimal(raw.replace(",", "")), None
     while True:
-        m = re.compile(r"[ \t]*-?[ \t]*\n?(" + _WORD_RE.pattern + ")").match(text, end)
+        m = re.compile(r"[ \t]{0,40}(?:-[ \t]{0,40})?\n?(" + _WORD_RE.pattern + ")").match(text, end)
         size = _unit_size(_fold(m.group(1))) if m else None
         if not m or not size or (last_size and size >= last_size):
             return total, end
         total = (total or Decimal(0)) + coefficient * size
         end, last_size = m.end(), size
-        following = re.compile(r"[ \t]+(\d+)(?![\d.,/:-])").match(text, end)
-        word_after = re.compile(r"[ \t]*(" + _WORD_RE.pattern + ")").match(text, following.end()) if following else None
+        following = re.compile(r"[ \t]{1,40}(\d{1,40})(?![\d.,/:-])").match(text, end)
+        word_after = re.compile(r"[ \t]{0,40}(" + _WORD_RE.pattern + ")").match(text, following.end()) if following else None
         if not following or not word_after or not _unit_size(_fold(word_after.group(1))):
             return total, end
         coefficient = Decimal(following.group(1))
@@ -373,7 +374,7 @@ def _add_range_readings(text: str, numbers: List[_Number]) -> List[_Number]:
     """In "5-10 lakh" the 5 may also be read as 5 lakh."""
     for i in range(len(numbers) - 1):
         low, high = numbers[i], numbers[i + 1]
-        if low.key[0] != "n" or high.key[0] != "n" or not re.fullmatch(r"\s*[-–—]\s*", text[low.end : high.start]):
+        if low.key[0] != "n" or high.key[0] != "n" or text[low.end : high.start].strip() not in ("-", "–", "—"):
             continue
         digits = re.match(r"[\d,.]+", high.raw)
         if digits and digits.group(0).rstrip(".,") != high.raw:
@@ -395,7 +396,7 @@ def _roman_numbers(text: str) -> Counter:
     found: Counter = Counter()
     for m in _ROMAN_RE.finditer(text):
         numeral = m.group(0)
-        if len(numeral) == 1 and not _LONE_I_CONTEXT_RE.search(text[: m.start()][-20:]):
+        if len(numeral) == 1 and not _LONE_I_CONTEXT_RE.search(text[max(0, m.start() - 20) : m.start()]):
             continue
         digits = [_ROMAN_DIGITS[ch] for ch in numeral]
         found[Decimal(sum(-d if d < nxt else d for d, nxt in zip(digits, digits[1:] + [0])))] += 1
