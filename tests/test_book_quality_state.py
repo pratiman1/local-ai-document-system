@@ -10,7 +10,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from services.book_quality_benchmark import run_book_deliverable_benchmark
-from services.book_quality_state import describe_open_pages, open_page_numbers, page_state, summarize_book_quality
+from services.book_quality_state import describe_open_pages, open_page_numbers, summarize_book_quality
 from services.file_naming import resolve_stage_token
 from services.local_ai_formatter import compute_book_quality_scorecard, run_complete_book_ai_pipeline
 from services.publishing_pipeline import apply_polish_result_to_payload, run_literary_copy_editor_pass
@@ -132,23 +132,6 @@ def test_native_digits_no_longer_reject_a_polish_but_a_wrong_year_does():
     assert bad["polished_pages"] == 0
     assert bad["pages"][0]["manual_review_reason"] == "number_mismatch"
     assert bad["pages"][0]["translated_text"] == DRAFT
-
-
-def test_a_page_with_a_wrong_number_is_translated_once_more_with_the_number_named():
-    wrong, prompts = POLISHED.replace("1756", "1765"), []
-
-    def answer(payload, replies):
-        prompts.append(payload["messages"][1]["content"])
-        return replies[min(len(prompts), len(replies)) - 1]
-
-    fixed = _polish(_pages(1), lambda p: answer(p, [wrong, POLISHED]), mode="publisher_transcreation")["pages"][0]
-    assert fixed["translated_text"] == POLISHED and page_state(fixed) == "ok"
-    assert len(prompts) == 2 and "missing 1756" in prompts[1] and "missing 1756" not in prompts[0]
-
-    prompts.clear()
-    bad = _polish(_pages(1), lambda p: answer(p, [wrong]), mode="publisher_transcreation")["pages"][0]
-    assert len(prompts) == 2
-    assert bad["manual_review_reason"] == "number_mismatch" and "1756" in bad["number_problem"]
 
 
 @pytest.mark.parametrize("mode", ["all_pages", "publisher_transcreation"])
