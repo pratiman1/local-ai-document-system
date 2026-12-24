@@ -2202,7 +2202,7 @@ def run_multilang_processing_stages(
                     _texts_in_pdf = [str(_p_b.get("translated_text") or "") for _p_b in _pgs_b]
                     try:
                         # Without this the screen keeps showing the last H100 message while the server works.
-                        _emit(0.97, "GPU finished and released. Running AI polish on the server...", stage_num=5)
+                        _emit(0.97, f"GPU finished and released. Running AI polish of the {SUPPORTED_LANGUAGES[_tl_b].name} book on the server...", stage_num=5)
                         from services.gpu_ephemeral_orchestrator import H100_HOURLY_USD_ESTIMATE
                         from services.publishing_pipeline import apply_polish_result_to_payload as _apply_polish_result
                         from services.terminology_store import get_terminology_store as _get_ts_b
@@ -2237,6 +2237,11 @@ def run_multilang_processing_stages(
                             )
                         # The GPU server's PDF stays when the polish changed nothing.
                         if _deliv_p and _texts_in_pdf != [str(_p_b.get("translated_text") or "") for _p_b in _pgs_b]:
+                            _emit(
+                                0.98,
+                                f"Building the final {SUPPORTED_LANGUAGES[_tl_b].name} PDF on the server ({len(_pgs_b)} pages)...",
+                                stage_num=5,
+                            )
                             _rb_art = render_job_final_pdf_from_pages(
                                 {
                                     "original_filename": original_filename or "document.pdf",
