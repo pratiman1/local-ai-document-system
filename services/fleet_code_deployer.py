@@ -25,6 +25,7 @@ Security & Isolation Invariants:
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import io
@@ -148,6 +149,52 @@ def should_include_in_bundle(rel_posix: str, *, role: str) -> bool:
     return True
 
 
+GPU_WORKER_ENTRY_POINT = "scripts/run_gpu_worker.py"
+
+
+def _local_module_file(root: Path, dotted: str) -> Optional[Path]:
+    base = root.joinpath(*dotted.split("."))
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def gpu_worker_modules(root: Path) -> Optional[set]:
+    """
+    The repository's `.py` files the GPU worker can import, found by following every import
+    statement from its entry point, including those inside functions. Returns None when
+    the entry point is missing, so that nothing is left out by guesswork.
+    """
+    entry = root / GPU_WORKER_ENTRY_POINT
+    if not entry.is_file():
+        return None
+    seen: set = set()
+    pending = [entry]
+    while pending:
+        path = pending.pop()
+        rel = path.relative_to(root).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        package = rel.split("/")[:-1]
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+            names: List[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                prefix = package[: len(package) - node.level + 1] if node.level else []
+                module = ".".join(prefix + ([node.module] if node.module else []))
+                names = [module] + [f"{module}.{alias.name}" for alias in node.names] if module else []
+            for name in names:
+                parts = name.split(".")
+                for depth in range(1, len(parts) + 1):
+                    found = _local_module_file(root, ".".join(parts[:depth]))
+                    if found is not None:
+                        pending.append(found)
+    return seen
+
+
 def build_release_tarball_bytes(
     *,
     repo_root: Path,
@@ -164,6 +211,8 @@ def build_release_tarball_bytes(
     sha = (git_sha or resolve_local_git_sha(root)).strip()
     if not _SHA_RE.match(sha):
         raise ValueError(f"Invalid git_sha {sha!r}")
+
+    worker_modules = gpu_worker_modules(root) if role == "ephemeral_gpu_worker" else None
 
     included_files: List[str] = []
     buf = io.BytesIO()
@@ -189,6 +238,11 @@ def build_release_tarball_bytes(
                 rel_p = full_p.relative_to(root).as_posix()
                 if not should_include_in_bundle(rel_p, role=role):
                     continue
+                if worker_modules is not None:
+                    unused_code = rel_p.endswith(".py") and rel_p not in worker_modules
+                    repo_paperwork = rel_p.startswith(".git") or rel_p.endswith(".md")
+                    if unused_code or repo_paperwork:
+                        continue
                 data = full_p.read_bytes()
                 ti = tarfile.TarInfo(name=rel_p)
                 ti.size = len(data)

@@ -12458,6 +12458,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         "settings": settings,
                         "auth_db": auth_db,
                         "translator": _warm_tr_respawn,
+                        "selected_model_id": _resumed_mid,
                         "speed_mode": speed_mode,
                         "max_workers": _safe_max_w,
                         "preferred_output_format": preferred_output_format,
