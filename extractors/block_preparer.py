@@ -21,11 +21,16 @@ import re
 import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, JOINED_TYPE, OWN_TEXT
 
 
 SIDEBOX_LABELS = {
     "important", "tips", "hint", "note", "do you know?", "did you know?", "caution", "warning"
 }
+
+
+# Raised when saved units can no longer be read as they are, so that they are built again.
+UNIT_FORMAT = 2
 
 
 @dataclass
@@ -985,6 +990,34 @@ def build_translation_units_for_page(
     return units
 
 
+def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_pages: int) -> None:
+    """
+    Joins a paragraph that runs over a page break to its first page, so that it is translated as one text.
+    `translation.page_joins` later gives the second page its part back, at the place of the emptied block.
+    """
+    not_body = ("header", "footer", "page_number", "side_box", "side_box_label")
+    for p_num in range(1, total_pages):
+        last = next(
+            (b for b in reversed(doc_blocks.get(p_num, [])) if b.is_translatable and b.type not in not_body), None
+        )
+        following = next(
+            (b for b in doc_blocks.get(p_num + 1, []) if b.is_translatable and b.type not in not_body), None
+        )
+        if last is None or following is None or following.type == "heading":
+            continue
+        last_text, next_text = last.text.strip(), following.text.strip()
+        ends_mid_sentence = bool(re.search(r"[a-zA-Z0-9,\s\-]$", last_text))
+        if not ends_mid_sentence or not next_text or re.match(r"^\d+\.", next_text):
+            continue
+        last.text = clean_block_text(f"{last_text} {next_text}")
+        last.continuation_page = p_num + 1
+        last.pages = [p_num, p_num + 1]
+        last.meta.update({CONTINUES_ON_PAGE: p_num + 1, OWN_TEXT: last_text})
+        following.meta[JOINED_TYPE] = following.type
+        following.type = CONTINUATION
+        following.is_translatable = False
+
+
 def build_document_translation_units(doc: fitz.Document) -> Dict[str, Any]:
     """
     Builds clean TranslationUnits for all pages of a document and returns a structured dictionary:
@@ -1003,51 +1036,19 @@ def build_document_translation_units(doc: fitz.Document) -> Dict[str, Any]:
         page = doc[pno]
         doc_blocks[p_num] = preparer.prepare_page(page, page_number=p_num)
 
-    # Cross-page continuation joining
-    for p_num in range(1, len(doc)):
-        curr_page_blocks = doc_blocks.get(p_num, [])
-        next_page_blocks = doc_blocks.get(p_num + 1, [])
-        if not curr_page_blocks or not next_page_blocks:
-            continue
-
-        last_body_blk = None
-        for b in reversed(curr_page_blocks):
-            if b.is_translatable and b.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
-                last_body_blk = b
-                break
-
-        if not last_body_blk:
-            continue
-
-        last_text = last_body_blk.text.strip()
-        ends_mid_sentence = bool(re.search(r"(?:[a-zA-Z0-9,\s\-]|and|or|of|the|to|in)$", last_text)) and not bool(re.search(r"[.?!:;]$", last_text))
-
-        if ends_mid_sentence:
-            first_next_body_blk = None
-            for nb in next_page_blocks:
-                if nb.is_translatable and nb.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
-                    first_next_body_blk = nb
-                    break
-
-            if first_next_body_blk:
-                next_text = first_next_body_blk.text.strip()
-                if first_next_body_blk.type not in ("heading",) and (next_text and (next_text[0].islower() or not re.match(r"^\d+\.", next_text))):
-                    last_body_blk.text = clean_block_text(f"{last_text} {next_text}")
-                    last_body_blk.continuation_page = p_num + 1
-                    last_body_blk.pages = [p_num, p_num + 1]
-                    first_next_body_blk.is_translatable = False
-                    first_next_body_blk.meta["absorbed_into_page"] = p_num
+    _join_page_continuations(doc_blocks, len(doc))
 
     pages_dict: Dict[str, List[Dict[str, Any]]] = {}
     for pno in range(len(doc)):
         p_num = pno + 1
-        p_blocks = [b for b in doc_blocks.get(p_num, []) if not b.meta.get("absorbed_into_page")]
+        p_blocks = doc_blocks.get(p_num, [])
         p_width = doc[pno].rect.width
         units = build_translation_units_for_page(p_blocks, page_number=p_num, page_width=p_width)
         pages_dict[str(p_num)] = [u.to_dict() for u in units]
 
     return {
         "total_pages": len(doc),
+        "unit_format": UNIT_FORMAT,
         "pages": pages_dict,
     }
 
@@ -1118,50 +1119,19 @@ def build_document_translation_units_from_path(
         finally:
             doc.close()
 
-    # Exact cross-page continuation joining (100% identical to build_document_translation_units)
-    for p_num in range(1, total_pages):
-        curr_page_blocks = doc_blocks.get(p_num, [])
-        next_page_blocks = doc_blocks.get(p_num + 1, [])
-        if not curr_page_blocks or not next_page_blocks:
-            continue
-        last_body_blk = None
-        for b in reversed(curr_page_blocks):
-            if b.is_translatable and b.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
-                last_body_blk = b
-                break
-        if not last_body_blk:
-            continue
-        last_text = last_body_blk.text.strip()
-        ends_mid_sentence = bool(re.search(r"(?:[a-zA-Z0-9,\s\-]|and|or|of|the|to|in)$", last_text)) and not bool(
-            re.search(r"[.?!:;]$", last_text)
-        )
-        if ends_mid_sentence:
-            first_next_body_blk = None
-            for nb in next_page_blocks:
-                if nb.is_translatable and nb.type not in ("header", "footer", "page_number", "side_box", "side_box_label"):
-                    first_next_body_blk = nb
-                    break
-            if first_next_body_blk:
-                next_text = first_next_body_blk.text.strip()
-                if first_next_body_blk.type not in ("heading",) and (
-                    next_text and (next_text[0].islower() or not re.match(r"^\d+\.", next_text))
-                ):
-                    last_body_blk.text = clean_block_text(f"{last_text} {next_text}")
-                    last_body_blk.continuation_page = p_num + 1
-                    last_body_blk.pages = [p_num, p_num + 1]
-                    first_next_body_blk.is_translatable = False
-                    first_next_body_blk.meta["absorbed_into_page"] = p_num
+    _join_page_continuations(doc_blocks, total_pages)
 
     pages_dict: Dict[str, List[Dict[str, Any]]] = {}
     for pno in range(total_pages):
         p_num = pno + 1
-        p_blocks = [b for b in doc_blocks.get(p_num, []) if not b.meta.get("absorbed_into_page")]
+        p_blocks = doc_blocks.get(p_num, [])
         p_width = page_widths.get(p_num, 595.0)
         units = build_translation_units_for_page(p_blocks, page_number=p_num, page_width=p_width)
         pages_dict[str(p_num)] = [u.to_dict() for u in units]
 
     return {
         "total_pages": total_pages,
+        "unit_format": UNIT_FORMAT,
         "pages": pages_dict,
     }
 
