@@ -2120,6 +2120,9 @@ class AuthDatabase:
                     role=row["role"],
                 )
             else:
+                env_allows = os.environ.get("LOCALAI_ALLOW_REGISTRATION", "true").strip().lower()
+                if not sys_cfg.get("allow_registration", True) or env_allows in ("0", "false", "no", "off"):
+                    raise AuthError("Registration is closed. Ask an administrator to create your account.")
                 # Auto-provision verified member user
                 user_id = validate_identifier(f"usr_{uuid.uuid4().hex[:16]}", "user_id")
                 tenant_id = validate_identifier(f"ten_{uuid.uuid4().hex[:16]}", "tenant_id")

@@ -254,6 +254,13 @@ def get_output_preview_metadata(file_bytes: bytes, filename: str) -> Dict[str, A
     }
 
 
+# An uploaded page is shown in a frame that can reach the app, so nothing in it may run or load from outside.
+_NO_SCRIPTS = (
+    '<meta http-equiv="Content-Security-Policy" '
+    'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:">'
+)
+
+
 def extract_structured_preview(
     file_bytes: bytes,
     filename: str,
@@ -314,7 +321,7 @@ def extract_structured_preview(
             "kind": "html",
             "page_number": 1,
             "page_count": 1,
-            "html": raw_html,
+            "html": _NO_SCRIPTS + raw_html,
             "text_preview": raw_html[:4000],
         }
 
