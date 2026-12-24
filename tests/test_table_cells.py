@@ -125,8 +125,12 @@ def _drawn(table, text: str) -> List[List[str]]:
 
 
 def test_every_translated_cell_is_drawn_in_its_own_cell(table):
+    # Whether the text layer reports the gap between two words as a space depends on the installed fonts.
+    def compact(rows: List[List[str]]) -> List[List[str]]:
+        return [["".join(cell.split()) for cell in row] for row in rows]
+
     expected = [[HINDI.get(_flat(cell), cell) for cell in row] for row in ROWS]
-    assert _drawn(table, _translated_text(table)) == expected
+    assert compact(_drawn(table, _translated_text(table))) == compact(expected)
 
 
 def test_edited_table_that_no_longer_matches_loses_no_text(table):
