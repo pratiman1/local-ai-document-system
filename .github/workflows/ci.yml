@@ -141,6 +141,8 @@ jobs:
             tests/test_no_hardcoded_droplet_id.py \
             tests/test_no_hardcoded_do_account_ids.py \
             tests/test_one_click_deploy.py \
+            tests/test_release_folder_deploy.py \
+            tests/test_phase27_production_polish.py \
             tests/test_nonroot_migration.py \
             tests/test_ephemeral_fleet_safety.py \
             tests/test_commit_c_ephemeral_orchestrator.py \
@@ -148,6 +150,9 @@ jobs:
             tests/test_exact_pdf_text_distribution.py \
             tests/test_pdf_alignment_from_lines.py \
             tests/test_pdf_text_sizing.py \
+            tests/test_pdf_keeps_all_text.py \
+            tests/test_one_bad_page_does_not_stop_a_book.py \
+            tests/test_paragraph_over_page_break.py \
             tests/test_pdf_urdu_nastaliq.py \
             tests/test_commit_d_nyayaflow_node3.py \
             tests/test_editorial_do_pipeline.py \
@@ -199,6 +204,8 @@ jobs:
             tests/test_no_hardcoded_droplet_id.py \
             tests/test_no_hardcoded_do_account_ids.py \
             tests/test_one_click_deploy.py \
+            tests/test_release_folder_deploy.py \
+            tests/test_phase27_production_polish.py \
             tests/test_nonroot_migration.py \
             tests/test_guided_outcome_journey_and_recovery.py \
             tests/test_photo_exact_outcome_and_journey.py \

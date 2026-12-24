@@ -24,7 +24,7 @@ NOT_PROOFREAD = "not_proofread"
 # What the AI passes record on a page. Copy these when a page is rebuilt, or its state is lost.
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
-    "proofread_corrections", "proofread_missing_text", "readability_score", "readability_grade", "readability_flags",
+    "proofread_corrections", "proofread_missing_text", "pdf_problem", "readability_score", "readability_grade", "readability_flags",
 )
 
 # The most an open page can contribute to the book score, whatever its text looks like.
@@ -38,6 +38,9 @@ def page_state(page: Dict[str, Any]) -> str:
     `ok`, `needs_review` (polish failed or was rejected), `not_polished` (polish was due, never ran)
     or `not_proofread` (polished, but the proofreader that was due did not answer).
     """
+    # A review of the text says nothing about a PDF that was made from it.
+    if page.get("pdf_problem"):
+        return NEEDS_REVIEW
     # `approved` is not evidence of a review: the AI pipelines set it on every page.
     if page.get("is_human_locked") or page.get("review_approved"):
         return OK
@@ -70,6 +73,26 @@ def mark_proofread(page: Dict[str, Any], result: "ProofreadResult") -> None:
         page["manual_review_reason"] = "proofreader_missing_text"
 
 
+PDF_REASONS = ("pdf_missing_text", "pdf_very_small_type")
+
+
+def mark_pdf_problems(pages: Sequence[Dict[str, Any]], pdf_result: Dict[str, Any]) -> bool:
+    """
+    Keeps pages open whose finished PDF leaves out text or prints it too small, and clears repaired ones.
+    True when a page is affected.
+    """
+    missing = set(pdf_result.get("missing_text_pages") or ())
+    tiny = set(pdf_result.get("very_small_type_pages") or ())
+    for i, page in enumerate(pages, start=1):
+        number = int(page.get("page_number") or i)
+        page.pop("pdf_problem", None)
+        if number in missing:
+            page["pdf_problem"] = PDF_REASONS[0]
+        elif number in tiny:
+            page["pdf_problem"] = PDF_REASONS[1]
+    return any(page.get("pdf_problem") for page in pages)
+
+
 def mark_not_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = NOT_POLISHED
 
@@ -79,6 +102,9 @@ def open_page_numbers(pages: Sequence[Dict[str, Any]]) -> List[int]:
 
 
 _REASON_TEXT = (
+    ("page_not_translated", "the translation model gave no usable text for the page"),
+    ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
+    ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
     ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),
@@ -134,7 +160,7 @@ def summarize_book_quality(
         "open_pages": open_pages,
         "review_reasons": dict(
             Counter(
-                str(p.get("manual_review_reason") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW
+                str(p.get("pdf_problem") or p.get("manual_review_reason") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW
             ).most_common(5)
         ),
         "is_ready": total > 0 and not open_pages,

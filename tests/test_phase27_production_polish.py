@@ -23,6 +23,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import pytest
+
 import scripts.run_scheduled_backup as backup_mod
 from services.admin_vault import AdminCredentialVault
 from services.runtime_secrets import RuntimeSecretsService
@@ -81,6 +83,19 @@ def test_02_automated_daily_backup_sqlite_and_spaces_vault(tmp_path: Path) -> No
     assert Path(res["local_snapshots"][0]).is_file()
     assert res["spaces_synced"] is True
     assert any("backup-spaces" in c for c in calls)
+
+
+@pytest.mark.parametrize("synced,exit_code", [(True, 0), (False, 1)])
+def test_backup_without_an_offsite_copy_is_reported_as_failed(monkeypatch, synced: bool, exit_code: int) -> None:
+    incidents: List[Any] = []
+    monkeypatch.setattr(backup_mod, "record_runtime_incident", lambda *a, **kw: incidents.append(a))
+    monkeypatch.setattr(
+        backup_mod,
+        "run_automated_backup",
+        lambda: {"timestamp_utc": "t", "local_snapshots": ["a.db"], "spaces_synced": synced, "spaces_log": ""},
+    )
+    assert backup_mod.main() == exit_code
+    assert len(incidents) == (0 if synced else 1)
 
 
 def test_03_f5_hmac_session_persistence_and_signoff_report() -> None:

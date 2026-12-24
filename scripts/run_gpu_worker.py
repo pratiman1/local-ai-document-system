@@ -889,6 +889,9 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             page_entry["original_book_page"] = int(
                                 page_number_map.get(p_num, page_number_map.get(str(p_num), p_num))
                             )
+                        if p_a.get("needs_manual_review"):
+                            page_entry["needs_manual_review"] = True
+                            page_entry["manual_review_reason"] = str(p_a.get("manual_review_reason") or "")
                         if p_a.get("missing_line_warning"):
                             page_entry["missing_line_warning"] = True
                             page_entry["dropped_source_indices"] = list(p_a.get("dropped_source_indices") or [])
@@ -912,6 +915,15 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                     book_bible_block=book_bible_block,
                 )
                 aligned_pages = pub_qual["pages"]
+                # Page text leaves running headers out, so a later rebuild of the PDF needs them separately.
+                for p_h in aligned_pages:
+                    headers = {
+                        str(u.get("english_text") or "").strip(): str(u.get("translated_text") or "").strip()
+                        for u in units_by_page.get(int(p_h["page_number"]), [])
+                        if isinstance(u, dict) and u.get("block_type") == "header" and u.get("translated_text")
+                    }
+                    if headers:
+                        p_h["running_headers"] = headers
 
                 all_suggestions: List[Dict[str, Any]] = []
                 for p_s in aligned_pages:
@@ -1117,6 +1129,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             "translated_images_count": int(exact_res.get("translated_images_count", 0)),
                             "translated_image_labels_count": int(exact_res.get("translated_image_labels_count", 0)),
                             "truncated_pages": list(exact_res.get("truncated_pages") or []),
+                            "missing_text_pages": list(exact_res.get("missing_text_pages") or []),
+                            "very_small_type_pages": list(exact_res.get("very_small_type_pages") or []),
                             "truncation_warning": str(exact_res.get("truncation_warning") or ""),
                         })
                         languages_summary[_tgt_lang] = {

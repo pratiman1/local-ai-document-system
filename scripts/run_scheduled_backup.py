@@ -23,6 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from services.do_cloud_controller import execute_do_cloud_action
+from services.runtime_incident_store import record_runtime_incident
 from services.runtime_secrets import get_runtime_secrets_service
 
 
@@ -92,10 +93,20 @@ def run_automated_backup(
 
 
 def main() -> int:
+    """Fails unless a copy left the server: a backup that dies with the server is not a backup."""
     out = run_automated_backup()
     print(f"[BACKUP] {out['timestamp_utc']} | local={len(out['local_snapshots'])} | spaces_synced={out['spaces_synced']}")
     if out["spaces_log"]:
         print(out["spaces_log"])
+    if not out["spaces_synced"]:
+        print("[BACKUP] FAILED: no copy was stored outside this server.")
+        record_runtime_incident(
+            "scripts.run_scheduled_backup",
+            "main",
+            "No backup copy was stored outside this server. Check the DigitalOcean Spaces keys and bucket in Admin Vault.",
+            severity="error",
+        )
+        return 1
     return 0
 
 

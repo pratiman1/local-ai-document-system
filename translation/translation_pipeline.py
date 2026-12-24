@@ -97,6 +97,7 @@ from translation.indic_text_processor import (
     normalize_visarga_colon,
 )
 from translation.hindi_rules import apply_pre_editor_hindi_rules
+from translation.page_joins import CONTINUATION, give_back_joined_text, has_continuation, page_text_from_units, shares_a_paragraph
 from translation.script_guard import score_translation_fluency, verify_target_script
 
 
@@ -880,6 +881,59 @@ def translate_units_batch(
 
 
 
+def _translated_blocks(units: List[Dict[str, Any]], page_number: int) -> List[Dict[str, Any]]:
+    """The translated units of a page in the block form that the other exporters read."""
+    blocks = []
+    for u in units:
+        text = (u.get("translated_text") or u.get("hindi_text") or u.get("english_text", "")).strip()
+        if not text or u.get("block_type") == CONTINUATION:
+            continue
+        blocks.append({
+            "block_id": u.get("unit_id"),
+            "block_type": u.get("block_type"),
+            "text": u.get("english_text"),
+            "translated_text": text,
+            "bbox": u.get("bbox"),
+            "font_size": u.get("font_size"),
+            "is_bold": u.get("is_bold"),
+            "page_number": page_number,
+            "label": u.get("label", ""),
+            "section_number": u.get("section_number", ""),
+            "bullet_char": u.get("bullet_char", ""),
+        })
+    return blocks
+
+
+def _finish_shared_paragraphs(
+    pages: List[Dict[str, Any]],
+    translate: Callable[[str], str],
+    source_lang: str,
+    target_lang: str,
+    domain_profile: str,
+) -> None:
+    """Gives each page its own part of a paragraph that runs over a page break, and checks those pages."""
+    changed, unfilled = give_back_joined_text(pages, translate)
+    for page in pages:
+        number = page.get("page_number")
+        if number not in changed:
+            continue
+        source, text = str(page.get("original_text") or ""), page["translated_text"]
+        page["translated_blocks"] = _translated_blocks(page["units"], number)
+        page["sanity_report"] = evaluate_translation_sanity(source, text, source_lang, target_lang)
+        page["quality_report"] = check_translation_quality(
+            source,
+            text,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            page_number=number,
+            domain_profile=domain_profile,
+            auto_log_flags=True,
+        )
+        if number in unfilled:
+            page["needs_manual_review"] = True
+            page["manual_review_reason"] = "page_not_translated"
+
+
 def translate_page(
     page_data: Dict[str, Any],
     source_lang: str,
@@ -1063,52 +1117,7 @@ def translate_page(
             domain_profile=profile,
             masked_translation_cache=masked_translation_cache,
         )
-        page_parts = []
-        translated_blocks = []
-        for u in translated_units:
-            u_text = (u.get("translated_text") or u.get("hindi_text") or u.get("english_text", "")).strip()
-            if not u_text:
-                continue
-            u_type = u.get("block_type")
-            if u_type == "side_box":
-                # The side-box label ("Important", "Tips", ...) is its own source text block / badge,
-                # so emit ONLY the translated body (never a synthetic `[label]: "..."` wrapper that
-                # leaks into the exact-copy PDF box next to the original badge).
-                page_parts.append(u_text)
-            elif u_type == "bullet_item":
-                b_char = u.get("bullet_char", "•")
-                page_parts.append(f"{b_char} {u_text}")
-            elif u_type == "heading":
-                page_parts.append(f"\n{u_text}\n")
-            elif u_type not in ("header", "page_number"):
-                page_parts.append(u_text)
-
-            translated_blocks.append({
-                "block_id": u.get("unit_id"),
-                "block_type": u.get("block_type"),
-                "text": u.get("english_text"),
-                "translated_text": u_text,
-                "bbox": u.get("bbox"),
-                "font_size": u.get("font_size"),
-                "is_bold": u.get("is_bold"),
-                "page_number": p_num,
-                "label": u.get("label", ""),
-                "section_number": u.get("section_number", ""),
-                "bullet_char": u.get("bullet_char", ""),
-            })
-
-        final_translated_text = "\n\n".join(page_parts)
-        final_translated_text = re.sub(r"\n{3,}", "\n\n", final_translated_text).strip()
-        quality_report = check_translation_quality(
-            orig_text,
-            final_translated_text,
-            source_lang=norm_src,
-            target_lang=norm_tgt,
-            page_number=p_num,
-            domain_profile=profile,
-            auto_log_flags=True,
-        )
-
+        final_translated_text = page_text_from_units(translated_units)
         return {
             "page_number": p_num,
             "original_text": orig_text,
@@ -1116,7 +1125,7 @@ def translate_page(
             "cleaned_text": orig_text,
             "modified_words": [],
             "translated_text": final_translated_text,
-            "translated_blocks": translated_blocks,
+            "translated_blocks": _translated_blocks(translated_units, p_num),
             "units": translated_units,
             "source_language": norm_src,
             "target_language": norm_tgt,
@@ -1126,7 +1135,16 @@ def translate_page(
             "word_count": len(final_translated_text.split()),
             "char_count": len(final_translated_text),
             "sanity_report": evaluate_translation_sanity(orig_text, final_translated_text, norm_src, norm_tgt),
-            "quality_report": quality_report,
+            "quality_report": check_translation_quality(
+                orig_text,
+                final_translated_text,
+                source_lang=norm_src,
+                target_lang=norm_tgt,
+                page_number=p_num,
+                domain_profile=profile,
+                # A page that shares a paragraph with another page is checked once it has its own part.
+                auto_log_flags=not shares_a_paragraph(translated_units),
+            ),
             "skipped": False,
             "comparison": None,
         }
@@ -2053,6 +2071,7 @@ def run_translation_job(
                 try:
                     import pymupdf as fitz
                     from extractors.block_preparer import (
+                        UNIT_FORMAT,
                         build_document_translation_units_from_path,
                         prepare_document_blocks,
                     )
@@ -2063,7 +2082,8 @@ def run_translation_job(
                         context=ctx,
                         storage_manager=storage_manager,
                     )
-                    if not units_data:
+                    # Units saved by an earlier version hold the next page's text on the page before it.
+                    if not units_data or units_data.get("unit_format") != UNIT_FORMAT:
                         units_data = build_document_translation_units_from_path(str(pdf_path))
                         save_document_units(
                             pdf_path,
@@ -2119,6 +2139,49 @@ def run_translation_job(
                             for u_i, pr_txt in enumerate(_ocr_paras)
                         ]
 
+        # One bad page must not cost a whole paid run, but a model that is not working must still stop the job.
+        failed_pages: set = set()
+        failed_pages_lock = threading.Lock()
+
+        def _keep_open_for_review(p_num_f: int, page_f: Dict[str, Any], reason: str) -> bool:
+            """Marks a page without a usable translation for review. False when too many pages (5%) are bad."""
+            with failed_pages_lock:
+                failed_pages.add(p_num_f)
+                too_many = len(failed_pages) > total_pages // 20
+            if too_many:
+                return False
+            page_f["needs_manual_review"] = True
+            page_f["manual_review_reason"] = "page_not_translated"
+            log_human_review_flag(p_num_f, "Page not translated", reason)
+            return True
+
+        def _text_is_on_page_before(page_f: Dict[str, Any]) -> bool:
+            return not page_f.get("translated_text") and has_continuation(page_f.get("units") or [])
+
+        def _untranslated_page(p_num_f: int, page_f: Dict[str, Any], reason: str) -> Optional[Dict[str, Any]]:
+            """The page to continue with when the engine failed on it alone, or None to stop the job."""
+            source_text = page_f.get("text") or ""
+            result = {
+                "page_number": p_num_f,
+                "original_text": source_text,
+                "translated_text": "",
+                "source_language": norm_source,
+                "target_language": norm_target,
+                "engine": primary_translator.get_name(),
+                "was_pivoted": False,
+                "pivot_notice": "",
+                "word_count": 0,
+                "char_count": 0,
+                "sanity_report": evaluate_translation_sanity(source_text, "", norm_source, norm_target),
+                "quality_report": HindiQualityReport(
+                    is_valid=False,
+                    issues=[QualityIssue("page_not_translated", reason, "", "error")],
+                    page_number=p_num_f,
+                ),
+                "comparison": None,
+            }
+            return result if _keep_open_for_review(p_num_f, result, reason) else None
+
         def _consume_single_page(
             idx: int,
             page: Dict[str, Any],
@@ -2167,7 +2230,7 @@ def run_translation_job(
                         units_data["pages"][str(p_num)] = trans_p["units"]
                         units_dirty = True
                     # Phase 16: Target-Script Guard — fail loudly if non-Latin output stayed untranslated
-                    if norm_source != norm_target and not trans_p.get("skipped"):
+                    if norm_source != norm_target and not trans_p.get("skipped") and not _text_is_on_page_before(trans_p):
                         script_chk = verify_target_script(
                             trans_p.get("original_text", page.get("text", "")),
                             trans_p.get("translated_text", ""),
@@ -2175,7 +2238,7 @@ def run_translation_job(
                             norm_target,
                             min_ratio=0.05,
                         )
-                        if not script_chk["ok"]:
+                        if not script_chk["ok"] and not _keep_open_for_review(p_num, trans_p, script_chk["reason"]):
                             _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                             raise TranslationJobError(
                                 f"Translation script verification failed on page {p_num} "
@@ -2190,12 +2253,15 @@ def run_translation_job(
                     _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                     raise
                 except TranslationError as te:
-                    _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                    raise TranslationJobError(
-                        f"Translation engine error on page {p_num} ({norm_source} -> {norm_target}, "
-                        f"engine={primary_translator.get_name()}): {te}",
-                        "Verify model weights are installed or switch to another ready translation model.",
-                    ) from te
+                    untranslated = _untranslated_page(p_num, page, str(te))
+                    if untranslated is None:
+                        _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                        raise TranslationJobError(
+                            f"Translation engine error on page {p_num} ({norm_source} -> {norm_target}, "
+                            f"engine={primary_translator.get_name()}): {te}",
+                            "Verify model weights are installed or switch to another ready translation model.",
+                        ) from te
+                    trans_p = untranslated
                 except Exception as e:
                     from services.post_editor import _is_security_provider_error
                     if is_server_mode() and _is_security_provider_error(e):
@@ -2349,7 +2415,7 @@ def run_translation_job(
                         domain_profile=norm_profile,
                         masked_translation_cache=win_cache if win_cache else None,
                     )
-                if norm_source != norm_target and not tp_w.get("skipped"):
+                if norm_source != norm_target and not tp_w.get("skipped") and not _text_is_on_page_before(tp_w):
                     sc_w = verify_target_script(
                         tp_w.get("original_text", pg_w.get("text", "")),
                         tp_w.get("translated_text", ""),
@@ -2357,7 +2423,7 @@ def run_translation_job(
                         norm_target,
                         min_ratio=0.05,
                     )
-                    if not sc_w["ok"]:
+                    if not sc_w["ok"] and not _keep_open_for_review(p_num_w, tp_w, sc_w["reason"]):
                         raise TranslationJobError(
                             f"Translation script verification failed on page {p_num_w} "
                             f"({norm_source} -> {norm_target}, engine={primary_translator.get_name()}): "
@@ -2410,12 +2476,15 @@ def run_translation_job(
                             _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                             raise
                         except TranslationError as te_w:
-                            _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
-                            raise TranslationJobError(
-                                f"Translation engine error on page {pn_w} ({norm_source} -> {norm_target}, "
-                                f"engine={primary_translator.get_name()}): {te_w}",
-                                "Verify model weights are installed or switch to another ready translation model.",
-                            ) from te_w
+                            untranslated = _untranslated_page(pn_w, pg_w, str(te_w))
+                            if untranslated is None:
+                                _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
+                                raise TranslationJobError(
+                                    f"Translation engine error on page {pn_w} ({norm_source} -> {norm_target}, "
+                                    f"engine={primary_translator.get_name()}): {te_w}",
+                                    "Verify model weights are installed or switch to another ready translation model.",
+                                ) from te_w
+                            ordered_outcomes.append((idx_w, pn_w, untranslated, False))
                         except Exception as exc_w:
                             from services.post_editor import _is_security_provider_error
                             if is_server_mode() and _is_security_provider_error(exc_w):
@@ -2585,9 +2654,19 @@ def run_translation_job(
                 _cleanup_translation_recovery_files(recovery_path, doc_id, ctx)
                 raise
 
+        cancelled_now = _is_cancelled()
+        _finish_shared_paragraphs(
+            translated_pages,
+            lambda text: ""
+            if cancelled_now
+            else primary_translator.translate(text, norm_source, norm_target).translated_text,
+            norm_source,
+            norm_target,
+            norm_profile,
+        )
+
         full_text = "\n\n--- Page Break ---\n\n".join(p["translated_text"] for p in translated_pages)
         flagged_pages = [p for p in translated_pages if p.get("comparison") and p["comparison"].get("is_flagged")]
-        cancelled_now = _is_cancelled()
 
         result_payload = {
             "success": True,

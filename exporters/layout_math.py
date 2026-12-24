@@ -1219,6 +1219,10 @@ def map_source_indents_em(
     return [0.0] * n
 
 
+# Smaller than anyone can read. Text drawn this small is reported, so that a person corrects the page.
+LAST_RESORT_FONT_SIZE = 1.0
+
+
 def _render_region_as_html_paragraphs(
     page: pymupdf.Page,
     bbox: Sequence[float],
@@ -1282,7 +1286,8 @@ def _render_region_as_html_paragraphs(
     rect = pymupdf.Rect(max(pr.x0, x0), max(pr.y0, y0 - 1.0), min(pr.x1, x1 + 2.0), min(pr.y1, y1 + fs * 0.3))
     if rect.width < 8.0 or rect.height < 8.0:
         return False
-    min_scale = max(0.35, min(1.0, float(s_min) / max(fs, 1.0)))
+    readable_scale = 0.35 if s_min > LAST_RESORT_FONT_SIZE else 0.0
+    min_scale = max(readable_scale, min(1.0, float(s_min) / max(fs, 1.0)))
     html_body = f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>"
     plain_joined = "\n".join(paras)
     needs_unicode_overlay = any(ord(ch) >= 128 for ch in plain_joined)
@@ -1514,6 +1519,7 @@ def _reconstruct_pages_on_doc(
     all_placed_lines: List[Dict[str, Any]] = []
     reading_order_by_page: Dict[int, List[str]] = {}
     overflow_warnings: List[Dict[str, Any]] = []
+    very_small_type_pages: set = set()
     fit_tiers_used: Dict[int, int] = {1: 0, 2: 0, 3: 0}
     total_overlap_area = 0.0
     total_collisions = 0
@@ -1684,18 +1690,29 @@ def _reconstruct_pages_on_doc(
                             next_floor = min(next_floor, float(ob[1]) - 2.0)
                 exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
                 expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
-                if _render_region_as_html_paragraphs(
-                    page,
-                    expanded_bbox,
-                    t_text,
-                    source_paragraphs=src_paras,
-                    font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
-                    bold=bold,
-                    color_rgb=color_rgb,
-                    target_lang=target_lang,
-                    alignment=str(reg.get("alignment", "left")),
-                    s_min=min(float(s_min), 5.5),
-                ):
+                # Very small type is the last resort: it can still be found and corrected, a dropped line cannot.
+                drawn_at = next(
+                    (
+                        smallest
+                        for smallest in (min(float(s_min), 5.5), LAST_RESORT_FONT_SIZE)
+                        if _render_region_as_html_paragraphs(
+                            page,
+                            expanded_bbox,
+                            t_text,
+                            source_paragraphs=src_paras,
+                            font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
+                            bold=bold,
+                            color_rgb=color_rgb,
+                            target_lang=target_lang,
+                            alignment=str(reg.get("alignment", "left")),
+                            s_min=smallest,
+                        )
+                    ),
+                    None,
+                )
+                if drawn_at is not None:
+                    if drawn_at == LAST_RESORT_FONT_SIZE:
+                        very_small_type_pages.add(p_num)
                     paragraph_mode_regions += 1
                     continue
             for ln in placed_lines:
@@ -1722,6 +1739,7 @@ def _reconstruct_pages_on_doc(
         "placed_lines": all_placed_lines,
         "reading_order_by_page": reading_order_by_page,
         "overflow_warnings": overflow_warnings,
+        "very_small_type_pages": sorted(very_small_type_pages),
         "fit_tiers_used": fit_tiers_used,
         "total_overlap_area": total_overlap_area,
         "total_collisions": total_collisions,
@@ -1777,6 +1795,7 @@ def reconstruct_pdf_deterministic(
     all_placed_lines: List[Dict[str, Any]] = []
     reading_order_by_page: Dict[int, List[str]] = {}
     overflow_warnings: List[Dict[str, Any]] = []
+    very_small_type_pages: set = set()
     fit_tiers_used: Dict[int, int] = {1: 0, 2: 0, 3: 0}
     total_overlap_area = 0.0
     total_collisions = 0
@@ -1856,6 +1875,7 @@ def reconstruct_pdf_deterministic(
                         all_placed_lines.extend(cres["placed_lines"])
                         reading_order_by_page.update(cres["reading_order_by_page"])
                         overflow_warnings.extend(cres["overflow_warnings"])
+                        very_small_type_pages.update(cres["very_small_type_pages"])
                         for k_t, v_t in cres["fit_tiers_used"].items():
                             fit_tiers_used[int(k_t)] = fit_tiers_used.get(int(k_t), 0) + int(v_t)
                         total_overlap_area += float(cres["total_overlap_area"])
@@ -1893,6 +1913,7 @@ def reconstruct_pdf_deterministic(
                 all_placed_lines = []
                 reading_order_by_page = {}
                 overflow_warnings = []
+                very_small_type_pages = set()
                 fit_tiers_used = {1: 0, 2: 0, 3: 0}
                 total_overlap_area = 0.0
                 total_collisions = 0
@@ -1912,6 +1933,7 @@ def reconstruct_pdf_deterministic(
             all_placed_lines = serial_stats["placed_lines"]
             reading_order_by_page = serial_stats["reading_order_by_page"]
             overflow_warnings = serial_stats["overflow_warnings"]
+            very_small_type_pages = set(serial_stats["very_small_type_pages"])
             fit_tiers_used = serial_stats["fit_tiers_used"]
             total_overlap_area = float(serial_stats["total_overlap_area"])
             total_collisions = int(serial_stats["total_collisions"])
@@ -1949,6 +1971,7 @@ def reconstruct_pdf_deterministic(
         "preserved_images": preserved_images,
         "preserved_formulas": preserved_formulas,
         "overflow_warnings": overflow_warnings,
+        "very_small_type_pages": sorted(very_small_type_pages),
         "fit_tiers_used": fit_tiers_used,
         "telemetry": {
             "input_pages": input_page_count,

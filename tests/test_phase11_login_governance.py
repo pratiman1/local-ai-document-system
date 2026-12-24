@@ -21,6 +21,7 @@ Phase 11 Tests (100% Offline — Mocked Email & Mocked Google OIDC):
 from __future__ import annotations
 
 import sqlite3
+import re
 import subprocess
 import sys
 import time
@@ -94,7 +95,10 @@ def test_email_otp_registration_verify_lockout_expiry_single_use_and_cooldown(tm
     assert len(otp_code) == 6 and otp_code.isdigit()
 
     # Plaintext OTP must NEVER appear in SQLite
-    assert otp_code.encode("utf-8") not in db_path.read_bytes()
+    # (timestamps and hex ids are removed first: their digits can equal a random 6-digit code by chance)
+    stored = b"".join(p.read_bytes() for p in tmp_path.glob("auth.db*"))
+    stored = re.sub(rb"\d{4}-\d\d-\d\dT[\d:.]+|[0-9a-f]{12,}", b"", stored)
+    assert otp_code.encode("utf-8") not in stored
 
     # 2. Unverified user cannot log in (`EmailNotVerifiedError`) and cannot create a session
     with pytest.raises(EmailNotVerifiedError):

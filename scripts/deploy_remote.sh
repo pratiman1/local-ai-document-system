@@ -10,6 +10,7 @@
 #
 # Guarantees:
 #   * refuses to deploy over uncommitted tracked changes
+#   * refuses to restart the app while a translation is running (DEPLOY_OVER_RUNNING_JOBS=1 overrides)
 #   * deploys an exact commit (fast-forward only), never "whatever is newest"
 #   * installs dependencies under a constraints file freezing the ML stack
 #   * FAILS (non-zero) if the systemd unit is missing -- never "success" without a restart
@@ -41,6 +42,54 @@ wait_healthy() {
     waited=$((waited + 3))
   done
   return 1
+}
+
+# A restart kills running translations and can leave a paid GPU server idle. Prints what is running and fails if anything is.
+# Rows not updated for a long time are leftovers of an earlier crash and do not block. An unreadable database does not
+# block either: a deploy may be the fix for it.
+no_running_jobs() { # <storage dir>
+  [ "${DEPLOY_OVER_RUNNING_JOBS:-0}" = "1" ] && { log "WARNING: not checking for running jobs"; return 0; }
+  command -v python3 >/dev/null || { log "WARNING: python3 not found; cannot check for running jobs"; return 0; }
+  python3 - "$1" <<'PY'
+import sqlite3, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+CHECKS = (
+    ("durable_jobs.db", "translation job", 90,
+     "SELECT id, status, updated_at FROM background_jobs "
+     "WHERE status IN ('QUEUED', 'RUNNING', 'RESUMING', 'PAUSING', 'STOPPING')"),
+    ("gpu_fleet_runs.db", "GPU server run", 30,
+     "SELECT run_id, status, last_heartbeat_utc FROM gpu_fleet_runs "
+     "WHERE status IN ('provisioning', 'booting_ssh', 'running', 'handoff')"),
+)
+busy = False
+for name, label, fresh_minutes, query in CHECKS:
+    db = Path(sys.argv[1]).resolve() / name
+    if not db.is_file():
+        continue
+    try:
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = conn.execute(query).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print(f"[deploy] WARNING: cannot read {name} ({exc}); not checking it for running jobs")
+        continue
+    oldest = datetime.now(timezone.utc) - timedelta(minutes=fresh_minutes)
+    for row_id, status, seen in rows:
+        try:
+            when = datetime.fromisoformat(str(seen).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if when >= oldest:
+            busy = True
+            print(f"[deploy] {label} {str(row_id)[:12]} is active (status {status}, last update {seen})")
+sys.exit(1 if busy else 0)
+PY
 }
 
 install_deps() { # uses ./venv and ./requirements-server.txt of the current directory
@@ -195,6 +244,13 @@ release_deploy() {
   fi
   cd "$app" || return 1
 
+  # Again, because a job may have started while the packages were installed.
+  if ! no_running_jobs "${cur}/storage"; then
+    log "ERROR: a job started during the deploy; live release left in place. Deploy again when it has finished."
+    if [ "$FLEET_CHANGED" = "1" ]; then run_fleet_sync --restore || true; fi
+    rm -rf "$new"; return 1
+  fi
+
   switch_current "releases/${new##*/}" || return 1
   log "switched current: ${old_target} -> releases/${new##*/}"
   if restart_release && wait_healthy; then
@@ -219,6 +275,13 @@ cd "$APP_DIR"
 UNIT_LIST="$($SUDO systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)"
 if ! grep -q "^${SERVICE}\.service" <<<"$UNIT_LIST"; then
   log "ERROR: systemd unit ${SERVICE}.service is not installed. Refusing to deploy code that would not be restarted."
+  exit 1
+fi
+
+STORAGE_DIR="storage"
+if [ -L current ]; then STORAGE_DIR="current/storage"; fi
+if ! no_running_jobs "$STORAGE_DIR"; then
+  log "ERROR: a restart would interrupt the work above. Deploy again when it has finished, or stop the job in the app first."
   exit 1
 fi
 
