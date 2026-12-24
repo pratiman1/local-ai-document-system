@@ -171,6 +171,7 @@ jobs:
             tests/test_editorial_book_studio.py \
             tests/test_book_quality_benchmark.py \
             tests/test_book_quality_state.py \
+            tests/test_page_defect_map.py \
             tests/test_publishing_models_and_proofreader.py \
             tests/test_book_cost_limit.py \
             tests/test_book_style_guide.py \

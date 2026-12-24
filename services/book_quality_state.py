@@ -25,6 +25,7 @@ NOT_PROOFREAD = "not_proofread"
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
     "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
+    "ocr_problem", "ocr_confidence",
     "readability_score", "readability_grade", "readability_flags",
 )
 
@@ -47,6 +48,8 @@ def page_state(page: Dict[str, Any]) -> str:
     # `approved` is not evidence of a review: the AI pipelines set it on every page.
     if page.get("is_human_locked") or page.get("review_approved"):
         return OK
+    if page.get("ocr_problem"):
+        return NEEDS_REVIEW
     if page.get("needs_manual_review"):
         return NEEDS_REVIEW
     if page.get("polish_status") == NOT_POLISHED:
@@ -103,6 +106,41 @@ def mark_pdf_problems(pages: Sequence[Dict[str, Any]], pdf_result: Dict[str, Any
     return any(page.get("pdf_problem") for page in pages)
 
 
+# Below this average word confidence a scan is too unreliable to publish without a look at it.
+MIN_OCR_CONFIDENCE = 65.0
+
+_OCR_FAILED_SOURCES = ("error", "ocr_unavailable", "ocr_lang_missing")
+
+
+def _ocr_problem(source: Dict[str, Any]) -> Optional[str]:
+    text = str(source.get("cleaned_text") or source.get("text") or "").strip()
+    if source.get("source") in _OCR_FAILED_SOURCES or text.startswith("[OCR Error"):
+        return "ocr_failed"
+    if source.get("source") != "ocr":
+        return None
+    if not text:
+        return None if source.get("blank_page") else "ocr_no_text"
+    if float(source.get("ocr_confidence", 100.0)) < MIN_OCR_CONFIDENCE:
+        return "ocr_low_confidence"
+    return None
+
+
+def mark_ocr_problems(pages: Sequence[Dict[str, Any]], source_pages: Sequence[Dict[str, Any]]) -> None:
+    """Keeps pages open whose scan could not be read reliably. `source_pages` are the pages as they were read."""
+    sources = {int(s.get("page_number") or i): s for i, s in enumerate(source_pages, start=1)}
+    for i, page in enumerate(pages, start=1):
+        source = sources.get(int(page.get("page_number") or i))
+        if source is None:
+            continue
+        page.pop("ocr_problem", None)
+        page.pop("ocr_confidence", None)
+        problem = _ocr_problem(source)
+        if problem:
+            page["ocr_problem"] = problem
+            if "ocr_confidence" in source:
+                page["ocr_confidence"] = float(source["ocr_confidence"])
+
+
 def mark_not_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = NOT_POLISHED
 
@@ -112,6 +150,7 @@ def open_page_numbers(pages: Sequence[Dict[str, Any]]) -> List[int]:
 
 
 _REASON_TEXT = (
+    ("ocr_", "the scan was read with low confidence or not read at all"),
     ("page_not_translated", "the translation model gave no usable text for the page"),
     ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
@@ -171,7 +210,7 @@ def summarize_book_quality(
         "open_pages": open_pages,
         "review_reasons": dict(
             Counter(
-                str(p.get("pdf_problem") or p.get("manual_review_reason") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW
+                str(p.get("ocr_problem") or p.get("pdf_problem") or p.get("manual_review_reason") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW
             ).most_common(5)
         ),
         "is_ready": total > 0 and not open_pages,
