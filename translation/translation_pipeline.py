@@ -97,7 +97,14 @@ from translation.indic_text_processor import (
     normalize_visarga_colon,
 )
 from translation.hindi_rules import apply_pre_editor_hindi_rules
-from translation.page_joins import CONTINUATION, give_back_joined_text, has_continuation, page_text_from_units, shares_a_paragraph
+from translation.page_joins import (
+    CONTINUATION,
+    give_back_joined_text,
+    has_continuation,
+    page_text_from_units,
+    shares_a_paragraph,
+    source_without_headers,
+)
 from translation.script_guard import score_translation_fluency, verify_target_script
 
 
@@ -917,7 +924,8 @@ def _finish_shared_paragraphs(
         number = page.get("page_number")
         if number not in changed:
             continue
-        source, text = str(page.get("original_text") or ""), page["translated_text"]
+        source = source_without_headers(str(page.get("original_text") or ""), page["units"])
+        text = page["translated_text"]
         page["translated_blocks"] = _translated_blocks(page["units"], number)
         page["sanity_report"] = evaluate_translation_sanity(source, text, source_lang, target_lang)
         page["quality_report"] = check_translation_quality(
@@ -1136,7 +1144,7 @@ def translate_page(
             "char_count": len(final_translated_text),
             "sanity_report": evaluate_translation_sanity(orig_text, final_translated_text, norm_src, norm_tgt),
             "quality_report": check_translation_quality(
-                orig_text,
+                source_without_headers(orig_text, translated_units),
                 final_translated_text,
                 source_lang=norm_src,
                 target_lang=norm_tgt,

@@ -33,6 +33,8 @@ import os
 import re
 import time
 import zipfile
+from collections import Counter
+from difflib import SequenceMatcher
 from pathlib import Path
 from services.file_naming import build_standard_output_filename
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
@@ -995,11 +997,85 @@ def _find_running_headers(page_layouts: Sequence[Dict[str, Any]], known_keys: Co
     }
 
 
+def _header_line(blocks: List[List[str]], edge: str, source: str) -> str:
+    """The first or last line of a translated page if it may be the page's running header."""
+    at = 0 if edge == "top" else -1
+    line = blocks[at][at] if sum(len(block) for block in blocks) > 1 else ""
+    return line if len(line) <= max(40, 2 * len(source)) and line[-1:] not in ".!?।॥۔:,;" else ""
+
+
+def _translation_key(source: str) -> str:
+    """Keeps numbers, because "Chapter 3" and "Chapter 4" need their own translations."""
+    return re.sub(r"[\W_]+", " ", source).strip().casefold()
+
+
+def _header_translation(translations: Dict[str, str], source: str) -> str:
+    """The translation of a running header, also when the page number is printed in the same box."""
+    exact = translations.get(_translation_key(source), "")
+    if exact:
+        return exact
+    lead, text, trail = re.fullmatch(r"(\d+\s+)?(.*?)(\s+\d+)?", source, re.DOTALL).groups()
+    inner = translations.get(_translation_key(text), "") if lead or trail else ""
+    return f"{lead or ''}{inner}{trail or ''}" if inner else ""
+
+
+def _is_contents_page(page_layout: Dict[str, Any]) -> bool:
+    """Many lines that end with a page number. Their titles look like headers, but none of them is one."""
+    lines = [ln.strip() for r in page_layout.get("text_regions", []) for ln in str(r.get("text") or "").splitlines()]
+    return sum(1 for ln in lines if re.search(r"(?:^|\D[\s.…])\d{1,4}$", ln)) >= 5
+
+
+def _likeness(a: str, b: str) -> float:
+    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def _learn_header_translations(
+    page_layouts: Sequence[Dict[str, Any]],
+    text_by_page: Dict[int, str],
+    running_headers: Dict[str, str],
+) -> Dict[str, str]:
+    """
+    One translation for each header text of a book that was saved without them. Some of its pages carry the
+    translated header as a line of their own. The line that is most like the others is taken, because single
+    pages may start with a heading instead.
+    """
+    found: Dict[str, List[str]] = {}
+    for layout in page_layouts:
+        blocks = _text_blocks(text_by_page.get(int(layout["page_number"]), ""), layout)
+        for reg in layout.get("text_regions", []):
+            edge = running_headers.get(str(reg["region_id"]))
+            source = str(reg.get("text") or "").strip()
+            line = _header_line(blocks, edge, source) if edge and blocks else ""
+            if line:
+                found.setdefault(_translation_key(source), []).append(line)
+    learned: Dict[str, str] = {}
+    for key, lines in found.items():
+        if len(lines) < 2:
+            continue
+        counts = Counter(lines)
+        total = {a: sum(n * _likeness(a, b) for b, n in counts.items()) - 1.0 for a in counts}
+        best = max(total, key=lambda line: total[line])
+        if total[best] / (len(lines) - 1) >= 0.5:
+            learned[key] = best
+    return learned
+
+
+def _text_blocks(page_text: str, page_layout: Dict[str, Any]) -> List[List[str]]:
+    """The paragraphs of a translated page as lines, without lines that only repeat a printed page number."""
+    markers = {str(r["text"]).strip() for r in page_layout.get("text_regions", []) if _is_page_marker(r)}
+    blocks = [
+        [line.strip() for line in block.splitlines() if line.strip() and line.strip() not in markers]
+        for block in page_text.split("\n\n")
+    ]
+    return [block for block in blocks if block]
+
+
 def _share_page_text(
     page_text: str,
     page_layout: Dict[str, Any],
     running_headers: Dict[str, str],
     header_translations: Dict[str, str],
+    learned_headers: Dict[str, str],
 ) -> Dict[str, str]:
     """
     Gives every text region of a page its part of the translated page text. "" keeps a region as printed.
@@ -1009,12 +1085,7 @@ def _share_page_text(
     """
     regions = page_layout.get("text_regions", [])
     shares = {str(r["region_id"]): "" for r in regions}
-    markers = {str(r["text"]).strip() for r in regions if _is_page_marker(r)}
-    blocks = [
-        [line.strip() for line in block.splitlines() if line.strip() and line.strip() not in markers]
-        for block in page_text.split("\n\n")
-    ]
-    blocks = [block for block in blocks if block]
+    blocks = _text_blocks(page_text, page_layout)
 
     body = []
     for reg in regions:
@@ -1024,16 +1095,21 @@ def _share_page_text(
         if rid not in running_headers:
             body.append(reg)
             continue
-        known = header_translations.get(_header_key(source), "")
+        known = _header_translation(header_translations, source)
+        learned = _header_translation(learned_headers, source)
         at = 0 if running_headers[rid] == "top" else -1
-        edge = blocks[at][at] if sum(len(block) for block in blocks) > 1 else ""
-        # Some pages do carry the translated header, as their first or last line.
-        looks_like_header = len(edge) <= max(40, 2 * len(source)) and edge[-1:] not in ".!?।॥۔:,;"
-        if edge and (edge == known or (not known and looks_like_header)):
-            known = edge
+        line = _header_line(blocks, running_headers[rid], source) if blocks else ""
+        if known:
+            is_header = line == known
+        elif learned:
+            is_header = bool(line) and _likeness(line, learned) >= 0.5
+        else:
+            is_header = bool(line) and not _is_contents_page(page_layout)
+        if is_header:
             blocks[at].pop(at)
             blocks = [block for block in blocks if block]
-        shares[rid] = known
+            known = known or learned or line
+        shares[rid] = known or learned
 
     # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is stamped
     # on top of the lines around them.
@@ -1498,12 +1574,13 @@ def export_exact_pdf_copy(
     # CRITICAL: NEVER overwrite regions already translated into `region_map`!
     if text_by_page:
         header_translations = {
-            _header_key(str(src)): str(tr).strip()
+            _translation_key(str(src)): str(tr).strip()
             for p in translated_pages or []
             for src, tr in (p.get("running_headers") or {}).items()
             if str(tr).strip()
         }
-        running_headers = _find_running_headers(page_layouts, header_translations)
+        running_headers = _find_running_headers(page_layouts, {_header_key(src) for src in header_translations})
+        learned_headers = _learn_header_translations(page_layouts, text_by_page, running_headers)
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
@@ -1517,7 +1594,7 @@ def export_exact_pdf_copy(
                 rid = str(regs[0]["region_id"])
                 region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
             else:
-                shares = _share_page_text(page_txt, pl, running_headers, header_translations)
+                shares = _share_page_text(page_txt, pl, running_headers, header_translations, learned_headers)
                 for rid in missing_rids:
                     region_map[rid] = shares[rid]
 

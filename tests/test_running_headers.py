@@ -1,0 +1,159 @@
+"""Running headers are found wherever they are printed, stay out of the page text, and are translated alike."""
+
+from __future__ import annotations
+
+from typing import Any, List
+
+import pymupdf
+import pytest
+
+from extractors.block_preparer import build_document_translation_units_from_path
+from exporters.universal_exact_exporter import export_exact_pdf_copy
+from scripts.run_gpu_worker import _repair_missing_lines_on_page
+from tests.test_paragraph_over_page_break import _Translator, _words
+from translation.page_joins import source_without_headers
+from translation.translation_pipeline import run_translation_job
+
+HEADER = "The Search For Truth"
+OPEN = "The manager walked slowly through the long hall and looked at every one of the old paintings, and"
+REST = "then she sat down beside the window to read. The letter had come that morning, and nobody else knew"
+SENTENCE = "जो व्यक्ति सत्य की खोज करता है उसे पहले धैर्य सीखना चाहिए, क्योंकि प्रत्येक उत्तर देर से आता है।"
+HEADER_HI = "सत्य की खोज"
+HEADER_TOP, BODY_TOP = 115, 150
+
+
+@pytest.fixture(autouse=True)
+def desktop_mode(monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_EXECUTION_MODE", "desktop")
+    monkeypatch.chdir(tmp_path)
+
+
+def _book(headers: List[str]) -> bytes:
+    """Pages with a header far below the paper edge, the page number beside it, and one running paragraph."""
+    doc = pymupdf.open()
+    for i, header in enumerate(headers):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((135, HEADER_TOP + 10), str(i + 14), fontsize=10)
+        page.insert_text((355, HEADER_TOP + 10), header, fontsize=10)
+        page.insert_textbox(pymupdf.Rect(135, BODY_TOP, 477, 400), OPEN if i % 2 == 0 else REST, fontsize=11)
+    return doc.tobytes()
+
+
+def _units(tmp_path, headers: List[str]):
+    path = tmp_path / "book.pdf"
+    path.write_bytes(_book(headers))
+    return path, build_document_translation_units_from_path(str(path))["pages"]
+
+
+def test_header_far_from_the_paper_edge_is_not_joined_to_the_page_before(tmp_path):
+    _, pages = _units(tmp_path, [HEADER] * 4)
+    for units in pages.values():
+        assert [u["english_text"] for u in units if u["block_type"] == "header"] == [HEADER]
+        assert all(HEADER not in u["english_text"] for u in units if u["block_type"] != "header")
+    assert [u["english_text"] for u in pages["2"] if u["block_type"] == "page_number"] == ["15"]
+    assert pages["1"][-1]["english_text"] == f"{OPEN} {REST}"
+
+
+def test_header_of_a_short_chapter_is_found_by_its_place(tmp_path):
+    _, pages = _units(tmp_path, [HEADER, HEADER, HEADER, "A Late Letter"])
+    assert [u["english_text"] for u in pages["4"] if u["block_type"] == "header"] == ["A Late Letter"]
+
+
+def test_number_that_belongs_to_the_header_stays_in_it(tmp_path):
+    doc = pymupdf.open()
+    for _ in range(4):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text((135, HEADER_TOP + 10), "Chapter 3", fontsize=10)
+        page.insert_textbox(pymupdf.Rect(135, BODY_TOP, 477, 400), REST, fontsize=11)
+    path = tmp_path / "book.pdf"
+    doc.save(path)
+    pages = build_document_translation_units_from_path(str(path))["pages"]
+    assert [u["english_text"] for u in pages["2"] if u["block_type"] == "header"] == ["Chapter 3"]
+
+
+def test_titles_that_differ_on_every_page_stay_in_the_text(tmp_path):
+    _, pages = _units(tmp_path, ["A Late Letter", "The Old Hall", "Snow In June"])
+    assert not any(u["block_type"] == "header" for units in pages.values() for u in units)
+
+
+def test_translated_page_text_has_no_header_and_keeps_its_translation(tmp_path):
+    path, _ = _units(tmp_path, [HEADER] * 4)
+    with pymupdf.open(path) as doc:
+        pages = [{"page_number": i + 1, "text": page.get_text()} for i, page in enumerate(doc)]
+    result: Any = run_translation_job(
+        pages=pages,
+        source_lang="eng",
+        target_lang="hin",
+        translator=_Translator(),
+        pdf_path=str(path),
+        resume_from_recovery=False,
+    )["translated_pages"]
+    first, second = (_words(result[i]["translated_text"]) for i in (0, 1))
+    assert first + second == len(f"{OPEN} {REST}".split())
+    headers = {u["translated_text"] for p in result for u in p["units"] if u["block_type"] == "header"}
+    assert len(headers) == 1 and _words(headers.pop()) == len(HEADER.split())
+
+
+def test_repair_step_does_not_put_the_header_into_the_page_text():
+    units = [
+        {"block_type": "page_number", "english_text": "15", "translated_text": "15", "is_translatable": False},
+        {"block_type": "header", "english_text": HEADER, "translated_text": HEADER_HI, "is_translatable": True},
+        {"block_type": "paragraph", "english_text": REST, "translated_text": "", "is_translatable": True},
+    ]
+    page = {"page_number": 2, "original_text": f"15\n{HEADER}\n{REST}", "translated_text": "", "units": units}
+    assert _repair_missing_lines_on_page(page, translator=_Translator(), source_lang="eng", target_lang="hin")
+    assert HEADER_HI not in page["translated_text"]
+    assert _words(page["translated_text"]) == len(REST.split())
+
+
+def test_source_keeps_a_number_inside_the_text():
+    units = [
+        {"block_type": "page_number", "english_text": "15"},
+        {"block_type": "header", "english_text": HEADER},
+        {"block_type": "paragraph", "english_text": REST},
+    ]
+    text = "\n".join([f"15 {HEADER}", "one", "two", "three", "15", "four", "five", "six", "seven"])
+    assert source_without_headers(text, units) == "\n".join(text.splitlines()[1:])
+
+
+def _export(headers: List[str], texts: List[str]) -> List[str]:
+    """The header box of each page in the finished PDF."""
+    result = export_exact_pdf_copy(
+        _book(headers),
+        translated_pages=[{"page_number": i + 1, "translated_text": t} for i, t in enumerate(texts)],
+        target_lang="hin",
+    )
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as doc:
+        box = pymupdf.Rect(300, HEADER_TOP - 5, 600, HEADER_TOP + 20)
+        return [" ".join(page.get_text("text", clip=box).split()) for page in doc]
+
+
+def test_header_missing_from_the_saved_text_takes_its_translation_from_other_pages():
+    texts = [f"{HEADER_HI}\n\n{SENTENCE}"] * 3 + [SENTENCE]
+    assert _export([HEADER] * 4, texts) == [HEADER_HI] * 4
+
+
+def test_heading_at_the_start_of_the_text_is_not_taken_for_the_header():
+    texts = [f"{HEADER_HI}\n\n{SENTENCE}"] * 3 + [f"दूसरा अध्याय\n\n{SENTENCE}"]
+    assert _export([HEADER] * 4, texts) == [HEADER_HI] * 4
+
+
+def test_first_title_of_a_contents_page_does_not_go_into_the_header():
+    doc = pymupdf.open(stream=_book([HEADER] * 3), filetype="pdf")
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((440, HEADER_TOP + 10), "Contents", fontsize=10)
+    for i in range(6):
+        page.insert_text((135, 170 + i * 30), f"The {i} long chapter title about letters {i * 9 + 3}", fontsize=11)
+    titles = "\n\n".join(f"पत्रों के बारे में अध्याय {i * 9 + 3}" for i in range(6))
+    result = export_exact_pdf_copy(
+        doc.tobytes(),
+        translated_pages=[
+            *({"page_number": n, "translated_text": f"{HEADER_HI}\n\n{SENTENCE}"} for n in (1, 2, 3)),
+            {"page_number": 4, "translated_text": titles},
+        ],
+        target_lang="hin",
+    )
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        words = out[3].get_text("text", clip=pymupdf.Rect(0, HEADER_TOP - 5, 612, HEADER_TOP + 20)).split()
+        assert words == ["Contents"]
+        assert out[3].get_text().count("अध्याय") == 6

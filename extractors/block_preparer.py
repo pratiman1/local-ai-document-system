@@ -14,7 +14,8 @@ Reconstructs typed blocks from PyMuPDF dict data (blocks, lines, spans with font
   7. Lines are joined only inside a single block, never across blocks.
 """
 
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from typing import List, Tuple, Dict, Any, Optional, Set
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ SIDEBOX_LABELS = {
 
 
 # Raised when saved units can no longer be read as they are, so that they are built again.
-UNIT_FORMAT = 2
+UNIT_FORMAT = 3
 
 
 @dataclass
@@ -990,6 +991,82 @@ def build_translation_units_for_page(
     return units
 
 
+_LEADING_NUMBER = re.compile(r"^(\d{1,4})\s+(?=\S*[^\W\d_])")
+_TRAILING_NUMBER = re.compile(r"(?<=\S)\s+(\d{1,4})$")
+
+
+def _split_page_number(text: str, page: int, offsets: Set[int]) -> Tuple[str, str, bool]:
+    """A header line without the page number printed beside it, the number, and if the number came first."""
+    for pattern, leads in ((_LEADING_NUMBER, True), (_TRAILING_NUMBER, False)):
+        match = pattern.search(text)
+        if match and int(match.group(1)) - page in offsets:
+            return pattern.sub("", text).strip(), match.group(1), leads
+    return text, "", False
+
+
+def _mark_running_headers(doc_blocks: Dict[int, List[PreparedBlock]]) -> None:
+    """
+    Marks running headers and footers wherever they stand on the page, so that they are neither joined to a
+    paragraph nor left inside the page text. A line is one when it repeats on three pages at one height, or
+    when it stands at that height in the same type size (the header of a short chapter may appear once).
+    """
+    not_header = ("page_number", "side_box", "side_box_label")
+    edges: List[Tuple[str, int, PreparedBlock]] = []
+    for page, blocks in doc_blocks.items():
+        worded = [b for b in blocks if b.type not in not_header and any(c.isalpha() for c in b.text)]
+        if len(worded) < 2:
+            continue
+        top, bottom = min(b.bbox[1] for b in worded), max(b.bbox[3] for b in worded)
+        for b in worded:
+            one_line = b.bbox[3] - b.bbox[1] <= 2.0 * b.font_size and len(b.text) <= 90
+            if not one_line or b.text.rstrip()[-1:] in ".!?;,":
+                continue
+            if b.bbox[1] <= top + 4.0:
+                edges.append(("top", page, b))
+            elif b.bbox[3] >= bottom - 4.0:
+                edges.append(("bottom", page, b))
+
+    # Printed page numbers run along with the pages, unlike the number in "Chapter 3".
+    distances: Counter[int] = Counter()
+    for _, page, b in edges:
+        numbers = [m.group(1) for m in (_LEADING_NUMBER.search(b.text), _TRAILING_NUMBER.search(b.text)) if m]
+        distances.update({int(n) - page for n in numbers})
+    offsets = {distance for distance, count in distances.items() if count >= 3}
+
+    lines = [(edge, page, b, *_split_page_number(b.text, page, offsets)) for edge, page, b in edges]
+    seen: Dict[Tuple[str, str], List[Tuple[int, PreparedBlock]]] = {}
+    for edge, page, b, text, _, _ in lines:
+        seen.setdefault((edge, text.casefold()), []).append((page, b))
+    places = [
+        (edge, b.bbox[1], b.font_size)
+        for (edge, _), found in seen.items()
+        for _, b in found
+        if len({page for page, other in found if abs(other.bbox[1] - b.bbox[1]) <= 4.0}) >= 3
+    ]
+    places = list({(edge, round(y), round(size, 1)) for edge, y, size in places})
+
+    for edge, page, b, text, number, number_leads in lines:
+        if not any(
+            edge == place and abs(b.bbox[1] - y) <= 4.5 and abs(b.font_size - size) <= 0.6 for place, y, size in places
+        ):
+            continue
+        b.type = "header"
+        b.is_translatable = True
+        b.label = b.section_number = b.bullet_char = ""
+        if not number:
+            continue
+        x0, y0, x1, y1 = b.bbox
+        cut = (x1 - x0) * len(number) / max(1, len(b.text))
+        number_box = [x0, y0, x0 + cut, y1] if number_leads else [x1 - cut, y0, x1, y1]
+        b.text = text
+        b.bbox = [x0 + cut, y0, x1, y1] if number_leads else [x0, y0, x1 - cut, y1]
+        blocks = doc_blocks[page]
+        blocks.insert(
+            blocks.index(b) + (0 if number_leads else 1),
+            replace(b, type="page_number", text=number, bbox=number_box, is_translatable=False, meta={}),
+        )
+
+
 def _join_page_continuations(doc_blocks: Dict[int, List[PreparedBlock]], total_pages: int) -> None:
     """
     Joins a paragraph that runs over a page break to its first page, so that it is translated as one text.
@@ -1036,6 +1113,7 @@ def build_document_translation_units(doc: fitz.Document) -> Dict[str, Any]:
         page = doc[pno]
         doc_blocks[p_num] = preparer.prepare_page(page, page_number=p_num)
 
+    _mark_running_headers(doc_blocks)
     _join_page_continuations(doc_blocks, len(doc))
 
     pages_dict: Dict[str, List[Dict[str, Any]]] = {}
@@ -1119,6 +1197,7 @@ def build_document_translation_units_from_path(
         finally:
             doc.close()
 
+    _mark_running_headers(doc_blocks)
     _join_page_continuations(doc_blocks, total_pages)
 
     pages_dict: Dict[str, List[Dict[str, Any]]] = {}
