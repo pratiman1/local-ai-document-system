@@ -4,7 +4,7 @@ import pymupdf
 import pytest
 
 from exporters.book_navigation import translated_outline
-from exporters.universal_exact_exporter import export_exact_pdf_copy
+from exporters.universal_exact_exporter import _is_contents_page, export_exact_pdf_copy
 
 CHAPTERS = [("The River Towns", "नदी के नगर"), ("Salt and Silver", "नमक और चाँदी"), ("The Long Road", "लंबा रास्ता"),
             ("Bread for the Army", "सेना की रोटी"), ("A Year of Drought", "सूखे का साल")]
@@ -74,6 +74,51 @@ def test_contents_page_uses_the_words_of_the_headings():
     assert [text for text in drawn.values() if text in other_words] == []
     assert all(list(drawn.values()).count(hi) == 2 for _, hi in CHAPTERS)
     assert result["missing_text_pages"] == []
+
+
+@pytest.mark.parametrize("number", ["1.", "1"])
+def test_a_chapter_number_above_the_title_does_not_replace_it(number):
+    doc = pymupdf.open()
+    contents = doc.new_page(width=432, height=648)
+    contents.insert_text((180, 70), "Contents", fontsize=16)
+    for i, (title, _) in enumerate(CHAPTERS):
+        contents.insert_text((54, 120 + 24 * i), f"{i + 1}. {title}", fontsize=11)
+        contents.insert_text((360, 120 + 24 * i), str(i + 2), fontsize=11)
+    page = doc.new_page(width=432, height=648)
+    page.insert_text((210, 70), "1", fontsize=22)
+    page.insert_text((150, 110), CHAPTERS[0][0], fontsize=20)
+    page.insert_textbox((54, 150, 378, 420), PROSE, fontsize=10, align=3)
+    doc.set_toc([[1, f"1. {CHAPTERS[0][0]}", 2]])
+    title = CHAPTERS[0][1]
+    rows = "\n\n".join(f"{i + 1}. {hi} {i + 2}" for i, (_, hi) in enumerate(CHAPTERS))
+    pages = [
+        {"page_number": 1, "translated_text": f"विषय-सूची\n\n{rows}"},
+        {"page_number": 2, "translated_text": f"{number}\n\n{title}\n\n{PROSE_HI}"},
+    ]
+
+    result = export_exact_pdf_copy(doc.tobytes(), translated_pages=pages, target_lang="hin")
+
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        assert out.get_toc() == [[1, f"1. {title}", 2]]
+    drawn = list(result["translated_regions"].values())
+    assert title in drawn and any(text.startswith(f"1. {title}") for text in drawn)
+
+
+def test_numbering_is_not_repeated_in_a_bookmark():
+    layout = [{"page_number": 1, "text_regions": [
+        {"region_id": "a", "bbox": (0, 0, 9, 9), "text": "7. Salt", "font_size": 20.0}]}]
+
+    assert translated_outline([[1, "7 Salt", 1]], layout, {"a": "7. नमक"})[0] == [[1, "7. नमक", 1]]
+
+
+def test_a_table_of_figures_is_no_contents_page():
+    def cell(x, y, text):
+        return {"region_id": f"{x}{y}", "bbox": (x, y, x + 30, y + 10), "text": text}
+
+    rows = [("Wheat", "40", "12"), ("Rice", "31", "80"), ("Salt", "9", "3"), ("Iron", "77", "5")]
+    table = [cell(50 + 120 * c, 20 * r, text) for r, row in enumerate(rows) for c, text in enumerate(row)]
+
+    assert not _is_contents_page({"text_regions": table})
 
 
 def test_bookmarks_that_are_printed_nowhere_are_translated_or_reported():

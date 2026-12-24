@@ -49,7 +49,8 @@ def _pairs_of_page(layout: Dict[str, Any], region_map: Dict[str, str]) -> List[T
     for region in sorted(layout.get("text_regions", []), key=lambda r: (r["bbox"][1], r["bbox"][0])):
         source = str(region.get("text") or "").strip()
         translation = region_map.get(str(region["region_id"]), "").strip()
-        if source and translation and len(source) <= _MAX_HEADING and not region.get("is_index"):
+        has_words = any(c.isalpha() for c in translation)
+        if source and has_words and len(source) <= _MAX_HEADING and not region.get("is_index"):
             pairs.append((source, translation, float(region.get("font_size", 11.0))))
     return pairs
 
@@ -100,7 +101,7 @@ def translated_outline(
                 if found and any(c.isalpha() for c in numbering):
                     label = _translation_on_page(re.sub(r"[\s.:)\u2013\u2014-]+$", "", numbering), candidates)
                     found = f"{label}: {found}" if label else found
-                elif found:
+                elif found and re.findall(r"\w+", numbering) != re.findall(r"\w+", _split_numbering(found)[0]):
                     found = f"{numbering.strip()} {found}"
             if found:
                 break

@@ -1088,8 +1088,21 @@ def _header_translation(translations: Dict[str, str], source: str) -> str:
 
 def _is_contents_page(page_layout: Dict[str, Any]) -> bool:
     """Many lines that end with a page number. Their titles look like headers, but none of them is one."""
-    lines = [ln.strip() for r in page_layout.get("text_regions", []) for ln in str(r.get("text") or "").splitlines()]
-    return sum(1 for ln in lines if re.search(r"(?:^|\D[\s.…])\d{1,4}$", ln)) >= 5
+    regions = page_layout.get("text_regions", [])
+    titled, alone = 0, []
+    for region in regions:
+        for line in (ln.strip() for ln in str(region.get("text") or "").splitlines()):
+            if re.fullmatch(r"\d{1,4}", line):
+                alone.append((region["bbox"][1], int(line), region["bbox"][0]))
+            elif re.search(r"[\s.…]\d{1,4}$", line) and any(c.isalpha() for c in line):
+                titled += 1
+    if titled >= 5:
+        return True
+    # Page numbers in a column of their own rise and stand right of the titles. The figures of a table do not.
+    left = sorted(r["bbox"][0] for r in regions if any(c.isalpha() for c in str(r.get("text") or "")))
+    beside = [number for _, number, x in sorted(alone, key=lambda a: a[0]) if left and x > left[len(left) // 2] + 40.0]
+    rising = all(a <= b for a, b in zip(beside, beside[1:]))
+    return titled + len(beside) >= 5 and rising
 
 
 def _fits_header(
@@ -1159,9 +1172,10 @@ def _learn_header_translations(
 
 def _text_blocks(page_text: str, page_layout: Dict[str, Any]) -> List[List[str]]:
     """The paragraphs of a translated page as lines, without lines that only repeat a printed page number."""
-    markers = {str(r["text"]).strip() for r in page_layout.get("text_regions", []) if _is_page_marker(r)}
+    # A translation may write the "1" above a chapter title as "1.".
+    markers = {str(r["text"]).strip().rstrip(".") for r in page_layout.get("text_regions", []) if _is_page_marker(r)}
     blocks = [
-        [line.strip() for line in block.splitlines() if line.strip() and line.strip() not in markers]
+        [line.strip() for line in block.splitlines() if line.strip() and line.strip().rstrip(".") not in markers]
         for block in page_text.split("\n\n")
     ]
     return [block for block in blocks if block]
@@ -1204,7 +1218,12 @@ def _share_page_text(
         else:
             is_header = bool(line) and (not _is_contents_page(page_layout) or _fits_header(line, reg, regions, blocks))
         if is_header:
-            blocks[at].pop(at)
+            # The title "Index" below the header "Index" is often translated only once.
+            twice = any(
+                r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
+            )
+            if not twice or sum(line in block for block in blocks) > 1:
+                blocks[at].pop(at)
             blocks = [block for block in blocks if block]
             known = known or learned or _without_page_number(line, source)
         translation = known or learned
