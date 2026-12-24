@@ -49,9 +49,11 @@ from exporters.image_text_translator import (
 )
 from exporters.layout_math import (
     ensure_scanned_page_text_region,
+    finalize_pdf_bytes_compact,
     is_rtl_language,
     reconstruct_pdf_deterministic,
 )
+from exporters.book_navigation import language_tag, match_titles_to_headings, restore_navigation, translated_outline
 from exporters.index_order import sort_index
 from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
@@ -582,7 +584,8 @@ def _translate_unique_texts(
         try:
             tm_cache.delete_keys(poisoned_tm_keys)
         except Exception as _evict_exc:
-            logger.warning("Could not evict poisoned TM keys: %s", _evict_exc)
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.universal_exact_exporter", "evict_poisoned_tm_keys", _evict_exc, severity="warning")
 
     if batch_size is None:
         if bool(getattr(translate_texts_fn, "_is_ct2_cuda", False)):
@@ -1624,9 +1627,9 @@ def export_exact_pdf_copy(
     # Build 1-to-1 region translation map
     region_map: Dict[str, str] = dict(translated_regions or {})
 
-    def _translate_index_entries(entries: List[str]) -> List[str]:
+    def _translate_titles(titles: List[str]) -> List[str]:
         return _translate_unique_texts(
-            entries,
+            titles,
             translate_texts_fn,
             source_lang=source_lang,
             target_lang=target_lang,
@@ -1646,7 +1649,7 @@ def export_exact_pdf_copy(
                 text_by_page,
                 page_layouts,
                 target_lang,
-                translate=_translate_index_entries if translate_texts_fn is not None else None,
+                translate=_translate_titles if translate_texts_fn is not None else None,
             )
         unsorted_index_pages = sorted_index.unsorted_pages
         region_map.update(sorted_index.texts)
@@ -1824,6 +1827,8 @@ def export_exact_pdf_copy(
     if term_variants:
         region_map = {rid: unify_terms(txt, term_variants) for rid, txt in region_map.items()}
 
+    reworded = match_titles_to_headings(page_layouts, region_map, _is_contents_page)
+
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
     truncated_page_nums: set = set()
@@ -1921,6 +1926,24 @@ def export_exact_pdf_copy(
             translated_images_count += img_cnt_dig
             translated_image_labels_count += lbl_cnt_dig
 
+    untranslated_bookmarks: List[str] = []
+    with (
+        pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as printed_doc,
+        pymupdf.open(stream=final_pdf_bytes, filetype="pdf") as finished_doc,
+    ):
+        outline = printed_doc.get_toc(simple=False)
+        if outline and source_lang != target_lang:
+            outline, untranslated_bookmarks = translated_outline(
+                outline,
+                page_layouts,
+                region_map,
+                standard_titles=_STANDARD_HEADINGS.get(target_lang) if source_lang == "eng" else None,
+                translate=_translate_titles if translate_texts_fn is not None else None,
+            )
+        restore_navigation(printed_doc, finished_doc, outline)
+        finished_doc.set_language(language_tag(target_lang))
+        final_pdf_bytes = finalize_pdf_bytes_compact(finished_doc)
+
     # Accurately count actual embedded images preserved in the final PDF (never falsely report 0!)
     actual_preserved_images = int(rec.get("preserved_images", 0))
     try:
@@ -1933,6 +1956,9 @@ def export_exact_pdf_copy(
 
     # Index entries move from page to page, so each of those pages is held against its new entries.
     expected_text = dict(text_by_page)
+    for p_num, changes in reworded.items():
+        for old, new in changes:
+            expected_text[p_num] = expected_text.get(p_num, "").replace(old, new, 1)
     for pl in page_layouts:
         moved = [region_map[str(r["region_id"])] for r in pl.get("text_regions", []) if r.get("is_index")]
         if moved:
@@ -1993,6 +2019,7 @@ def export_exact_pdf_copy(
         "missing_text_pages": missing_text_pages,
         "very_small_type_pages": very_small_type_pages,
         "unsorted_index_pages": unsorted_index_pages,
+        "untranslated_bookmarks": untranslated_bookmarks,
         "truncation_warning": truncation_warning,
     }
 
