@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
+from exporters.hyphenation import with_break_points
+
 _SCRIPT_FONT_CACHE: Dict[str, Optional[str]] = {}
 
 _SCRIPT_FONT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
@@ -1280,6 +1282,8 @@ def _render_region_as_html_paragraphs(
         right, left = (side, 0.0) if rtl else (0.0, side)
         above = spacing_pt[i] if i else 0.0
         style = f"text-indent:{ind * fs:.2f}pt;margin:{above:.2f}pt {right:.2f}pt 0 {left:.2f}pt;"
+        if align_css == "justify":
+            ptxt = with_break_points(ptxt, target_lang, (float(bbox[2]) - float(bbox[0])) / fs)
         parts.append(f'<p style="{style}">{html_lib.escape(ptxt)}</p>')
     css = (
         f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
