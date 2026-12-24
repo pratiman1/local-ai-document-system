@@ -19,6 +19,8 @@ Guarantees:
 
 from __future__ import annotations
 
+from services.legacy_paths import rebase_stored_paths  # noqa: E402
+
 import json
 import os
 import re
@@ -214,7 +216,7 @@ class DurableJobStore:
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
-        d = dict(row)
+        d = rebase_stored_paths(dict(row))
         for jcol, out_key in (
             ("checkpoint_json", "checkpoint_data"),
             ("failure_checkpoint_json", "failure_checkpoint"),
