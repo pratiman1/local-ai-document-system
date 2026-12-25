@@ -5,7 +5,7 @@ from __future__ import annotations
 import pymupdf
 import pytest
 
-from exporters.page_openings import restore_page_openings
+from exporters.page_openings import _cut_before, _pause_after, _without_repeated_end, _word_weights, restore_page_openings
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, split_text_by_region_size
 from extractors.block_preparer import build_document_translation_units
 from extractors.table_cells import TABLE_ROW
@@ -156,6 +156,52 @@ def test_words_that_the_next_page_repeats_are_cut_from_the_first(second_opening)
     # In other words the place of the cut is not exact.
     assert texts[2] == second and texts[1].startswith(FIRST_OWN)
     assert len(texts[1].split()) - len(FIRST_OWN.split()) <= (0 if second_opening == REST_HI else 3)
+
+
+def test_end_that_the_next_page_says_inside_its_first_paragraph_is_not_moved_there():
+    reworded = REST_HI.replace("अपने पीछे भारी दरवाजे बंद करके", "पीछे के भारी द्वार बंद कर")
+    texts = {1: FIRST_WHOLE, 2: f"{reworded} {SECOND_CUT}"}
+    second = texts[2]
+    assert restore_page_openings(_book(), texts, {}) == ([], [])
+    assert texts[2] == second and texts[1].startswith(FIRST_OWN)
+    assert len(texts[1].split()) - len(FIRST_OWN.split()) <= 3
+
+
+@pytest.mark.parametrize("closing", ["", "”", "”[12]", ")"])
+def test_no_single_word_of_the_next_sentence_stays_at_the_page_end(closing):
+    first = BODY_HI + closing
+    whole = f"{first} तदनंतर {REST_HI}"
+    weights = _word_weights([whole, REST_HI])
+    share = len(BODY_HI) / len(whole)
+    assert _without_repeated_end(whole, REST_HI, REST_HI, share, weights) == first
+    assert _without_repeated_end(whole, OPEN_HI, OPEN_HI, share, weights) is None
+    assert _without_repeated_end(f"तदनंतर {REST_HI}", REST_HI, REST_HI, 0.1, weights) == ""
+
+
+def test_a_sentence_that_the_next_page_does_not_have_stays():
+    only_here = "उस रात नदी के पार किसी ने एक पुरानी बाँसुरी बजाई।"
+    after = "फिर उसने खिड़की खोलकर ठंडी हवा को भीतर आने दिया।"
+    weights = _word_weights([f"{BODY_HI} {only_here} {REST_HI} {after}", f"{REST_HI} {after}"])
+    share = len(BODY_HI) / len(f"{BODY_HI} {only_here} {REST_HI} {after}")
+    for rest in (f"{only_here} {REST_HI} {after}", f"{REST_HI} {only_here} {after}"):
+        next_text = f"{REST_HI} {after}"
+        kept = _without_repeated_end(f"{BODY_HI} {rest}", next_text, next_text, share, weights)
+        assert kept.startswith(BODY_HI) and kept.endswith(only_here), "in its order, with nothing after it"
+
+
+@pytest.mark.parametrize("name", ["मोहन बाबू चुपचाप", "मोहन बाबू (Mohan Babu) चुपचाप"])
+def test_a_page_does_not_end_with_the_first_words_of_a_clause(name):
+    clause = f"{name} सीढ़ियाँ उतरकर बगीचे की ओर चले गए।"
+    whole, next_text = f"{BODY_HI} {clause} {REST_HI}", f"सीढ़ियाँ उतरकर बगीचे की ओर चले गए। {REST_HI}"
+    weights = _word_weights([whole, next_text])
+    share = (len(BODY_HI.split()) + len(name.split())) / len(whole.split())
+    assert _cut_before(whole, next_text, share, weights)[0] == f"{BODY_HI} {name}"
+    assert _without_repeated_end(whole, next_text, next_text, share, weights) == f"{BODY_HI} {clause}"
+
+
+def test_a_decimal_number_is_no_sentence_end():
+    words = ("end.", "end.”", "end.12", "end।[4]", "3.14", "3.", "then,", "then")
+    assert [_pause_after(w) for w in words] == [1.5, 1.5, 1.5, 1.5, 0, 1.5, 1.0, 0]
 
 
 def test_large_title_in_two_lines_with_a_short_translation_leaves_no_line_in_english():
