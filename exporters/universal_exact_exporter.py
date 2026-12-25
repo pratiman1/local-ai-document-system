@@ -1568,6 +1568,39 @@ def _prepare_wp1_flow_paragraphs(raw_page_txt: str, *, is_toc_page: bool, has_ru
     return out_paras, folio_label
 
 
+def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_page: Dict[int, str]) -> None:
+    """
+    A formula set as loose numbers and signs has nothing to translate. Redrawn piece by piece it falls apart into a
+    column over the text below, so its pieces are left as printed and other text is kept off them.
+    """
+    for layout in page_layouts:
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for reg in layout.get("text_regions", []):
+            part = re.match(r"(.+_t\d+)_\d+$", str(reg.get("region_id", "")))
+            if part:
+                groups.setdefault(part.group(1), []).append(reg)
+        for pieces in groups.values():
+            joined = " ".join(str(r.get("text") or "") for r in pieces)
+            signs = sum(joined.count(sign) for sign in "=+−×÷")
+            if any(ch.isalpha() for ch in joined) or signs < 2 or not set("=+") & set(joined):
+                continue
+            kept = {id(r) for r in pieces}
+            layout["text_regions"] = [r for r in layout["text_regions"] if id(r) not in kept]
+            boxes = [r["bbox"] for r in pieces]
+            layout.setdefault("graphics", []).append({
+                "kind": "formula",
+                "bbox": [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                         max(b[2] for b in boxes), max(b[3] for b in boxes)],
+            })  # fmt: skip
+            number = int(layout.get("page_number", 1))
+            if number in text_by_page:
+                printed = set(joined.split())
+                text_by_page[number] = "\n".join(
+                    line for line in text_by_page[number].split("\n")
+                    if not line.split() or not set(line.split()) <= printed
+                ).strip()  # fmt: skip
+
+
 def _is_single_column_regions(body_regs: Sequence[Dict[str, Any]], page_w: float) -> bool:
     """True when `body_regs` form a single vertical reading column (no side-by-side multi-column gutter)."""
     if len(body_regs) <= 1:
@@ -1737,6 +1770,8 @@ def export_exact_pdf_copy(
 
     # Load raw PDF bytes once so scanned/photo pages can be translated in-place
     # BEFORE deterministic text reconstruction (so we NEVER paint a white rectangle over a photo!).
+    _keep_formulas_as_printed(page_layouts, text_by_page)
+
     if isinstance(source_pdf_bytes_or_path, (bytes, bytearray)):
         working_pdf_bytes = bytes(source_pdf_bytes_or_path)
     else:

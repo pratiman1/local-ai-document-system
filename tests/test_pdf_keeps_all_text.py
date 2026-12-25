@@ -167,3 +167,29 @@ def test_urdu_shrunk_until_hardly_readable_is_reported(height, too_small):
         target_lang="urd",
     )
     assert result["very_small_type_pages"] == too_small
+
+
+def test_a_formula_of_loose_signs_stays_as_printed():
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(pymupdf.Rect(118, 321, 478, 345), SOURCE[:60], fontsize=11, fontname="tiro")
+    pieces = [(89, 437, "=———")] + [(x, 437, "+") for x in (120, 138, 164, 183, 209, 252, 290)]
+    pieces += [(x, 431, "1") for x in (113, 146, 191, 231, 269)] + [(83, 438, "1")]
+    pieces += [(x, 438, "—") for x in (127, 153, 172, 198, 217, 241)]
+    pieces += [(x, 445, text) for x, text in ((113, "2"), (146, "4"), (191, "8"), (229, "16"), (267, "32"))]
+    writer = pymupdf.TextWriter(page.rect)
+    for x, y, piece in pieces:
+        writer.append((x, y), piece, fontsize=10, font=pymupdf.Font("tiro"))
+    writer.write_text(page)
+    band = pymupdf.Rect(0, 415, 612, 450)
+    printed = [(word[4], round(word[0]), round(word[1])) for word in page.get_text("words", clip=band)]
+    # The saved translation of a page holds the formula's pieces as paragraphs of their own.
+    saved = [SENTENCE, "=———\n+\n+\n+\n+\n+\n+", "+", "1", "1", "1", "1", "1", "1", "— 1", "— —\n— — —"]
+    saved += ["2", "4", "8", "16", "32"]
+    result = export_exact_pdf_copy(
+        doc.tobytes(), translated_pages=[{"page_number": 1, "translated_text": "\n\n".join(saved)}], target_lang="hin"
+    )
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        assert "व्यक्ति" in out[0].get_text()
+        kept = [(word[4], round(word[0]), round(word[1])) for word in out[0].get_text("words", clip=band)]
+    assert kept == printed
