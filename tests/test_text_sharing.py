@@ -178,6 +178,27 @@ def test_no_single_word_of_the_next_sentence_stays_at_the_page_end(closing):
     assert _without_repeated_end(f"तदनंतर {REST_HI}", REST_HI, REST_HI, 0.1, weights) == ""
 
 
+def test_the_next_page_begins_after_a_few_words_that_follow_a_comma():
+    before = "उसका हाथ बीमार था। वैद्यों ने कहा कि उसे काटना होगा। वह इस पर राज़ी न था, इसलिए"
+    after = "उन्होंने वैसा ही किया और बाद में उसे पता चला कि हाथ कट चुका है।"
+    whole = f"{before} उसके शिष्यों ने सलाह दी कि प्रार्थना के समय का इंतज़ार किया जाए। {after}"
+    next_text = f"उसके शिष्यों ने सलाह दी कि जब वह ध्यान में डूब जाए तब यह काम हो। {after}"
+    weights = _word_weights([whole, next_text])
+    assert _without_repeated_end(whole, next_text, next_text, 0.5, weights) == before
+
+
+def test_a_paragraph_that_the_next_page_says_again_from_its_start_is_not_printed_twice():
+    again = "दूसरों की बढ़ती बुराई को समय रहते न भाँपा हो और उसे रोकने का कोई उचित उपाय न किया हो।"
+    price = "अब उन्हें इस चूक की कीमत चुकानी पड़ती है।"
+    whole = f"इस संदर्भ में भाग्य दो रूपों में दिखता है, पीड़ितों ने {again} {price} यह बात उस दशा में भी सही है कि"
+    next_text = (
+        f"इस संदर्भ में भाग्य दो प्रकार से सामने आता है, जिन्होंने दुख झेला उन्होंने {again} {price} "
+        "यही नियम घर और देश के जीवन पर लागू होता है।"
+    )
+    weights = _word_weights([whole, next_text])
+    assert _without_repeated_end(whole, next_text, next_text, 0.46, weights) == ""
+
+
 def test_a_sentence_that_the_next_page_does_not_have_stays():
     only_here = "उस रात नदी के पार किसी ने एक पुरानी बाँसुरी बजाई।"
     after = "फिर उसने खिड़की खोलकर ठंडी हवा को भीतर आने दिया।"

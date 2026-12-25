@@ -29,6 +29,8 @@ _SAME_CONTENT = 0.3
 _SHORT_PASSAGE, _SAME_SHORT_CONTENT = 8, 0.5
 # A clause whose words stand on the next page to a smaller share than this is not there.
 _SMALLEST_CLAUSE, _CLAUSE_IS_THERE = 5, 0.25
+# So many first words of the next page, found in the text of this one, are where that page begins.
+_SAME_OPENING = 4
 # So few words after the last mark are no part of a clause that can stand at a page end.
 _TORN_CLAUSE = 3
 
@@ -128,10 +130,37 @@ def _missing_words(rest: str, near: str, weights: Mapping[str, float]) -> int:
     return needed
 
 
+def _before_same_opening(whole: str, opening: str, next_text: str, weights: Mapping[str, float]) -> Optional[str]:
+    """
+    The part of a joined paragraph before the words with which the next page begins, or None if they are not in it.
+    The next page may then go on in other words, too far from these to show by themselves where the cut belongs.
+    """
+    words = whole.split()
+    bare, head = [_bare(word) for word in words], [_bare(word) for word in opening.split()[:_SAME_OPENING]]
+    at = next((i for i in range(len(words)) if len(head) == _SAME_OPENING and bare[i : i + len(head)] == head), None)
+    if at is None:
+        return None
+    # A few words after a comma read on overleaf, such as "and so". After a sentence end they would stand alone.
+    start = next((i for i in range(at, 0, -1) if _pause_after(words[i - 1])), 0)
+    if start < at and (at - start > _TORN_CLAUSE or not start or _pause_after(words[start - 1]) != 1.0):
+        return None
+    rest = words[at:]
+    # The paragraph may break off inside a sentence, which the next page says whole.
+    last = next((i for i in range(len(rest), 0, -1) if _pause_after(rest[i - 1]) == 1.5), len(rest))
+    said = " ".join(rest[:last])
+    near = " ".join(next_text.split()[: 2 * len(rest)])
+    if not _holds(near, said, weights) or _missing_words(said, near, weights):
+        return None
+    return " ".join(words[:at])
+
+
 def _without_repeated_end(
     whole: str, opening: str, next_text: str, share: float, weights: Mapping[str, float]
 ) -> Optional[str]:
     """The part of a joined paragraph before the words that the next page says again, or None if it doesn't."""
+    before = _before_same_opening(whole, opening, next_text, weights)
+    if before is not None:
+        return before
     own, rest = _cut_before(whole, opening, share, weights)
     if not own or not rest:
         return None
