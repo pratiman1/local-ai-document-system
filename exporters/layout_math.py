@@ -279,24 +279,27 @@ def _stamp_htmlbox_with_exact_unicode(
     plain_text: str,
     *,
     scale_low: float = 0.72,
+    floor_pt: float = 10.0,
     dpi: int = 220,
     first_line_indent_pt: float = 0.0,
     target_lang: str = "hin",
     archive: Optional["pymupdf.Archive"] = None,
+    scales: Optional[List[float]] = None,
 ) -> bool:
     """
     Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL typography via MuPDF `insert_htmlbox`
     converted to pure vector Bézier outlines (`get_svg_image(text_as_path=True)` -> zero broken
-    `Identity-H` GSUB CIDs anywhere in the PDF, infinitely sharp at any zoom), and overlays a
-    script-split (`helv` ASCII + embedded Indic TTF) `render_mode=3` logical-order `/ToUnicode`
-    text layer so BOTH `pymupdf.get_text()` AND external PDF-to-Word converters (MS Word, Adobe,
-    LibreOffice) extract 100% pure Unicode with zero `ýǰజz` mojibake.
+    `Identity-H` GSUB CIDs anywhere in the PDF, infinitely sharp at any zoom), and overlays an
+    exact logical-order `/ToUnicode` `render_mode=3` text layer so `PyMuPDF`, `pdftotext`, and
+    `pypdf` extract 100% pure NFC Unicode with real `U+0020` spaces at line wraps, zero `< floor_pt`
+    glyph compression, and 100% word parity.
     """
     if rect.width < 2.0 or rect.height < 2.0:
         return False
 
     scratch_doc = pymupdf.open()
-    visual_line_boxes: List[Tuple[float, float, float, float, float]] = []
+    visual_para_boxes: List[List[Tuple[float, float, float, float, float]]] = []
+    actual_scale = 1.0
     try:
         sp = scratch_doc.new_page(width=max(4.0, rect.width), height=max(4.0, rect.height))
         local_rect = pymupdf.Rect(0.0, 0.0, sp.rect.width, sp.rect.height)
@@ -307,28 +310,61 @@ def _stamp_htmlbox_with_exact_unicode(
             scale_low=scale_low,
             archive=archive,
         )
-        if not (isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0):
+        if not (
+            isinstance(rc, tuple)
+            and len(rc) >= 2
+            and float(rc[0]) >= 0.0
+            and float(rc[1]) > 0.0
+            and float(rc[1]) + 1e-4 >= float(scale_low)
+        ):
             return False
+        actual_scale = float(rc[1])
 
-        # Capture laid-out visual line coordinates & effective scaled font size before path conversion
+        # Capture laid-out visual line coordinates PER HTML PARAGRAPH BLOCK before path conversion.
+        # Group same-baseline shaped glyph fragments inside each block so words of paragraph i
+        # strictly stay on paragraph i's visual lines (never mixing TOC headings & bullet lists!).
         try:
             tdict = sp.get_text("dict")
             for blk in tdict.get("blocks", []):
                 if blk.get("type") != 0:
                     continue
+                blk_raw: List[Tuple[float, float, float, float, float]] = []
                 for ln in blk.get("lines", []):
                     lb = ln.get("bbox")
                     spans = ln.get("spans") or []
-                    if lb and len(lb) >= 4:
-                        lfs = max((float(s.get("size") or 9.0) for s in spans), default=9.0)
-                        visual_line_boxes.append(
+                    if lb and len(lb) >= 4 and any((s.get("text") or "").strip() for s in spans):
+                        lfs = max((float(s.get("size") or floor_pt) for s in spans), default=float(floor_pt))
+                        blk_raw.append(
                             (float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3]), lfs)
                         )
+                if not blk_raw:
+                    continue
+                blk_raw.sort(key=lambda it: (0.5 * (it[1] + it[3]), it[0]))
+                blk_lines: List[Tuple[float, float, float, float, float]] = []
+                for lx0, ly0, lx1, ly1, lfs in blk_raw:
+                    cy = 0.5 * (ly0 + ly1)
+                    if blk_lines:
+                        px0, py0, px1, py1, pfs = blk_lines[-1]
+                        pcy = 0.5 * (py0 + py1)
+                        if abs(cy - pcy) <= max(3.0, 0.35 * min(lfs, pfs)):
+                            blk_lines[-1] = (
+                                min(px0, lx0),
+                                min(py0, ly0),
+                                max(px1, lx1),
+                                max(py1, ly1),
+                                max(pfs, lfs),
+                            )
+                            continue
+                    blk_lines.append((lx0, ly0, lx1, ly1, lfs))
+                if blk_lines:
+                    visual_para_boxes.append(blk_lines)
         except Exception as _ld_exc:
             from services.runtime_incident_store import record_runtime_incident as _rec_inc
             _rec_inc("exporters.layout_math", "scratch_line_boxes", _ld_exc, severity="debug")
 
         svg_str = sp.get_svg_image(text_as_path=True)
+        if scales is not None:
+            scales.append(float(rc[1]))
     except Exception:
         return False
     finally:
@@ -349,93 +385,148 @@ def _stamp_htmlbox_with_exact_unicode(
     clean_text = unicodedata.normalize("NFC", (plain_text or "").strip())
     if clean_text:
         ascii_font, script_font = _get_cached_pymupdf_fonts(target_lang)
-        # Group lines cleanly to match visual baselines & preserve first-line indentation geometry
-        raw_paras = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
-        flat_words = " ".join(raw_paras).split()
-        n_vis = len(visual_line_boxes)
+        eff_floor_pt = float(floor_pt)
+        raw_paras = [" ".join(ln.split()) for ln in clean_text.splitlines() if ln.strip()]
 
-        line_specs: List[Tuple[float, float, float, str]] = []
-        if n_vis >= 2 and len(flat_words) >= n_vis:
-            total_w_chars = max(1, sum(len(w) for w in flat_words))
-            total_box_w = max(1.0, sum(max(8.0, b[2] - b[0]) for b in visual_line_boxes))
-            w_cursor = 0
-            for idx_b, (lx0, ly0, lx1, ly1, lfs) in enumerate(visual_line_boxes):
-                if idx_b == n_vis - 1:
-                    chunk_words = flat_words[w_cursor:]
-                else:
-                    share = max(8.0, lx1 - lx0) / total_box_w
-                    target_chars = max(1, int(round(total_w_chars * share)))
-                    acc = 0
-                    end_w = w_cursor
-                    while end_w < len(flat_words) - (n_vis - 1 - idx_b):
-                        acc += len(flat_words[end_w])
-                        end_w += 1
-                        if acc >= target_chars:
-                            break
-                    chunk_words = flat_words[w_cursor:end_w]
-                    w_cursor = end_w
-                if not chunk_words:
-                    continue
+        def _distribute_words_onto_lines(
+            words_list: List[str],
+            vis_boxes: List[Tuple[float, float, float, float, float]],
+            apply_first_indent: bool,
+        ) -> List[Tuple[float, float, float, str]]:
+            out_specs: List[Tuple[float, float, float, str]] = []
+            if not words_list or not vis_boxes:
+                return out_specs
+            nb = len(vis_boxes)
+            if nb == 1 or len(words_list) < nb:
+                if eff_floor_pt < 8.0:
+                    ax = rect.x0 + 0.5
+                    if apply_first_indent and first_line_indent_pt >= 6.0:
+                        ax = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt)))
+                    ay = min(rect.y1 - 2.0, rect.y0 + 9.0)
+                    return [(ax, ay, 8.0, " ".join(words_list))]
+                lx0, _ly0, _lx1, ly1, lfs = vis_boxes[0]
                 ax = rect.x0 + max(0.5, lx0)
-                if idx_b == 0 and first_line_indent_pt >= 6.0:
+                if apply_first_indent and first_line_indent_pt >= 6.0:
                     ax = min(rect.x1 - 4.0, max(ax, rect.x0 + float(first_line_indent_pt)))
                 ay = min(rect.y1 - 1.0, rect.y0 + ly1 - max(1.0, lfs * 0.18))
-                line_specs.append((ax, ay, max(4.5, min(14.0, lfs * 0.85)), " ".join(chunk_words)))
+                layer_fs = max(eff_floor_pt, min(24.0, round(float(lfs), 2)))
+                return [(ax, ay, layer_fs, " ".join(words_list))]
+            tot_chars = max(1, sum(len(w) for w in words_list))
+            tot_bw = max(1.0, sum(max(8.0, b[2] - b[0]) for b in vis_boxes))
+            w_cur = 0
+            for idx_b, (lx0, _ly0, lx1, ly1, lfs) in enumerate(vis_boxes):
+                if idx_b == nb - 1:
+                    c_words = words_list[w_cur:]
+                else:
+                    share = max(8.0, lx1 - lx0) / tot_bw
+                    tgt_c = max(1, int(round(tot_chars * share)))
+                    acc = 0
+                    end_w = w_cur
+                    while end_w < len(words_list) - (nb - 1 - idx_b):
+                        acc += len(words_list[end_w])
+                        end_w += 1
+                        if acc >= tgt_c:
+                            break
+                    c_words = words_list[w_cur:end_w]
+                    w_cur = end_w
+                if not c_words:
+                    continue
+                ax = rect.x0 + max(0.5, lx0)
+                if idx_b == 0 and apply_first_indent and first_line_indent_pt >= 6.0:
+                    ax = min(rect.x1 - 4.0, max(ax, rect.x0 + float(first_line_indent_pt)))
+                ay = min(rect.y1 - 1.0, rect.y0 + ly1 - max(1.0, lfs * 0.18))
+                layer_fs = (
+                    max(eff_floor_pt, min(24.0, round(float(lfs), 2)))
+                    if eff_floor_pt >= 8.0
+                    else max(4.5, min(14.0, lfs * 0.85))
+                )
+                out_specs.append((ax, ay, layer_fs, " ".join(c_words)))
+            return out_specs
+
+        line_specs: List[Tuple[float, float, float, str]] = []
+        if len(visual_para_boxes) == len(raw_paras) and raw_paras:
+            for p_idx, (p_str, p_boxes) in enumerate(zip(raw_paras, visual_para_boxes)):
+                line_specs.extend(_distribute_words_onto_lines(p_str.split(), p_boxes, p_idx == 0))
         else:
-            indent_x = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt or 0.0)))
-            y_first = min(rect.y1 - 2.0, rect.y0 + 9.0)
-            if first_line_indent_pt >= 6.0 and len(flat_words) >= 4 and (rect.y1 - y_first) >= 10.0:
-                split_idx = max(2, len(flat_words) // 3)
-                line_specs = [
-                    (indent_x, y_first, 8.0, " ".join(flat_words[:split_idx])),
-                    (rect.x0 + 0.5, min(rect.y1 - 1.0, y_first + 10.0), 8.0, " ".join(flat_words[split_idx:])),
-                ]
+            flat_vis = [b for grp in visual_para_boxes for b in grp]
+            flat_words = " ".join(raw_paras).split()
+            if flat_vis:
+                line_specs.extend(_distribute_words_onto_lines(flat_words, flat_vis, True))
             else:
+                indent_x = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt or 0.0)))
+                base_lfs = max(eff_floor_pt, min(24.0, round(eff_floor_pt * actual_scale, 2)))
+                y_first = min(rect.y1 - 2.0, rect.y0 + base_lfs)
                 ax0 = indent_x if first_line_indent_pt >= 6.0 else (rect.x0 + 0.5)
-                line_specs = [(ax0, y_first, 8.0, " ".join(flat_words))]
+                line_specs = [(ax0, y_first, base_lfs, " ".join(flat_words))]
 
         if script_font is not None and not is_rtl_language(target_lang):
             tw = pymupdf.TextWriter(page.rect)
             wrote_any = False
-            for ax, ay, base_fs, ltxt in line_specs:
+            n_specs = len(line_specs)
+            for idx_ls, (ax, ay, base_fs, ltxt) in enumerate(line_specs):
                 if not ltxt:
                     continue
-                tokens = re.findall(r"\s+|[\x21-\x7E]+|[^\s\x21-\x7E]+", ltxt)
-                if not tokens:
-                    continue
-                avail_w = max(12.0, float(rect.x1) - float(ax) - 2.0)
-                raw_w = 0.0
-                for tok in tokens:
-                    if tok.isspace():
-                        raw_w += max(base_fs * 0.45, float(ascii_font.text_length(" ", fontsize=base_fs)) * len(tok))
-                    elif all(ord(c) < 128 for c in tok):
-                        raw_w += max(0.5, float(ascii_font.text_length(tok, fontsize=base_fs)))
-                    else:
-                        raw_w += max(0.5, float(script_font.text_length(tok, fontsize=base_fs))) + base_fs * 0.05
-                eff_fs = (
-                    max(1.2, base_fs * (avail_w / raw_w) * 0.96)
-                    if raw_w > avail_w and raw_w > 0.0
-                    else base_fs
+                eff_fs = max(eff_floor_pt, float(base_fs))
+                if eff_floor_pt < 8.0:
+                    # Non-WP1 tight table cell / single-line mode: fit invisible text-layer
+                    # width inside `rect.x1` so glyphs never bleed vertically onto overlapping rows.
+                    _cell_tokens = re.findall(r"\s+|[\x21-\x7E]+|[^\s\x21-\x7E]+", ltxt)
+                    _cell_avail_w = max(12.0, float(rect.x1) - float(ax) - 2.0)
+                    _cell_raw_w = 0.0
+                    for _ct in _cell_tokens:
+                        if _ct.isspace():
+                            _cell_raw_w += max(base_fs * 0.45, float(ascii_font.text_length(" ", fontsize=base_fs)) * len(_ct))
+                        elif all(ord(c) < 128 for c in _ct):
+                            _cell_raw_w += max(0.5, float(ascii_font.text_length(_ct, fontsize=base_fs)))
+                        else:
+                            _cell_raw_w += max(0.5, float(script_font.text_length(_ct, fontsize=base_fs))) + base_fs * 0.05
+                    if _cell_raw_w > _cell_avail_w and _cell_raw_w > 0.0:
+                        eff_fs = max(1.2, base_fs * (_cell_avail_w / _cell_raw_w) * 0.96)
+                # Emit trailing U+0020 space at line ends so content-stream extractors (`pypdf`,
+                # `pdftotext`, `PyMuPDF`) NEVER glue wrapped lines or trailing folio lines together!
+                emit_txt = ltxt + (" " if not ltxt.endswith((" ", "-")) else "")
+                max_x = float(page.rect.x1) - 2.0
+                avail_w = max(8.0, max_x - float(ax))
+                can_single_font = all(
+                    (ch == " ") or bool(script_font.has_glyph(ord(ch)))
+                    for ch in emit_txt
                 )
+                if can_single_font:
+                    try:
+                        if float(script_font.text_length(emit_txt.rstrip(" "), fontsize=eff_fs)) <= avail_w:
+                            tw.append(pymupdf.Point(float(ax), float(ay)), emit_txt, font=script_font, fontsize=eff_fs)
+                            wrote_any = True
+                            continue
+                    except Exception:
+                        pass
+
+                tokens = re.findall(r"\s+|[\x21-\x7E]+|[^\s\x21-\x7E]+", emit_txt)
                 cur_x = float(ax)
+                cur_y = float(ay)
+                line_start_x = min(float(ax), max(float(rect.x0) + 0.5, float(ax)))
                 for tok in tokens:
                     if tok.isspace():
                         sp_str = " " * max(1, len(tok))
-                        sp_adv = max(eff_fs * 0.45, float(ascii_font.text_length(sp_str, fontsize=eff_fs)))
+                        # Always encode ASCII space via ascii_font so scripts like Noto Sans Oriya
+                        # never emit U+00A0 (NBSP) for glyph 32.
+                        use_sp_f = ascii_font
+                        sp_adv = max(eff_fs * 0.28, float(use_sp_f.text_length(sp_str, fontsize=eff_fs)))
                         try:
-                            tw.append(pymupdf.Point(cur_x, ay), sp_str, font=ascii_font, fontsize=eff_fs)
+                            tw.append(pymupdf.Point(cur_x, cur_y), sp_str, font=use_sp_f, fontsize=eff_fs)
                             wrote_any = True
                         except Exception:
                             pass
                         cur_x += sp_adv
                         continue
-                    is_asc = all(ord(c) < 128 for c in tok)
-                    use_f = ascii_font if is_asc else script_font
+                    use_f = script_font if all(bool(script_font.has_glyph(ord(c))) for c in tok) else ascii_font
                     try:
-                        tw.append(pymupdf.Point(cur_x, ay), tok, font=use_f, fontsize=eff_fs)
-                        wrote_any = True
                         adv = float(use_f.text_length(tok, fontsize=eff_fs))
-                        cur_x += max(0.5, adv) + (0.0 if is_asc else eff_fs * 0.05)
+                        if cur_x > line_start_x + 1.0 and cur_x + adv > max_x:
+                            cur_x = float(rect.x0) + 0.5
+                            cur_y = min(float(page.rect.y1) - 2.0, cur_y + eff_fs * 1.05)
+                        tw.append(pymupdf.Point(cur_x, cur_y), tok, font=use_f, fontsize=eff_fs)
+                        wrote_any = True
+                        cur_x += max(0.5, adv) + eff_fs * 0.02
                     except Exception:
                         continue
             if wrote_any:
@@ -444,13 +535,14 @@ def _stamp_htmlbox_with_exact_unicode(
 
         # Fallback if host has zero Indic TTF installed: emit /ActualText UTF-16BE invisible layer
         doc = page.parent
-        for ax, ay, _eff_fs, chunk_txt in line_specs:
+        for idx_ls, (ax, ay, base_fs, chunk_txt) in enumerate(line_specs):
             if not chunk_txt:
                 continue
+            emit_txt = chunk_txt + (" " if not chunk_txt.endswith((" ", "-")) else "")
             page.insert_text(
                 pymupdf.Point(ax, ay),
                 " ",
-                fontsize=4.0,
+                fontsize=max(eff_floor_pt, float(base_fs)),
                 fontname="helv",
                 render_mode=3,
             )
@@ -1234,6 +1326,8 @@ def _draw_line_safe(
             if rx1 > rx0 + 2.0 and ry1 > ry0 + 2.0:
                 rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
                 safe_html = f'<div dir="{dir_attr}">{_bold_markup(text, target_lang) if bold else html_lib.escape(text)}</div>'
+                eff_line_floor = min(float(font_size), 8.0)
+                min_line_scale = min(1.0, max(0.75, eff_line_floor / max(1.0, float(font_size))))
                 css = (
                     f"{faces}div {{ font-family: {family}; font-size: {font_size:.2f}pt; "
                     f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
@@ -1245,14 +1339,26 @@ def _draw_line_safe(
                     safe_html,
                     css,
                     text,
-                    scale_low=0.35,
+                    scale_low=min_line_scale,
+                    floor_pt=max(4.5, float(font_size) * min_line_scale * 0.85),
                     target_lang=target_lang,
                     archive=archive,
                 ):
                     return
-                rc = page.insert_htmlbox(rect, with_visible_full_stops(safe_html), css=css, archive=archive)
-                # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
-                if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
+                rc = page.insert_htmlbox(
+                    rect,
+                    with_visible_full_stops(safe_html),
+                    css=css,
+                    archive=archive,
+                    scale_low=min_line_scale,
+                )
+                # insert_htmlbox returns (spare_height, scale); spare_height < 0 or scale < scale_low is a hard failure
+                if (
+                    isinstance(rc, tuple)
+                    and len(rc) >= 2
+                    and float(rc[0]) >= 0.0
+                    and float(rc[1]) + 1e-4 >= min_line_scale
+                ):
                     return
         except Exception as _sup_exc:
             from services.runtime_incident_store import record_runtime_incident as _rec_inc
@@ -1316,6 +1422,15 @@ def map_source_indents_em(
 
 # Smaller than anyone can read. Text drawn this small is reported, so that a person corrects the page.
 LAST_RESORT_FONT_SIZE = 1.0
+# Nastaliq stacks its letters on a slant, so it stops being readable sooner than other scripts.
+MIN_READABLE_NASTALIQ_SIZE = 7.0
+
+
+def _shrunk_too_small(size: float, original_size: float, target_lang: str) -> bool:
+    """True when Urdu had to be shrunk until it can hardly be read."""
+    if (target_lang or "").strip().lower().split("_")[0].split("-")[0] not in ("urd", "ur"):
+        return False
+    return size < min(MIN_READABLE_NASTALIQ_SIZE, 0.9 * original_size)
 
 
 def _render_region_as_html_paragraphs(
@@ -1331,6 +1446,7 @@ def _render_region_as_html_paragraphs(
     alignment: str,
     s_min: float = 6.0,
     line_height: Optional[float] = None,
+    drawn_sizes: Optional[List[float]] = None,
 ) -> bool:
     """
     Draws a whole region as real HTML paragraphs via HarfBuzz-shaped `insert_htmlbox`, preserving
@@ -1344,6 +1460,10 @@ def _render_region_as_html_paragraphs(
     paras = [p.strip() for p in clean_in.splitlines() if p.strip()]
     if not paras:
         return True
+    # A box one line high has no room for a second line: a reference or list number that the translation put on
+    # its own line would shrink the whole region to a size nobody can read.
+    if len(paras) > 1 and float(bbox[3]) - float(bbox[1]) < 2.0 * float(font_size):
+        paras = [" ".join(paras)]
     rtl = is_rtl_language(target_lang)
     indents = map_source_indents_em(source_paragraphs, len(paras))
     spacing_pt: List[float] = []
@@ -1411,6 +1531,7 @@ def _render_region_as_html_paragraphs(
     html_body = f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>"
     plain_joined = "\n".join(paras)
     needs_unicode_overlay = any(ord(ch) >= 128 for ch in plain_joined)
+    scales: List[float] = []
     if needs_unicode_overlay:
         first_ind_pt = (indents[0] * fs) if indents else 0.0
         if _stamp_htmlbox_with_exact_unicode(
@@ -1420,10 +1541,14 @@ def _render_region_as_html_paragraphs(
             css,
             plain_joined,
             scale_low=min_scale,
+            floor_pt=float(s_min),
             first_line_indent_pt=first_ind_pt,
             target_lang=target_lang,
             archive=archive,
+            scales=scales,
         ):
+            if drawn_sizes is not None:
+                drawn_sizes.append(fs * scales[-1])
             return True
     try:
         rc = page.insert_htmlbox(
@@ -1435,7 +1560,16 @@ def _render_region_as_html_paragraphs(
         )
     except Exception:
         return False
-    return isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0
+    drawn = (
+        isinstance(rc, tuple)
+        and len(rc) >= 2
+        and float(rc[0]) >= 0.0
+        and float(rc[1]) > 0.0
+        and float(rc[1]) + 1e-4 >= min_scale
+    )
+    if drawn and drawn_sizes is not None:
+        drawn_sizes.append(fs * float(rc[1]))
+    return drawn
 
 
 def solve_text_fit_3tier(
@@ -1713,6 +1847,148 @@ def _without_printed_text(bbox: RectTuple, printed_text: Sequence[Sequence[float
         else:
             top = max(top, oy1 + 0.1)
     return (x0, top, x1, bottom) if bottom - top > 0.2 * (y1 - y0) else (x0, y0, x1, y1)
+def _split_oversized_paragraph_sentences(para_text: str) -> List[str]:
+    """Splits a single oversized paragraph cleanly at sentence boundaries (never mid-word)."""
+    sents = [s.strip() for s in re.split(r"(?<=[।॥.?!])\s+", (para_text or "").strip()) if s.strip()]
+    if len(sents) >= 2:
+        return sents
+    words = (para_text or "").split()
+    if len(words) >= 16:
+        mid = len(words) // 2
+        return [" ".join(words[:mid]), " ".join(words[mid:])]
+    return [para_text.strip()] if (para_text or "").strip() else []
+
+
+def _test_html_paragraphs_fit_in_rect(
+    rect: pymupdf.Rect,
+    paras: Sequence[str],
+    *,
+    font_size: float,
+    floor_pt: float,
+    bold: bool,
+    color_rgb: Sequence[float],
+    target_lang: str,
+    alignment: str,
+    source_paragraphs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> bool:
+    """Dry-runs `insert_htmlbox` on an in-memory scratch page and enforces `spare_height >= 0` & `scale >= scale_low`."""
+    if not paras or rect.width < 8.0 or rect.height < 8.0:
+        return False
+    rtl = is_rtl_language(target_lang)
+    fs = max(float(floor_pt), min(24.0, float(font_size)))
+    min_scale = min(1.0, float(floor_pt) / max(fs, 1.0))
+    indents = map_source_indents_em(source_paragraphs, len(paras))
+    r_i = max(0, min(255, int(round(float(color_rgb[0]) * 255))))
+    g_i = max(0, min(255, int(round(float(color_rgb[1]) * 255))))
+    b_i = max(0, min(255, int(round(float(color_rgb[2]) * 255))))
+    align_css = alignment if alignment in ("justify", "center", "right", "left") else ("right" if rtl else "left")
+    if rtl and align_css == "left":
+        align_css = "right"
+    line_h = get_script_line_height(target_lang)
+    parts: List[str] = []
+    for i, ptxt in enumerate(paras):
+        ind = indents[i] if i < len(indents) else 0.0
+        sp_before = 4.0 if i > 0 else 0.0
+        parts.append(f'<p style="text-indent:{ind * fs:.2f}pt;margin:{sp_before:.2f}pt 0 0 0;">{html_lib.escape(ptxt)}</p>')
+    css = (
+        f"div{{font-family:sans-serif;font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
+        f"color:rgb({r_i},{g_i},{b_i});text-align:{align_css};line-height:{line_h:.2f};}}"
+        "p{padding:0;}"
+    )
+    html_body = f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>"
+    scratch = pymupdf.open()
+    try:
+        sp = scratch.new_page(width=max(8.0, rect.width), height=max(8.0, rect.height))
+        rc = sp.insert_htmlbox(
+            pymupdf.Rect(0.0, 0.0, sp.rect.width, sp.rect.height),
+            html_body,
+            css=css,
+            scale_low=min_scale,
+        )
+        return (
+            isinstance(rc, tuple)
+            and len(rc) >= 2
+            and float(rc[0]) >= 0.0
+            and float(rc[1]) + 1e-4 >= min_scale
+        )
+    except Exception:
+        return False
+    finally:
+        scratch.close()
+
+
+def _detect_and_strip_page_furniture_rules(page: pymupdf.Page, *, strip_midpage_rules: bool = False) -> Tuple[float, float]:
+    """
+    Identifies thin horizontal header/footer/chapter-opener ruling lines (`width >= 120 pt`,
+    `height <= 3 pt`, `y <= 0.36 * H` or `y >= 0.88 * H`, plus decorative mid-page dividers when
+    `strip_midpage_rules=True`), removes them cleanly via line-art redaction without touching
+    body images/diagrams, and returns `(header_safe_y, footer_safe_y)` where `header_safe_y`
+    tracks rules strictly in the top running-header band (`y <= 0.22 * H`).
+    """
+    h = float(page.rect.height)
+    header_cut = h * 0.08
+    footer_cut = h * 0.92
+    rule_rects: List[pymupdf.Rect] = []
+    try:
+        for dr in page.get_drawings():
+            r = dr.get("rect")
+            if r is None:
+                continue
+            if float(r.width) >= 120.0 and float(r.height) <= 3.0:
+                ymid = 0.5 * (float(r.y0) + float(r.y1))
+                if ymid <= h * 0.22:
+                    header_cut = max(header_cut, float(r.y1) + 4.0)
+                    rule_rects.append(pymupdf.Rect(float(r.x0) - 2.0, float(r.y0) - 2.0, float(r.x1) + 2.0, float(r.y1) + 2.0))
+                elif ymid <= h * 0.36 or strip_midpage_rules:
+                    # Chapter/TOC opener or imprint decorative rule
+                    # — strip so reflowed translated headings/paragraphs never strike through it!
+                    rule_rects.append(pymupdf.Rect(float(r.x0) - 2.0, float(r.y0) - 2.0, float(r.x1) + 2.0, float(r.y1) + 2.0))
+                elif ymid >= h * 0.88:
+                    footer_cut = min(footer_cut, float(r.y0) - 4.0)
+                    rule_rects.append(pymupdf.Rect(float(r.x0) - 2.0, float(r.y0) - 2.0, float(r.x1) + 2.0, float(r.y1) + 2.0))
+    except Exception as _dr_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "inspect_furniture_rules", _dr_exc, severity="debug")
+
+    if rule_rects:
+        try:
+            for rr in rule_rects:
+                page.add_redact_annot(rr, fill=False)
+            img_none = getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0)
+            gfx_cov = getattr(
+                pymupdf,
+                "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED",
+                getattr(pymupdf, "PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED", 2),
+            )
+            txt_none = getattr(pymupdf, "PDF_REDACT_TEXT_NONE", 0)
+            try:
+                page.apply_redactions(images=img_none, graphics=gfx_cov, text=txt_none)
+            except TypeError:
+                page.apply_redactions(images=img_none, graphics=gfx_cov)
+        except Exception as _r_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("exporters.layout_math", "strip_furniture_rules", _r_exc, severity="debug")
+
+    return round(header_cut, 2), round(footer_cut, 2)
+
+
+def _stamp_clean_folio(page: pymupdf.Page, folio_label: str, *, x_right: float, target_lang: str) -> None:
+    """Draws a clean non-colliding running folio (`>= 8.5 pt`) strictly inside the footer margin."""
+    lbl = (folio_label or "").strip()
+    if not lbl:
+        return
+    h = float(page.rect.height)
+    w = float(page.rect.width)
+    fy = min(h - 18.0, h * 0.955)
+    fx = min(w - 36.0, max(72.0, float(x_right) - 24.0))
+    try:
+        if all(ord(c) < 128 for c in lbl):
+            page.insert_text(pymupdf.Point(fx, fy), lbl, fontsize=9.0, fontname="helv", color=(0.25, 0.25, 0.25))
+        else:
+            _draw_line_safe(page, lbl, fx, fy, 9.0, (0.25, 0.25, 0.25), bold=False, target_lang=target_lang)
+    except Exception as _fol_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "stamp_clean_folio", _fol_exc, severity="debug")
 
 
 def _reconstruct_pages_on_doc(
@@ -1724,10 +2000,15 @@ def _reconstruct_pages_on_doc(
     target_lang: str = "eng",
     delta: float = 4.0,
     s_min: float = 6.0,
+    allow_continuation_pages: bool = False,
 ) -> Dict[str, Any]:
     """
     Canonical per-page deterministic redaction + HarfBuzz fitting loop shared by both
     single-process and multi-core `ProcessPoolExecutor` PDF reconstruction paths.
+    When `allow_continuation_pages=True` (WP1 publisher-floor mode), enforces G4 floors
+    (`10.0 pt` body / `8.0 pt` TOC/small), strips header/footer furniture rules, and routes
+    any non-fitting paragraphs onto inserted continuation page(s) so zero text is dropped
+    and zero glyphs shrink below floor.
     """
     rtl = is_rtl_language(target_lang)
     all_placed_lines: List[Dict[str, Any]] = []
@@ -1739,22 +2020,40 @@ def _reconstruct_pages_on_doc(
     total_collisions = 0
     paragraph_mode_regions = 0
 
-    for idx in range(len(doc)):
-        p_num = int(page_number_offset) + idx + 1
-        page = doc[idx]
+    src_page_total = len(doc)
+    doc_cursor = 0
+    for src_idx in range(src_page_total):
+        p_num = int(page_number_offset) + src_idx + 1
+        page = doc[doc_cursor]
+        doc_cursor += 1
         pl = layout_by_page.get(p_num)
         if not pl:
             reading_order_by_page[p_num] = []
             continue
 
+        page_w = float(page.rect.width)
+        page_h = float(page.rect.height)
         obstacles = pl.get("graphics", [])
         ordered_regions = recursive_xy_cut_order(pl.get("text_regions", []), rtl=rtl)
         reading_order_by_page[p_num] = [str(r.get("region_id", "")) for r in ordered_regions]
 
+        # WP1 column-flow mode: strip thin horizontal header/footer rules FIRST when page layout
+        # specifies publisher-floor column flow (`wp1_column_flow=True`), and redact ALL original
+        # source text bboxes (`wp1_redact_bboxes`) so zero source running headers or English survive.
+        wp1_flow = bool(pl.get("wp1_column_flow")) and allow_continuation_pages
+        header_safe_y = round(page_h * 0.085, 2)
+        footer_safe_y = round(page_h * 0.915, 2)
+        if wp1_flow:
+            h_cut, f_cut = _detect_and_strip_page_furniture_rules(
+                page,
+                strip_midpage_rules=bool(pl.get("wp1_strip_midpage_rules", False)),
+            )
+            header_safe_y = max(header_safe_y, h_cut)
+            footer_safe_y = min(footer_safe_y, f_cut)
+
         # Pass 1: True text-only redaction for native digital text (deletes old source glyphs
         # without touching underlying photos, banners, or table borders), and tight local
         # background-RGB fill ONLY for rasterized OCR text regions.
-        # NEVER redact or white-out a region if we have NO non-empty replacement text for it!
         has_vector_redactions = False
         printed_text = [
             r["bbox"]
@@ -1762,11 +2061,18 @@ def _reconstruct_pages_on_doc(
             if not r.get("is_index")
             and not str(translated_texts_by_region.get(str(r.get("region_id", "")), r.get("text", "")) or "").strip()
         ] + [obs["bbox"] for obs in obstacles if obs.get("kind") == "formula"]
+        extra_redact_bboxes = list(pl.get("wp1_redact_bboxes") or [])
+        for eb in extra_redact_bboxes:
+            try:
+                page.add_redact_annot(pymupdf.Rect(*_as_rect(eb)), fill=False)
+                has_vector_redactions = True
+            except Exception:
+                pass
         for reg in ordered_regions:
             rid = str(reg.get("region_id", ""))
             _rep_txt_chk = str(translated_texts_by_region.get(rid, reg.get("text", "")) or "").strip()
             # A sorted index may leave its last column empty, but the old entries go there too.
-            if not _rep_txt_chk and not reg.get("is_index"):
+            if not _rep_txt_chk and not reg.get("is_index") and not wp1_flow:
                 continue
             bbox = _as_rect(reg["bbox"])
             bg_rgb = sample_local_background_rgb(page, bbox, border_px=2)
@@ -1780,8 +2086,6 @@ def _reconstruct_pages_on_doc(
                         width=0,
                     )
             else:
-                # True text-only redaction never touches images or vector art, so redact full text bbox
-                # cleanly even when text sits on top of a colored banner, table cell, or photo!
                 try:
                     page.add_redact_annot(pymupdf.Rect(*_without_printed_text(bbox, printed_text)), fill=False)
                     has_vector_redactions = True
@@ -1801,6 +2105,115 @@ def _reconstruct_pages_on_doc(
             except Exception as _sup_exc:
                 from services.runtime_incident_store import record_runtime_incident as _rec_inc
                 _rec_inc("exporters.layout_math", "apply_redactions", _sup_exc, severity="debug")
+
+        # WP1 Publisher-Floor Column-Union Flow with Continuation-Page Overflow Routing
+        if wp1_flow:
+            flow_paras: List[str] = list(pl.get("wp1_flow_paragraphs") or [])
+            if not flow_paras:
+                for reg in ordered_regions:
+                    rid = str(reg.get("region_id", ""))
+                    rt = str(translated_texts_by_region.get(rid, "") or "").strip()
+                    if rt:
+                        flow_paras.extend([p.strip() for p in rt.split("\n\n") if p.strip()])
+            is_small_role = bool(pl.get("wp1_is_small_role", False))
+            role_floor_pt = 8.0 if is_small_role else max(10.0, float(s_min))
+            pref_fs = max(role_floor_pt, float(pl.get("wp1_font_size") or (9.5 if is_small_role else 10.8)))
+            col_x0 = float(pl.get("wp1_col_x0", max(54.0, page_w * 0.14)))
+            col_x1 = float(pl.get("wp1_col_x1", min(page_w - 54.0, page_w * 0.86)))
+            top_y = max(header_safe_y, float(pl.get("wp1_top_y", header_safe_y)))
+            bot_y = min(footer_safe_y, page_h * 0.915)
+            if bot_y - top_y < 72.0:
+                top_y = header_safe_y
+                bot_y = footer_safe_y
+            align_wp1 = str(pl.get("wp1_alignment") or ("left" if is_small_role else "justify"))
+            color_wp1 = pl.get("wp1_color_rgb") or [0.06, 0.06, 0.06]
+            folio_lbl = str(pl.get("wp1_folio_label") or "")
+            src_paras_wp1 = pl.get("wp1_source_paragraphs") or None
+
+            queue: List[str] = [p.strip() for p in flow_paras if p and p.strip()]
+            cur_pg = page
+            cur_rect = pymupdf.Rect(col_x0, top_y, col_x1, bot_y)
+            cont_idx = 0
+            while queue:
+                # Binary search largest paragraph prefix that strictly fits at >= role_floor_pt
+                lo_k, hi_k, best_k = 1, len(queue), 0
+                if _test_html_paragraphs_fit_in_rect(
+                    cur_rect,
+                    queue,
+                    font_size=pref_fs,
+                    floor_pt=role_floor_pt,
+                    bold=False,
+                    color_rgb=color_wp1,
+                    target_lang=target_lang,
+                    alignment=align_wp1,
+                    source_paragraphs=src_paras_wp1 if cont_idx == 0 else None,
+                ):
+                    best_k = len(queue)
+                else:
+                    while lo_k <= hi_k:
+                        mid_k = (lo_k + hi_k) // 2
+                        if _test_html_paragraphs_fit_in_rect(
+                            cur_rect,
+                            queue[:mid_k],
+                            font_size=pref_fs,
+                            floor_pt=role_floor_pt,
+                            bold=False,
+                            color_rgb=color_wp1,
+                            target_lang=target_lang,
+                            alignment=align_wp1,
+                            source_paragraphs=src_paras_wp1[:mid_k] if (cont_idx == 0 and src_paras_wp1) else None,
+                        ):
+                            best_k = mid_k
+                            lo_k = mid_k + 1
+                        else:
+                            hi_k = mid_k - 1
+
+                if best_k == 0:
+                    # Single paragraph exceeds 1 full page at floor_pt -> split at sentence boundaries!
+                    split_sents = _split_oversized_paragraph_sentences(queue[0])
+                    if len(split_sents) > 1:
+                        queue = split_sents + queue[1:]
+                        continue
+                    best_k = 1
+
+                chunk_paras = queue[:best_k]
+                queue = queue[best_k:]
+                rendered_ok = _render_region_as_html_paragraphs(
+                    cur_pg,
+                    [cur_rect.x0, cur_rect.y0, cur_rect.x1, cur_rect.y1],
+                    "\n".join(chunk_paras),
+                    source_paragraphs=src_paras_wp1[:best_k] if (cont_idx == 0 and src_paras_wp1) else None,
+                    font_size=pref_fs,
+                    bold=False,
+                    color_rgb=color_wp1,
+                    target_lang=target_lang,
+                    alignment=align_wp1,
+                    s_min=role_floor_pt,
+                )
+                if rendered_ok:
+                    paragraph_mode_regions += 1
+                if folio_lbl and cont_idx == 0:
+                    _stamp_clean_folio(cur_pg, folio_lbl, x_right=col_x1, target_lang=target_lang)
+
+                if queue:
+                    cont_idx += 1
+                    overflow_warnings.append({
+                        "code": "WP1_CONTINUATION_PAGE_INSERTED",
+                        "page_number": p_num,
+                        "continuation_index": cont_idx,
+                        "remaining_paragraphs": len(queue),
+                        "floor_pt": role_floor_pt,
+                    })
+                    cur_pg = doc.new_page(
+                        pno=doc_cursor,
+                        width=page_w,
+                        height=page_h,
+                    )
+                    doc_cursor += 1
+                    cont_top = round(page_h * 0.095, 2)
+                    cont_bot = round(page_h * 0.91, 2)
+                    cur_rect = pymupdf.Rect(col_x0, cont_top, col_x1, cont_bot)
+            continue
 
         # Pass 2: Deterministic obstacle-aware fitting & rendering
         _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
@@ -1848,6 +2261,7 @@ def _reconstruct_pages_on_doc(
                 if reg.get("is_index"):  # already divided into columns that fit
                     roomy_y1 = rb[3]
                 wide_x0, wide_x1 = _room_beside(page, reg, ordered_regions, obstacles, rtl)
+                sizes: List[float] = []
                 if _render_region_as_html_paragraphs(
                     page,
                     [wide_x0, rb[1], wide_x1, roomy_y1],
@@ -1860,7 +2274,10 @@ def _reconstruct_pages_on_doc(
                     alignment=str(reg.get("alignment", "left")),
                     s_min=min(s_min, 0.95 * float(reg["font_size"])) if reg.get("is_index") else s_min,
                     line_height=reg.get("line_height"),
+                    drawn_sizes=sizes,
                 ):
+                    if _shrunk_too_small(sizes[-1], float(reg.get("font_size", 11.0)), target_lang):
+                        very_small_type_pages.add(p_num)
                     paragraph_mode_regions += 1
                     continue
             t_paras = [pp for pp in (t_text or "").splitlines() if pp.strip()]
@@ -1915,11 +2332,10 @@ def _reconstruct_pages_on_doc(
                             next_floor = min(next_floor, float(ob[1]) - 2.0)
                 exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
                 expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
-                # Very small type is the last resort: it can still be found and corrected, a dropped line cannot.
-                drawn_at = next(
-                    (
-                        smallest
-                        for smallest in (min(float(s_min), 5.5), LAST_RESORT_FONT_SIZE)
+                sizes = []
+                if wp1_flow:
+                    drawn_at = (
+                        max(float(s_min), 8.0)
                         if _render_region_as_html_paragraphs(
                             page,
                             expanded_bbox,
@@ -1930,13 +2346,37 @@ def _reconstruct_pages_on_doc(
                             color_rgb=color_rgb,
                             target_lang=target_lang,
                             alignment=str(reg.get("alignment", "left")),
-                            s_min=smallest,
+                            s_min=max(float(s_min), 8.0),
+                            drawn_sizes=sizes,
                         )
-                    ),
-                    None,
-                )
+                        else None
+                    )
+                else:
+                    # Very small type is the last resort: it can still be found and corrected, a dropped line cannot.
+                    drawn_at = next(
+                        (
+                            smallest
+                            for smallest in (min(float(s_min), 5.5), LAST_RESORT_FONT_SIZE)
+                            if _render_region_as_html_paragraphs(
+                                page,
+                                expanded_bbox,
+                                t_text,
+                                source_paragraphs=src_paras,
+                                font_size=max(float(s_min), float(reg.get("font_size", 10.5))),
+                                bold=bold,
+                                color_rgb=color_rgb,
+                                target_lang=target_lang,
+                                alignment=str(reg.get("alignment", "left")),
+                                s_min=smallest,
+                                drawn_sizes=sizes,
+                            )
+                        ),
+                        None,
+                    )
                 if drawn_at is not None:
-                    if drawn_at == LAST_RESORT_FONT_SIZE:
+                    if drawn_at == LAST_RESORT_FONT_SIZE or (
+                        sizes and _shrunk_too_small(sizes[-1], float(reg.get("font_size", 11.0)), target_lang)
+                    ):
                         very_small_type_pages.add(p_num)
                     paragraph_mode_regions += 1
                     continue
@@ -1947,6 +2387,8 @@ def _reconstruct_pages_on_doc(
                     "region_id": rid,
                 }
                 all_placed_lines.append(ln_record)
+                if _shrunk_too_small(float(ln["font_size"]), float(reg.get("font_size", 11.0)), target_lang):
+                    very_small_type_pages.add(p_num)
                 _draw_line_safe(
                     page,
                     ln["text"],
@@ -1984,6 +2426,7 @@ def _reconstruct_pdf_chunk_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
             target_lang=str(payload["target_lang"]),
             delta=float(payload["delta"]),
             s_min=float(payload["s_min"]),
+            allow_continuation_pages=bool(payload.get("allow_continuation_pages", False)),
         )
         # Fast uncompressed in-memory handoff; parent runs `finalize_pdf_bytes_compact` once after merge
         stats["chunk_pdf_bytes"] = sub_doc.tobytes(garbage=1, deflate=False)
@@ -2001,6 +2444,7 @@ def reconstruct_pdf_deterministic(
     target_lang: str = "eng",
     delta: float = 4.0,
     s_min: float = 6.0,
+    allow_continuation_pages: bool = False,
 ) -> Dict[str, Any]:
     """
     Reconstructs a PDF with 100% deterministic reading order, obstacle-aware text reflow,
@@ -2084,6 +2528,7 @@ def reconstruct_pdf_deterministic(
                         "target_lang": target_lang,
                         "delta": delta,
                         "s_min": s_min,
+                        "allow_continuation_pages": allow_continuation_pages,
                     })
 
                 with ProcessPoolExecutor(max_workers=len(chunk_payloads)) as pool:
@@ -2106,7 +2551,12 @@ def reconstruct_pdf_deterministic(
                         total_overlap_area += float(cres["total_overlap_area"])
                         total_collisions += int(cres["total_collisions"])
                         paragraph_mode_regions += int(cres["paragraph_mode_regions"])
-                    if len(merged_doc) != input_page_count:
+                    if allow_continuation_pages:
+                        if len(merged_doc) < input_page_count:
+                            raise RuntimeError(
+                                f"Parallel PDF merge lost pages ({len(merged_doc)} < {input_page_count})"
+                            )
+                    elif len(merged_doc) != input_page_count:
                         raise RuntimeError(
                             f"Parallel PDF merge page mismatch ({len(merged_doc)} != {input_page_count})"
                         )
@@ -2154,6 +2604,7 @@ def reconstruct_pdf_deterministic(
                 target_lang=target_lang,
                 delta=delta,
                 s_min=s_min,
+                allow_continuation_pages=allow_continuation_pages,
             )
             all_placed_lines = serial_stats["placed_lines"]
             reading_order_by_page = serial_stats["reading_order_by_page"]

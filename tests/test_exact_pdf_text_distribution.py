@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pymupdf
 
+from exporters.layout_math import _render_region_as_html_paragraphs
 from exporters.universal_exact_exporter import _is_stacked_fraction, export_exact_pdf_copy
 from exporters.text_sharing import split_text_by_region_size
 
@@ -89,3 +90,13 @@ def test_a_page_marked_to_keep_stays_as_printed():
         assert "first chapter" not in out[0].get_text()
         assert out[1].get_text().split() == "Published by Example House, New Delhi.".split()
     assert 2 not in result["truncated_pages"]
+
+
+def test_a_reference_on_its_own_line_joins_the_text_of_a_one_line_box():
+    page = pymupdf.open().new_page()
+    drawn = _render_region_as_html_paragraphs(
+        page, [72, 90, 450, 106], "Read in the name of your Lord.\n(96:5)", source_paragraphs=None,
+        font_size=11.0, bold=False, color_rgb=[0, 0, 0], target_lang="hin", alignment="left",
+    )
+    words = {word[4]: round(word[3]) for word in page.get_text("words")}
+    assert drawn and words["(96:5)"] == words["Read"]

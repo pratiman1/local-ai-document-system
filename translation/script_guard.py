@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Unicode letter ranges for non-Latin target scripts: (script_name, ((lo, hi), ...))
 _TARGET_SCRIPT_RANGES: Dict[str, Tuple[str, Tuple[Tuple[int, int], ...]]] = {
@@ -498,6 +498,320 @@ def audit_pdf_target_script(
         "detected_script": detected_script,
         "mismatched_pages": mismatched_pages,
         "sampled_pages": len(indices),
+    }
+
+
+# ---------------------------------------------------------------------------
+# WP2: Strict G1 + G10 Reader-Level Script & Latin Purity Guard + Temp=0 Retry
+# ---------------------------------------------------------------------------
+
+_WP2_ALLOWED_FORMAT_CHARS = frozenset({"\u200c", "\u200d", "\u00a0"})
+_WP2_LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z.'\-@:/_]*")
+_WP2_ROMAN_FOLIO_RE = re.compile(
+    r"^(?=[MDCLXVImdclxvi])(?:M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+    r"|m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))$"
+)
+_WP2_LATIN_ALLOW_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"^[A-Z]{2,8}s?$"),                      # acronyms: UGC, CARs, LLP, WRI
+    re.compile(r"^(?:https?://|www\.)\S+$", re.I),     # URLs
+    re.compile(r"^\S+@\S+\.\S+$"),                      # emails
+    re.compile(r"^(?:ISBN|ISSN)(?:-1[03])?:?$", re.I),
+    re.compile(r"^[A-Za-z]\.?$"),                       # single-letter TOC/index headings & initials
+    re.compile(r"^(?:Ph\.?[DM]\.?|M\.?S\.?W\.?|LL\.?D\.?)$", re.I),
+)
+
+
+def check_strict_script_and_latin_purity(
+    text: str,
+    target_lang: str,
+    *,
+    extra_latin_allow: Optional[set] = None,
+) -> Dict[str, Any]:
+    """
+    Zero-tolerance reader-level G1 + G10 check across all supported target scripts:
+      - G1: ZERO foreign-script letters/marks or stray format characters outside `target_lang`'s
+            Unicode block and ASCII Latin (`0` threshold — catches even 1 CJK/Hangul/Thai/Cyrillic/Arabic/Polish char).
+      - G10: ZERO leftover unapproved Latin words (allowing acronyms, URLs, emails, ISBN/ISSN,
+             degrees `Ph.M.`/`Ph.D.`, single-letter index headings, and edge Roman folios or TOC sub-headings `(i)`/`(ii)`).
+    """
+    tgt_code = _norm_lang(target_lang)
+    spec = _TARGET_SCRIPT_RANGES.get(tgt_code)
+    nfc = unicodedata.normalize("NFC", text or "")
+    if spec is None or not nfc.strip():
+        return {
+            "ok": True,
+            "target_script": spec[0] if spec else "Latin",
+            "foreign_chars": [],
+            "latin_leftovers": [],
+        }
+
+    expected_script, allowed_ranges = spec
+    foreign_hits: List[Dict[str, str]] = []
+    for ch in nfc:
+        cp = ord(ch)
+        if cp < 0x80 or _in_ranges(cp, allowed_ranges) or ch in _WP2_ALLOWED_FORMAT_CHARS:
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "M") or cat == "Cf":
+            foreign_hits.append({
+                "char": ch,
+                "codepoint": f"U+{cp:04X}",
+                "name": unicodedata.name(ch, "?"),
+            })
+
+    allow_set = set(extra_latin_allow or set())
+    # Allow masked sentinels during intermediate Pass-1 checks
+    cleaned_for_latin = re.sub(r"⟦#[0-9]{3}#⟧|⟦T[0-9]{3}⟧", " ", nfc)
+    leftovers: List[str] = []
+    for line in cleaned_for_latin.splitlines():
+        words = line.split()
+        edge = {words[0].strip(".,:;()●•"), words[-1].strip(".,:;()●•")} if words else set()
+        # Allow parenthesized lowercase Roman sub-section numerals on TOC heading lines: `6. F (i) .... 286`
+        is_toc_subsec_line = bool(re.match(r"^\s*\d{1,2}\.\s*[A-Z]\s*\([ivxlcdm]+\)", line))
+        for tok in _WP2_LATIN_TOKEN_RE.findall(line):
+            t = tok.strip(".'-:/_")
+            if not t or t in allow_set:
+                continue
+            if any(p.match(t) for p in _WP2_LATIN_ALLOW_PATTERNS):
+                continue
+            if t in edge and _WP2_ROMAN_FOLIO_RE.match(t):
+                continue
+            if is_toc_subsec_line and re.fullmatch(r"[ivxlcdm]+", t):
+                continue
+            leftovers.append(t)
+
+    return {
+        "ok": len(foreign_hits) == 0 and len(leftovers) == 0,
+        "target_script": expected_script,
+        "foreign_chars": foreign_hits,
+        "latin_leftovers": leftovers,
+    }
+
+
+def enforce_segment_script_purity(
+    source_text: str,
+    translated_text: str,
+    target_lang: str,
+    *,
+    retry_fn: Optional[Callable[[str, str, float], str]] = None,
+    extra_latin_allow: Optional[set] = None,
+) -> Dict[str, Any]:
+    """
+    Runs strict G1 + G10 purity on a Pass-1, Pass-2, heading, TOC, or rendered segment.
+    On failure, retries once at `temperature=0.0` via `retry_fn(source_text, dirty_text, 0.0)`.
+    If still dirty (or no `retry_fn` supplied), sets `needs_manual_review=True` with structured reasons.
+    """
+    cur = unicodedata.normalize("NFC", translated_text or "")
+    chk = check_strict_script_and_latin_purity(cur, target_lang, extra_latin_allow=extra_latin_allow)
+    if chk["ok"]:
+        return {
+            "ok": True,
+            "text": cur,
+            "retried": False,
+            "needs_manual_review": False,
+            "foreign_chars": [],
+            "latin_leftovers": [],
+            "reason": "",
+        }
+
+    retried = False
+    if callable(retry_fn):
+        retried = True
+        try:
+            cand = unicodedata.normalize("NFC", str(retry_fn(source_text or "", cur, 0.0) or "").strip())
+        except Exception:
+            cand = ""
+        if cand:
+            chk2 = check_strict_script_and_latin_purity(cand, target_lang, extra_latin_allow=extra_latin_allow)
+            if chk2["ok"]:
+                return {
+                    "ok": True,
+                    "text": cand,
+                    "retried": True,
+                    "needs_manual_review": False,
+                    "foreign_chars": [],
+                    "latin_leftovers": [],
+                    "reason": "",
+                }
+            # Keep candidate only if it strictly reduced total G1+G10 violations without emptying text
+            old_cnt = len(chk["foreign_chars"]) + len(chk["latin_leftovers"])
+            new_cnt = len(chk2["foreign_chars"]) + len(chk2["latin_leftovers"])
+            if new_cnt < old_cnt and len(cand) >= max(4, int(len(cur) * 0.6)):
+                cur = cand
+                chk = chk2
+
+    reasons: List[str] = []
+    if chk["foreign_chars"]:
+        bad_preview = ", ".join(f"{x['char']}({x['codepoint']})" for x in chk["foreign_chars"][:6])
+        reasons.append(f"G1 foreign script chars: {bad_preview}")
+    if chk["latin_leftovers"]:
+        reasons.append(f"G10 leftover Latin: {', '.join(chk['latin_leftovers'][:6])}")
+    return {
+        "ok": False,
+        "text": cur,
+        "retried": retried,
+        "needs_manual_review": True,
+        "foreign_chars": chk["foreign_chars"],
+        "latin_leftovers": chk["latin_leftovers"],
+        "reason": "; ".join(reasons),
+    }
+
+
+def repair_page_script_purity(
+    source_text: str,
+    translated_text: str,
+    target_lang: str,
+    *,
+    translate_span_fn: Optional[Callable[[str], str]] = None,
+    extra_latin_allow: Optional[set] = None,
+) -> Dict[str, Any]:
+    """
+    Repairs ONLY the exact bullet items (`•`), sentences (`।`/`.`/`?`/`!`), or lines inside
+    `translated_text` that fail `check_strict_script_and_latin_purity`, leaving 100% of
+    already-clean paragraphs, numbers, and TOC structure untouched!
+    Aligns each dirty bullet item / sentence to its corresponding `source_text` item when
+    available (or strips mixed-script noise for re-transliteration via `translate_span_fn`
+    at `temperature=0`), then re-verifies strict G1 + G10 purity.
+    """
+    cur = unicodedata.normalize("NFC", translated_text or "")
+    initial_chk = check_strict_script_and_latin_purity(cur, target_lang, extra_latin_allow=extra_latin_allow)
+    if initial_chk["ok"] or not callable(translate_span_fn):
+        return {
+            "ok": initial_chk["ok"],
+            "text": cur,
+            "repaired_spans": 0,
+            "needs_manual_review": not initial_chk["ok"],
+            "foreign_chars": initial_chk["foreign_chars"],
+            "latin_leftovers": initial_chk["latin_leftovers"],
+        }
+
+    src_nfc = unicodedata.normalize("NFC", source_text or "")
+    # Pre-index source bullet items in order so dirty TOC bullet items map 1:1 to their English name!
+    src_bullets = [
+        re.sub(r"\s+", " ", b).strip()
+        for b in re.split(r"•", src_nfc)
+        if re.sub(r"\s+", " ", b).strip()
+    ]
+    tgt_has_bullets = cur.count("•") >= 3 and len(src_bullets) >= 3
+
+    repaired_spans = 0
+    if tgt_has_bullets:
+        # Repair at bullet-item granularity while preserving exact newlines and `•` count!
+        raw_parts = cur.split("•")
+        # Map bullet-separated name slots onto source bullets inside the same TOC page
+        src_name_candidates: List[str] = []
+        for ln in src_nfc.splitlines():
+            s_ln = ln.strip()
+            if not s_ln or re.match(r"^(?:\d{1,2}\.\s|contents\b|volume\b|preface\b|bibliography\b|index\b|\d+$|[ivxlcdm]+$)", s_ln, re.I):
+                continue
+            for item in s_ln.split("•"):
+                c_it = " ".join(item.split()).strip()
+                if c_it and not re.match(r"^\d{1,2}\.\s", c_it):
+                    # Fix CamelCase fused personal names in TOC (`MichaelUngar` -> `Michael Ungar`)
+                    c_it = re.sub(r"([a-z])([A-Z])", r"\1 \2", c_it)
+                    src_name_candidates.append(c_it)
+
+        # Build flat list of target bullet name slots to align with src_name_candidates
+        rebuilt_lines: List[str] = []
+        t_name_idx = 0
+        for ln in cur.splitlines():
+            s_ln = ln.strip()
+            if not s_ln:
+                rebuilt_lines.append(ln)
+                continue
+            ln_chk = check_strict_script_and_latin_purity(ln, target_lang, extra_latin_allow=extra_latin_allow)
+            is_sec_or_head = bool(
+                re.match(r"^\s*(?:\d{1,2}\.\s|विषय[\s\-]*सूची|प्रस्तावना|खंड\s+\d+|ग्रंथ[\s\-]*सूची|अनुक्रमणिका|[ivxlcdmIVXLCDM]+|\d+)\s*$", s_ln)
+            )
+            if is_sec_or_head:
+                rebuilt_lines.append(ln)
+                continue
+            slots = ln.split("•")
+            new_slots: List[str] = []
+            for s_i, slot in enumerate(slots):
+                clean_slot = slot.strip()
+                is_real_name_slot = bool(clean_slot)
+                src_match = (
+                    src_name_candidates[t_name_idx]
+                    if (is_real_name_slot and t_name_idx < len(src_name_candidates))
+                    else ""
+                )
+                if is_real_name_slot:
+                    t_name_idx += 1
+                if not is_real_name_slot:
+                    new_slots.append(slot)
+                    continue
+                slot_chk = check_strict_script_and_latin_purity(clean_slot, target_lang, extra_latin_allow=extra_latin_allow)
+                if slot_chk["ok"]:
+                    new_slots.append(slot)
+                    continue
+                query_src = src_match or re.sub(r"([a-z])([A-Z])", r"\1 \2", clean_slot)
+                cand_tr = unicodedata.normalize("NFC", str(translate_span_fn(query_src) or "").strip()).strip("।.")
+                if cand_tr and check_strict_script_and_latin_purity(cand_tr, target_lang, extra_latin_allow=extra_latin_allow)["ok"]:
+                    lead_ws = slot[: len(slot) - len(slot.lstrip())]
+                    trail_ws = slot[len(slot.rstrip()) :]
+                    new_slots.append(f"{lead_ws}{cand_tr}{trail_ws}")
+                    repaired_spans += 1
+                else:
+                    new_slots.append(slot)
+            rebuilt_lines.append("•".join(new_slots))
+        cur = "\n".join(rebuilt_lines)
+
+    mid_chk = check_strict_script_and_latin_purity(cur, target_lang, extra_latin_allow=extra_latin_allow)
+    if not mid_chk["ok"]:
+        # Repair dirty non-bullet lines / prose sentences (e.g. corporate names on imprint page or Hangul leak in prose)
+        src_paras = [p.strip() for p in re.split(r"\n\s*\n", src_nfc) if p.strip()]
+        tgt_paras = [p.strip() for p in re.split(r"\n\s*\n", cur) if p.strip()]
+        new_paras: List[str] = []
+        for p_i, tp in enumerate(tgt_paras):
+            p_chk = check_strict_script_and_latin_purity(tp, target_lang, extra_latin_allow=extra_latin_allow)
+            if p_chk["ok"]:
+                new_paras.append(tp)
+                continue
+            sp_ref = src_paras[p_i] if len(src_paras) == len(tgt_paras) else ""
+            # First try repairing individual dirty Latin phrases >=9 chars or multi-word ALL-CAPS spans in-place
+            fixed_tp = tp
+            for bad_lat_m in list(re.finditer(r"[A-Za-z]{2,}(?:\s+[A-Za-z]{2,})+", fixed_tp)):
+                phrase = bad_lat_m.group(0)
+                if not check_strict_script_and_latin_purity(phrase, target_lang, extra_latin_allow=extra_latin_allow)["ok"]:
+                    tr_p = unicodedata.normalize("NFC", str(translate_span_fn(phrase) or "").strip()).strip("।.")
+                    if tr_p and check_strict_script_and_latin_purity(tr_p, target_lang, extra_latin_allow=extra_latin_allow)["ok"]:
+                        fixed_tp = fixed_tp.replace(phrase, tr_p, 1)
+                        repaired_spans += 1
+            if check_strict_script_and_latin_purity(fixed_tp, target_lang, extra_latin_allow=extra_latin_allow)["ok"]:
+                new_paras.append(fixed_tp)
+                continue
+
+            # Otherwise repair only the specific dirty sentence inside the paragraph!
+            t_sents = [s.strip() for s in re.split(r"(?<=[।॥.?!])\s+", fixed_tp) if s.strip()]
+            s_sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", sp_ref) if s.strip()] if sp_ref else []
+            rebuilt_sents: List[str] = []
+            for s_idx, ts in enumerate(t_sents):
+                if check_strict_script_and_latin_purity(ts, target_lang, extra_latin_allow=extra_latin_allow)["ok"]:
+                    rebuilt_sents.append(ts)
+                    continue
+                eng_sent = s_sents[s_idx] if len(s_sents) == len(t_sents) else (
+                    s_sents[min(len(s_sents) - 1, int(round(s_idx * len(s_sents) / max(1, len(t_sents)))))]
+                    if s_sents
+                    else ts
+                )
+                tr_s = unicodedata.normalize("NFC", str(translate_span_fn(eng_sent) or "").strip())
+                if tr_s and check_strict_script_and_latin_purity(tr_s, target_lang, extra_latin_allow=extra_latin_allow)["ok"]:
+                    rebuilt_sents.append(tr_s)
+                    repaired_spans += 1
+                else:
+                    rebuilt_sents.append(ts)
+            new_paras.append(" ".join(rebuilt_sents))
+        cur = "\n\n".join(new_paras)
+
+    final_chk = check_strict_script_and_latin_purity(cur, target_lang, extra_latin_allow=extra_latin_allow)
+    return {
+        "ok": final_chk["ok"],
+        "text": cur,
+        "repaired_spans": repaired_spans,
+        "needs_manual_review": not final_chk["ok"],
+        "foreign_chars": final_chk["foreign_chars"],
+        "latin_leftovers": final_chk["latin_leftovers"],
     }
 
 

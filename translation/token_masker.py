@@ -49,6 +49,15 @@ _NON_TRANSLATABLE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"(?:\s+(?:CrPC|IPC|CPC|BNS|BNSS|BSA|IEA|Constitution))?\b"
         ),
     ),
+    # WP3: Academic degrees & standard scholarly degree abbreviations preserved verbatim
+    (
+        "ACADEMIC_DEGREE",
+        re.compile(
+            r"(?<![A-Za-z0-9_#])(?:"
+            r"Ph\.M\.|Ph\.D\.|D\.Phil\.|M\.S\.W\.|B\.S\.W\.|LL\.D\.|LL\.M\.|LL\.B\.|M\.Phil\.|D\.Litt\."
+            r")(?=$|[\s,;:\)\].!?\"'])"
+        ),
+    ),
     # Latin binomials & model organism strain names (e.g. E. coli, S. cerevisiae, Drosophila melanogaster)
     (
         "LATIN_BINOMIAL",

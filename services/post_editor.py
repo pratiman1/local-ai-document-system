@@ -393,7 +393,7 @@ class HindiPostEditor:
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": payload_content},
                 ],
-                "temperature": 0.2,
+                "temperature": 0.0,
                 "options": {
                     "num_ctx": 2048,
                 },

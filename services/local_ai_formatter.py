@@ -412,7 +412,7 @@ def _call_local_chat_completion_with_reason(
     model_name: str,
     base_url: Optional[str] = None,
     timeout: Optional[float] = None,
-    temperature: float = 0.1,
+    temperature: float = 0.0,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     cloud_only: bool = False,
 ) -> Tuple[Optional[str], str]:

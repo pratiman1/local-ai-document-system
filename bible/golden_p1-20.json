@@ -1,0 +1,115 @@
+{
+  "book_id": "biographical_encyclopaedia_p1_20",
+  "title": "Biographical Encyclopaedia of Social Workers (pp. 1-20)",
+  "status": "proposed",
+  "standard": "Central Hindi Directorate (2024) + CSTT Social Sciences Glossary",
+  "biographical_honorifics": true,
+  "keep_latin": [
+    "Ph.M.",
+    "Ph.D.",
+    "M.S.W.",
+    "LL.D.",
+    "B.A.",
+    "CSWE",
+    "WRI",
+    "US",
+    "UK",
+    "U.S.",
+    "D.C.",
+    "ISBN",
+    "LLP"
+  ],
+  "entries": [
+    {
+      "source": "Abbott",
+      "canonical": "एबॉट",
+      "category": "person",
+      "rule": "CHD 3.15.2 + half-open o -> ऑ",
+      "known_variants": ["ऐबट", "एबट", "ऐबॉट"]
+    },
+    {
+      "source": "Grace Abbott",
+      "canonical": "ग्रेस एबॉट",
+      "category": "person",
+      "known_variants": ["ग्रेस ऐबट"]
+    },
+    {
+      "source": "Edith Abbott",
+      "canonical": "एडिथ एबॉट",
+      "category": "person",
+      "known_variants": ["एडिथ ऐबट", "इदिथ ऐबट"]
+    },
+    {
+      "source": "Addams",
+      "canonical": "एडम्स",
+      "category": "person",
+      "known_variants": ["ऐडम्स"]
+    },
+    {
+      "source": "Jane Addams",
+      "canonical": "जेन एडम्स",
+      "category": "person",
+      "known_variants": ["जेन ऐडम्स"]
+    },
+    {
+      "source": "Abramovitz",
+      "canonical": "अब्रामोविट्ज़",
+      "category": "person",
+      "known_variants": ["अब्रामोवित्ज़", "अब्रामोविट्ज"]
+    },
+    {
+      "source": "Rockford",
+      "canonical": "रॉकफ़ोर्ड",
+      "category": "place",
+      "known_variants": ["रॉकफ़र्ड", "रॉकफोर्ड", "रॉकफर्ड"]
+    },
+    {
+      "source": "Hull House",
+      "canonical": "हल हाउस",
+      "category": "organisation",
+      "known_variants": ["हुल हाउस"]
+    },
+    {
+      "source": "Chicago",
+      "canonical": "शिकागो",
+      "category": "place",
+      "known_variants": []
+    },
+    {
+      "source": "Nebraska",
+      "canonical": "नेब्रास्का",
+      "category": "place",
+      "known_variants": []
+    },
+    {
+      "source": "social work",
+      "canonical": "सामाजिक कार्य",
+      "category": "term_cstt",
+      "known_variants": ["समाज सेवा"]
+    },
+    {
+      "source": "social worker",
+      "canonical": "सामाजिक कार्यकर्ता",
+      "category": "term_cstt",
+      "known_variants": ["समाजसेवक", "समाज सेविका", "समाज सेवक"]
+    },
+    {
+      "source": "settlement house",
+      "canonical": "सेटलमेंट हाउस",
+      "category": "term",
+      "known_variants": ["बस्ती-गृह", "बस्ती गृह"]
+    },
+    {
+      "source": "Ph.M.",
+      "canonical": "Ph.M.",
+      "category": "degree",
+      "known_variants": ["पी.एम.", "पीएच.एम.", "पीएच. एम."]
+    },
+    {
+      "source": "Ph.D.",
+      "canonical": "Ph.D.",
+      "category": "degree",
+      "known_variants": ["पीएच.डी.", "पी.एच.डी."]
+    }
+  ]
+}

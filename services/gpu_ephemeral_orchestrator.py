@@ -980,6 +980,28 @@ def run_ephemeral_gpu_translation_job(
                 tenant_root, "glossaries", f"{sanitize_stem(Path(original_filename or 'document').stem)}.json"
             )
         )
+        approved_glossary_by_lang: Dict[str, Dict[str, str]] = {}
+        try:
+            from services.terminology_store import TerminologyStore
+            _t_store_orch = TerminologyStore(storage_manager.base_dir / "book_terminology.db")
+            for _tl_g in target_langs:
+                _g_rows = _t_store_orch.export_approved_glossary(
+                    tenant_id=ctx.tenant_id,
+                    book_context=book_context or sanitize_stem(Path(original_filename or "document").stem),
+                    source_lang=source_lang,
+                    target_lang=_tl_g,
+                )
+                if _g_rows:
+                    approved_glossary_by_lang[str(_tl_g)] = _g_rows
+        except Exception as _ag_exc:
+            record_runtime_incident(
+                "gpu_ephemeral_orchestrator",
+                "load_approved_glossary_by_lang",
+                _ag_exc,
+                severity="debug",
+            )
+
+        spec_payload["approved_glossary_by_lang"] = approved_glossary_by_lang
         if tuning_overrides:
             spec_payload.update(tuning_overrides)
 

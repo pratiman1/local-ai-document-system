@@ -679,7 +679,7 @@ class AnthropicProvider(BaseAIProvider):
             "messages": [
                 {"role": "user", "content": user_content}
             ],
-            "temperature": 0.2,
+            "temperature": 0.0,
         }
 
         headers = {
@@ -745,7 +745,7 @@ class OpenAIProvider(BaseAIProvider):
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_content},
             ],
-            "temperature": 0.2,
+            "temperature": 0.0,
         }
 
         headers = {
@@ -808,7 +808,7 @@ class GeminiProvider(BaseAIProvider):
         if "gemini-3" in self.model_name.lower():
             generation_config["thinkingConfig"] = {"thinkingLevel": "low"}
         else:
-            generation_config["temperature"] = 0.2
+            generation_config["temperature"] = 0.0
 
         payload = {
             "systemInstruction": {
@@ -918,7 +918,7 @@ class GenericOpenAICompatibleProvider(BaseAIProvider):
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_content},
             ],
-            "temperature": 0.2,
+            "temperature": 0.0,
         }
 
         headers = {"Content-Type": "application/json"}

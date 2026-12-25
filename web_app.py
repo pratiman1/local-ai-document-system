@@ -2814,6 +2814,15 @@ def run_multilang_processing_stages(
                     def _trans_prog_uncached(page_dict: Dict[str, Any], completed: int, total: int, eta: float) -> None:
                         _trans_prog(page_dict, min(total_pages, _pre_done_count + completed), total_pages, eta)
 
+                    # Phase 20: Load tenant-isolated approved TerminologyStore glossary once per target language.
+                    _lang_approved_gloss = _load_book_approved_glossary(
+                        storage_manager.base_dir if storage_manager is not None else None,
+                        lang_ctx.tenant_id,
+                        clean_book_ctx,
+                        source_lang,
+                        tgt_lang,
+                    )
+
                     inferred_by_pnum: Dict[int, Dict[str, Any]] = {}
                     if uncached_pages:
                         user_cancelled = controller.is_cancelled_fn if controller is not None else None
@@ -2843,6 +2852,8 @@ def run_multilang_processing_stages(
                                         else user_cancelled
                                     ),
                                     pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
+                                    extra_glossary=_lang_approved_gloss or None,
+                                    book_context=clean_book_ctx,
                                 )
                         except Exception as _local_exc:
                             if cloud_result is None:
@@ -3244,9 +3255,11 @@ def run_multilang_processing_stages(
                         pub_qual = run_literary_copy_editor_pass(
                             aligned_pages,
                             target_lang=tgt_lang,
+                            source_lang=source_lang,
                             mode=literary_polish_mode,
                             domain_profile=domain_profile,
                             book_bible_block=book_bible_block,
+                            glossary=_lang_approved_gloss or None,
                         )
                     aligned_pages = pub_qual["pages"]
                     for _ap in aligned_pages:
@@ -3496,6 +3509,8 @@ def run_multilang_processing_stages(
                                     cancel_check=(controller.is_cancelled_fn if controller is not None else None),
                                     pause_wait=(controller.wait_if_paused_or_cancelled if controller is not None else None),
                                     deadline_monotonic=_exact_deadline,
+                                    glossary=_lang_approved_gloss or None,
+                                    book_context=clean_book_ctx,
                                 )
                         book_root_exact = resolve_within(
                             storage_manager.get_tenant_root(lang_ctx), "books", clean_book_ctx, tgt_lang
@@ -11401,6 +11416,34 @@ def _record_pdf_state_in_draft(draft_path: str | Path, pdf_result: Dict[str, Any
         record_runtime_incident("web_app", "record_pdf_state_in_draft", exc, severity="warning")
 
 
+def _load_book_approved_glossary(
+    storage_root: Optional[Path],
+    tenant_id: str,
+    book_context: str,
+    source_lang: str,
+    target_lang: str,
+) -> Dict[str, str]:
+    """Safely loads tenant-isolated approved glossary terms from SQLite `TerminologyStore`."""
+    clean_tenant = str(tenant_id or "").strip()
+    if not clean_tenant:
+        return {}
+    try:
+        from services.terminology_store import TerminologyStore
+        db_p = (Path(storage_root) if storage_root is not None else (PROJECT_ROOT / "storage")) / "book_terminology.db"
+        if not db_p.is_file():
+            return {}
+        return TerminologyStore(db_p).export_approved_glossary(
+            tenant_id=clean_tenant,
+            book_context=str(book_context or "default").strip() or "default",
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+    except Exception as _g_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "_load_book_approved_glossary", _g_exc, severity="debug")
+        return {}
+
+
 def render_job_final_pdf_from_pages(
     job: Dict[str, Any],
     pages: List[Dict[str, Any]],
@@ -11426,6 +11469,31 @@ def render_job_final_pdf_from_pages(
     orig_fn = str(job.get("original_filename") or (Path(src_path).name if src_path else "document.pdf"))
     stem = Path(orig_fn).stem or "document"
     src_lang = str(job.get("source_lang") or "eng")
+    job_book_ctx = str(job.get("book_context") or stem).strip() or stem
+    job_glossary: Dict[str, str] = {}
+    if tenant_id:
+        try:
+            from services.terminology_store import TerminologyStore
+            cand_dbs = []
+            if src_path:
+                _sp = Path(src_path).resolve()
+                for _par in _sp.parents:
+                    if _par.name == "storage":
+                        cand_dbs.append(_par / "book_terminology.db")
+                        break
+            cand_dbs.append(Path.cwd() / "storage" / "book_terminology.db")
+            for _cdb in cand_dbs:
+                if _cdb.is_file():
+                    job_glossary = TerminologyStore(_cdb).export_approved_glossary(
+                        tenant_id=str(tenant_id),
+                        book_context=job_book_ctx,
+                        source_lang=src_lang,
+                        target_lang=target_lang,
+                    )
+                    break
+        except Exception as _jg_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_jg
+            _rec_jg("web_app", "render_job_final_pdf_from_pages_glossary", _jg_exc, severity="debug")
     if src_path and Path(orig_fn).suffix.lower() not in (".txt", ".md"):
         return build_universal_exact_copy(
             original_filename=orig_fn,
@@ -11437,6 +11505,8 @@ def render_job_final_pdf_from_pages(
             doc_stem=stem,
             tenant_id=tenant_id,
             translate_images=bool(translate_images),
+            glossary=job_glossary or None,
+            book_context=job_book_ctx,
         )
     return render_structured_document(
         pages,
@@ -11822,12 +11892,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.session_state.pop("_preflight_selected_primary_model", None)
             st.session_state.pop("pf_dialog_primary_model", None)
 
-        from services.smart_model_selector import select_optimal_model_for_book_and_infra as _smart_sel_model
+        from services.smart_model_selector import (
+            is_ephemeral_h100_configured as _is_ephem_h100_cfg,
+            select_optimal_model_for_book_and_infra as _smart_sel_model,
+        )
         _smart_pick = _smart_sel_model(
             source_lang=source_lang,
             target_lang=primary_tgt_preview,
             model_catalog=model_catalog,
             doc_profile=st.session_state.get("doc_profile"),
+            ephemeral_h100_enabled=_is_ephem_h100_cfg(),
         )
         st.session_state.setdefault("sidebar_auto_select_model", True)
         _auto_sel_on = st.toggle(
@@ -12914,11 +12988,38 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         _existing_candidates.extend(_pdfs_found[:2])
                 except Exception:
                     pass
+            def _attach_wp2_gate_verdict(out_pdf_p: Path, meta: Dict[str, Any]) -> Dict[str, Any]:
+                src_pdf_cand = ""
+                for _sk in ("input_payload_path", "source_file_path", "local_file_path"):
+                    _sv = str(jrec.get(_sk) or "").strip()
+                    if _sv and Path(_sv).is_file() and Path(_sv).suffix.lower() == ".pdf":
+                        src_pdf_cand = _sv
+                        break
+                if src_pdf_cand and out_pdf_p.is_file() and out_pdf_p.suffix.lower() == ".pdf":
+                    from services.publish_gate_enforcer import evaluate_publish_gates_for_export
+
+                    _v = evaluate_publish_gates_for_export(
+                        source_pdf_path=src_pdf_cand,
+                        output_pdf_path=str(out_pdf_p),
+                        target_lang=str(_rj_lang or "hin"),
+                        run_g11=False,
+                    )
+                    meta["publish_gate_verdict"] = {
+                        "can_publish": _v["can_publish"],
+                        "failing_gates": _v["failing_gates"],
+                        "gate_summaries": _v["gate_summaries"],
+                        "banner_message": _v["banner_message"],
+                    }
+                return meta
+
             for _cand_p in _existing_candidates:
                 try:
                     if _cand_p.is_file() and _cand_p.stat().st_size > 200:
                         st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
-                        return {"final_output_path": str(_cand_p), "filename": _cand_p.name, "reused_existing": True}
+                        return _attach_wp2_gate_verdict(
+                            _cand_p,
+                            {"final_output_path": str(_cand_p), "filename": _cand_p.name, "reused_existing": True},
+                        )
                 except Exception:
                     continue
 
@@ -12953,12 +13054,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
             if _rendered.get("truncation_warning"):
                 st.session_state[f"_exact_trunc_warn_{jrec.get('id')}"] = str(_rendered["truncation_warning"])
             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
-            return {
-                "final_output_path": str(_dest_path),
-                "filename": _rendered["filename"],
-                "truncated_pages": list(_rendered.get("truncated_pages") or []),
-                "truncation_warning": str(_rendered.get("truncation_warning") or ""),
-            }
+            return _attach_wp2_gate_verdict(
+                _dest_path,
+                {
+                    "final_output_path": str(_dest_path),
+                    "filename": _rendered["filename"],
+                    "truncated_pages": list(_rendered.get("truncated_pages") or []),
+                    "truncation_warning": str(_rendered.get("truncation_warning") or ""),
+                },
+            )
 
         _hub_trunc_warn = str(st.session_state.get(f"_exact_trunc_warn_{_focus_job.get('id')}") or "")
         if not _hub_trunc_warn:
