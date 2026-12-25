@@ -60,6 +60,12 @@ def _paragraph(shares: Mapping[str, str], at: int) -> str:
     return max(shares.get(str(at), "").split("\n"), key=len)
 
 
+def _pause_after(word: str) -> float:
+    """How well a page break fits after a word. The mark may stand before a closing quotation mark or a note number."""
+    mark = re.search(r"([.!?।॥۔])(?:[\"'”’“‘»)\]]*|(?<=\D.)[\d\"'”’“‘»()\[\]]*)$", word)
+    return 1.5 if mark else 1.0 if word[-1] in ",;:،؛" else 0.0
+
+
 def _cut_after(whole: str, own_text: str, share: float, weights: Mapping[str, float]) -> Tuple[str, str]:
     """
     Divides a paragraph where another wording of its first part ends, so that no words are lost or repeated at the
@@ -77,7 +83,7 @@ def _cut_after(whole: str, own_text: str, share: float, weights: Mapping[str, fl
         # "In" or "and" may stand anywhere, so such a word does not pull the cut behind it.
         telling = min(1.0, 0.2 + 1.2 * weights.get(_bare(word), rare) / rare)
         score += (1.5 if _bare(word) in last else 1.0) * telling if known else -0.5
-        end = 1.5 if word[-1] in ".!?।॥۔" else 1.0 if word[-1] in ",;:،؛" else 0.0
+        end = _pause_after(word)
         best = max(best, (score + end - 0.15 * abs(i - expected), i))
     return " ".join(words[: best[1]]), " ".join(words[best[1] :])
 
@@ -97,10 +103,22 @@ def _cut_before(whole: str, next_text: str, share: float, weights: Mapping[str, 
         known = left[word] > 0
         left[word] -= known
         score += min(1.0, 0.2 + 1.2 * weights.get(word, rare) / rare) if known else -0.5
-        before = words[i - 1][-1]
-        end = 1.5 if before in ".!?।॥۔" else 1.0 if before in ",;:،؛" else 0.0
+        end = _pause_after(words[i - 1])
         best = max(best, (score + end - 0.15 * abs(i - share * len(words)), i))
     return " ".join(words[: best[1]]), " ".join(words[best[1] :])
+
+
+def _without_repeated_end(whole: str, opening: str, next_text: str, share: float, weights: Mapping[str, float]) -> str:
+    """The part of a joined paragraph before the words that the next page says again, or "" if it doesn't."""
+    own, rest = _cut_before(whole, opening, share, weights)
+    if not own or not rest:
+        return ""
+    words = own.split()
+    if len(words) > 1 and _pause_after(words[-2]) == 1.5 and not _pause_after(words[-1]):
+        # One word of the next sentence is no beginning that a reader can use.
+        own, rest = " ".join(words[:-1]), f"{words[-1]} {rest}"
+    near = " ".join(next_text.split()[: 2 * len(rest.split())])
+    return own if _holds(near, rest, weights) else ""
 
 
 def _joined_part(text: str, units: Sequence[Unit], at: int, clearly_by: float = 0.0) -> str:
@@ -163,15 +181,20 @@ def restore_page_openings(
         if with_opening - _fit(next_text, next_units, {opening: ""})[1] < _CLEARLY_BETTER:
             # The next page has its first lines. If they stand at the end of this page too, they are said twice.
             whole = _joined_part(text, units, at, _CLEARLY_BETTER)
-            own, rest = _cut_before(whole, _paragraph(next_shares, opening), share, weights)
-            near = " ".join(next_text.split()[: 2 * len(rest.split())])
-            if own and rest and text.count(whole) == 1 and _holds(near, rest, weights):
+            own = _without_repeated_end(whole, _paragraph(next_shares, opening), next_text, share, weights)
+            if own and text.count(whole) == 1:
                 text_by_page[number] = text.replace(whole, own)
             continue
         whole = _joined_part(text, units, at)
         own, rest = cut_text(whole, share)
         if rest and text.count(whole) == 1:
             text_by_page[number] = text.replace(whole, own)
+            # The next page may say the same in a paragraph that doesn't look like its first lines.
+            start = " ".join(next_text.split()[: 2 * len(rest.split())])
+            if _holds(start, rest, weights):
+                unrepeated = _without_repeated_end(whole, start, next_text, share, weights)
+                text_by_page[number] = text.replace(whole, unrepeated or own)
+                continue
             text_by_page[following] = f"{rest}\n\n{next_text}"
             moved.append(following)
             continue

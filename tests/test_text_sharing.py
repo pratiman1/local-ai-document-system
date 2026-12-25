@@ -5,7 +5,7 @@ from __future__ import annotations
 import pymupdf
 import pytest
 
-from exporters.page_openings import restore_page_openings
+from exporters.page_openings import _pause_after, _without_repeated_end, _word_weights, restore_page_openings
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, split_text_by_region_size
 from extractors.block_preparer import build_document_translation_units
 from extractors.table_cells import TABLE_ROW
@@ -156,6 +156,30 @@ def test_words_that_the_next_page_repeats_are_cut_from_the_first(second_opening)
     # In other words the place of the cut is not exact.
     assert texts[2] == second and texts[1].startswith(FIRST_OWN)
     assert len(texts[1].split()) - len(FIRST_OWN.split()) <= (0 if second_opening == REST_HI else 3)
+
+
+def test_end_that_the_next_page_says_inside_its_first_paragraph_is_not_moved_there():
+    reworded = REST_HI.replace("अपने पीछे भारी दरवाजे बंद करके", "पीछे के भारी द्वार बंद कर")
+    texts = {1: FIRST_WHOLE, 2: f"{reworded} {SECOND_CUT}"}
+    second = texts[2]
+    assert restore_page_openings(_book(), texts, {}) == ([], [])
+    assert texts[2] == second and texts[1].startswith(FIRST_OWN)
+    assert len(texts[1].split()) - len(FIRST_OWN.split()) <= 3
+
+
+@pytest.mark.parametrize("closing", ["", "”", "”[12]", ")"])
+def test_no_single_word_of_the_next_sentence_stays_at_the_page_end(closing):
+    first = BODY_HI + closing
+    whole = f"{first} तदनंतर {REST_HI}"
+    weights = _word_weights([whole, REST_HI])
+    share = len(BODY_HI) / len(whole)
+    assert _without_repeated_end(whole, REST_HI, REST_HI, share, weights) == first
+    assert _without_repeated_end(whole, OPEN_HI, OPEN_HI, share, weights) == ""
+
+
+def test_a_decimal_number_is_no_sentence_end():
+    words = ("end.", "end.”", "end.12", "end।[4]", "3.14", "3.", "then,", "then")
+    assert [_pause_after(w) for w in words] == [1.5, 1.5, 1.5, 1.5, 0, 1.5, 1.0, 0]
 
 
 def test_large_title_in_two_lines_with_a_short_translation_leaves_no_line_in_english():

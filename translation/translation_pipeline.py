@@ -724,7 +724,7 @@ def translate_units_batch(
             is_empty = not restored_t.strip()
             has_trunc_ellipsis = bool(
                 re.search(r"(?:\.\.\.|…)\s*$", (restored_t or "").strip())
-                and not re.search(r"(?:\.\.\.|…)\s*$", _en_src_clean)
+                and not re.search(r"(?:\.\.|…)\s*$", _en_src_clean)
             )
             is_too_short = (
                 (_hi_wc < int(_en_wc * 0.60))
@@ -861,7 +861,7 @@ def translate_units_batch(
                 _post_wc = len(re.findall(r"[\u0900-\u097F]+|[A-Za-z0-9]+", (restored_t or "").strip()))
                 _still_ellipsis = bool(
                     re.search(r"(?:\.\.\.|…)\s*$", (restored_t or "").strip())
-                    and not re.search(r"(?:\.\.\.|…)\s*$", _en_src_clean)
+                    and not re.search(r"(?:\.\.|…)\s*$", _en_src_clean)
                 )
                 if (
                     not (restored_t or "").strip()
