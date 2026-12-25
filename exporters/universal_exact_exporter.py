@@ -38,7 +38,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from services.book_quality_state import mark_script_leftovers
 from services.file_naming import build_standard_output_filename
-from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.etree import ElementTree as ET
 
 import pymupdf
@@ -1434,13 +1434,21 @@ def _final_page_numbers(page_count: int, warnings: Sequence[Dict[str, Any]]) -> 
     return positions
 
 
-def _small_type_share(page: pymupdf.Page) -> float:
-    sizes: Counter = Counter()
-    for block in page.get_text("dict")["blocks"]:
-        for line in block.get("lines", ()):
-            for span in line["spans"]:
-                sizes[float(span["size"]) < _READABLE_PT] += sum(ch.isalpha() for ch in span["text"])
-    return sizes[True] / max(1, sizes[True] + sizes[False])
+def _small_type_share(sizes: Iterable[Tuple[float, int]]) -> float:
+    """Share of the letters that are set too small to read easily, from pairs of type size and number of letters."""
+    letters: Counter = Counter()
+    for size, count in sizes:
+        letters[size < _READABLE_PT] += count
+    return letters[True] / max(1, letters[True] + letters[False])
+
+
+def _type_sizes(page: pymupdf.Page) -> List[Tuple[float, int]]:
+    return [
+        (float(span["size"]), sum(map(str.isalpha, span["text"])))
+        for block in page.get_text("dict")["blocks"]
+        for line in block.get("lines", ())
+        for span in line["spans"]
+    ]
 
 
 def _fits_in_its_own_places(
@@ -1456,7 +1464,8 @@ def _fits_in_its_own_places(
         drawn = _reconstruct_pages_on_doc(trial, {number: layout}, texts, page_number_offset=number - 1, target_lang=target_lang)
         if drawn["very_small_type_pages"]:
             return False
-        if _small_type_share(trial[0]) > _small_type_share(source[number - 1]) + 0.1:
+        # The text that can be read from the trial page is an invisible layer, often much smaller than the print.
+        if _small_type_share(drawn["printed_sizes"]) > _small_type_share(_type_sizes(source[number - 1])) + 0.1:
             return False
         placed = "\n".join(texts.get(str(r["region_id"]), "") for r in layout.get("text_regions", []))
         # The header may be shorter on the page than in the saved text, so the shared text counts as well.

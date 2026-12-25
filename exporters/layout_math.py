@@ -54,6 +54,15 @@ _SCRIPT_FONT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+_FONT_WEIGHTS = re.compile(r"thin|light|medium|bold|black|heavy|italic|oblique")
+
+
+def _plainest_first(file: Path) -> Tuple[int, int, str]:
+    """Sorts the cuts of a font family: the regular one before one without a weight in its name, then the others."""
+    name = file.name.lower()
+    return 0 if "regular" in name else 2 if _FONT_WEIGHTS.search(name) else 1, len(name), name
+
+
 def resolve_script_font_path(target_lang: str) -> Optional[str]:
     """Finds the best local TTF/OTF font for `target_lang` (cached, zero network)."""
     key = (target_lang or "eng").strip().lower().split("_")[0].split("-")[0]
@@ -80,12 +89,14 @@ def resolve_script_font_path(target_lang: str) -> Optional[str]:
             if not root.is_dir():
                 continue
             try:
-                for p in root.rglob("*"):
-                    if p.suffix.lower() not in (".ttf", ".otf", ".ttc"):
-                        continue
-                    if kw in p.name.lower().replace("-", "").replace("_", "").replace(" ", ""):
-                        found_path = str(p)
-                        break
+                matches = [
+                    p
+                    for p in root.rglob("*")
+                    if p.suffix.lower() in (".ttf", ".otf", ".ttc")
+                    and kw in p.name.lower().replace("-", "").replace("_", "").replace(" ", "")
+                ]
+                if matches:
+                    found_path = str(min(matches, key=_plainest_first))
             except OSError as _sup_exc:
                 from services.runtime_incident_store import record_runtime_incident as _rec_inc
                 _rec_inc("exporters.layout_math", "line_85", _sup_exc, severity="debug")
@@ -2028,6 +2039,7 @@ def _reconstruct_pages_on_doc(
     total_overlap_area = 0.0
     total_collisions = 0
     paragraph_mode_regions = 0
+    printed_sizes: List[Tuple[float, int]] = []
 
     src_page_total = len(doc)
     doc_cursor = 0
@@ -2286,6 +2298,7 @@ def _reconstruct_pages_on_doc(
                     line_height=reg.get("line_height"),
                     drawn_sizes=sizes,
                 ):
+                    printed_sizes.append((sizes[-1], sum(map(str.isalpha, str(t_text)))))
                     if _shrunk_too_small(sizes[-1], float(reg.get("font_size", 11.0)), target_lang):
                         very_small_type_pages.add(p_num)
                     paragraph_mode_regions += 1
@@ -2384,6 +2397,8 @@ def _reconstruct_pages_on_doc(
                         None,
                     )
                 if drawn_at is not None:
+                    if sizes:
+                        printed_sizes.append((sizes[-1], sum(map(str.isalpha, str(t_text)))))
                     if drawn_at == LAST_RESORT_FONT_SIZE or (
                         sizes and _shrunk_too_small(sizes[-1], float(reg.get("font_size", 11.0)), target_lang)
                     ):
@@ -2397,6 +2412,7 @@ def _reconstruct_pages_on_doc(
                     "region_id": rid,
                 }
                 all_placed_lines.append(ln_record)
+                printed_sizes.append((float(ln["font_size"]), sum(map(str.isalpha, str(ln["text"])))))
                 if _shrunk_too_small(float(ln["font_size"]), float(reg.get("font_size", 11.0)), target_lang):
                     very_small_type_pages.add(p_num)
                 _draw_line_safe(
@@ -2421,6 +2437,7 @@ def _reconstruct_pages_on_doc(
         "total_overlap_area": total_overlap_area,
         "total_collisions": total_collisions,
         "paragraph_mode_regions": paragraph_mode_regions,
+        "printed_sizes": printed_sizes,  # type size and number of letters of each region or line
     }
 
 

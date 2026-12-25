@@ -86,6 +86,11 @@ KINDS = {
         [(70, "left"), (180, "left"), (380, "right")],
         {"height": 9.6},
     ),
+    "only figures": (
+        [["1951", "4200", "880"], ["1961", "3890", "975"], ["1971", "3580", "1070"], ["1981", "3270", "1165"]],
+        [(110, "right"), (250, "right"), (380, "right")],
+        {"height": 11.5},
+    ),
     "one figure": (
         [["Town", "Year"], *([n, str(4200 - 310 * i)] for i, n in enumerate(NAMES))],
         [(70, "left"), (250, "right")],
@@ -163,6 +168,8 @@ NOT_TABLES = {
     "lettered list": ([[f"({'abcdef'[i]})", f"The trade of {n}"] for i, n in enumerate(NAMES)], [(70, "left"), (100, "left")]),
     "contents": ([[f"The trade of {n}", str(3 + 14 * i)] for i, n in enumerate(NAMES)], [(70, "left"), (380, "right")]),
     "contents with Roman numbers": ([["Preface", "ix"], ["Thanks", "xi"], *([n, str(3 + 14 * i)] for i, n in enumerate(NAMES))], [(70, "left"), (380, "right")]),
+    "numbered contents": ([[f"{i}.", f"The trade of {n}", str(3 + 14 * i)] for i, n in enumerate(NAMES, 1)], [(60, "left"), (90, "left"), (380, "right")]),
+    "contents with numbered sections": ([[f"{i}", f"{i}.1", f"The trade of {n}", str(3 + 14 * i)] for i, n in enumerate(NAMES, 1)], [(60, "left"), (80, "left"), (110, "left"), (380, "right")]),
     "index in two columns": ([[f"{a}, {12 + i}", f"{b}, {7 * i + 3}, {90 - i}"] for i, (a, b) in enumerate(zip(NAMES, RIVERS))], [(60, "left"), (250, "left")]),
 }  # fmt: skip
 

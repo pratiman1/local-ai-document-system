@@ -261,6 +261,13 @@ def _is_table(rows: Sequence[_Piece], columns: Sequence[_Column]) -> bool:
         if not all(_ROMAN.fullmatch(row[-1]) or _is_number(row[-1]) for row in texts):
             return True
 
+    # Statistics: the labels may be ages or years. A contents row has two numbers at most, its own and the page.
+    def has_figures(row: Sequence[str]) -> bool:
+        return sum(map(_is_number, row)) >= (2 if _is_word(row[0]) else 3)
+
+    if len(columns) >= 3 and sum(map(has_figures, texts)) >= max(_MIN_ROWS, 0.5 * len(rows)):
+        return True
+
     # Rows with a single text cell: names with their figures, unless the figures are page numbers.
     named = [row for row in texts if len(row) >= 2 and _is_word(row[0]) and any(map(_is_number, row[1:]))]
     if len(named) < max(2, 0.5 * len(rows)):
