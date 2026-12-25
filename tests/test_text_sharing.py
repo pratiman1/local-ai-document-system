@@ -189,12 +189,13 @@ def test_a_sentence_that_the_next_page_does_not_have_stays():
         assert kept.startswith(BODY_HI) and kept.endswith(only_here), "in its order, with nothing after it"
 
 
-def test_a_page_does_not_end_with_the_first_words_of_a_clause():
-    clause = "मोहन बाबू चुपचाप सीढ़ियाँ उतरकर बगीचे की ओर चले गए।"
+@pytest.mark.parametrize("name", ["मोहन बाबू चुपचाप", "मोहन बाबू (Mohan Babu) चुपचाप"])
+def test_a_page_does_not_end_with_the_first_words_of_a_clause(name):
+    clause = f"{name} सीढ़ियाँ उतरकर बगीचे की ओर चले गए।"
     whole, next_text = f"{BODY_HI} {clause} {REST_HI}", f"सीढ़ियाँ उतरकर बगीचे की ओर चले गए। {REST_HI}"
     weights = _word_weights([whole, next_text])
-    share = (len(BODY_HI.split()) + 3) / len(whole.split())
-    assert _cut_before(whole, next_text, share, weights)[0] == f"{BODY_HI} मोहन बाबू चुपचाप"
+    share = (len(BODY_HI.split()) + len(name.split())) / len(whole.split())
+    assert _cut_before(whole, next_text, share, weights)[0] == f"{BODY_HI} {name}"
     assert _without_repeated_end(whole, next_text, next_text, share, weights) == f"{BODY_HI} {clause}"
 
 

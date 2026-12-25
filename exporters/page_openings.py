@@ -146,7 +146,8 @@ def _without_repeated_end(
     kept = _missing_words(rest, near, weights)
     words, rest_words = own.split(), rest.split()
     begun = next((n for n, word in enumerate(reversed(words)) if _pause_after(word)), len(words))
-    if 0 < begun <= _TORN_CLAUSE:
+    # A name may stand here in both scripts, the second one in brackets.
+    if begun and len(re.sub(r"\([^()]*\)", " ", " ".join(words[-begun:])).split()) <= _TORN_CLAUSE:
         # The page would end with the first words of a clause, perhaps only a name.
         kept = max(kept, next((i for i, word in enumerate(rest_words, start=1) if _pause_after(word)), len(rest_words)))
     return " ".join([own, *rest_words[:kept]]).strip()
