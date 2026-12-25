@@ -29,6 +29,9 @@ _NUMBER_MISMATCH_COST, _MOST_NUMBER_MISMATCHES = 1.5, 4
 # Another order of the regions must fit the text clearly better than the one stored in the PDF.
 _CLEARLY_BETTER = 3.0
 _SENTENCE_MARKS = ".!?।॥۔"
+# In a table saved without marks between its cells: how few figures there show that the table can be followed, which
+# share of them must stand in the order of the page, and how many more the text may have.
+_ENOUGH_FIGURES, _FIGURES_IN_ORDER, _MOST_EXTRA_FIGURES = 6, 0.8, 1.25
 # Spread of translated length around its expected length per character (Gale and Church, 1993).
 _LENGTH_VARIANCE = 6.8
 
@@ -289,8 +292,58 @@ def _divide_words(words: List[str], sizes: Sequence[int]) -> List[str]:
     return [" ".join(part) for part in parts]
 
 
+_SIGN = CELL_SEPARATOR.strip()
+
+
+def _is_row(line: str) -> bool:
+    """Also a row that the AI wrote with a sign at both ends."""
+    line = line.strip()
+    return CELL_SEPARATOR in line or (line.startswith(_SIGN) and line.endswith(_SIGN) and line.count(_SIGN) > 2)
+
+
+def _is_table_rule(line: str) -> bool:
+    """`|---|---|`, which the AI may put below the heading of a table."""
+    return _SIGN in line and "--" in line and not line.strip("|:- \t")
+
+
 def _cells_of(line: str) -> List[str]:
-    return [cell.strip() for cell in line.split(CELL_SEPARATOR.strip())]
+    line = line.strip()
+    if len(line) > 1 and line.startswith(_SIGN) and line.endswith(_SIGN):
+        line = line[1:-1]
+    return [cell.strip() for cell in line.split(_SIGN)]
+
+
+def table_differs(page_text: str, regions: Sequence[Region]) -> bool:
+    """
+    Whether the tables of a page text have other rows, cells or figures than those of the page. Its words may then
+    be printed beside the wrong figures. `regions` are all text regions of the page.
+    """
+    rows: Dict[int, List[Region]] = {}
+    for cell in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], r["bbox"][0])):
+        rows.setdefault(cell[TABLE_ROW], []).append(cell)
+    text_rows = [_cells_of(ln) for ln in page_text.splitlines() if _is_row(ln) and not _is_table_rule(ln)]
+    if not rows:
+        # The signs would be printed in the middle of the text.
+        return sum(len(row) - 1 for row in text_rows) > 1 and not any(_SIGN in _source(r) for r in regions)
+    if not text_rows:
+        figures = _numbers("\n".join(_source(cell) for row in rows.values() for cell in row))
+        if len(figures) < _ENOUGH_FIGURES:
+            return False
+        in_text = _numbers(page_text)
+        matches = SequenceMatcher(None, figures, in_text, False).get_matching_blocks()
+        in_page = len(_numbers("\n".join(map(_source, regions))))
+        return (
+            sum(match.size for match in matches) < _FIGURES_IN_ORDER * len(figures)
+            or len(in_text) > _MOST_EXTRA_FIGURES * in_page
+        )
+    if [len(row) for row in text_rows] != [len(row) for row in rows.values()]:
+        return True
+    return any(
+        _numbers(_source(cell)) != _numbers(text)
+        for row, texts in zip(rows.values(), text_rows)
+        for cell, text in zip(row, texts)
+        if not any(map(str.isalpha, _source(cell)))
+    )
 
 
 def share_table_rows(
@@ -300,9 +353,10 @@ def share_table_rows(
     Puts each cell of the page text into its own cell of the page, and returns the text that is left. If too few
     rows match, for example after an edit, the cells go back into the text as ordinary pieces.
     """
+    blocks = [block for block in ([ln for ln in lines if not _is_table_rule(ln)] for lines in blocks) if block]
     if not rows:
         return {}, blocks
-    text_rows = [_cells_of(line) for block in blocks for line in block if CELL_SEPARATOR in line]
+    text_rows = [_cells_of(line) for block in blocks for line in block if _is_row(line)]
     pairs = _pair_rows(text_rows, rows)
     if sum(len(text_rows[a]) == len(rows[b]) for a, b in pairs) < 0.5 * max(len(rows), len(text_rows)):
         pairs = []
@@ -323,7 +377,7 @@ def share_table_rows(
     for block in blocks:
         lines = []
         for line in block:
-            if CELL_SEPARATOR in line:
+            if _is_row(line):
                 at += 1
                 if at in placed:
                     continue

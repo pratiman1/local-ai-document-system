@@ -43,6 +43,7 @@ def build_defect_map(
     pdf = pdf_result or {}
     missing = {int(n) for n in pdf.get("missing_text_pages") or ()}
     cut = {int(n) for n in pdf.get("truncated_pages") or ()} - missing
+    tables = {int(n) for n in pdf.get("table_mismatch_pages") or ()}
     tiny = {int(n) for n in pdf.get("very_small_type_pages") or ()}
     rows: List[Dict[str, Any]] = []
     for i, page in enumerate(pages, start=1):
@@ -70,6 +71,8 @@ def build_defect_map(
             add(tag, detail)
         if str(page.get("original_text") or "").strip() and not str(page.get("translated_text") or "").strip():
             add("Not Translated", "The page has text but no translation.")
+        if number in tables or page.get("table_problem"):
+            add("Table Mismatch", "The table has other rows, cells or figures than the original. Compare them.")
         if page.get("needs_manual_review"):
             detail = str(page.get("manual_review_reason") or "No reason was recorded.")
             if detail in LEFTOVER_REASONS and page.get("leftover_words"):

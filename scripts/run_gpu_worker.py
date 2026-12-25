@@ -1156,6 +1156,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             "truncated_pages": list(exact_res.get("truncated_pages") or []),
                             "missing_text_pages": list(exact_res.get("missing_text_pages") or []),
                             "very_small_type_pages": list(exact_res.get("very_small_type_pages") or []),
+                            "table_mismatch_pages": list(exact_res.get("table_mismatch_pages") or []),
                             "truncation_warning": str(exact_res.get("truncation_warning") or ""),
                         })
                         languages_summary[_tgt_lang] = {

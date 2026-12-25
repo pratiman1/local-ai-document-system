@@ -66,7 +66,7 @@ from exporters.book_navigation import (
 from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
 from exporters.shared_glyphs import without_letter_shapes
-from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows
+from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, table_differs
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -2203,6 +2203,7 @@ def export_exact_pdf_copy(
     #   - On single-column book/TOC pages without colliding mid-body figures, enable
     #     `wp1_column_flow=True` so paragraphs flow cleanly inside the column-union frame at
     #     >= 10.0 pt body / >= 8.0 pt TOC/imprint floor and route overflow to continuation pages!
+    table_mismatch_pages: List[int] = []
     _rule_inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
     try:
         for pl in page_layouts:
@@ -2221,6 +2222,10 @@ def export_exact_pdf_copy(
 
             page_txt = text_by_page.get(p_num, "") if text_by_page else ""
             missing_rids = {str(r["region_id"]) for r in regs if str(r["region_id"]) not in region_map}
+
+            other_table = bool(missing_rids and page_txt.strip()) and table_differs(page_txt, regs)
+            if other_table and source_lang != target_lang:
+                table_mismatch_pages.append(p_num)
 
             # Extract source folio digits/roman from stripped running header/footer if needed
             src_folio = ""
@@ -2258,6 +2263,7 @@ def export_exact_pdf_copy(
                 p_num not in kept_pages
                 and not bool(pl.get("is_index"))
                 and not any(TABLE_ROW in r for r in regs)
+                and not other_table
                 and not is_display_title_pg
                 and not real_gfx
                 and _is_single_column_regions(body_regs, page_w)
@@ -2600,6 +2606,11 @@ def export_exact_pdf_copy(
             "because too many of its entries have no translation or they do not fit."
         ).strip()
 
+    if table_mismatch_pages:
+        text_notes.append(
+            f"The table on page(s) {', '.join(map(str, table_mismatch_pages))} has other rows or cells in the translation "
+            "than in the original, so words may stand beside the wrong figures. Please compare it with the original."
+        )
     for note in text_notes:
         truncation_warning = f"{truncation_warning} ⚠️ {note}".strip()
 
@@ -2641,6 +2652,7 @@ def export_exact_pdf_copy(
         "truncated_pages": truncated_pages_sorted,
         "missing_text_pages": missing_text_pages,
         "very_small_type_pages": very_small_type_pages,
+        "table_mismatch_pages": table_mismatch_pages,
         "unsorted_index_pages": unsorted_index_pages,
         "untranslated_bookmarks": untranslated_bookmarks,
         "truncation_warning": truncation_warning,
