@@ -76,6 +76,7 @@ from ocr.base_engine import (
 )
 from ocr.language_mapping import get_missing_language_instructions, map_app_lang_to_tesseract
 from ocr.paragraph_structure import _join_lines
+from ocr.unread_print import unread_share
 from services.tenant_context import (
     TenantIsolationError,
     resolve_tenant_context,
@@ -344,13 +345,15 @@ class TesseractEngine(OCREngine):
         temp_dir: Optional[Path] = None,
         tenant_context: Optional[Any] = None,
         storage_manager: Optional[Any] = None,
+        stats: Optional[Dict[str, float]] = None,
     ) -> Tuple[str, float]:
         """
         Executes OCR and computes real, un-faked average word confidence from Tesseract.
 
         In server mode (or with explicit tenant context), temporary PNGs and subprocess
         TMPDIR are strictly isolated inside the tenant/job `temporary/` directory and
-        cleaned up in `finally`.
+        cleaned up in `finally`. When `stats` is given, the server path puts `unread_share` in it:
+        the share of the printed text that was not read.
 
         Returns:
             Tuple[str, float]: (extracted_text, average_word_confidence_0_to_100)
@@ -405,6 +408,8 @@ class TesseractEngine(OCREngine):
 
         # 2. Direct CLI Subprocess Execution with TSV Confidence Extraction
         #    + Automatic Adaptive Retry on low-confidence (<78) or empty pages.
+        first_stats: Dict[str, float] = {}
+        best_stats = first_stats
         best_text, best_conf = self._run_cli_tsv(
             image,
             tess_lang,
@@ -412,11 +417,13 @@ class TesseractEngine(OCREngine):
             psm=self.psm,
             effective_temp_dir=effective_temp_dir,
             tessdata_dir=None,
+            **({} if stats is None else {"stats": first_stats}),
         )
         if (not best_text.strip()) or best_conf < _LOW_CONF_RETRY_THRESHOLD:
             try:
                 enhanced = _enhance_image_for_ocr_retry(image)
                 pref_dir = _resolve_preferred_tessdata_dir()
+                retry_stats: Dict[str, float] = {}
                 retry_text, retry_conf = self._run_cli_tsv(
                     enhanced,
                     tess_lang,
@@ -424,13 +431,16 @@ class TesseractEngine(OCREngine):
                     psm=6,
                     effective_temp_dir=effective_temp_dir,
                     tessdata_dir=pref_dir,
+                    **({} if stats is None else {"stats": retry_stats}),
                 )
                 if retry_text.strip() and (not best_text.strip() or retry_conf > best_conf):
-                    best_text, best_conf = retry_text, retry_conf
+                    best_text, best_conf, best_stats = retry_text, retry_conf, retry_stats
             except TenantIsolationError:
                 raise
             except Exception as _retry_exc:
                 logger.warning("Adaptive OCR retry skipped for lang=%s: %s", tess_lang, _retry_exc)
+        if stats is not None:
+            stats.update(best_stats)
         return best_text, best_conf
 
     def _run_cli_tsv(
@@ -442,6 +452,7 @@ class TesseractEngine(OCREngine):
         psm: int,
         effective_temp_dir: Optional[Path],
         tessdata_dir: Optional[str],
+        stats: Optional[Dict[str, float]] = None,
     ) -> Tuple[str, float]:
         temp_img_path = None
         try:
@@ -487,6 +498,7 @@ class TesseractEngine(OCREngine):
             lines = proc.stdout.strip().splitlines()
             words: List[Tuple[Tuple[str, str], str, int, int, str]] = []
             confs = []
+            boxes: List[Tuple[int, int, int, int]] = []
 
             for line in lines[1:]:  # skip TSV header
                 parts = line.split("\t")
@@ -496,9 +508,12 @@ class TesseractEngine(OCREngine):
                     if conf_val >= 0 and word_str:
                         confs.append(conf_val)
                         words.append(((parts[2], parts[3]), parts[4], int(parts[7]), int(parts[9]), word_str))
+                        boxes.append((int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9])))
 
             text_result = _text_with_paragraphs(words)
             avg_conf = sum(confs) / max(1, len(confs)) if confs else 0.0
+            if stats is not None:
+                stats["unread_share"] = round(unread_share(image, boxes), 4)
             return text_result, round(avg_conf, 1)
 
         except TenantIsolationError:

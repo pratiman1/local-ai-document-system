@@ -220,6 +220,7 @@ def _recognize_with_context(
     temp_dir: Optional[Path] = None,
     tenant_context: Optional[TenantJobContext] = None,
     storage_manager: Optional[StorageManager] = None,
+    stats: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, float]:
     """Calls engine OCR method, passing tenant/temp-dir kwargs when supported."""
     if hasattr(engine, "recognize_with_confidence"):
@@ -231,6 +232,8 @@ def _recognize_with_context(
             kwargs["tenant_context"] = tenant_context
         if _supports_kwarg(fn, "storage_manager"):
             kwargs["storage_manager"] = storage_manager
+        if stats is not None and _supports_kwarg(fn, "stats"):
+            kwargs["stats"] = stats
         return fn(image, **kwargs)
 
     fn = engine.recognize
@@ -349,6 +352,7 @@ def process_single_page(
             del raw_img
 
             ocr_conf = 85.0
+            ocr_stats: Dict[str, float] = {}
             try:
                 ocr_text, ocr_conf = _recognize_with_context(
                     engine,
@@ -357,6 +361,7 @@ def process_single_page(
                     temp_dir=temp_dir,
                     tenant_context=ctx,
                     storage_manager=storage_manager,
+                    stats=ocr_stats,
                 )
             except TenantIsolationError:
                 raise
@@ -374,6 +379,7 @@ def process_single_page(
                 "source": "ocr",
                 "ocr_confidence": ocr_conf,
                 "blank_page": blank_page,
+                "unread_share": ocr_stats.get("unread_share", 0.0),
                 "word_count": len(ocr_text.split()),
                 "char_count": len(ocr_text),
                 "error": None,

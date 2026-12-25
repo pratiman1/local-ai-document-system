@@ -173,6 +173,8 @@ jobs:
             tests/test_book_quality_state.py \
             tests/test_page_defect_map.py \
             tests/test_ocr_paragraphs.py \
+            tests/test_ocr_accuracy.py \
+            tests/test_unread_print.py \
             tests/test_publishing_models_and_proofreader.py \
             tests/test_book_cost_limit.py \
             tests/test_book_style_guide.py \

@@ -25,7 +25,7 @@ NOT_PROOFREAD = "not_proofread"
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
     "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
-    "foreign_words", "ocr_problem", "ocr_confidence",
+    "foreign_words", "ocr_problem", "ocr_confidence", "ocr_unread_share",
     "readability_score", "readability_grade", "readability_flags",
 )
 
@@ -108,6 +108,8 @@ def mark_pdf_problems(pages: Sequence[Dict[str, Any]], pdf_result: Dict[str, Any
 
 # Below this average word confidence a scan is too unreliable to publish without a look at it.
 MIN_OCR_CONFIDENCE = 65.0
+# With more of its print left unread than this, a scan has probably lost a line, however high its confidence.
+MAX_UNREAD_SHARE = 0.02
 
 _OCR_FAILED_SOURCES = ("error", "ocr_unavailable", "ocr_lang_missing")
 
@@ -122,6 +124,8 @@ def _ocr_problem(source: Dict[str, Any]) -> Optional[str]:
         return None if source.get("blank_page") else "ocr_no_text"
     if float(source.get("ocr_confidence", 100.0)) < MIN_OCR_CONFIDENCE:
         return "ocr_low_confidence"
+    if float(source.get("unread_share", 0.0)) > MAX_UNREAD_SHARE:
+        return "ocr_lines_missed"
     return None
 
 
@@ -134,11 +138,14 @@ def mark_ocr_problems(pages: Sequence[Dict[str, Any]], source_pages: Sequence[Di
             continue
         page.pop("ocr_problem", None)
         page.pop("ocr_confidence", None)
+        page.pop("ocr_unread_share", None)
         problem = _ocr_problem(source)
         if problem:
             page["ocr_problem"] = problem
             if "ocr_confidence" in source:
                 page["ocr_confidence"] = float(source["ocr_confidence"])
+            if problem == "ocr_lines_missed":
+                page["ocr_unread_share"] = float(source["unread_share"])
 
 
 def mark_not_polished(page: Dict[str, Any]) -> None:
@@ -150,7 +157,7 @@ def open_page_numbers(pages: Sequence[Dict[str, Any]]) -> List[int]:
 
 
 _REASON_TEXT = (
-    ("ocr_", "the scan was read with low confidence or not read at all"),
+    ("ocr_", "the scan could not be read reliably or completely"),
     ("page_not_translated", "the translation model gave no usable text for the page"),
     ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),

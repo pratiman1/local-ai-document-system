@@ -20,6 +20,7 @@ FIELDS = ("page_number", "tag", "blocking", "detail")
 _OCR = {
     "ocr_failed": ("OCR Failed", "The scan could not be read."),
     "ocr_no_text": ("OCR No Text", "The page is not blank, but no text was read from it."),
+    "ocr_lines_missed": ("OCR Lines Missed", "Some print on the scan was not read. Compare the text with the source."),
     "ocr_low_confidence": ("Low OCR Confidence", "The scan is hard to read. Compare the text with the source."),
 }
 _PDF = {
@@ -62,6 +63,8 @@ def build_defect_map(
             tag, detail = _OCR[page["ocr_problem"]]
             if "ocr_confidence" in page and page["ocr_problem"] == "ocr_low_confidence":
                 detail = f"{detail} Confidence {float(page['ocr_confidence']):.0f} of 100."
+            if "ocr_unread_share" in page:
+                detail = f"{detail} About {100 * float(page['ocr_unread_share']):.0f}% of the print was not read."
             add(tag, detail)
         if str(page.get("original_text") or "").strip() and not str(page.get("translated_text") or "").strip():
             add("Not Translated", "The page has text but no translation.")
