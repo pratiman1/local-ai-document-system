@@ -75,12 +75,20 @@ def page_texts(pdf_path: str) -> List[str]:
         doc.close()
 
 
-def body_text(pdf_path: str, header_frac: float = 0.08, footer_frac: float = 0.08) -> str:
-    """Body-zone text only (running heads/folios dropped), blocks joined with a space, NFC."""
+def body_text(
+    pdf_path: str,
+    header_frac: float = 0.08,
+    footer_frac: float = 0.08,
+    exclude_pages: set | None = None,
+) -> str:
+    """Body-zone text only (running heads/folios and optional TOC pages dropped), blocks joined with a space, NFC."""
     parts: list = []
+    skip = set(exclude_pages or set())
     doc = pymupdf.open(pdf_path)
     try:
-        for page in doc:
+        for pn, page in enumerate(doc, 1):
+            if pn in skip:
+                continue
             h = page.rect.height
             for b in page.get_text("blocks"):
                 cy = (b[1] + b[3]) / 2.0

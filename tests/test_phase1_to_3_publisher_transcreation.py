@@ -125,7 +125,7 @@ def test_publisher_transcreation_polishes_all_unlocked_and_allows_sentence_merge
     )
     assert res["polished_pages"] == 1
     assert res["safety_rejected"] == 0
-    assert seen_temps == [0.2]
+    assert seen_temps == [0.0]
     assert "यहाँ अंतिम अनुवाद" not in res["pages"][0]["translated_text"]
     assert "1995" in res["pages"][0]["translated_text"]
     assert res["pages"][1]["translated_text"] == "मानव संपादित लॉक पाठ।"

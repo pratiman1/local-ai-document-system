@@ -1081,7 +1081,19 @@ def export_exact_pdf_copy(
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
     from translation.quality_checker import looks_truncated as _looks_trunc_exp
-    from translation.script_guard import is_target_script_clean as _is_tgt_clean_exp
+    from translation.script_guard import (
+        is_target_script_clean as _is_tgt_clean_exp,
+        repair_page_script_purity as _repair_page_purity_exp,
+    )
+
+    def _span_retry_fn(span_src: str) -> str:
+        if translate_texts_fn is None or not (span_src or "").strip():
+            return ""
+        try:
+            outs = translate_texts_fn([span_src])
+            return str(outs[0] or "").strip() if outs else ""
+        except Exception:
+            return ""
 
     for idx, p in enumerate(translated_pages or []):
         pn = int(p.get("page_number", idx + 1))
@@ -1089,6 +1101,16 @@ def export_exact_pdf_copy(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
         page_sr_txt = str(p.get("original_text") or p.get("source_text") or "").strip()
+        if page_tr_txt and not p.get("is_human_locked") and source_lang != target_lang:
+            pur_rep = _repair_page_purity_exp(
+                page_sr_txt,
+                page_tr_txt,
+                target_lang,
+                translate_span_fn=_span_retry_fn if translate_texts_fn is not None else None,
+            )
+            page_tr_txt = str(pur_rep["text"] or page_tr_txt).strip()
+            if pur_rep.get("needs_manual_review") and isinstance(p, dict):
+                p["needs_manual_review"] = True
         page_is_trunc = _looks_trunc_exp(page_tr_txt, page_sr_txt or None)
         text_by_page[pn] = page_tr_txt
         raw_p_units = p.get("units") or p.get("translated_blocks") or []
@@ -1266,6 +1288,12 @@ def export_exact_pdf_copy(
         unit_texts: List[str] = []
         region_unit_slots: Dict[str, List[int]] = {}
         for pl in page_layouts:
+            p_num_u = int(pl["page_number"])
+            # When a page already has non-empty pre-translated page text and no fine-grained
+            # preseeded unit map, use `text_by_page[p_num_u]` directly in WP1 column-flow instead
+            # of re-translating every raw region from scratch!
+            if bool((text_by_page.get(p_num_u) or "").strip()) and not preseeded_unit_map:
+                continue
             for reg in pl.get("text_regions", []):
                 rid = str(reg["region_id"])
                 if rid in region_map:
@@ -1619,9 +1647,20 @@ def export_exact_pdf_copy(
         from services.runtime_incident_store import record_runtime_incident as _rec_inc
         _rec_inc("exporters.universal_exact_exporter", "line_837", _sup_exc, severity="debug")
 
-    from translation.script_guard import audit_pdf_target_script
+    from translation.script_guard import audit_pdf_target_script, check_strict_script_and_latin_purity
 
     script_audit = audit_pdf_target_script(final_pdf_bytes, target_lang)
+    try:
+        with pymupdf.open(stream=final_pdf_bytes, filetype="pdf") as _strict_doc:
+            _rendered_full_txt = "\n".join((pg.get_text("text") or "") for pg in _strict_doc)
+        strict_rendered = check_strict_script_and_latin_purity(_rendered_full_txt, target_lang)
+        script_audit["strict_purity_ok"] = bool(strict_rendered["ok"])
+        script_audit["foreign_char_count"] = len(strict_rendered["foreign_chars"])
+        script_audit["latin_leftover_count"] = len(strict_rendered["latin_leftovers"])
+        script_audit["needs_manual_review"] = not bool(strict_rendered["ok"])
+    except Exception as _strict_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.universal_exact_exporter", "strict_rendered_purity", _strict_exc, severity="debug")
 
     return {
         "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="pdf"),

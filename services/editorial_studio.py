@@ -232,19 +232,27 @@ def verify_glossary_on_segment(
 ) -> List[str]:
     """
     Checks every locked glossary term appearing in `segment['source']`.
+    Uses true Unicode boundaries & NFC normalization so Indic matra-ending terms
+    and NFC/NFD nukta variants verify accurately.
     If `target_term` is missing from `segment['target']`, returns error messages and marks segment failed.
     """
-    src = str(segment.get("source") or "")
-    tgt = str(segment.get("target") or "")
+    from translation.unified_glossary import (
+        compile_unicode_term_pattern,
+        normalize_unicode_text,
+    )
+
+    src = normalize_unicode_text(str(segment.get("source") or ""))
+    tgt = normalize_unicode_text(str(segment.get("target") or ""))
     errors: List[str] = []
     if not src or not tgt:
         return errors
     for g in normalize_glossary_rows(glossary):
-        s_term = g["source_term"]
-        t_term = g["target_term"]
-        pat = re.compile(rf"(?<!\w){re.escape(s_term)}(?!\w)", re.IGNORECASE)
-        if pat.search(src):
-            if t_term.lower() not in tgt.lower():
+        s_term = normalize_unicode_text(g["source_term"])
+        t_term = normalize_unicode_text(g["target_term"])
+        src_pat = compile_unicode_term_pattern(s_term, case_sensitive=False)
+        if src_pat.search(src):
+            tgt_pat = compile_unicode_term_pattern(t_term, case_sensitive=False)
+            if not tgt_pat.search(tgt):
                 errors.append(f"Glossary mismatch: '{s_term}' must translate to '{t_term}'.")
     segment["glossary_errors"] = errors
     if errors:
@@ -269,7 +277,7 @@ def translate_single_segment(
     Never raises on provider/network outage; returns updated segment + metadata.
     """
     seg = copy.deepcopy(segment)
-    temp = get_genre_temperature(genre)
+    temp = 0.0
     prompt = build_segment_translation_prompt(
         seg["source"],
         target_lang=target_lang,
@@ -862,7 +870,7 @@ def improve_segment_with_do_ai(
     seg = copy.deepcopy(segment)
     before_txt = str(seg.get("target") or "").strip()
     src_txt = str(seg.get("source") or "").strip()
-    temp = get_genre_temperature(genre)
+    temp = 0.0
 
     g_lines = [
         f"- {g['source_term']} => {g['target_term']}"

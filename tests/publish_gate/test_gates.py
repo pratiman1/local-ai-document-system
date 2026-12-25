@@ -45,7 +45,9 @@ def test_g10_allow_list_and_leftovers():
 def test_g10_roman_folio_allowed_only_at_line_edge():
     assert latin_leftovers("xi \u25cf \u0938\u093e\u092e\u093e\u091c\u093f\u0915 \u0915\u093e\u0930\u094d\u092f") == []
     assert latin_leftovers("\u0938\u093e\u092e\u093e\u091c\u093f\u0915 \u0915\u093e\u0930\u094d\u092f \u25cf VIII") == []
+    assert latin_leftovers("6. F (ii) .................... 305") == []
     assert latin_leftovers("\u092f\u0939 mix \u0915\u093e\u0930\u094d\u092f \u0939\u0948") == ["mix"]
+    assert latin_leftovers("\u092f\u0939 ii \u0915\u093e\u0930\u094d\u092f \u0939\u0948") == ["ii"]
 
 
 def test_g5_overlap_is_baseline_based_not_bbox_based(tmp_path):

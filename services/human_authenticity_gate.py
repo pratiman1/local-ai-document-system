@@ -477,7 +477,7 @@ def _call_active_humanizer_llm(
             user_prompt=user_prompt,
             purpose="human_authenticity_polish",
             prefer_do_inference=bool(do_cfg.get("configured")),
-            temperature=0.25,
+            temperature=0.0,
             timeout=35.0,
             action_label="Blind Human-Translation Polish",
         )

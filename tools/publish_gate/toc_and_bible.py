@@ -332,6 +332,7 @@ def g11_engineering(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         "tests/publish_gate",
         "tests/test_wp0_virtual_gpu_autoselect.py",
         "tests/test_wp1_stage8_floors_and_overflow.py",
+        "tests/test_wp2_gates_and_export_blocking.py",
         "tests/test_code_self_audit.py",
         "tests/test_no_undefined_names_ast.py",
         "tests/test_single_final_pdf_rebuild_door.py",

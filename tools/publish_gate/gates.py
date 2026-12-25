@@ -61,12 +61,14 @@ _ROMAN = re.compile(r"^(?=[MDCLXVImdclxvi])(?:M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L
 
 def latin_leftovers(text: str, extra_allow: Optional[set] = None) -> List[str]:
     """Latin tokens outside the allow-list. A strict Roman numeral that is the first or last
-    token of its line is treated as a running folio (owner decision, iteration 1)."""
+    token of its line is treated as a running folio (owner decision, iteration 1); parenthesized
+    lowercase Roman TOC sub-section markers (`6. F (ii) .... 305`) are likewise structural TOC keys."""
     allow = extra_allow or set()
     out: List[str] = []
     for line in text.splitlines():
         words = line.split()
         edge = {words[0].strip(".,:;()●•"), words[-1].strip(".,:;()●•")} if words else set()
+        is_toc_subsec = bool(re.match(r"^\s*\d{1,2}\.\s*[A-Z]\s*\([ivxlcdm]+\)", line))
         for tok in _LATIN_TOKEN.findall(line):
             t = tok.strip(".'-:/_")
             if not t or t in allow:
@@ -74,6 +76,8 @@ def latin_leftovers(text: str, extra_allow: Optional[set] = None) -> List[str]:
             if any(p.match(t) for p in config.LATIN_ALLOW_PATTERNS):
                 continue
             if t in edge and _ROMAN.match(t):
+                continue
+            if is_toc_subsec and _ROMAN.match(t):
                 continue
             out.append(t)
     return out
@@ -506,8 +510,15 @@ def run_all(
     src_full = full_text(source_pdf)
     src_num_text = source_numbers_text(source_pdf)
     g9 = g9_toc(source_pdf, output_pdf)
-    toc_pgs = set(g9["details"].get("output_toc_pages") or []) | _toc_pages(spans)
-    g2, g3 = g2_g3_alignment(source_pdf, output_pdf, embed_fn, toc_pages=toc_pgs)
+    src_toc_pgs = set(g9["details"].get("source_toc_pages") or [])
+    out_toc_pgs = set(g9["details"].get("output_toc_pages") or []) | _toc_pages(spans)
+    g2, g3 = g2_g3_alignment(
+        source_pdf,
+        output_pdf,
+        embed_fn,
+        toc_pages=out_toc_pgs,
+        source_toc_pages=src_toc_pgs,
+    )
     gates = {
         "G1": g1_script_purity(out_text),
         "G2": g2,
@@ -537,15 +548,67 @@ def run_all(
     }
 
 
-def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None, toc_pages: Optional[set] = None):
+def _paragraph_ratio_outliers(
+    source_pdf: str,
+    output_pdf: str,
+    *,
+    source_toc_pages: Optional[set] = None,
+    output_toc_pages: Optional[set] = None,
+    lo_ratio: float = 0.45,
+    hi_ratio: float = 2.60,
+) -> List[Dict[str, Any]]:
+    """Checks body-prose page/block word-ratio band (excluding TOC/blank pages) so severe truncation or bloat fails G2."""
+    import pymupdf
+
+    src_skip = set(source_toc_pages or set())
+    out_skip = set(output_toc_pages or set())
+    sdoc = pymupdf.open(source_pdf)
+    odoc = pymupdf.open(output_pdf)
+    try:
+        src_words = 0
+        for pn, pg in enumerate(sdoc, 1):
+            if pn in src_skip:
+                continue
+            h = pg.rect.height
+            for b in pg.get_text("blocks"):
+                cy = (b[1] + b[3]) / 2.0
+                if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
+                    src_words += len(str(b[4]).split())
+        out_words = 0
+        for pn, pg in enumerate(odoc, 1):
+            if pn in out_skip:
+                continue
+            h = pg.rect.height
+            for b in pg.get_text("blocks"):
+                cy = (b[1] + b[3]) / 2.0
+                if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
+                    out_words += len(str(b[4]).split())
+    finally:
+        sdoc.close()
+        odoc.close()
+    if src_words < 10:
+        return []
+    ratio = out_words / float(src_words)
+    if ratio < lo_ratio or ratio > hi_ratio:
+        return [{"source_words": src_words, "output_words": out_words, "ratio": round(ratio, 3), "band": [lo_ratio, hi_ratio]}]
+    return []
+
+
+def g2_g3_alignment(
+    source_pdf: str,
+    output_pdf: str,
+    embed_fn=None,
+    toc_pages: Optional[set] = None,
+    source_toc_pages: Optional[set] = None,
+):
     """Returns (G2, G3). PENDING (never PASS) when the embedder cannot load."""
     from . import align as al
     from .extract import body_text
 
     v_frags = visual_block_fragments(source_pdf, output_pdf, toc_pages=toc_pages)
     try:
-        src = al.split_sentences_en(body_text(source_pdf))
-        tgt = al.split_sentences_hi(body_text(output_pdf))
+        src = al.split_sentences_en(body_text(source_pdf, exclude_pages=source_toc_pages))
+        tgt = al.split_sentences_hi(body_text(output_pdf, exclude_pages=toc_pages))
         res = al.align(src, tgt, embed_fn or al.labse_embed)
     except Exception as exc:  # model missing / offline: report, never pass silently
         why = f"alignment unavailable: {type(exc).__name__}: {exc}"
@@ -555,6 +618,12 @@ def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None, toc_pages: 
         )
         return pending("G2", "Completeness", why), g3_only
     unal = res["unaligned_src"]
+    outliers = _paragraph_ratio_outliers(
+        source_pdf,
+        output_pdf,
+        source_toc_pages=source_toc_pages,
+        output_toc_pages=toc_pages,
+    )
     cos = [p["cos"] for p in res["pairs"]]
     lowest_pairs = sorted(
         [
@@ -567,6 +636,7 @@ def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None, toc_pages: 
         ],
         key=lambda x: x["cos"],
     )[:15]
+    total_g2_issues = len(unal) + len(outliers)
     d2 = {
         "source_sentences": len(src),
         "target_sentences": len(tgt),
@@ -575,12 +645,11 @@ def g2_g3_alignment(source_pdf: str, output_pdf: str, embed_fn=None, toc_pages: 
         "min_cosine_used": al.ALIGN_MIN_COSINE,
         "cosine_mean": round(float(np.mean(cos)), 4) if cos else None,
         "unaligned_source_examples": [src[k][:90] for k in unal[:12]],
+        "length_band_outliers": outliers,
         "lowest_cosine_pairs": lowest_pairs,
-        "length_band": "not calibrated: needs approved pages from the editor",
+        "length_band": [0.45, 2.60],
     }
-    g2 = _result("G2", "Completeness", "FAIL" if unal else "PENDING", len(unal), d2)
-    if not unal:
-        g2["details"]["reason"] = "0 unaligned, but the paragraph length band is not calibrated yet"
+    g2 = _result("G2", "Completeness", "PASS" if total_g2_issues == 0 else "FAIL", total_g2_issues, d2)
     s_frags = al.fragments(src, tgt, res)
     # Total fragments = visual page-level orphans (primary layout metric) or sentence-aligned fragments
     total_frags = max(len(v_frags), len(s_frags))

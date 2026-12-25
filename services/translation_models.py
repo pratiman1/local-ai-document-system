@@ -710,7 +710,7 @@ class DOServerlessTranslator(Translator):
         tgt_name = _lang_display_name(target)
         payload = {
             "model": model,
-            "temperature": 0.1,
+            "temperature": 0.0,
             "messages": [
                 {
                     "role": "system",

@@ -635,6 +635,14 @@ def run_literary_copy_editor_pass(
             if llm_ready and pulled and (not model_name or model_name not in pulled):
                 model_name = pulled[0]
 
+    from translation.unified_glossary import resolve_unified_glossary
+    active_gloss = resolve_unified_glossary(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain_profile,
+        extra_glossary=glossary,
+    )
+
     if is_pub_trans:
         sys_prompt = build_publisher_transcreation_prompt(
             target_lang,
@@ -707,6 +715,10 @@ def run_literary_copy_editor_pass(
             prompt_parts.append(f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>")
         if src_chunk.strip():
             prompt_parts.append(f"<source_text>\n{src_chunk}\n</source_text>")
+            if active_gloss.has_terms:
+                _chunk_terms = active_gloss.find_matching_terms(src_chunk, max_terms=40)
+                if _chunk_terms:
+                    prompt_parts.append(f"<approved_terminology>\n{_format_glossary_block(_chunk_terms, max_terms=40)}\n</approved_terminology>")
         prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
         user_prompt = "\n\n".join(prompt_parts)
 
@@ -718,7 +730,7 @@ def run_literary_copy_editor_pass(
                 user_prompt=user_prompt,
                 model_name=model_name,
                 base_url=base_url,
-                temperature=0.2 if is_pub_trans else 0.1,
+                temperature=0.0,
                 transport_fn=transport_fn,
             )
             if cand:
@@ -746,6 +758,49 @@ def run_literary_copy_editor_pass(
         if not cleaned_cand:
             return p_idx, c_idx, None, "empty_after_cleanup"
 
+        # WP2: Run strict G1+G10 reader-level script_guard on Pass-2 output (including TOC & headings);
+        # retry once at temperature=0.0 if any foreign-script or unapproved Latin token slipped through.
+        from translation.script_guard import enforce_segment_script_purity
+
+        def _retry_purity_at_zero(_seg_src: str, seg_dirty: str, _zero_t: float) -> str:
+            purity_prompt = (
+                f"{user_prompt}\n\n"
+                "<script_purity_correction>\n"
+                f"Your previous output contained foreign-script or untranslated Latin characters:\n{seg_dirty}\n"
+                f"Rewrite ONLY in pure native {target_lang} script (preserving numbers, URLs, emails, ISBNs, "
+                "acronyms, single-letter index headings, and Ph.M./Ph.D. degrees verbatim).\n"
+                "</script_purity_correction>"
+            )
+            r_cand, _ = _call_local_chat_completion_with_reason(
+                system_prompt=sys_prompt,
+                user_prompt=purity_prompt,
+                model_name=model_name,
+                base_url=base_url,
+                temperature=0.0,
+                transport_fn=transport_fn,
+            )
+            if not r_cand:
+                return ""
+            rc = re.sub(r"<[\s\S]*?>", "", r_cand).strip()
+            return postclean_front_matter_translation(src_chunk, rc, target_lang=target_lang, page_number=pn_eff)
+
+        purity_res = enforce_segment_script_purity(
+            source_text=src_chunk,
+            translated_text=cleaned_cand,
+            target_lang=target_lang,
+            retry_fn=_retry_purity_at_zero,
+        )
+        cleaned_cand = str(purity_res["text"] or cleaned_cand).strip()
+        purity_flagged_reason = str(purity_res["reason"] or "") if purity_res.get("needs_manual_review") else ""
+
+        # Phase 20: Deterministic post-Pass-2 glossary enforcement so LLM drift is always repaired.
+        if active_gloss.has_terms and not bool(page_copies[p_idx].get("is_human_locked")):
+            cleaned_cand, _ = active_gloss.enforce_deterministic(
+                src_chunk,
+                cleaned_cand,
+                is_human_locked=bool(page_copies[p_idx].get("is_human_locked")),
+            )
+
         if is_pub_trans and src_chunk.strip():
             safety_ref = _strip_standalone_folio_lines(src_chunk)
             safety_enh = _strip_standalone_folio_lines(cleaned_cand)
@@ -771,7 +826,7 @@ def run_literary_copy_editor_pass(
             cov_ratio = cand_wc / float(base_wc)
             c_cov_bad = (base_wc >= 15) and (cov_ratio < 0.55 or cov_ratio > 2.0)
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
-                return p_idx, c_idx, cleaned_cand, ""
+                return p_idx, c_idx, cleaned_cand, purity_flagged_reason
             rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
             return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
 
@@ -782,7 +837,7 @@ def run_literary_copy_editor_pass(
             audit_page_sentence_parity(parity_ref, cleaned_cand, target_lang=target_lang)["dropped_source_indices"]
         )
         if c_safety.get("is_valid") and not c_num_bad and not c_parity_bad:
-            return p_idx, c_idx, cleaned_cand, ""
+            return p_idx, c_idx, cleaned_cand, purity_flagged_reason
         rej_reason = "sentence_parity_drop" if c_parity_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
         return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
 

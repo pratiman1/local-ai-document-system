@@ -385,7 +385,7 @@ def humanize_translation_paragraph(
 
     payload = {
         "model": (model_name or "qwen2.5:3b-instruct").strip(),
-        "temperature": 0.15,
+        "temperature": 0.0,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -829,7 +829,7 @@ def polish_editorial_blocks_batch(
             }
             usr_prompt = json.dumps(payload_in, ensure_ascii=False)
 
-            for attempt, temp in enumerate((0.15, 0.0)):
+            for attempt, temp in enumerate((0.0, 0.0)):
                 resp = _invoke_ai(sys_prompt, usr_prompt, temp)
                 if resp.get("provider"):
                     provider_used = str(resp["provider"])
@@ -910,11 +910,20 @@ def polish_editorial_blocks_batch(
                 reverted = True
                 review_reasons.append(f"Numeric/date mismatch ({raw_nums} -> {cand_nums})")
 
-            # Guard 3: Target-script integrity
+            # Guard 3: Target-script integrity + WP2 strict zero-foreign-char G1/G10 purity
+            from translation.script_guard import check_strict_script_and_latin_purity
+
             sc_chk = verify_target_script(src, cand, source_lang, target_lang)
+            strict_chk = check_strict_script_and_latin_purity(cand, target_lang)
             if not sc_chk.get("ok", True):
                 reverted = True
                 review_reasons.append(f"Script check failed ({sc_chk.get('reason', '')})")
+            elif not strict_chk.get("ok", True):
+                if strict_chk.get("foreign_chars"):
+                    reverted = True
+                    review_reasons.append(f"G1 foreign script leak ({len(strict_chk['foreign_chars'])} char(s))")
+                if strict_chk.get("latin_leftovers"):
+                    review_reasons.append(f"G10 leftover Latin ({', '.join(strict_chk['latin_leftovers'][:4])})")
 
             # Guard 4: Length-ratio anomaly guard (<0.55x or >1.65x)
             if len(raw_tr.strip()) >= 20:

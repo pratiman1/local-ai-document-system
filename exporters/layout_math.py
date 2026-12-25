@@ -1582,8 +1582,9 @@ def _detect_and_strip_page_furniture_rules(page: pymupdf.Page, *, strip_midpage_
                 elif ymid >= h * 0.88:
                     footer_cut = min(footer_cut, float(r.y0) - 4.0)
                     rule_rects.append(pymupdf.Rect(float(r.x0) - 2.0, float(r.y0) - 2.0, float(r.x1) + 2.0, float(r.y1) + 2.0))
-    except Exception:
-        pass
+    except Exception as _dr_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "inspect_furniture_rules", _dr_exc, severity="debug")
 
     if rule_rects:
         try:
@@ -1621,8 +1622,9 @@ def _stamp_clean_folio(page: pymupdf.Page, folio_label: str, *, x_right: float, 
             page.insert_text(pymupdf.Point(fx, fy), lbl, fontsize=9.0, fontname="helv", color=(0.25, 0.25, 0.25))
         else:
             _draw_line_safe(page, lbl, fx, fy, 9.0, (0.25, 0.25, 0.25), bold=False, target_lang=target_lang)
-    except Exception:
-        pass
+    except Exception as _fol_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.layout_math", "stamp_clean_folio", _fol_exc, severity="debug")
 
 
 def _reconstruct_pages_on_doc(
