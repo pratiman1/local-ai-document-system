@@ -1,0 +1,618 @@
+{
+  "book_id": "biographical_encyclopaedia_p1_20_auto",
+  "title": "Biographical Encyclopaedia of Social Workers (pp. 1-20, Auto-Proposed)",
+  "status": "proposed",
+  "provisional_until_locked": true,
+  "standard": "Central Hindi Directorate (2024) + CSTT (shabd.education.gov.in)",
+  "biographical_honorifics": true,
+  "keep_latin": [
+    "Ph.M.",
+    "Ph.D.",
+    "M.S.W.",
+    "LL.D.",
+    "B.A.",
+    "M.A.",
+    "CSWE",
+    "WRI",
+    "US",
+    "UK",
+    "U.S.",
+    "D.C.",
+    "ISBN",
+    "ISSN",
+    "LLP"
+  ],
+  "entries": [
+    {
+      "source": "Ph.M.",
+      "canonical": "Ph.M.",
+      "category": "degree",
+      "rule": "Keep standard international academic degree abbreviation in Latin",
+      "known_variants": [
+        "पी.एम.",
+        "पीएच.एम.",
+        "पीएच. एम.",
+        "पी.एच.एम."
+      ]
+    },
+    {
+      "source": "Ph.D.",
+      "canonical": "Ph.D.",
+      "category": "degree",
+      "rule": "Keep standard international academic degree abbreviation in Latin",
+      "known_variants": [
+        "पीएच.डी.",
+        "पी.एच.डी.",
+        "पीएचडी",
+        "पीएच. डी."
+      ]
+    },
+    {
+      "source": "social work",
+      "canonical": "सामाजिक कार्य",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "समाज सेवा"
+      ]
+    },
+    {
+      "source": "social worker",
+      "canonical": "सामाजिक कार्यकर्ता",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "समाजसेवक",
+        "समाज सेविका",
+        "समाज सेवक",
+        "सामाजिक सेविका"
+      ]
+    },
+    {
+      "source": "child welfare",
+      "canonical": "बाल कल्याण",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "settlement house",
+      "canonical": "सेटलमेंट हाउस",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "बस्ती-गृह",
+        "बस्ती गृह"
+      ]
+    },
+    {
+      "source": "child labour",
+      "canonical": "बाल श्रम",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "बाल मजदूरी"
+      ]
+    },
+    {
+      "source": "juvenile delinquency",
+      "canonical": "किशोर अपराध",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "बाल अपराध"
+      ]
+    },
+    {
+      "source": "public welfare",
+      "canonical": "लोक कल्याण",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "political science",
+      "canonical": "राजनीति विज्ञान",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "राजनीति शास्त्र"
+      ]
+    },
+    {
+      "source": "social reform",
+      "canonical": "सामाजिक सुधार",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "social reformer",
+      "canonical": "समाज सुधारक",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "social security",
+      "canonical": "सामाजिक सुरक्षा",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "case management",
+      "canonical": "केस प्रबंधन",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "community organizing",
+      "canonical": "सामुदायिक संगठन",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "higher education",
+      "canonical": "उच्च शिक्षा",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "graduate school",
+      "canonical": "स्नातकोत्तर विद्यालय",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": [
+        "स्नातक विद्यालय"
+      ]
+    },
+    {
+      "source": "correspondence courses",
+      "canonical": "पत्राचार पाठ्यक्रम",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "world peace",
+      "canonical": "विश्व शांति",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "public health",
+      "canonical": "लोक स्वास्थ्य",
+      "category": "term_cstt",
+      "rule": "CSTT (shabd.education.gov.in) Social Sciences Glossary",
+      "known_variants": []
+    },
+    {
+      "source": "Abbott",
+      "canonical": "एबॉट",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "ऐबट",
+        "एबट",
+        "ऐबॉट"
+      ]
+    },
+    {
+      "source": "Grace Abbott",
+      "canonical": "ग्रेस एबॉट",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "ग्रेस ऐबट",
+        "ग्रेस एबट"
+      ]
+    },
+    {
+      "source": "Edith Abbott",
+      "canonical": "एडिथ एबॉट",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "एडिथ ऐबट",
+        "इदिथ ऐबट"
+      ]
+    },
+    {
+      "source": "Addams",
+      "canonical": "एडम्स",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "ऐडम्स"
+      ]
+    },
+    {
+      "source": "Jane Addams",
+      "canonical": "जेन एडम्स",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "जेन ऐडम्स"
+      ]
+    },
+    {
+      "source": "Abramovitz",
+      "canonical": "अब्रामोविट्ज़",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "अब्रामोवित्ज़",
+        "अब्रामोविट्ज"
+      ]
+    },
+    {
+      "source": "Mimi Abramovitz",
+      "canonical": "मिमी अब्रामोविट्ज़",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "मिमी अब्रामोवित्ज़"
+      ]
+    },
+    {
+      "source": "Breckinridge",
+      "canonical": "ब्रेकिनरिज",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "ब्रेकनरिज"
+      ]
+    },
+    {
+      "source": "Sophonisba Breckinridge",
+      "canonical": "सोफ़ोनिस्बा ब्रेकिनरिज",
+      "category": "person",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "सोफोनिस्बा ब्रेकिनरिज"
+      ]
+    },
+    {
+      "source": "Rockford",
+      "canonical": "रॉकफ़ोर्ड",
+      "category": "place",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "रॉकफ़र्ड",
+        "रॉकफोर्ड",
+        "रॉकफर्ड"
+      ]
+    },
+    {
+      "source": "Hull House",
+      "canonical": "हल हाउस",
+      "category": "organisation",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "हुल हाउस"
+      ]
+    },
+    {
+      "source": "Toynbee Hall",
+      "canonical": "टॉयनबी हॉल",
+      "category": "organisation",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": [
+        "टॉयनबी हाल"
+      ]
+    },
+    {
+      "source": "Chicago",
+      "canonical": "शिकागो",
+      "category": "place",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": []
+    },
+    {
+      "source": "Nebraska",
+      "canonical": "नेब्रास्का",
+      "category": "place",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": []
+    },
+    {
+      "source": "Grand Island",
+      "canonical": "ग्रैंड आइलैंड",
+      "category": "place",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": []
+    },
+    {
+      "source": "University of Chicago",
+      "canonical": "शिकागो विश्वविद्यालय",
+      "category": "organisation",
+      "rule": "Central Hindi Directorate (2024) Devanagari Transliteration",
+      "known_variants": []
+    },
+    {
+      "source": "American",
+      "canonical": "अमेरिकी",
+      "category": "person",
+      "frequency": 6,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Biographical Encyclopaedia of Social Workers",
+      "canonical": "सामाजिक कार्यकर्ताओं का जीवनी विश्वकोश",
+      "category": "person",
+      "frequency": 6,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "United States",
+      "canonical": "संयुक्त राज्य अमेरिका",
+      "category": "place",
+      "frequency": 5,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "India",
+      "canonical": "भारत",
+      "category": "place",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Politician",
+      "canonical": "राजनेता",
+      "category": "person",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Social",
+      "canonical": "सामाजिक",
+      "category": "person",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Cedarville",
+      "canonical": "सीडरविल",
+      "category": "place",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Illinois",
+      "canonical": "इलिनोइस",
+      "category": "place",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Christian",
+      "canonical": "ईसाई",
+      "category": "person",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Christianity",
+      "canonical": "ईसाई धर्म",
+      "category": "person",
+      "frequency": 4,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Jane",
+      "canonical": "जेन",
+      "category": "person",
+      "frequency": 3,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Harry",
+      "canonical": "हैरी",
+      "category": "person",
+      "frequency": 3,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Europe",
+      "canonical": "यूरोप",
+      "category": "place",
+      "frequency": 3,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Ellen Gates Starr",
+      "canonical": "एलेन गेट्स स्टार",
+      "category": "person",
+      "frequency": 3,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Starr",
+      "canonical": "स्टार",
+      "category": "person",
+      "frequency": 3,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Bois",
+      "canonical": "बोइस",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Born",
+      "canonical": "जन्म लिया।",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Social Workers",
+      "canonical": "सामाजिक कार्यकर्ता",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "June",
+      "canonical": "जून",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "University of Nebraska",
+      "canonical": "नेब्रास्का विश्वविद्यालय",
+      "category": "organisation",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Lincoln",
+      "canonical": "लिंकन",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Washington",
+      "canonical": "वाशिंगटन",
+      "category": "place",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "September",
+      "canonical": "सितंबर",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "New Haven",
+      "canonical": "न्यू हेवन",
+      "category": "place",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Hunter College",
+      "canonical": "हंटर कॉलेज",
+      "category": "organisation",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Council",
+      "canonical": "परिषद",
+      "category": "organisation",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Social Work Education",
+      "canonical": "सामाजिक कार्य शिक्षा",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Clayton Mark",
+      "canonical": "क्लेटन मार्क",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Sunday",
+      "canonical": "रविवार",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Freeport",
+      "canonical": "फ्रीपोर्ट",
+      "category": "place",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "John Addams",
+      "canonical": "जॉन एडम्स",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Alice",
+      "canonical": "एलिस",
+      "category": "person",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Rockford Seminary",
+      "canonical": "रॉकफोर्ड सेमिनरी",
+      "category": "organisation",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "London",
+      "canonical": "लंदन",
+      "category": "place",
+      "frequency": 2,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    },
+    {
+      "source": "Jaipur",
+      "canonical": "जयपुर",
+      "category": "place",
+      "frequency": 1,
+      "rule": "Central Hindi Directorate (2024) auto-proposed — requires editor approval",
+      "known_variants": []
+    }
+  ]
+}

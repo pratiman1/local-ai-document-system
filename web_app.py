@@ -11822,12 +11822,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.session_state.pop("_preflight_selected_primary_model", None)
             st.session_state.pop("pf_dialog_primary_model", None)
 
-        from services.smart_model_selector import select_optimal_model_for_book_and_infra as _smart_sel_model
+        from services.smart_model_selector import (
+            is_ephemeral_h100_configured as _is_ephem_h100_cfg,
+            select_optimal_model_for_book_and_infra as _smart_sel_model,
+        )
         _smart_pick = _smart_sel_model(
             source_lang=source_lang,
             target_lang=primary_tgt_preview,
             model_catalog=model_catalog,
             doc_profile=st.session_state.get("doc_profile"),
+            ephemeral_h100_enabled=_is_ephem_h100_cfg(),
         )
         st.session_state.setdefault("sidebar_auto_select_model", True)
         _auto_sel_on = st.toggle(
@@ -12914,11 +12918,38 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         _existing_candidates.extend(_pdfs_found[:2])
                 except Exception:
                     pass
+            def _attach_wp2_gate_verdict(out_pdf_p: Path, meta: Dict[str, Any]) -> Dict[str, Any]:
+                src_pdf_cand = ""
+                for _sk in ("input_payload_path", "source_file_path", "local_file_path"):
+                    _sv = str(jrec.get(_sk) or "").strip()
+                    if _sv and Path(_sv).is_file() and Path(_sv).suffix.lower() == ".pdf":
+                        src_pdf_cand = _sv
+                        break
+                if src_pdf_cand and out_pdf_p.is_file() and out_pdf_p.suffix.lower() == ".pdf":
+                    from services.publish_gate_enforcer import evaluate_publish_gates_for_export
+
+                    _v = evaluate_publish_gates_for_export(
+                        source_pdf_path=src_pdf_cand,
+                        output_pdf_path=str(out_pdf_p),
+                        target_lang=str(_rj_lang or "hin"),
+                        run_g11=False,
+                    )
+                    meta["publish_gate_verdict"] = {
+                        "can_publish": _v["can_publish"],
+                        "failing_gates": _v["failing_gates"],
+                        "gate_summaries": _v["gate_summaries"],
+                        "banner_message": _v["banner_message"],
+                    }
+                return meta
+
             for _cand_p in _existing_candidates:
                 try:
                     if _cand_p.is_file() and _cand_p.stat().st_size > 200:
                         st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
-                        return {"final_output_path": str(_cand_p), "filename": _cand_p.name, "reused_existing": True}
+                        return _attach_wp2_gate_verdict(
+                            _cand_p,
+                            {"final_output_path": str(_cand_p), "filename": _cand_p.name, "reused_existing": True},
+                        )
                 except Exception:
                     continue
 
@@ -12953,12 +12984,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
             if _rendered.get("truncation_warning"):
                 st.session_state[f"_exact_trunc_warn_{jrec.get('id')}"] = str(_rendered["truncation_warning"])
             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
-            return {
-                "final_output_path": str(_dest_path),
-                "filename": _rendered["filename"],
-                "truncated_pages": list(_rendered.get("truncated_pages") or []),
-                "truncation_warning": str(_rendered.get("truncation_warning") or ""),
-            }
+            return _attach_wp2_gate_verdict(
+                _dest_path,
+                {
+                    "final_output_path": str(_dest_path),
+                    "filename": _rendered["filename"],
+                    "truncated_pages": list(_rendered.get("truncated_pages") or []),
+                    "truncation_warning": str(_rendered.get("truncation_warning") or ""),
+                },
+            )
 
         _hub_trunc_warn = str(st.session_state.get(f"_exact_trunc_warn_{_focus_job.get('id')}") or "")
         if not _hub_trunc_warn:

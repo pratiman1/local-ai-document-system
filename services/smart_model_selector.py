@@ -23,10 +23,37 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional, Sequence
 
+from services.gpu_ephemeral_orchestrator import SMALL_JOB_CPU_BYPASS_MAX_PAGES, get_node_role
 from services.translation_models import MODEL_CATALOG
 
 
-def probe_infra_capacity() -> Dict[str, Any]:
+def is_ephemeral_h100_configured() -> bool:
+    """Returns True when this Node-1 controller is configured to burst multi-page offline jobs to ephemeral H100."""
+    env_flag = os.environ.get("LOCALAI_EPHEMERAL_GPU_ENABLED", "true").strip().lower()
+    if env_flag not in ("1", "true", "yes", "on"):
+        return False
+    if os.environ.get("LOCALAI_DISABLE_EPHEMERAL_GPU", "0").strip() == "1":
+        return False
+    if get_node_role() == "ephemeral_gpu_worker":
+        return False
+    node1_id = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
+    if not node1_id.isdigit():
+        return False
+    try:
+        from services.runtime_secrets import get_runtime_secrets_service
+
+        rec = get_runtime_secrets_service().vault.get_internal_record("do_personal_access_token") or {}
+        pat = str(rec.get("value") or "").strip()
+        enabled = rec.get("enabled", True) is not False
+        return bool(enabled and pat.startswith("dop_v1_"))
+    except Exception as exc:
+        from services.runtime_incident_store import record_runtime_incident
+
+        record_runtime_incident("services.smart_model_selector", "probe_ephemeral_h100_vault", exc, severity="debug")
+        return False
+
+
+def probe_infra_capacity(*, ephemeral_h100_enabled: bool = False) -> Dict[str, Any]:
     """Probes live RAM, CPU, and GPU capacity safely (zero network, zero model loading)."""
     total_ram_gb = 8.0
     avail_ram_gb = 4.0
@@ -70,6 +97,11 @@ def probe_infra_capacity() -> Dict[str, Any]:
     except Exception:
         pass
 
+    if ephemeral_h100_enabled and not gpu_available:
+        gpu_available = True
+        gpu_kind = "ephemeral_h100"
+        gpu_vram_gb = 80.0
+
     return {
         "total_ram_gb": total_ram_gb,
         "available_ram_gb": avail_ram_gb,
@@ -77,6 +109,7 @@ def probe_infra_capacity() -> Dict[str, Any]:
         "gpu_available": gpu_available,
         "gpu_kind": gpu_kind,
         "gpu_vram_gb": round(gpu_vram_gb, 2),
+        "ephemeral_h100_virtual": bool(ephemeral_h100_enabled),
     }
 
 
@@ -117,6 +150,7 @@ def select_optimal_model_for_book_and_infra(
     doc_profile: Optional[Dict[str, Any]] = None,
     infra: Optional[Dict[str, Any]] = None,
     ram_safety_ratio: float = 0.70,
+    ephemeral_h100_enabled: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Selects the single best ready translation model given:
@@ -134,8 +168,20 @@ def select_optimal_model_for_book_and_infra(
         "infra": Dict,
       }
     """
-    hw = infra if infra is not None else probe_infra_capacity()
     book = classify_book_content(doc_profile)
+    eff_ephem = is_ephemeral_h100_configured() if ephemeral_h100_enabled is None else bool(ephemeral_h100_enabled)
+    # Small jobs (<= DEFAULT_SMALL_JOB_BYPASS_MAX_PAGES when page_count was explicitly provided) run locally on Node 1 CPU
+    explicit_pages = doc_profile is not None and doc_profile.get("page_count") is not None
+    will_burst_h100 = eff_ephem and (not explicit_pages or book["page_count"] > SMALL_JOB_CPU_BYPASS_MAX_PAGES)
+    if infra is not None:
+        hw = dict(infra)
+        if will_burst_h100 and not hw.get("gpu_available"):
+            hw["gpu_available"] = True
+            hw["gpu_kind"] = "ephemeral_h100"
+            hw["gpu_vram_gb"] = 80.0
+            hw["ephemeral_h100_virtual"] = True
+    else:
+        hw = probe_infra_capacity(ephemeral_h100_enabled=will_burst_h100)
     avail_gb = float(hw.get("available_ram_gb") or 4.0)
     gpu_ok = bool(hw.get("gpu_available"))
     gpu_vram = float(hw.get("gpu_vram_gb") or 0.0)
