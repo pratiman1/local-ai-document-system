@@ -29,9 +29,6 @@ _NUMBER_MISMATCH_COST, _MOST_NUMBER_MISMATCHES = 1.5, 4
 # Another order of the regions must fit the text clearly better than the one stored in the PDF.
 _CLEARLY_BETTER = 3.0
 _SENTENCE_MARKS = ".!?।॥۔"
-# In a table saved without marks between its cells: how few figures there show that the table can be followed, which
-# share of them must stand in the order of the page, and how many more the text may have.
-_ENOUGH_FIGURES, _FIGURES_IN_ORDER, _MOST_EXTRA_FIGURES = 6, 0.8, 1.25
 # Spread of translated length around its expected length per character (Gale and Church, 1993).
 _LENGTH_VARIANCE = 6.8
 
@@ -326,16 +323,8 @@ def table_differs(page_text: str, regions: Sequence[Region]) -> bool:
         # The signs would be printed in the middle of the text.
         return sum(len(row) - 1 for row in text_rows) > 1 and not any(_SIGN in _source(r) for r in regions)
     if not text_rows:
-        figures = _numbers("\n".join(_source(cell) for row in rows.values() for cell in row))
-        if len(figures) < _ENOUGH_FIGURES:
-            return False
-        in_text = _numbers(page_text)
-        matches = SequenceMatcher(None, figures, in_text, False).get_matching_blocks()
-        in_page = len(_numbers("\n".join(map(_source, regions))))
-        return (
-            sum(match.size for match in matches) < _FIGURES_IN_ORDER * len(figures)
-            or len(in_text) > _MOST_EXTRA_FIGURES * in_page
-        )
+        # An older translation without signs between the cells. Where one of them ends can only be guessed.
+        return any(any(map(str.isalpha, _source(cell))) for row in rows.values() for cell in row)
     if [len(row) for row in text_rows] != [len(row) for row in rows.values()]:
         return True
     return any(

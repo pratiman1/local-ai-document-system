@@ -38,3 +38,16 @@ def test_paragraphs_share_their_space():
 def test_paragraphs_that_fit_stay_where_they_are():
     sizes, _, _ = _printed([3, 3, 3, 3])
     assert len(sizes) == 4 and all(abs(s - 11.0) < 0.05 for s, _ in sizes)
+
+
+def test_a_list_with_an_item_that_cannot_be_measured_keeps_its_size(monkeypatch):
+    render = layout_math._render_region_as_html_paragraphs
+
+    def without_size(page, bbox, text, **options):
+        if options.get("measure_only") and text.count(SENTENCE.strip()) == 1:
+            options["drawn_sizes"] = None
+        return render(page, bbox, text, **options)
+
+    monkeypatch.setattr(layout_math, "_render_region_as_html_paragraphs", without_size)
+    sizes, _, _ = _printed([3, 1, 3, 3])
+    assert len(sizes) == 4 and all(abs(s - 11.0) < 0.05 for s, _ in sizes)

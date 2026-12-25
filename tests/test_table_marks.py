@@ -39,14 +39,12 @@ TEXTS = {
     "one line for each row": (ROWS, False),
     "as Markdown": ([MARKDOWN[0], "|---|---|---|", *MARKDOWN[1:]], False),
     "figures in Hindi digits": ([ROWS[0].replace("4200", "४२००"), *ROWS[1:]], False),
-    "rows without signs": ([row.replace(" | ", " ") for row in ROWS], False),
+    "rows without signs": ([row.replace(" | ", " ") for row in ROWS], True),
     "a row is missing": (ROWS[1:], True),
     "rows are there twice": ([*ROWS, *ROWS], True),
     "a cell is missing": ([ROWS[0], ROWS[1].replace(" | 975", ""), *ROWS[2:]], True),
     "all in one line": ([" ".join(MARKDOWN)], True),
     "figures of two rows exchanged": ([ROWS[0].replace("4200", "3890"), ROWS[1].replace("3890", "4200"), *ROWS[2:]], True),
-    "twice without signs": ([row.replace(" | ", " ") for row in [*ROWS, *ROWS]], True),
-    "other order without signs": ([ROWS[i].replace(" | ", " ") for i in (3, 2, 1, 0)], True),
 }  # fmt: skip
 
 
@@ -54,6 +52,11 @@ TEXTS = {
 def test_table_with_other_rows_cells_or_figures_is_found(kind):
     lines, differs = TEXTS[kind]
     assert table_differs("\n\n".join([HINDI_INTRO, *lines]), _regions()) is differs
+
+
+def test_table_of_figures_alone_has_no_words_to_misplace():
+    figures = [row[1:] for row in TOWNS]
+    assert not table_differs(HINDI_INTRO, _regions(figures))
 
 
 def test_table_signs_on_a_page_without_a_table_are_found():
@@ -86,10 +89,10 @@ def _export(lines: Sequence[str], with_table: bool = True) -> Dict[str, Any]:
 
 def test_export_names_the_page_and_keeps_its_text_on_it():
     good = _export(ROWS)
-    assert good["table_mismatch_pages"] == [] and "table on page" not in good["truncation_warning"]
+    assert good["table_mismatch_pages"] == [] and "of the table on page" not in good["truncation_warning"]
     twice = _export([*ROWS, *ROWS])
     assert twice["table_mismatch_pages"] == [1]
-    assert "The table on page(s) 1 " in twice["truncation_warning"]
+    assert "the table on page(s) 1 could not" in twice["truncation_warning"]
     assert twice["page_count"] == 1
 
 

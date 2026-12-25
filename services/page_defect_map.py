@@ -72,7 +72,7 @@ def build_defect_map(
         if str(page.get("original_text") or "").strip() and not str(page.get("translated_text") or "").strip():
             add("Not Translated", "The page has text but no translation.")
         if number in tables or page.get("table_problem"):
-            add("Table Mismatch", "The table has other rows, cells or figures than the original. Compare them.")
+            add("Table Mismatch", "The rows or cells of the table could not be matched with the original. Compare them.")
         if page.get("needs_manual_review"):
             detail = str(page.get("manual_review_reason") or "No reason was recorded.")
             if detail in LEFTOVER_REASONS and page.get("leftover_words"):

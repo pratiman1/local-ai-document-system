@@ -217,7 +217,7 @@ _REASON_TEXT = (
     ("page_not_translated", "the translation model gave no usable text for the page"),
     ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
-    (TABLE_MISMATCH, "a table has other rows or cells than in the original"),
+    (TABLE_MISMATCH, "the rows or cells of a table could not be matched with the original"),
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
     ("reads_like_a_translation", "the text is correct but reads like a word-for-word translation"),
     ("foreign_letters", "some words are written in the letters of another language"),

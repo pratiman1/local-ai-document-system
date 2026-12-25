@@ -2608,8 +2608,8 @@ def export_exact_pdf_copy(
 
     if table_mismatch_pages:
         text_notes.append(
-            f"The table on page(s) {', '.join(map(str, table_mismatch_pages))} has other rows or cells in the translation "
-            "than in the original, so words may stand beside the wrong figures. Please compare it with the original."
+            f"The rows or cells of the table on page(s) {', '.join(map(str, table_mismatch_pages))} could not be matched "
+            "with the original, so words may stand beside the wrong figures. Please compare them with the original."
         )
     for note in text_notes:
         truncation_warning = f"{truncation_warning} ⚠️ {note}".strip()

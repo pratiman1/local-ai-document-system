@@ -2119,7 +2119,8 @@ def _with_even_type(
     regions, texts = list(regions), dict(texts)
     for run in runs:
         sizes = [size_of(region, "\n".join(paragraphs(region)), regions) for region in run]
-        if max(sizes) - min(sizes) < 0.4:
+        # Without the size of every paragraph, nobody can say whether one size for all would be better.
+        if min(sizes) <= 0 or max(sizes) - min(sizes) < 0.4:
             continue
         joined_paragraphs: List[Dict[str, Any]] = []
         for i, region in enumerate(run):
