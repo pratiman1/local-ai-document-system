@@ -3,7 +3,6 @@ tests/test_ai_enhance.py  # needs PySide6 (desktop app)
 tests/test_book_enhance.py  # needs PySide6 (desktop app)
 tests/test_export_dialog.py  # needs PySide6 (desktop app)
 tests/test_finalization_no_hang_watchdog.py::test_exact_pdf_emits_progress_heartbeats_and_respects_cpu_batch_size  # failed already before this file ran in CI, cause open
-tests/test_foreign_letters.py::test_page_that_keeps_the_foreign_word_stays_open  # fails since PR 73, repaired in PR 70; take the line out with it
 tests/test_gpu_stage_profiler.py::test_exact_exporter_text_by_page_never_overwrites_last_translated_region  # fails since PR 73, which draws paragraphs that were left out before; test to be updated
 tests/test_gpu_stage_profiler.py::test_phase3_batched_retries_consolidate_to_one_call_per_category  # failed already before this file ran in CI, cause open
 tests/test_gpu_stage_profiler.py::test_phase6_parallel_ollama_polish_8_workers_speedup_and_safety  # failed already before this file ran in CI, cause open
@@ -18,8 +17,6 @@ tests/test_paragraph_and_formats.py::test_zero_dependency_docx_and_xlsx_writers_
 tests/test_pdf_export_e2e.py  # needs PySide6 (desktop app)
 tests/test_pdf_layout_analyzer.py  # no tests, a script that needs a sample book
 tests/test_pdf_reconstructor.py  # needs PySide6 (desktop app)
-tests/test_phase1_to_3_publisher_transcreation.py::test_model_priority_and_web_app_ui_wiring  # fails since PR 73, repaired in PR 70; take the line out with it
-tests/test_phase1_to_3_publisher_transcreation.py::test_publisher_transcreation_polishes_all_unlocked_and_allows_sentence_merge  # fails since PR 73, repaired in PR 70; take the line out with it
 tests/test_phase21_interactive_pipeline_multithread.py::test_01_parallel_page_stage_deterministic_ordering_and_vps_caps  # failed already before this file ran in CI, cause open
 tests/test_phase24_human_quality_translation.py::test_01_local_hf_translator_slices_prompt_tokens_and_uses_chat_template  # needs torch
 tests/test_phase24_human_quality_translation.py::test_05_catalog_ct2_disk_only_download_cli_and_headless_guard  # needs torch
