@@ -594,6 +594,35 @@ def check_strict_script_and_latin_purity(
     }
 
 
+# English in brackets this long is a sentence that was left untranslated, not a term beside its translation.
+_MAX_BRACKETED_LATIN_WORDS = 12
+
+
+def _latin_tokens(text: str) -> List[str]:
+    """Latin words as `check_strict_script_and_latin_purity` compares them."""
+    return [t for t in (tok.strip(".'-:/_") for tok in _WP2_LATIN_TOKEN_RE.findall(text or "")) if t]
+
+
+def bracketed_source_terms(source_text: str, translated_text: str) -> set:
+    """
+    Latin words that the translation keeps only in brackets and that also stand in the source: original terms
+    beside their translation, and references such as `(Smith 1998)`. A word that is left over outside brackets
+    as well is not among them.
+    """
+    source = {t.lower() for t in _latin_tokens(unicodedata.normalize("NFC", source_text or ""))}
+    kept: set = set()
+
+    def blank(match: "re.Match[str]") -> str:
+        words = _latin_tokens(match.group(0))
+        if len(words) > _MAX_BRACKETED_LATIN_WORDS:
+            return match.group(0)
+        kept.update(w for w in words if w.lower() in source)
+        return " "
+
+    outside = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", blank, unicodedata.normalize("NFC", translated_text or ""))
+    return kept - set(_latin_tokens(outside))
+
+
 def enforce_segment_script_purity(
     source_text: str,
     translated_text: str,

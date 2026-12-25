@@ -37,7 +37,14 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 from config.languages import SUPPORTED_LANGUAGES
 from services.book_cost_budget import BookBudget, limit_inr_for_pages
-from services.book_quality_state import OK, mark_ocr_problems, page_state, summarize_book_quality
+from services.book_quality_state import (
+    OK,
+    PDF_REASONS,
+    mark_local_draft,
+    mark_ocr_problems,
+    page_state,
+    summarize_book_quality,
+)
 from services.budget_book_translator import CloudTranslationUnavailable, translate_book_within_budget
 from services.hosted_translation_model import PARALLEL_REQUESTS
 from services.page_defect_map import blocking_pages, build_defect_map, defect_map_csv
@@ -452,16 +459,28 @@ def incomplete_pdf_pages(pdf: Dict[str, Any], pages: Sequence[Dict[str, Any]] = 
 def report_row(
     batch: BookBatch, book: Book, lang: str, *, printed: bool, problem: str, pdf_pages: Sequence[int] = (),
     pdf: Optional[Dict[str, Any]] = None, defects: Optional[List[Dict[str, Any]]] = None,
+    printed_pages: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
     """
     One line of the report. A book is only `ready` when every page passed every check and is complete in the
-    PDF. `pdf_pages` are the pages that are not (see `incomplete_pdf_pages`).
+    PDF. `pdf_pages` are the pages that are not (see `incomplete_pdf_pages`), and `printed_pages` the pages as
+    the PDF was made from them, when they can differ from the saved ones.
     """
     saved = batch.translation(book, lang)
     pages = saved["pages"]
+    printed_by_number = {int(p["page_number"]): p for p in printed_pages}
+    incomplete = {int(n) for key in ("truncated_pages", "missing_text_pages") for n in (pdf or {}).get(key) or ()}
+    tiny = {int(n) for n in (pdf or {}).get("very_small_type_pages") or ()}
     for page in pages:
-        if int(page["page_number"]) in pdf_pages:
-            page.update(needs_manual_review=True, manual_review_reason="pdf_missing_text")
+        number = int(page["page_number"])
+        in_pdf = printed_by_number.get(number) or {}
+        # Cloud AI left the page empty, and the PDF got its text from the small model on the server.
+        if not str(page.get("translated_text") or "").strip() and str(in_pdf.get("translated_text") or "").strip():
+            page["translated_text"] = in_pdf["translated_text"]
+            mark_local_draft(page)
+        if number in pdf_pages:
+            only_tiny = number not in incomplete and (number in tiny or in_pdf.get("pdf_problem") == PDF_REASONS[1])
+            page["pdf_problem"] = PDF_REASONS[1 if only_tiny else 0]
     mark_ocr_problems(pages, (batch.ocr(book) or {}).get("pages") or ())
     found = build_defect_map(pages, pdf)
     if defects is not None:

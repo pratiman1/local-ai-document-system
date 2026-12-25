@@ -25,7 +25,7 @@ NOT_PROOFREAD = "not_proofread"
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
     "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
-    "foreign_words", "ocr_problem", "ocr_confidence", "ocr_unread_share",
+    "foreign_words", "leftover_words", "ocr_problem", "ocr_confidence", "ocr_unread_share",
     "readability_score", "readability_grade", "readability_flags",
 )
 
@@ -64,6 +64,7 @@ def mark_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = "polished"
     page.pop("needs_manual_review", None)
     page.pop("manual_review_reason", None)
+    page.pop("leftover_words", None)
     for key in ("proofread_status", "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem"):
         page.pop(key, None)
 
@@ -84,6 +85,30 @@ def mark_proofread(page: Dict[str, Any], result: "ProofreadResult") -> None:
         page["proofread_missing_text"] = result.missing_text
         page["needs_manual_review"] = True
         page["manual_review_reason"] = "proofreader_missing_text"
+
+
+LEFTOVER_REASONS = ("leftover_letters", "leftover_english")
+
+
+def mark_script_leftovers(
+    page: Dict[str, Any], foreign_chars: Sequence[Dict[str, str]], latin_words: Sequence[str]
+) -> None:
+    """
+    Keeps a page open whose text still has letters of another script or English words, with the words. An
+    earlier mark of this check is settled when nothing is left; a mark that another check made stays.
+    """
+    # Exports before 26 Dec 2026 set this mark without a reason, and nothing else does.
+    earlier = page.get("manual_review_reason")
+    if page.get("needs_manual_review") and (not earlier or earlier in LEFTOVER_REASONS):
+        page.pop("needs_manual_review")
+        page.pop("manual_review_reason", None)
+    page.pop("leftover_words", None)
+    if not foreign_chars and not latin_words:
+        return
+    page["leftover_words"] = list(dict.fromkeys([*(hit["char"] for hit in foreign_chars), *latin_words]))[:10]
+    if not page.get("needs_manual_review"):
+        page["needs_manual_review"] = True
+        page["manual_review_reason"] = LEFTOVER_REASONS[0] if foreign_chars else LEFTOVER_REASONS[1]
 
 
 PDF_REASONS = ("pdf_missing_text", "pdf_very_small_type")
@@ -148,6 +173,14 @@ def mark_ocr_problems(pages: Sequence[Dict[str, Any]], source_pages: Sequence[Di
                 page["ocr_unread_share"] = float(source["unread_share"])
 
 
+def mark_local_draft(page: Dict[str, Any]) -> None:
+    """Cloud AI gave no text that passed the checks, so the page holds an unpolished draft of the small model."""
+    page["needs_manual_review"] = True
+    page["manual_review_reason"] = "local_draft"
+    page["polish_status"] = NOT_POLISHED
+    page["literary_polished"] = False
+
+
 def mark_not_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = NOT_POLISHED
 
@@ -164,6 +197,9 @@ _REASON_TEXT = (
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
     ("reads_like_a_translation", "the text is correct but reads like a word-for-word translation"),
     ("foreign_letters", "some words are written in the letters of another language"),
+    ("local_draft", "the text is an unpolished draft from the server's small model"),
+    ("leftover_letters", "some letters of another script are left in the translation"),
+    ("leftover_english", "some English words are left in the translation"),
     ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),
     ("sentence_parity_drop", "the polished text lost a sentence, so the draft was kept"),
