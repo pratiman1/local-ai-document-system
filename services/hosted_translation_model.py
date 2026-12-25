@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import shlex
 import socket
 import subprocess
 import threading
@@ -25,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 from services.ai_usage_ledger import USD_TO_INR_APPROX
 from services.fleet_code_deployer import build_remote_python_exec_arg
 from services.gpu_ephemeral_orchestrator import H100_HOURLY_USD_ESTIMATE
+from services.runtime_incident_store import record_runtime_incident
 from services.safe_http import urlopen_no_redirect
 
 # The open model with the fewest errors in Indian languages in Intento's 2026 benchmark. Apache 2.0.
@@ -47,22 +49,49 @@ class HostedModelStopped(RuntimeError):
     """The model no longer accepts requests. The message says why."""
 
 
-def remote_start_script(model: str = HOSTED_MODEL) -> str:
-    """Python source that installs and starts the model on the GPU server, detached from the SSH session."""
-    serve = (
+def _marker(model: str) -> str:
+    """File that says the model is complete on this server's disk."""
+    return f"{_REMOTE_DIR}/ready-{model.replace('/', '--')}"
+
+
+def remote_start_script(model: str = HOSTED_MODEL, *, serve: bool = True) -> str:
+    """
+    Python source that installs and starts the model on the GPU server, detached from the SSH session.
+
+    What is already on the server's disk is used as it is: an image made with
+    `scripts/bake_h100_image.py` holds the software and the model, so neither is fetched again. Each
+    step writes its start time to `stages.log`. With `serve=False` it only installs and downloads.
+    """
+    command = (
         f"exec {_REMOTE_DIR}/venv/bin/vllm serve {model} --served-model-name {SERVED_NAME} "
         f"--host 127.0.0.1 --port {_REMOTE_PORT} --max-model-len 8192 --max-num-seqs {PARALLEL_REQUESTS} "
         """--limit-mm-per-prompt '{"image": 0, "audio": 0}'"""
     )
-    script = "\n".join(
-        [
-            "set -e",
-            f"export HF_HOME={_REMOTE_DIR}/hf",
-            f"[ -x {_REMOTE_DIR}/venv/bin/vllm ] || python3 -m venv {_REMOTE_DIR}/venv",
-            f"[ -x {_REMOTE_DIR}/venv/bin/vllm ] || {_REMOTE_DIR}/venv/bin/pip install -q '{_VLLM_PACKAGE}'",
-            serve,
+    fetch = f"from huggingface_hub import snapshot_download; snapshot_download({model!r})"
+    lines = [
+        "set -e",
+        f"export HF_HOME={_REMOTE_DIR}/hf",
+        f'stage() {{ echo "$(date +%s) $1" >> {_REMOTE_DIR}/stages.log; }}',
+        f": > {_REMOTE_DIR}/stages.log",
+        "stage install",
+        f"[ -x {_REMOTE_DIR}/venv/bin/vllm ] || python3 -m venv {_REMOTE_DIR}/venv",
+        f"[ -x {_REMOTE_DIR}/venv/bin/vllm ] || {_REMOTE_DIR}/venv/bin/pip install -q '{_VLLM_PACKAGE}'",
+        "stage download",
+        f"[ -f {_marker(model)} ] || {_REMOTE_DIR}/venv/bin/python -c {shlex.quote(fetch)}",
+        f"touch {_marker(model)}",
+    ]
+    if serve:
+        lines += [
+            # Reading the files several at once first is quicker than leaving it to the model server.
+            "stage read",
+            f"find {_REMOTE_DIR}/hf -type f -print0 | xargs -0 -r -P 8 -n 1 cat > /dev/null",
+            "stage load",
+            "export HF_HUB_OFFLINE=1",
+            command,
         ]
-    )
+    else:
+        lines.append("stage prepared")
+    script = "\n".join(lines)
     return f"""
 import os, subprocess
 os.makedirs({_REMOTE_DIR!r}, exist_ok=True)
@@ -73,6 +102,46 @@ proc = subprocess.Popen(
 )
 open({_REMOTE_DIR!r} + "/serve.pid", "w").write(str(proc.pid))
 """
+
+
+# One look at the server: graphics card, steps so far, size of the model on disk, end of the log, its clock.
+PROBE_COMMAND = (
+    "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits; echo ---; "
+    f"cat {_REMOTE_DIR}/stages.log 2>/dev/null; echo ---; "
+    f"du -sb {_REMOTE_DIR}/hf 2>/dev/null | cut -f1; echo ---; "
+    f"tail -n 3 {_REMOTE_DIR}/serve.log 2>/dev/null; echo ---; date +%s"
+)
+
+STEP_NAMES = {
+    "install": "Installing the model software",
+    "download": "Downloading the model",
+    "read": "Reading the model from disk",
+    "load": "Loading the model into the graphics card",
+    "prepared": "The software and the model are on the disk",
+}
+
+
+def parse_probe(text: str, *, ready: bool = False) -> Dict[str, Any]:
+    """Turns the output of `PROBE_COMMAND` into the figures kept for a run."""
+    parts = [part.strip() for part in text.split("---")]
+    if len(parts) != 5:
+        return {}
+    card, stages, size, log, now = parts
+    found: Dict[str, Any] = {}
+    numbers = [n.strip() for n in card.split("\n")[0].split(",")]
+    if len(numbers) == 3 and all(n.isdigit() for n in numbers):
+        found["gpu_util_pct"], found["gpu_mem_used_mb"], found["gpu_mem_total_mb"] = map(float, numbers)
+    marks = [line.split() for line in stages.splitlines()]
+    marks = [(int(at), name) for at, name in (m for m in marks if len(m) == 2) if at.isdigit()]
+    if marks and now.isdigit():
+        ends = [at for at, _name in marks[1:]] + [int(now)]
+        # The last step is still running until the model answers, so its time grows with each look.
+        found["step_seconds"] = {name: max(0, end - at) for (at, name), end in zip(marks, ends) if name != "prepared"}
+        found["step"] = "ready" if ready else marks[-1][1]
+    if size.isdigit():
+        found["model_disk_gb"] = round(int(size) / 1e9, 1)
+    found["last_log_line"] = log.splitlines()[-1][-200:] if log else ""
+    return found
 
 
 def _free_port() -> int:
@@ -110,6 +179,76 @@ class HostedModel:
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self._tunnel: Optional[subprocess.Popen] = None
+        self.telemetry: Dict[str, Any] = {}
+        self._pages = 0
+        self._util_total = 0.0
+        self._util_count = 0
+
+    # ---- what the server is doing ----
+
+    def note_pages(self, pages: int) -> None:
+        self._pages = max(self._pages, int(pages))
+
+    def record(self, *, ready: bool = False) -> None:
+        """Looks at the server and saves what it is doing. Never stops a run: a failed look is skipped."""
+        try:
+            reply = self._ssh([PROBE_COMMAND], timeout=30)
+            found = parse_probe(reply.stdout, ready=ready) if reply.returncode == 0 else {}
+            if not found:
+                return
+            lease = self.lease
+            if "step_seconds" in found and ready:
+                # Once the model answers, loading is over: keep the time measured at that moment.
+                loaded = self.telemetry.get("step_seconds", {}).get("load")
+                if self.telemetry.get("step") == "ready" and loaded is not None:
+                    found["step_seconds"]["load"] = loaded
+            self.telemetry.update(found)
+            self.telemetry.update(
+                server_boot_and_ssh_s=getattr(lease, "boot_ready_s", 0.0),
+                code_copy_s=round(max(0.0, getattr(lease, "setup_seconds", 0.0) - getattr(lease, "boot_ready_s", 0.0)), 2),
+                seconds_since_order=round(time.monotonic() - lease.t_burst0),
+                pages_done=self._pages,
+                answers=self.answers,
+                output_tokens=self.output_tokens,
+                cost_usd=round(self.spent_usd, 2),
+            )
+            used = float(found.get("gpu_mem_used_mb") or 0.0)
+            util = float(found.get("gpu_util_pct") or 0.0)
+            lease.peak_util = max(getattr(lease, "peak_util", 0.0), util)
+            lease.peak_mem = max(getattr(lease, "peak_mem", 0.0), used)
+            if ready:
+                self._util_total += util
+                self._util_count += 1
+            lease.run_ledger.update_run(
+                lease.run_id,
+                completed_pages=self._pages,
+                peak_gpu_util_pct=lease.peak_util,
+                peak_gpu_mem_mb=lease.peak_mem,
+                avg_gpu_util_pct=round(self._util_total / max(1, self._util_count), 1),
+                estimated_cost_usd=round(self.spent_usd, 4),
+                stage_timings_json=json.dumps(self.telemetry),
+            )
+            self._keep_history()
+        except Exception as exc:
+            record_runtime_incident("hosted_translation_model", "record", exc, severity="debug")
+
+    def _keep_history(self) -> None:
+        """Every look is added to one file per run, so the whole run can be read back afterwards."""
+        storage = getattr(self.lease, "storage_manager", None)
+        if storage is None:
+            return
+        folder = storage.base_dir / "gpu_telemetry"
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / f"{self.lease.run_id}.jsonl", "a", encoding="utf-8") as history:
+            history.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **self.telemetry}) + "\n")
+
+    def _progress_line(self) -> str:
+        step = str(self.telemetry.get("step") or "")
+        if step not in STEP_NAMES:
+            return ""
+        seconds = self.telemetry.get("step_seconds", {}).get(step, 0)
+        size = f", {self.telemetry['model_disk_gb']} GB on disk" if step == "download" and "model_disk_gb" in self.telemetry else ""
+        return f"{STEP_NAMES[step]} ({seconds // 60} min {seconds % 60} s{size}). Server cost Rs {self.spent_inr:.0f}."
 
     # ---- cost ----
 
@@ -184,6 +323,7 @@ class HostedModel:
         deadline = time.monotonic() + _START_TIMEOUT_S
         while time.monotonic() < deadline:
             if self._ready():
+                self.record(ready=True)
                 self._say(f"The model is ready. The server has cost Rs {self.spent_inr:.0f} so far.")
                 return
             if self._cancelled():
@@ -192,6 +332,9 @@ class HostedModel:
                 raise RuntimeError("The money for the server was used up before the model was ready.")
             self._keep_tunnel(port)
             self.lease.run_ledger.update_run(self.lease.run_id, touch_heartbeat=True)
+            self.record()
+            if self._progress_line():
+                self._say(self._progress_line())
             try:
                 alive = self._ssh([f"kill -0 $(cat {_REMOTE_DIR}/serve.pid) && echo ALIVE"], timeout=30)
                 # Exit code 255 is a connection problem, not a stopped model.
@@ -216,6 +359,7 @@ class HostedModel:
                 return
             self._keep_tunnel(port)
             self.lease.run_ledger.update_run(self.lease.run_id, touch_heartbeat=True)
+            self.record(ready=True)
 
     # ---- requests ----
 
