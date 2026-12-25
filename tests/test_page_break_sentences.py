@@ -77,3 +77,14 @@ def test_the_whole_sentence_is_sent_once_and_the_pages_keep_their_own_source():
 def test_ordinary_words_at_the_start_of_sentences_are_not_names():
     text = "People came. People sang. Mohan met people there, and people met Mohan. Some people left."
     assert [e["term"] for e in extract_book_bible_entities(_pages(text))] == ["Mohan"]
+
+
+@pytest.mark.parametrize("header", ["The Old Garden 27\n\n", "27 The Old Garden\n\n", "The Old Garden\n\n"])
+def test_a_title_in_one_line_does_not_hide_the_rest_of_the_sentence(header):
+    first, second = sources_with_whole_sentences(_pages("The Old Garden\n\n" + BEGINNING, f"{header}{REST}\n\n{NEXT}\n\nMore."))
+    assert first.endswith(f"{BEGINNING} {REST}") and second == f"{header}{NEXT}\n\nMore."
+
+
+def test_a_word_cut_by_the_page_break_is_made_whole():
+    first, second = sources_with_whole_sentences(_pages(BEGINNING + " unbear-", f"able above 40 degrees. {NEXT}"))
+    assert first.endswith("was unbearable") and second == f"above 40 degrees. {NEXT}"

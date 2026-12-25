@@ -37,6 +37,12 @@ def _split_header(text: str) -> Tuple[str, str]:
         count = filled[0] + 1
     elif len(top) == 2 and _FOLIO_RE.fullmatch(top[1]) and top[0][:1].isupper() and len(top[0]) <= _MAX_HEADER_CHARS:
         count = filled[1] + 1
+    elif top and len(top[0]) <= _MAX_HEADER_CHARS and top[0][:1].isalnum() and not _ENDS_SENTENCE_RE.search(top[0]):
+        # "Title 96" or "96 Title", or a title alone that an empty line parts from the end of a sentence.
+        below = "".join(lines[filled[0] + 1 :])
+        has_folio = re.match(r"\d{1,4}\s+[A-Z]", top[0]) or re.match(r"[A-Z].*\s\d{1,4}$", top[0])
+        if has_folio or (top[0][0].isupper() and re.match(r"[ \t]*\n\s*[a-z]", below)):
+            count = filled[0] + 1
     while 0 < count < len(lines) and not lines[count].strip():
         count += 1
     return "".join(lines[:count]), "".join(lines[count:])
@@ -54,6 +60,10 @@ def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
     # A small letter is the sure sign of a continued sentence. A heading or a list entry starts with a capital.
     if not re.match(r"[a-z]", body):
         return "", next_text
+    # Half a word at the end of the page: the word is made whole there, even if the sentence cannot be.
+    half = re.match(r"[a-z]+[,;:]?(?=\s)", body) if re.search(r"[a-z]-$", ending) else None
+    word, below = (half.group(), body[half.end() :].lstrip()) if half else ("", "")
+    whole_word = (word, header + below) if below else ("", next_text)
     for end in _SENTENCE_END_RE.finditer(body[: _MAX_REST_CHARS + 1]):
         rest = body[: end.end()]
         if _ABBREVIATION_RE.search(rest):
@@ -61,9 +71,9 @@ def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
         remaining = body[end.end() :].lstrip()
         # Numbers are compared page by page, so they stay where they are. A page must keep some text.
         if any(ch.isdigit() for ch in rest) or not remaining or re.search(r"\n\s*\n", rest):
-            return "", next_text
+            return whole_word
         return rest, header + remaining
-    return "", next_text
+    return whole_word
 
 
 def sources_with_whole_sentences(pages: Sequence[Mapping[str, Any]]) -> List[str]:
@@ -76,6 +86,9 @@ def sources_with_whole_sentences(pages: Sequence[Mapping[str, Any]]) -> List[str
         if rest:
             # Paragraphs that are already unwrapped are one line each.
             joint = " " if "\n\n" in texts[i] else "\n"
-            texts[i] = re.sub(r"\n\s*\d{1,4}\s*$", "", texts[i].rstrip()) + joint + rest
+            ending = re.sub(r"\n\s*\d{1,4}\s*$", "", texts[i].rstrip())
+            if re.search(r"[a-z]-$", ending):
+                ending, joint = ending[:-1], ""
+            texts[i] = ending + joint + rest
             texts[i + 1] = remaining
     return texts

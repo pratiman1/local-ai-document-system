@@ -77,3 +77,8 @@ def test_page_with_leftover_english_is_still_proofread():
     assert _only_leftover_words("G10 leftover Latin: Colon")
     assert not _only_leftover_words("") and not _only_leftover_words("number_mismatch")
     assert not _only_leftover_words("G10 leftover Latin: Colon, number_mismatch")
+
+
+def test_asterisks_of_a_chat_reply_are_left_out():
+    assert without_model_notes("A list.", "* **पहला** शब्द\n*दूसरा* शब्द") == "पहला शब्द\nदूसरा शब्द"
+    assert without_model_notes("A note* here.", "यहाँ टिप्पणी* है") == "यहाँ टिप्पणी* है"
