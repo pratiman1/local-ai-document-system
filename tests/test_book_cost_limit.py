@@ -371,6 +371,10 @@ def test_added_dots_before_a_closing_quotation_mark_or_at_the_start_go_too():
     unfinished = "They read many books there and then the teacher said: “Come"
     good = "उन्होंने वहाँ कई किताबें पढ़ीं और फिर शिक्षिका ने कहा: “आओ"
     assert without_added_ellipsis(good + " …”", unfinished) == good
+    single = "The teacher's lamp burned while she said: ‘Come in and read, and"
+    good = "शिक्षिका का दीपक जल रहा था जब उसने कहा: ‘अंदर आओ और पढ़ो, और"
+    assert without_added_ellipsis(good + " …’", single) == good
+    assert without_added_ellipsis(good + " …’", single.replace("read,", "read,’")) == good + "’"
     # A phrase in quotation marks that only the translation has at the end stays closed.
     closed = "The word “lamp” was read by every teacher and"
     assert without_added_ellipsis("हर शिक्षक ने और यह शब्द पढ़ा जो था “दीपक …”", closed) == "हर शिक्षक ने और यह शब्द पढ़ा जो था “दीपक”"
@@ -378,6 +382,7 @@ def test_added_dots_before_a_closing_quotation_mark_or_at_the_start_go_too():
     rest = "और फिर वे घर गए, क्योंकि देर हो चुकी थी।"
     assert without_added_ellipsis(f"… {rest}", source) == rest
     assert without_added_ellipsis(f"वाचन\n\n…{rest}", source) == f"वाचन\n\n{rest}"
+    assert without_added_ellipsis(f"12\nवाचन\n\n… {rest}", f"12\n{source}") == f"12\nवाचन\n\n{rest}"
     assert without_added_ellipsis(f"… {rest}", f"… {source}") == f"… {rest}"
 
 

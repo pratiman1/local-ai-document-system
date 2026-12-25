@@ -27,6 +27,8 @@ _CLEARLY_BETTER = 4.0
 _SAME_CONTENT = 0.3
 # In a short passage a few words that stand there by chance weigh more.
 _SHORT_PASSAGE, _SAME_SHORT_CONTENT = 8, 0.5
+# A clause whose words stand on the next page to a smaller share than this is not there.
+_SMALLEST_CLAUSE, _CLAUSE_IS_THERE = 5, 0.25
 
 Unit = Dict[str, Any]
 
@@ -108,17 +110,39 @@ def _cut_before(whole: str, next_text: str, share: float, weights: Mapping[str, 
     return " ".join(words[: best[1]]), " ".join(words[best[1] :])
 
 
-def _without_repeated_end(whole: str, opening: str, next_text: str, share: float, weights: Mapping[str, float]) -> str:
-    """The part of a joined paragraph before the words that the next page says again, or "" if it doesn't."""
+def _missing_words(rest: str, near: str, weights: Mapping[str, float]) -> int:
+    """How many words of `rest`, counted from its start, must stay so that no clause is lost: 0 if `near` has them all."""
+    known, rare = Counter(_bare(word) for word in near.split()), max(weights.values(), default=1.0)
+    words, start, needed = rest.split(), 0, 0
+    for i, word in enumerate(words, start=1):
+        if i < len(words) and (not _pause_after(word) or i - start < _SMALLEST_CLAUSE):
+            continue
+        clause = Counter(_bare(w) for w in words[start:i])
+        total = sum(n * weights.get(w, rare) for w, n in clause.items())
+        found = sum(n * weights.get(w, rare) for w, n in (clause & known).items())
+        if i - start >= _SMALLEST_CLAUSE and found < _CLAUSE_IS_THERE * total:
+            needed = i
+        start = i
+    return needed
+
+
+def _without_repeated_end(
+    whole: str, opening: str, next_text: str, share: float, weights: Mapping[str, float]
+) -> Optional[str]:
+    """The part of a joined paragraph before the words that the next page says again, or None if it doesn't."""
     own, rest = _cut_before(whole, opening, share, weights)
     if not own or not rest:
-        return ""
+        return None
     words = own.split()
-    if len(words) > 1 and _pause_after(words[-2]) == 1.5 and not _pause_after(words[-1]):
+    if not _pause_after(words[-1]) and (len(words) == 1 or _pause_after(words[-2]) == 1.5):
         # One word of the next sentence is no beginning that a reader can use.
         own, rest = " ".join(words[:-1]), f"{words[-1]} {rest}"
     near = " ".join(next_text.split()[: 2 * len(rest.split())])
-    return own if _holds(near, rest, weights) else ""
+    if not _holds(near, rest, weights):
+        return None
+    # Saying something twice is better than losing it.
+    kept = rest.split()[: _missing_words(rest, near, weights)]
+    return " ".join([own, *kept]).strip()
 
 
 def _joined_part(text: str, units: Sequence[Unit], at: int, clearly_by: float = 0.0) -> str:
@@ -182,19 +206,20 @@ def restore_page_openings(
             # The next page has its first lines. If they stand at the end of this page too, they are said twice.
             whole = _joined_part(text, units, at, _CLEARLY_BETTER)
             own = _without_repeated_end(whole, _paragraph(next_shares, opening), next_text, share, weights)
-            if own and text.count(whole) == 1:
-                text_by_page[number] = text.replace(whole, own)
+            if own is not None and whole and text.count(whole) == 1:
+                text_by_page[number] = text.replace(whole, own).strip()
             continue
         whole = _joined_part(text, units, at)
         own, rest = cut_text(whole, share)
         if rest and text.count(whole) == 1:
-            text_by_page[number] = text.replace(whole, own)
             # The next page may say the same in a paragraph that doesn't look like its first lines.
             start = " ".join(next_text.split()[: 2 * len(rest.split())])
             if _holds(start, rest, weights):
                 unrepeated = _without_repeated_end(whole, start, next_text, share, weights)
-                text_by_page[number] = text.replace(whole, unrepeated or own)
+                if unrepeated is not None:
+                    text_by_page[number] = text.replace(whole, unrepeated).strip()
                 continue
+            text_by_page[number] = text.replace(whole, own)
             text_by_page[following] = f"{rest}\n\n{next_text}"
             moved.append(following)
             continue

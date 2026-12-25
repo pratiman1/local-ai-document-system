@@ -843,14 +843,21 @@ def _matches_1200_preview_cut_signature(cleaned_text: str) -> bool:
     return _PREVIEW_CUT_MIN_LEN <= n <= _PREVIEW_CUT_MAX_LEN and cleaned_text.endswith(" …")
 
 
+def _single_quotation_runs_on(source: str) -> bool:
+    """Whether a quotation in single marks is still open at the end. An apostrophe may look like a closing mark."""
+    opened = [m.start() for m in re.finditer(r"(?<![^\s(\[“\"—–-])['‘](?=\w)", source)]
+    closed = [m.start() for m in re.finditer(r"(?<=\S)['’](?!\w)", source)]
+    return bool(opened) and opened[-1] > max(closed, default=-1)
+
+
 def without_added_ellipsis(text: str, source: str) -> str:
     """
     Removes a "…" that the model added because the printed page starts or stops in the middle of a sentence.
     A text much shorter than its page keeps the closing mark, because there it can mean that the text was cut off.
     """
     if not re.search(r"\.\.|…", source):
-        # A running header may stand before the first words.
-        text = re.sub(r"\A(\s*(?:[^\n]{1,80}\n\s*)?)(?:\.{3,}|…)\s*(?=\w)", r"\1", text)
+        # The page number and a running header may stand before the first words.
+        text = re.sub(r"\A(\s*(?:[^\n]{1,80}\n\s*){0,2})(?:\.{3,}|…)\s*(?=\w)", r"\1", text)
     t, s = text.rstrip(), source.rstrip()
     mark = re.search(r"\s*(?:\.{3,}|…)\s*([\"'”’»]*)$", t)
     stops_mid_sentence = bool(s) and (s[-1].isalnum() or s[-1] in ",;-–—")
@@ -858,7 +865,7 @@ def without_added_ellipsis(text: str, source: str) -> str:
         return text
     body, closing = t[: mark.start()], mark.group(1)
     # A quotation that runs on to the next page is not closed here.
-    runs_on = s.count("“") > s.count("”") or s.count('"') % 2 == 1
+    runs_on = s.count("“") > s.count("”") or s.count('"') % 2 == 1 or _single_quotation_runs_on(s)
     return body if runs_on else body + closing
 
 

@@ -174,7 +174,19 @@ def test_no_single_word_of_the_next_sentence_stays_at_the_page_end(closing):
     weights = _word_weights([whole, REST_HI])
     share = len(BODY_HI) / len(whole)
     assert _without_repeated_end(whole, REST_HI, REST_HI, share, weights) == first
-    assert _without_repeated_end(whole, OPEN_HI, OPEN_HI, share, weights) == ""
+    assert _without_repeated_end(whole, OPEN_HI, OPEN_HI, share, weights) is None
+    assert _without_repeated_end(f"तदनंतर {REST_HI}", REST_HI, REST_HI, 0.1, weights) == ""
+
+
+def test_a_sentence_that_the_next_page_does_not_have_stays():
+    only_here = "उस रात नदी के पार किसी ने एक पुरानी बाँसुरी बजाई।"
+    after = "फिर उसने खिड़की खोलकर ठंडी हवा को भीतर आने दिया।"
+    weights = _word_weights([f"{BODY_HI} {only_here} {REST_HI} {after}", f"{REST_HI} {after}"])
+    share = len(BODY_HI) / len(f"{BODY_HI} {only_here} {REST_HI} {after}")
+    for rest in (f"{only_here} {REST_HI} {after}", f"{REST_HI} {only_here} {after}"):
+        next_text = f"{REST_HI} {after}"
+        kept = _without_repeated_end(f"{BODY_HI} {rest}", next_text, next_text, share, weights)
+        assert kept.startswith(BODY_HI) and kept.endswith(only_here), "in its order, with nothing after it"
 
 
 def test_a_decimal_number_is_no_sentence_end():
