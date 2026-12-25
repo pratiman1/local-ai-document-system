@@ -31,6 +31,7 @@ import pymupdf
 
 from extractors.hidden_text import visible_text
 from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
+from ocr.bold_type import mark_bold_spans
 from ocr.paragraph_structure import extract_paragraphs, is_mostly_bold
 
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
@@ -349,6 +350,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     page_w = round(float(page.rect.width), 2)
     page_h = round(float(page.rect.height), 2)
     raw_dict = visible_text(page)
+    mark_bold_spans(page, raw_dict.get("blocks", []))
     raw_dict["blocks"] = split_table_rows(raw_dict.get("blocks", []))
     text_regions: List[Dict[str, Any]] = []
     formula_obstacles: List[Dict[str, Any]] = []

@@ -23,6 +23,8 @@ import re
 import statistics
 from typing import Any, Dict, List, Optional, Sequence
 
+from ocr.bold_type import is_bold_span
+
 _LIST_MARKER_RE = re.compile(r"^\s*((?:[•●▪◦‣·]|[-–*])|(?:\d{1,3}[.)])|(?:[A-Za-z][.)])|(?:[ivxIVX]{1,5}[.)]))\s+")
 _SENTENCE_END_RE = re.compile(r"[.!?।॥۔؟:”\"')]\s*$")
 
@@ -42,7 +44,7 @@ def is_mostly_bold(lines: Sequence[Dict[str, Any]]) -> bool:
     for sp in (sp for line in lines for sp in line.get("spans") or []):
         length = len("".join(str(sp.get("text", "")).split()))
         total += length
-        if int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower():
+        if is_bold_span(sp):
             bold += length
     return total > 0 and bold >= 0.5 * total
 
