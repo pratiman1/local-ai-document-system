@@ -60,7 +60,7 @@ def test_admin_allow_online_ai_gates_do_serverless_and_online_ai(tmp_path: Path)
 
 
 def test_web_app_sidebar_admin_governance_wiring_present() -> None:
-    src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/web_app.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
     assert "Admin Control Plane:" in src
     assert 'selected_translation_model_id == "online_ai"' in src
     assert 'gov_settings.get("default_translation_model")' in src

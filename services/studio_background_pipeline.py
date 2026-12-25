@@ -31,8 +31,10 @@ from services.local_ai_formatter import (
     humanize_literary_entire_book,
     run_complete_book_ai_pipeline,
     suggest_word_improvements_entire_book,
+    tally_ai_calls,
 )
 from services.pipeline_controller import JobCancelledByUser, JobExecutionController
+from services.runtime_incident_store import record_runtime_incident
 
 _STUDIO_SMART_V1 = True
 
@@ -216,13 +218,28 @@ def launch_studio_ai_background_job(
         }
         return work_bundle
 
+    def _studio_runner_with_ai(**kwargs: Any) -> Dict[str, Any]:
+        """A run in which no AI call was answered fails, so that nobody takes the book for edited."""
+        with tally_ai_calls() as tally:
+            result = _studio_runner(**kwargs)
+        if tally.failed and not tally.answered:
+            error = RuntimeError(
+                f"The AI answered none of {tally.failed} requests, so your text was not changed. "
+                f"Reason: {tally.last_reason or 'unknown'}"
+            )
+            record_runtime_incident(
+                "services.studio_background_pipeline", clean_action, error, context="no AI answer", severity="error"
+            )
+            raise error
+        return result
+
     return bg_runner.start_job(
         tenant_id=tenant_id,
         user_id=user_id,
         original_filename=title,
         source_lang=src_lang,
         target_langs=[tlang],
-        runner_fn=_studio_runner,
+        runner_fn=_studio_runner_with_ai,
         runner_kwargs={},
         thread_registry=thread_registry,
         module="studio_proofread",

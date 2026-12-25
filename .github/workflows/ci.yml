@@ -42,13 +42,14 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements-ci.txt
 
-      - name: Install Linux system packages (Tesseract & Noto fonts)
+      - name: Install Linux system packages (Tesseract, Poppler & Noto fonts)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             tesseract-ocr \
             tesseract-ocr-eng \
             tesseract-ocr-hin \
+            poppler-utils \
             fonts-noto-core
 
       - name: Ensure nginx is available (real `nginx -t` check of the HTTPS config)
@@ -201,6 +202,12 @@ jobs:
             tests/test_multilang_isolation_release_and_pdf_compact.py \
             tests/test_no_undefined_names_ast.py \
             tests/test_grammar_preserves_meaning.py
+
+      # New test files run here without being named anywhere. tests/ci_exclusions.txt has the exceptions.
+      - name: Run all other test files
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python scripts/run_remaining_tests.py
 
       # Same tests as production (APP_EXECUTION_MODE=server). One test builds an unverified
       # context and is rejected earlier in server mode (safe behaviour), so it is deselected here.

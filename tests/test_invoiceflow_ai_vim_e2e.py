@@ -267,7 +267,7 @@ def test_full_vim_lifecycle_camera_to_sap_erp_dispatch(tmp_path: Path) -> None:
 
 
 def test_invoiceflow_headless_ast_guard_zero_pyside6_imports() -> None:
-    pkg_dir = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/invoiceflow")
+    pkg_dir = (Path(__file__).resolve().parents[1] / "invoiceflow")
     for py_file in pkg_dir.glob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

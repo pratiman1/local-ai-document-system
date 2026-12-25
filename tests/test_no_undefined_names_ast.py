@@ -15,7 +15,7 @@ import builtins
 from pathlib import Path
 from typing import List, Tuple
 
-ROOT = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System")
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _find_undefined_names_in_file(path: Path) -> List[Tuple[int, str, str]]:

@@ -33,8 +33,8 @@ def test_admin_can_toggle_ai_correction_studio_on_and_off(tmp_path: Path) -> Non
 
 
 def test_web_app_and_editorial_studio_zero_silent_autoload_and_admin_gated() -> None:
-    web_src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/web_app.py").read_text(encoding="utf-8")
-    ed_src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/services/editorial_studio_ui.py").read_text(encoding="utf-8")
+    web_src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
+    ed_src = (Path(__file__).resolve().parents[1] / "services/editorial_studio_ui.py").read_text(encoding="utf-8")
 
     assert "AI_CORRECTION_STUDIO_MODULE_KEY" in web_src
     assert "admin_aic_toggle_off" in web_src
