@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import pymupdf
 
 from . import config
+from .languages import ascii_digits, gate_language
 
 _NUKTA_STRIP = str.maketrans({
     "\u0958": "क",
@@ -66,12 +67,17 @@ def _count_term(text: str, term: str) -> int:
     if re.search(r"[A-Za-z]", t):
         pat = re.compile(rf"(?<![A-Za-z]){re.escape(t)}(?![A-Za-z])")
     else:
-        # Devanagari boundary: not preceded/followed by Devanagari letter or matra
-        pat = re.compile(rf"(?<![\u0900-\u097F]){re.escape(t)}(?![\u0900-\u0963\u0966-\u097F])")
+        # Not part of a longer word: no letter or vowel sign right before or after it.
+        return sum(
+            not any(n and unicodedata.category(n)[0] in "LM" for n in (text[m.start() - 1 : m.start()], text[m.end() : m.end() + 1]))
+            for m in re.finditer(re.escape(t), text)
+        )
     return len(pat.findall(text))
 
 
-def g7_consistency(source_text: str, target_text: str, bible: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def g7_consistency(
+    source_text: str, target_text: str, bible: Optional[Dict[str, Any]], target_lang: str = "hin"
+) -> Dict[str, Any]:
     if not bible:
         return {
             "id": "G7",
@@ -119,7 +125,8 @@ def g7_consistency(source_text: str, target_text: str, bible: Optional[Dict[str,
             missing.append({"source": src_term, "canonical": canon})
 
     honorific_hits: List[str] = []
-    if bible.get("biographical_honorifics", False):
+    lang = gate_language(target_lang)
+    if bible.get("biographical_honorifics", False) and lang is not None and lang.informal_pronouns:
         unquoted = _QUOTE_SPANS.sub(" ", tgt_nfc)
         for m in _INFORMAL_BIO_PRONOUNS.finditer(unquoted):
             lo = max(0, m.start() - 25)
@@ -148,14 +155,14 @@ def g7_consistency(source_text: str, target_text: str, bible: Optional[Dict[str,
 
 
 # ---------------------------------------------------------------- G9 TOC
-_TOC_HEAD_RE = re.compile(r"^\s*(?:table\s+of\s+contents|contents|विषय[\s\-]*सूची|अनुक्रमणिका)\s*$", re.I | re.M)
+_TOC_HEAD_RE = re.compile(r"^\s*(?:table\s+of\s+contents|contents|विषय[\s\-]*सूची|अनुक्रमणिका|فہرست[\u064b-\u0652]*(?:\s+مضامین)?|مندرجات|பொருளடக்கம்|విషయ\s*సూచిక|সূচিপত্র|সূচীপত্ৰ|અનુક્રમણિકા|ਤਤਕਰਾ|ਵਿਸ਼ਾ[\s\-]*ਸੂਚੀ|ಪರಿವಿಡಿ|ഉള്ളടക്കം|ସୂଚୀପତ୍ର)\s*$", re.I | re.M)
 _TOC_SEC_INLINE_RE = re.compile(
     r"^\s*(\d{1,2})\.\s*([A-Z](?:\s*\([ivx]+\))?|[^\n.]{2,90}?)(?:\s*\.{3,}\s*(\d+)|\s+(\d+))?\s*$"
 )
 _SPLIT_DOT_LEADER_RE = re.compile(r"\.{4,}\s*$")
 
 
-def _extract_toc_structure(pdf_path: str) -> Dict[str, Any]:
+def _extract_toc_structure(pdf_path: str, rtl: bool = False) -> Dict[str, Any]:
     doc = pymupdf.open(pdf_path)
     toc_pages: List[int] = []
     sections: List[Dict[str, Any]] = []
@@ -185,7 +192,7 @@ def _extract_toc_structure(pdf_path: str) -> Dict[str, Any]:
                             by_y.setdefault(oy, []).append(s)
             lines = []
             for oy in sorted(by_y):
-                sps = sorted(by_y[oy], key=lambda s: s["bbox"][0])
+                sps = by_y[oy] if rtl else sorted(by_y[oy], key=lambda s: s["bbox"][0])
                 lt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
                 lines.append((oy, lt))
 
@@ -217,7 +224,7 @@ def _extract_toc_structure(pdf_path: str) -> Dict[str, Any]:
                         "num": sec_num,
                         "page": pn,
                         "y": oy,
-                        "ref_page": pnum,
+                        "ref_page": ascii_digits(pnum) if pnum else None,
                         "bullets": 0,
                         "raw": lt[:80],
                     })
@@ -228,7 +235,7 @@ def _extract_toc_structure(pdf_path: str) -> Dict[str, Any]:
     return {"toc_pages": toc_pages, "sections": sections, "split_leaders": split_leaders}
 
 
-def g9_toc(source_pdf: str, output_pdf: str) -> Dict[str, Any]:
+def g9_toc(source_pdf: str, output_pdf: str, target_lang: str = "hin") -> Dict[str, Any]:
     src = _extract_toc_structure(source_pdf)
     if not src["sections"]:
         return {
@@ -239,7 +246,8 @@ def g9_toc(source_pdf: str, output_pdf: str) -> Dict[str, Any]:
             "threshold": config.THRESHOLDS["G9"],
             "details": {"note": "source has no numbered TOC"},
         }
-    out = _extract_toc_structure(output_pdf)
+    lang = gate_language(target_lang)
+    out = _extract_toc_structure(output_pdf, rtl=bool(lang and lang.rtl))
     out_by_key: Dict[str, Dict[str, Any]] = {}
     for s in out["sections"]:
         out_by_key.setdefault(s["key"], s)

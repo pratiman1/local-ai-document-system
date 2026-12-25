@@ -32,7 +32,7 @@ THRESHOLDS = {
     "G11": True,   # engineering suite all green
 }
 
-# Latin tokens that may stay in Hindi text (G10). Acronyms, ISBN/URL/email handled by patterns.
+# Latin tokens that may stay in translated text (G10). Acronyms, ISBN/URL/email handled by patterns.
 LATIN_ALLOW_PATTERNS = [
     re.compile(r"^[A-Z]{2,8}s?$"),                      # acronyms: UGC, CARs
     re.compile(r"^(?:https?://|www\.)\S+$", re.I),     # URLs
@@ -42,5 +42,5 @@ LATIN_ALLOW_PATTERNS = [
     re.compile(r"^(?:Ph\.?[DM]\.?|M\.?S\.?W\.?|LL\.?D\.?)$", re.I),
 ]
 
-# Characters allowed outside Devanagari (G1): ZWJ, ZWNJ, NBSP
+# Characters allowed outside the target script (G1); see also languages.BIDI_CONTROLS: ZWJ, ZWNJ, NBSP
 ALLOWED_FORMAT_CHARS = {"\u200c", "\u200d", "\u00a0"}

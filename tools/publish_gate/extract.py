@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Dict, List
 
 import pymupdf
@@ -46,6 +48,13 @@ def page_sizes(pdf_path: str) -> Dict[int, tuple]:
 
 def page_rules(pdf_path: str) -> Dict[int, List[tuple]]:
     """Thin horizontal drawn rules per page as (x0, y, x1)."""
+    # Text drawn as outlines makes millions of paths, and several gates ask for the same file.
+    stat = os.stat(pdf_path)
+    return _page_rules(str(pdf_path), stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=4)
+def _page_rules(pdf_path: str, _mtime_ns: int, _size: int) -> Dict[int, List[tuple]]:
     rules: Dict[int, List[tuple]] = {}
     doc = pymupdf.open(pdf_path)
     try:
