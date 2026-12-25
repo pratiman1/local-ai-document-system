@@ -364,7 +364,7 @@ def _stamp_htmlbox_with_exact_unicode(
     clean_text = unicodedata.normalize("NFC", (plain_text or "").strip())
     if clean_text:
         ascii_font, script_font = _get_cached_pymupdf_fonts(target_lang)
-        eff_floor_pt = max(float(floor_pt), 8.0)
+        eff_floor_pt = float(floor_pt)
         raw_paras = [" ".join(ln.split()) for ln in clean_text.splitlines() if ln.strip()]
 
         def _distribute_words_onto_lines(
@@ -377,6 +377,12 @@ def _stamp_htmlbox_with_exact_unicode(
                 return out_specs
             nb = len(vis_boxes)
             if nb == 1 or len(words_list) < nb:
+                if eff_floor_pt < 8.0:
+                    ax = rect.x0 + 0.5
+                    if apply_first_indent and first_line_indent_pt >= 6.0:
+                        ax = min(rect.x1 - 4.0, rect.x0 + max(0.5, float(first_line_indent_pt)))
+                    ay = min(rect.y1 - 2.0, rect.y0 + 9.0)
+                    return [(ax, ay, 8.0, " ".join(words_list))]
                 lx0, _ly0, _lx1, ly1, lfs = vis_boxes[0]
                 ax = rect.x0 + max(0.5, lx0)
                 if apply_first_indent and first_line_indent_pt >= 6.0:
@@ -408,7 +414,11 @@ def _stamp_htmlbox_with_exact_unicode(
                 if idx_b == 0 and apply_first_indent and first_line_indent_pt >= 6.0:
                     ax = min(rect.x1 - 4.0, max(ax, rect.x0 + float(first_line_indent_pt)))
                 ay = min(rect.y1 - 1.0, rect.y0 + ly1 - max(1.0, lfs * 0.18))
-                layer_fs = max(eff_floor_pt, min(24.0, round(float(lfs), 2)))
+                layer_fs = (
+                    max(eff_floor_pt, min(24.0, round(float(lfs), 2)))
+                    if eff_floor_pt >= 8.0
+                    else max(4.5, min(14.0, lfs * 0.85))
+                )
                 out_specs.append((ax, ay, layer_fs, " ".join(c_words)))
             return out_specs
 
@@ -436,6 +446,21 @@ def _stamp_htmlbox_with_exact_unicode(
                 if not ltxt:
                     continue
                 eff_fs = max(eff_floor_pt, float(base_fs))
+                if eff_floor_pt < 8.0:
+                    # Non-WP1 tight table cell / single-line mode: fit invisible text-layer
+                    # width inside `rect.x1` so glyphs never bleed vertically onto overlapping rows.
+                    _cell_tokens = re.findall(r"\s+|[\x21-\x7E]+|[^\s\x21-\x7E]+", ltxt)
+                    _cell_avail_w = max(12.0, float(rect.x1) - float(ax) - 2.0)
+                    _cell_raw_w = 0.0
+                    for _ct in _cell_tokens:
+                        if _ct.isspace():
+                            _cell_raw_w += max(base_fs * 0.45, float(ascii_font.text_length(" ", fontsize=base_fs)) * len(_ct))
+                        elif all(ord(c) < 128 for c in _ct):
+                            _cell_raw_w += max(0.5, float(ascii_font.text_length(_ct, fontsize=base_fs)))
+                        else:
+                            _cell_raw_w += max(0.5, float(script_font.text_length(_ct, fontsize=base_fs))) + base_fs * 0.05
+                    if _cell_raw_w > _cell_avail_w and _cell_raw_w > 0.0:
+                        eff_fs = max(1.2, base_fs * (_cell_avail_w / _cell_raw_w) * 0.96)
                 # Emit trailing U+0020 space at line ends so content-stream extractors (`pypdf`,
                 # `pdftotext`, `PyMuPDF`) NEVER glue wrapped lines or trailing folio lines together!
                 emit_txt = ltxt + (" " if not ltxt.endswith((" ", "-")) else "")
@@ -505,7 +530,7 @@ def _stamp_htmlbox_with_exact_unicode(
                 last_xref = contents[-1]
                 raw_stream = doc.xref_stream(last_xref)
                 wrapped = (
-                    f"/Span <</ActualText <{_pdf_utf16be_hex(emit_txt)}>>> BDC\n".encode("ascii")
+                    f"/Span <</ActualText <{_pdf_utf16be_hex(chunk_txt)}>>> BDC\n".encode("ascii")
                     + raw_stream
                     + b"\nEMC\n"
                 )
@@ -1293,7 +1318,7 @@ def _draw_line_safe(
                     css,
                     text,
                     scale_low=min_line_scale,
-                    floor_pt=max(8.0, float(font_size) * min_line_scale),
+                    floor_pt=max(4.5, float(font_size) * min_line_scale * 0.85),
                     target_lang=target_lang,
                     archive=archive,
                 ):
@@ -1412,7 +1437,7 @@ def _render_region_as_html_paragraphs(
     spacing_pt: List[float] = []
     for i in range(len(paras)):
         if source_paragraphs and len(source_paragraphs) == len(paras):
-            spacing_pt.append(max(4.0 if i > 0 else 0.0, float(source_paragraphs[i].get("space_before_pt", 0.0) or 0.0)))
+            spacing_pt.append(max(0.0, float(source_paragraphs[i].get("space_before_pt", 0.0) or 0.0)))
         else:
             spacing_pt.append(0.0)
     fs = max(float(s_min), min(96.0, float(font_size)))  # keep large titles large
