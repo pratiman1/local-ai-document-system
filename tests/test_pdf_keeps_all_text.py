@@ -9,7 +9,7 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-from exporters.layout_math import reconstruct_pdf_deterministic
+from exporters.layout_math import _htmlbox_font, reconstruct_pdf_deterministic
 from exporters.universal_exact_exporter import export_exact_pdf_copy, find_pages_missing_text
 from services.book_quality_state import mark_pdf_problems, summarize_book_quality
 
@@ -145,3 +145,25 @@ def test_saved_book_records_the_state_of_its_pdf(tmp_path):
     assert json.loads(draft.read_text(encoding="utf-8"))["step_human_polished"] is False
     scope["_record_pdf_state_in_draft"](draft, {"missing_text_pages": []})
     assert json.loads(draft.read_text(encoding="utf-8")) == {"step_human_polished": True, "pages": [{"page_number": 1}]}
+
+
+URDU = "سچ کی تلاش کرنے والے کو پہلے صبر سیکھنا چاہیے، کیونکہ ہر جواب دیر سے آتا ہے۔"
+HAS_NASTALIQ = _htmlbox_font("urd")[2] is not None
+
+
+@pytest.mark.skipif(not HAS_NASTALIQ, reason="the Nastaliq font is not installed")
+@pytest.mark.parametrize("height, too_small", [(200, []), (40, []), (25, [1])])
+def test_urdu_shrunk_until_hardly_readable_is_reported(height, too_small):
+    doc = pymupdf.open()
+    doc.new_page(width=420, height=595)
+    regions = [
+        {"region_id": "a", "bbox": [50, 112, 370, 112 + height], "text": SOURCE, "font_size": 11.0},
+        {"region_id": "b", "bbox": [50, 113 + height, 370, 160 + height], "text": SOURCE, "font_size": 11.0},
+    ]
+    result = reconstruct_pdf_deterministic(
+        doc.tobytes(),
+        [{"page_number": 1, "width": 420, "height": 595, "graphics": [], "text_regions": regions}],
+        {"a": " ".join([URDU] * 4), "b": URDU},
+        target_lang="urd",
+    )
+    assert result["very_small_type_pages"] == too_small

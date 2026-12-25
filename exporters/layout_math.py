@@ -265,6 +265,7 @@ def _stamp_htmlbox_with_exact_unicode(
     first_line_indent_pt: float = 0.0,
     target_lang: str = "hin",
     archive: Optional["pymupdf.Archive"] = None,
+    scales: Optional[List[float]] = None,
 ) -> bool:
     """
     Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL typography via MuPDF `insert_htmlbox`
@@ -311,6 +312,8 @@ def _stamp_htmlbox_with_exact_unicode(
             _rec_inc("exporters.layout_math", "scratch_line_boxes", _ld_exc, severity="debug")
 
         svg_str = sp.get_svg_image(text_as_path=True)
+        if scales is not None:
+            scales.append(float(rc[1]))
     except Exception:
         return False
     finally:
@@ -1297,6 +1300,15 @@ def map_source_indents_em(
 
 # Smaller than anyone can read. Text drawn this small is reported, so that a person corrects the page.
 LAST_RESORT_FONT_SIZE = 1.0
+# Nastaliq stacks its letters on a slant, so it stops being readable sooner than other scripts.
+MIN_READABLE_NASTALIQ_SIZE = 7.0
+
+
+def _shrunk_too_small(size: float, original_size: float, target_lang: str) -> bool:
+    """True when Urdu had to be shrunk until it can hardly be read."""
+    if (target_lang or "").strip().lower().split("_")[0].split("-")[0] not in ("urd", "ur"):
+        return False
+    return size < min(MIN_READABLE_NASTALIQ_SIZE, 0.9 * original_size)
 
 
 def _render_region_as_html_paragraphs(
@@ -1312,6 +1324,7 @@ def _render_region_as_html_paragraphs(
     alignment: str,
     s_min: float = 6.0,
     line_height: Optional[float] = None,
+    drawn_sizes: Optional[List[float]] = None,
 ) -> bool:
     """
     Draws a whole region as real HTML paragraphs via HarfBuzz-shaped `insert_htmlbox`, preserving
@@ -1387,6 +1400,7 @@ def _render_region_as_html_paragraphs(
     html_body = f'<div dir="{"rtl" if rtl else "ltr"}">' + "".join(parts) + "</div>"
     plain_joined = "\n".join(paras)
     needs_unicode_overlay = any(ord(ch) >= 128 for ch in plain_joined)
+    scales: List[float] = []
     if needs_unicode_overlay:
         first_ind_pt = (indents[0] * fs) if indents else 0.0
         if _stamp_htmlbox_with_exact_unicode(
@@ -1399,7 +1413,10 @@ def _render_region_as_html_paragraphs(
             first_line_indent_pt=first_ind_pt,
             target_lang=target_lang,
             archive=archive,
+            scales=scales,
         ):
+            if drawn_sizes is not None:
+                drawn_sizes.append(fs * scales[-1])
             return True
     try:
         rc = page.insert_htmlbox(
@@ -1411,7 +1428,10 @@ def _render_region_as_html_paragraphs(
         )
     except Exception:
         return False
-    return isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0
+    drawn = isinstance(rc, tuple) and len(rc) >= 2 and float(rc[0]) >= 0.0 and float(rc[1]) > 0.0
+    if drawn and drawn_sizes is not None:
+        drawn_sizes.append(fs * float(rc[1]))
+    return drawn
 
 
 def solve_text_fit_3tier(
@@ -1824,6 +1844,7 @@ def _reconstruct_pages_on_doc(
                 if reg.get("is_index"):  # already divided into columns that fit
                     roomy_y1 = rb[3]
                 wide_x0, wide_x1 = _room_beside(page, reg, ordered_regions, obstacles, rtl)
+                sizes: List[float] = []
                 if _render_region_as_html_paragraphs(
                     page,
                     [wide_x0, rb[1], wide_x1, roomy_y1],
@@ -1836,7 +1857,10 @@ def _reconstruct_pages_on_doc(
                     alignment=str(reg.get("alignment", "left")),
                     s_min=min(s_min, 0.95 * float(reg["font_size"])) if reg.get("is_index") else s_min,
                     line_height=reg.get("line_height"),
+                    drawn_sizes=sizes,
                 ):
+                    if _shrunk_too_small(sizes[-1], float(reg.get("font_size", 11.0)), target_lang):
+                        very_small_type_pages.add(p_num)
                     paragraph_mode_regions += 1
                     continue
             t_paras = [pp for pp in (t_text or "").splitlines() if pp.strip()]
@@ -1892,6 +1916,7 @@ def _reconstruct_pages_on_doc(
                 exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
                 expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
                 # Very small type is the last resort: it can still be found and corrected, a dropped line cannot.
+                sizes = []
                 drawn_at = next(
                     (
                         smallest
@@ -1907,12 +1932,15 @@ def _reconstruct_pages_on_doc(
                             target_lang=target_lang,
                             alignment=str(reg.get("alignment", "left")),
                             s_min=smallest,
+                            drawn_sizes=sizes,
                         )
                     ),
                     None,
                 )
                 if drawn_at is not None:
-                    if drawn_at == LAST_RESORT_FONT_SIZE:
+                    if drawn_at == LAST_RESORT_FONT_SIZE or _shrunk_too_small(
+                        sizes[-1], float(reg.get("font_size", 11.0)), target_lang
+                    ):
                         very_small_type_pages.add(p_num)
                     paragraph_mode_regions += 1
                     continue
@@ -1923,6 +1951,8 @@ def _reconstruct_pages_on_doc(
                     "region_id": rid,
                 }
                 all_placed_lines.append(ln_record)
+                if _shrunk_too_small(float(ln["font_size"]), float(reg.get("font_size", 11.0)), target_lang):
+                    very_small_type_pages.add(p_num)
                 _draw_line_safe(
                     page,
                     ln["text"],
