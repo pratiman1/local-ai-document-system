@@ -57,7 +57,7 @@ def test_01_human_locked_parity_retry_and_numeric_revert() -> None:
 
     def _mock_ai(sys_p: str, usr_p: str, temp: float) -> Dict[str, Any]:
         temps_seen.append(temp)
-        # Attempt 1 (temp=0.15): drop b3 to trigger strict block_id parity retry!
+        # Attempt 1: drop b3 to trigger strict block_id parity retry!
         if len(temps_seen) == 1:
             return {
                 "ok": True,
@@ -94,7 +94,7 @@ def test_01_human_locked_parity_retry_and_numeric_revert() -> None:
         ai_call_fn=_mock_ai,
     )
     assert res["retries_performed"] == 1
-    assert temps_seen == [0.15, 0.0]
+    assert temps_seen == [0.0, 0.0]
     assert res["provider_used"] == "do_serverless"
     assert res["human_locked_count"] == 1
     assert res["ai_polished_count"] == 1

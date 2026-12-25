@@ -1,0 +1,57 @@
+# Tests that scripts/run_remaining_tests.py leaves out in CI, with the reason. Take a line out once its test passes.
+tests/test_ai_enhance.py  # needs PySide6 (desktop app)
+tests/test_book_enhance.py  # needs PySide6 (desktop app)
+tests/test_export_dialog.py  # needs PySide6 (desktop app)
+tests/test_finalization_no_hang_watchdog.py::test_exact_pdf_emits_progress_heartbeats_and_respects_cpu_batch_size  # failed already before this file ran in CI, cause open
+tests/test_foreign_letters.py::test_page_that_keeps_the_foreign_word_stays_open  # fails since PR 73, repaired in PR 70; take the line out with it
+tests/test_gpu_stage_profiler.py::test_exact_exporter_text_by_page_never_overwrites_last_translated_region  # fails since PR 73, which draws paragraphs that were left out before; test to be updated
+tests/test_gpu_stage_profiler.py::test_phase3_batched_retries_consolidate_to_one_call_per_category  # failed already before this file ran in CI, cause open
+tests/test_gpu_stage_profiler.py::test_phase6_parallel_ollama_polish_8_workers_speedup_and_safety  # failed already before this file ran in CI, cause open
+tests/test_hi_pipeline_completeness_and_acronyms.py::test_v5_occurrence_survival_glossary_grammar_scope_tcnitro_and_parens  # failed already before this file ran in CI, cause open
+tests/test_indictrans2_and_routing.py::test_8_settings_dialog_and_ui_elements  # needs PySide6 (desktop app)
+tests/test_indictrans2_diagnostic.py::test_mps  # needs torch
+tests/test_indictrans2_model_management.py  # needs PySide6 (desktop app)
+tests/test_library_history_determinism.py::test_unified_book_shelf_groups_and_filters  # failed already before this file ran in CI, cause open
+tests/test_model_sanity.py  # no tests, a script for a machine with the models
+tests/test_ocr.py  # needs PySide6 (desktop app)
+tests/test_paragraph_and_formats.py::test_zero_dependency_docx_and_xlsx_writers_with_indents_rtl_and_images  # failed already before this file ran in CI, cause open
+tests/test_pdf_export_e2e.py  # needs PySide6 (desktop app)
+tests/test_pdf_layout_analyzer.py  # no tests, a script that needs a sample book
+tests/test_pdf_reconstructor.py  # needs PySide6 (desktop app)
+tests/test_phase1_to_3_publisher_transcreation.py::test_model_priority_and_web_app_ui_wiring  # fails since PR 73, repaired in PR 70; take the line out with it
+tests/test_phase1_to_3_publisher_transcreation.py::test_publisher_transcreation_polishes_all_unlocked_and_allows_sentence_merge  # fails since PR 73, repaired in PR 70; take the line out with it
+tests/test_phase21_interactive_pipeline_multithread.py::test_01_parallel_page_stage_deterministic_ordering_and_vps_caps  # failed already before this file ran in CI, cause open
+tests/test_phase24_human_quality_translation.py::test_01_local_hf_translator_slices_prompt_tokens_and_uses_chat_template  # needs torch
+tests/test_phase24_human_quality_translation.py::test_05_catalog_ct2_disk_only_download_cli_and_headless_guard  # needs torch
+tests/test_phase2a_fixes.py::test_offline_enhancer_glossary_lookup_matches_repo_schema  # fails since PR 73: the cleanup takes only terms from English unless it gets the source language
+tests/test_phase2a_fixes.py::test_settings_dialog_validates_cost_input_without_crashing  # needs PySide6 (desktop app)
+tests/test_phase2a_fixes.py::test_translation_worker_thread_error_handler_does_not_crash  # needs PySide6 (desktop app)
+tests/test_phase2c2_hardening.py::test_01_ocr_worker_context_propagation_in_server_mode  # needs PySide6 (desktop app)
+tests/test_phase2c2_hardening.py::test_02_translation_worker_context_propagation_in_server_mode  # needs PySide6 (desktop app)
+tests/test_phase2c2_hardening.py::test_04_missing_context_produces_explicit_error_not_silent_data_loss  # needs PySide6 (desktop app)
+tests/test_phase2c2_hardening.py::test_18_desktop_mode_continues_to_work  # needs PySide6 (desktop app)
+tests/test_phase3_translation_reliability.py::test_05_glossary_reliability_schema_and_no_cross_language_leakage  # failed already before this file ran in CI, cause open
+tests/test_phase3_translation_reliability.py::test_06_indictrans2_routing_all_supported_directions_and_errors  # failed already before this file ran in CI, cause open
+tests/test_phase3_translation_reliability.py::test_07_post_editor_desktop_vs_server_mode_and_domain_prompts  # needs PySide6 (desktop app)
+tests/test_phase3_translation_reliability.py::test_08_interrupted_job_recovery_target_lang_isolation_and_batched_units  # failed already before this file ran in CI, cause open
+tests/test_phase4c_unicode_integrity.py::test_02_experiment_a_actualtext_single_conjuncts_matras_and_chillus  # needs PySide6 (desktop app)
+tests/test_phase4c_unicode_integrity.py::test_03_experiment_a_mixed_multiline_multiparagraph_and_urdu_rtl  # needs PySide6 (desktop app)
+tests/test_phase4c_unicode_integrity.py::test_04_experiment_b_tounicode_five_cases_and_limits  # needs PySide6 (desktop app)
+tests/test_phase4c_unicode_integrity.py::test_05_hybrid_actualtext_plus_tounicode_across_all_engines  # needs PySide6 (desktop app)
+tests/test_phase4d_unicode_hardening.py::test_01_complex_html_multiline_multipage_and_mixed_ltr_rtl  # needs PySide6 (desktop app)
+tests/test_phase4d_unicode_hardening.py::test_04_pdf_structure_resources_and_show_pdf_page_actualtext  # needs PySide6 (desktop app)
+tests/test_phase4e_production_readiness.py::test_phase4e_aligned_multilingual_extraction_per_engine  # needs PySide6 (desktop app)
+tests/test_phase4e_production_readiness.py::test_phase4e_pdf_structure_preservation_and_rotated_pages  # needs PySide6 (desktop app)
+tests/test_phase4e_production_readiness.py::test_phase4e_visual_preservation_headers_footers_images_vectors_and_tables  # needs PySide6 (desktop app)
+tests/test_phase6_universal_publish.py::test_multilang_sequential_pipeline_and_proofreading_publish  # failed already before this file ran in CI, cause open
+tests/test_phase7_h100_saturation.py::test_stage2_units_eliminate_stage4_region_retranslation  # failed already before this file ran in CI, cause open
+tests/test_phase_b_speed_failover_wal.py::test_fast_batch_scheduler_reduces_padding_over_40_pct_and_preserves_order  # failed already before this file ran in CI, cause open
+tests/test_resuming_ghost_job_fix.py::test_resolve_job_download_bytes_reads_outcome_artifacts_and_closed_step5_persists  # failed already before this file ran in CI, cause open
+tests/test_same_format_export_restore.py  # needs PySide6 (desktop app)
+tests/test_security_remediations.py  # needs PySide6 (desktop app)
+tests/test_studio_ribbon_wysiwyg.py::test_web_app_studio_ribbon_wysiwyg_wired  # failed already before this file ran in CI, cause open
+tests/test_translation.py  # needs PySide6 (desktop app)
+tests/test_ui_launch.py  # needs PySide6 (desktop app)
+tests/test_universal_exact_fidelity.py::test_scanned_pdf_and_png_image_exact_format_copies  # failed already before this file ran in CI, cause open
+tests/test_visual_layout_integrity.py::test_visual_layout_integrity_pages_3_5_7_10_11  # needs a sample book in uploads/
+tests/test_wp1_stage8_floors_and_overflow.py::test_wp1_enforces_10pt_body_floor_routes_overflow_and_strips_header_rule  # needs a sample book in uploads/

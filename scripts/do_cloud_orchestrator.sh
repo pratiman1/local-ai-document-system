@@ -101,7 +101,7 @@ cmd_bootstrap() {
   log_info "Bootstrapping Ubuntu host for DigitalOcean Cloud Orchestration..."
   run_cmd apt-get update -y
   run_cmd apt-get install -y \
-    curl jq sqlite3 ufw fail2ban s3cmd nginx certbot python3-certbot-nginx \
+    poppler-utils curl jq sqlite3 ufw fail2ban s3cmd nginx certbot python3-certbot-nginx \
     fonts-noto-core fonts-noto-extra fonts-noto-ui-core \
     fonts-lohit-deva fonts-lohit-mlym fonts-lohit-taml fonts-lohit-telu \
     fonts-lohit-knda fonts-lohit-beng-bengali fonts-lohit-gujr fonts-lohit-guru fonts-lohit-orya \
