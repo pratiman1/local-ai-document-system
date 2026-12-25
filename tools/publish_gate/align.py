@@ -13,6 +13,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .languages import gate_language
+
 ALIGN_MIN_COSINE = 0.55          # provisional, see module docstring
 _SRC_SKIP = -0.20
 _TGT_SKIP = -0.10
@@ -23,7 +25,6 @@ _ABBREV = (
     "Ph.D", "Ph.M", "M.S.W", "LL.D", "U.S", "U.K", "i.e", "e.g", "Lt", "Gov", "Co", "Inc", "Ltd", "pp", "ed",
 )
 _EN_END = re.compile(r"(?<=[.!?])[\"\u201d\u2019')\]]*\s+(?=[\"\u201c\u2018'(\[]*[A-Z0-9])")
-_HI_END = re.compile(r"(?<=[\u0964\u0965?!])[\"\u201d\u2019')\]]*\s+")
 TERMINAL_RE = re.compile(r"[\u0964\u0965.?!][\"\u201d\u2019')\]]*\s*$")
 
 
@@ -48,11 +49,20 @@ def split_sentences_en(text: str) -> List[str]:
 
 
 def split_sentences_hi(text: str) -> List[str]:
+    return split_sentences(text, "hin")
+
+
+def split_sentences(text: str, target_lang: str) -> List[str]:
+    """Sentences of the translated text, divided at the marks of its language."""
+    lang = gate_language(target_lang)
+    # These languages have their own sentence mark, so a full stop there is an abbreviation or a number.
+    marks = lang.strong_ends() if lang.code in ("hin", "ben", "asm", "urd") else lang.ends
+    end = re.compile(rf"(?<=[{re.escape(marks)}])[\"\u201d\u2019')\]\u00bb]*\s+")
     text = " ".join(unicodedata.normalize("NFC", text).split())
     if not text:
         return []
     out, start = [], 0
-    for m in _HI_END.finditer(text):
+    for m in end.finditer(text):
         out.append(text[start:m.end()].strip())
         start = m.end()
     tail = text[start:].strip()
@@ -155,15 +165,18 @@ def align(src: List[str], tgt: List[str], embed_fn: Callable[[List[str]], np.nda
     }
 
 
-def fragments(src: List[str], tgt: List[str], result: Dict[str, Any]) -> List[Dict[str, Any]]:
+def fragments(
+    src: List[str], tgt: List[str], result: Dict[str, Any], target_lang: str = "hin"
+) -> List[Dict[str, Any]]:
     """Target sentences with no terminal mark whose aligned source sentence is complete."""
     frag: List[Dict[str, Any]] = []
+    terminal = gate_language(target_lang).terminal()
     tgt_to_src: Dict[int, List[int]] = {}
     for p in result["pairs"] + result.get("weak_pairs", []):
         for t in p["tgt"]:
             tgt_to_src.setdefault(t, []).extend(p["src"])
     for t_idx, t_text in enumerate(tgt):
-        if TERMINAL_RE.search(t_text) or len(t_text.split()) <= 6:
+        if terminal.search(t_text) or len(t_text.split()) <= 6:
             continue
         srcs = tgt_to_src.get(t_idx, [])
         src_complete = (not srcs) or all(TERMINAL_RE.search(src[s]) for s in srcs)

@@ -121,6 +121,7 @@ def evaluate_publish_gates_for_export(
             embed_fn=embed_fn,
             bible=loaded_bible,
             run_g11=run_g11,
+            target_lang=target_lang,
         )
     finally:
         if prev_offline is None:

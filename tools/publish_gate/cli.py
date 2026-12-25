@@ -1,4 +1,4 @@
-"""CLI: python -m tools.publish_gate --source EN.pdf --output HI.pdf --bible bible.json --report out/gate_report.json"""
+"""CLI: python -m tools.publish_gate --source EN.pdf --output HI.pdf --lang hin --bible bible.json --report out/gate_report.json"""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ def main(argv=None) -> int:
     ap.add_argument("--docx")
     ap.add_argument("--epub")
     ap.add_argument("--bible")
+    ap.add_argument("--lang", default="hin", help="target language code, for example urd or tam")
     ap.add_argument("--report", required=True)
     ap.add_argument("--skip-g11", action="store_true", help="Skip nested pytest G11 check during fast inner test runs")
     a = ap.parse_args(argv)
@@ -39,7 +40,7 @@ def main(argv=None) -> int:
     if a.bible:
         bible = json.loads(Path(a.bible).read_text(encoding="utf-8"))
         extra = set(bible.get("keep_latin", []))
-    rep = run_all(a.source, a.output, extra, bible=bible, run_g11=not a.skip_g11)
+    rep = run_all(a.source, a.output, extra, bible=bible, run_g11=not a.skip_g11, target_lang=a.lang)
     if a.docx or a.epub:
         rep["notes"] = "DOCX/EPUB inputs accepted but not scored yet (pending WP4)"
     out = Path(a.report)

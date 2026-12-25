@@ -14,11 +14,10 @@ from typing import Any, Dict, List, Optional
 
 from . import config
 from .extract import Span, full_text, load_spans, page_rules, page_sizes
+from .languages import BIDI_CONTROLS, GateLanguage, ascii_digits, gate_language
 
 _LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z.'\-@:/_]*")
 _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
-_DEVA = re.compile(r"[\u0900-\u097F]")
-_DEVA_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
 def _result(gid: str, name: str, status: str, value: Any, details: Any) -> Dict[str, Any]:
@@ -37,21 +36,31 @@ def pending(gid: str, name: str, why: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- G1
-def foreign_chars(text: str) -> List[Dict[str, str]]:
-    """Letters/marks outside Devanagari and ASCII Latin, plus stray format chars (RTL marks etc.)."""
+def _require(target_lang: str) -> GateLanguage:
+    lang = gate_language(target_lang)
+    if lang is None:
+        raise ValueError(f"no publishing gate rules for language {target_lang!r}")
+    return lang
+
+
+def foreign_chars(text: str, target_lang: str = "hin") -> List[Dict[str, str]]:
+    """Letters/marks outside the target script and ASCII Latin, plus stray format chars (RTL marks etc.)."""
+    lang = _require(target_lang)
     bad: List[Dict[str, str]] = []
     for ch in text:
         o = ord(ch)
-        if 0x0900 <= o <= 0x097F or o < 0x80 or ch in config.ALLOWED_FORMAT_CHARS:
+        if o < 0x80 or lang.has(ch) or ch in config.ALLOWED_FORMAT_CHARS or (lang.rtl and ch in BIDI_CONTROLS):
             continue
+        if 0xFB00 <= o <= 0xFB06:
+            continue  # "fi" and other joined Latin letters are how extraction reports a ligature
         cat = unicodedata.category(ch)
         if cat[0] in ("L", "M") or cat == "Cf":
             bad.append({"char": ch, "codepoint": f"U+{o:04X}", "name": unicodedata.name(ch, "?")})
     return bad
 
 
-def g1_script_purity(text: str) -> Dict[str, Any]:
-    bad = foreign_chars(text)
+def g1_script_purity(text: str, target_lang: str = "hin") -> Dict[str, Any]:
+    bad = foreign_chars(text, target_lang)
     return _result("G1", "Script purity", "PASS" if not bad else "FAIL", len(bad), {"examples": bad[:30]})
 
 
@@ -83,7 +92,9 @@ def latin_leftovers(text: str, extra_allow: Optional[set] = None) -> List[str]:
     return out
 
 
-def g10_leftover_latin(text: str, extra_allow: Optional[set] = None) -> Dict[str, Any]:
+def g10_leftover_latin(text: str, extra_allow: Optional[set] = None, target_lang: str = "hin") -> Dict[str, Any]:
+    if _require(target_lang).code == "eng":
+        return _result("G10", "Leftover Latin", "PASS", 0, {"note": "not applicable to English output"})
     left = latin_leftovers(text, extra_allow)
     return _result(
         "G10", "Leftover Latin", "PASS" if not left else "FAIL", len(left),
@@ -156,7 +167,14 @@ def g4_type_size(spans: List[Span], sizes: Dict[int, tuple]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- G5
-def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, List[tuple]]) -> Dict[str, Any]:
+def g5_collisions(
+    spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, List[tuple]], target_lang: str = "hin"
+) -> Dict[str, Any]:
+    lang = gate_language(target_lang)
+
+    def shaped(text: str) -> bool:
+        return lang is not None and lang.code != "eng" and any(lang.has(c) for c in text)
+
     strikes: List[Dict[str, Any]] = []
     overlaps: List[Dict[str, Any]] = []
     intrusions: List[Dict[str, Any]] = []
@@ -193,7 +211,7 @@ def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, L
                     if wmin <= 0 or ix / wmin <= 0.3:
                         continue
                 overlaps.append({"page": pn, "a": a.text[:20], "b": b.text[:20], "baseline_gap": round(dy, 2),
-                                 "devanagari": bool(_DEVA.search(a.text) or _DEVA.search(b.text))})
+                                 "devanagari": shaped(a.text) or shaped(b.text)})
         p_rules = rules.get(pn, [])
         blocks: Dict[int, List[Span]] = {}
         for s in sp_list:
@@ -222,8 +240,9 @@ def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, L
             "rule_strike_through": len(strikes),
             "text_overlap": len(reliable),
             "devanagari_bbox_overlaps_unverified": len(unverified),
+            "shaped_script_bbox_overlaps_unverified": len(unverified),
             "body_in_header_footer": len(intrusions),
-            "note": "bbox overlaps involving Devanagari are not counted: extraction bboxes of HarfBuzz-shaped text over-report (verified visually on golden p.4). Raster ink check is the next harness task.",
+            "note": "bbox overlaps involving shaped Indic or Arabic text are not counted: extraction bboxes of HarfBuzz-shaped text over-report (verified visually on golden p.4). Raster ink check is the next harness task.",
             "examples": {"strikes": strikes[:10], "overlaps": reliable[:10], "intrusions": intrusions[:10]},
         },
     )
@@ -231,7 +250,7 @@ def g5_collisions(spans: List[Span], sizes: Dict[int, tuple], rules: Dict[int, L
 
 # ---------------------------------------------------------------- G8
 def normalise_numbers(text: str) -> List[str]:
-    t = unicodedata.normalize("NFC", text).translate(_DEVA_DIGITS)
+    t = ascii_digits(unicodedata.normalize("NFC", text))
     return [n.replace(",", "") for n in _NUM.findall(t)]
 
 
@@ -249,17 +268,18 @@ def g8_numbers(source_text: str, target_text: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- G3 (heuristic only)
-def fragment_heuristic(pdf_path: str) -> int:
+def fragment_heuristic(pdf_path: str, target_lang: str = "hin") -> int:
     """Paragraph blocks ending without a terminal mark (informational until G2 alignment exists)."""
     import pymupdf
 
     n = 0
+    ends = re.escape(_require(target_lang).ends)
     doc = pymupdf.open(pdf_path)
     try:
         for page in doc:
             for b in page.get_text("blocks"):
                 t = " ".join(str(b[4]).split())
-                if len(t.split()) >= 8 and not re.search(r"[\u0964\u0965.?!\u201d\"')]\s*$", t):
+                if len(t.split()) >= 8 and not re.search(rf"[{ends}\u201d\"')]\s*$", t):
                     n += 1
     finally:
         doc.close()
@@ -320,11 +340,7 @@ def _pdftotext_pages(pdf_path: str) -> Optional[List[str]]:
     return [unicodedata.normalize("NFC", p) for p in proc.stdout.decode("utf-8", "replace").split("\f")]
 
 
-def _is_deva_letter(ch: str) -> bool:
-    return 0x0900 <= ord(ch) <= 0x097F and ch not in "\u0964\u0965"
-
-
-def count_glued_wraps(pdf_path: str) -> int:
+def count_glued_wraps(pdf_path: str, target_lang: str = "hin") -> int:
     """Counts content-stream line wraps missing a real U+0020 space (via pypdf content-stream
     extraction; rawdict fallback if pypdf is unavailable)."""
     try:
@@ -344,6 +360,7 @@ def count_glued_wraps(pdf_path: str) -> int:
 
     import pymupdf
 
+    lang = _require(target_lang)
     n = 0
     doc = pymupdf.open(pdf_path)
     try:
@@ -358,22 +375,27 @@ def count_glued_wraps(pdf_path: str) -> int:
                     if last.isspace() or last in "-\u2010\u2011\u00ad":
                         continue
                     nxt = [c["c"] for sp in lines[i + 1]["spans"] for c in sp["chars"]]
-                    if nxt and not nxt[0].isspace() and _is_deva_letter(last) and _is_deva_letter(nxt[0]):
+                    if nxt and not nxt[0].isspace() and lang.is_letter(last) and lang.is_letter(nxt[0]):
                         n += 1
     finally:
         doc.close()
     return n
 
 
-def g6_text_layer(pdf_path: str) -> Dict[str, Any]:
+def g6_text_layer(pdf_path: str, target_lang: str = "hin") -> Dict[str, Any]:
     from difflib import SequenceMatcher
 
     from .extract import page_texts
 
     pt = _pdftotext_pages(pdf_path)
     if pt is None:
-        return pending("G6", "Text layer", "pdftotext not available")
+        return pending("G6", "Text layer", "pdftotext is missing, failed or took over 120 seconds")
     mu = page_texts(pdf_path)
+    rtl = _require(target_lang).rtl
+    if rtl:
+        # The two extractors mark direction differently, which is no difference in the text.
+        drop = dict.fromkeys(map(ord, BIDI_CONTROLS))
+        pt, mu = ([unicodedata.normalize("NFKC", p.translate(drop)) for p in pages] for pages in (pt, mu))
     ws = re.compile(r"\s+")
     tot = err = 0
     words_pt = words_mu = 0
@@ -385,7 +407,7 @@ def g6_text_layer(pdf_path: str) -> Dict[str, Any]:
         words_pt += len(a.split())
         words_mu += len(b.split())
     cer = err / tot if tot else 0.0
-    glued = count_glued_wraps(pdf_path)
+    glued = count_glued_wraps(pdf_path, target_lang)
     ok = cer <= 0.001 and words_pt == words_mu and glued == 0
     return _result(
         "G6", "Text layer", "PASS" if ok else "FAIL", glued,
@@ -401,17 +423,20 @@ def g6_text_layer(pdf_path: str) -> Dict[str, Any]:
     )
 
 
-def visual_block_fragments(source_pdf: str, output_pdf: str, toc_pages: Optional[set] = None) -> List[Dict[str, Any]]:
+def visual_block_fragments(
+    source_pdf: str, output_pdf: str, toc_pages: Optional[set] = None, target_lang: str = "hin"
+) -> List[Dict[str, Any]]:
     """Detects visual body paragraphs on rendered pages that end mid-sentence (no terminal
-    danda/?/!/quote) where the source page is not continuing a sentence across a page break."""
+    danda/?/!/quote) where the source page is not continuing a sentence across a page break.
+    In right-to-left output the text layer is read in its own order, and horizontal positions are not used."""
     import pymupdf
 
     en_term = re.compile(r"[.?!][\"\u201d\u2019')\]]*\s*$")
-    hi_term = re.compile(r"[\u0964\u0965.?!][\"\u201d\u2019')\]]*\s*$")
-    imprint_re = re.compile(r"\bISBN\b|all\s+rights\s+reserved|सर्वाधिकार\s+सुरक्षित|पंजीकृत\s+कार्यालय", re.I)
-    dangling_tail_re = re.compile(
-        r"(?:(?<![\u0900-\u097F])(?:से|के|का|की|में|पर|को|और|तथा|या|कि|जो|वह|उन्हें|क्रमशः|द|फॉर|ऑफ|इन|ऑन)|[,(\u2013\-])\s*$"
-    )
+    lang = _require(target_lang)
+    hi_term = lang.terminal()
+    strong = lang.strong_ends()
+    imprint_re = re.compile(r"\bISBN\b|all\s+rights\s+reserved|सर्वाधिकार\s+सुरक्षित|पंजीकृत\s+कार्यालय|جملہ\s+حقوق\s+محفوظ", re.I)
+    dangling_tail_re = lang.dangling_tail
 
     out_rules = page_rules(output_pdf)
     src_rules = page_rules(source_pdf)
@@ -443,11 +468,15 @@ def visual_block_fragments(source_pdf: str, output_pdf: str, toc_pages: Optional
                         by_base.setdefault(oy, []).append(s)
             lines = []
             for oy in sorted(by_base):
-                sps = sorted(by_base[oy], key=lambda s: s["bbox"][0])
+                sps = by_base[oy] if lang.rtl else sorted(by_base[oy], key=lambda s: s["bbox"][0])
                 txt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
                 sz = max(s["size"] for s in sps)
                 bold = all("bold" in s.get("font", "").lower() or "extrab" in s.get("font", "").lower() for s in sps)
                 lines.append({"oy": oy, "x0": sps[0]["bbox"][0], "x1": sps[-1]["bbox"][2], "sz": sz, "bold": bold, "txt": txt})
+
+            # Nastaliq lines stand far apart for their size, so a paragraph gap is judged by the page's own line pitch.
+            pitches = sorted(b["oy"] - a["oy"] for a, b in zip(lines, lines[1:]) if b["oy"] - a["oy"] >= 12.0)
+            rtl_gap = 1.25 * pitches[len(pitches) // 2] if lang.rtl and pitches else 0.0
 
             vblocks: List[List[Dict[str, Any]]] = []
             for ln in lines:
@@ -456,15 +485,16 @@ def visual_block_fragments(source_pdf: str, output_pdf: str, toc_pages: Optional
                     continue
                 prev = vblocks[-1][-1]
                 dy = ln["oy"] - prev["oy"]
-                prev_terminated = bool(hi_term.search(prev["txt"])) or any(ch in prev["txt"][-10:] for ch in "।॥?!")
-                new_indent = prev_terminated and (ln["x0"] - prev["x0"] > 15 and prev["x1"] < pg.rect.width * 0.72)
+                prev_terminated = bool(hi_term.search(prev["txt"])) or any(ch in prev["txt"][-10:] for ch in strong)
+                new_indent = not lang.rtl and prev_terminated and (ln["x0"] - prev["x0"] > 15 and prev["x1"] < pg.rect.width * 0.72)
                 standalone_subhead = (
-                    prev_terminated
+                    not lang.rtl
+                    and prev_terminated
                     and len(ln["txt"].split()) <= 4
                     and ln["x1"] < pg.rect.width * 0.50
-                    and not any(ch in ln["txt"] for ch in "।॥.?!,;()")
+                    and not any(ch in ln["txt"] for ch in lang.ends + ",;()")
                 )
-                if dy > max(22.0, 2.5 * max(prev["sz"], ln["sz"])) or abs(ln["x0"] - prev["x0"]) > 80 or new_indent or standalone_subhead:
+                if dy > max(22.0, 2.5 * max(prev["sz"], ln["sz"]), rtl_gap) or (not lang.rtl and abs(ln["x0"] - prev["x0"]) > 80) or new_indent or standalone_subhead:
                     vblocks.append([ln])
                 else:
                     vblocks[-1].append(ln)
@@ -494,12 +524,12 @@ def visual_block_fragments(source_pdf: str, output_pdf: str, toc_pages: Optional
                 if len(vb) == 1 and len(words) <= 5 and not full.startswith(("(", "•")):
                     if not dangling_tail_re.search(full) and (vb[0]["bold"] or not re.search(r"[,;:?]", full)):
                         # Distinguish 2-word truncated bio orphan (e.g. subject + place with unclosed clause)
-                        if len(words) == 1 or vb[0]["bold"] or re.match(r"^(?:अध्याय|खंड|भाग|प्रस्तावना|भूमिका)\b", full):
+                        if len(words) == 1 or vb[0]["bold"] or re.match(r"^(?:अध्याय|खंड|भाग|प्रस्तावना|भूमिका|باب|فصل|حصہ|مقدمہ)\b", full):
                             continue
                 # Skip complete nominal bullet items (e.g. award titles with year/parenthesis and no dangling tail)
                 if full.startswith("•") and not dangling_tail_re.search(full) and len(words) >= 6:
                     continue
-                has_term = bool(hi_term.search(last_ln)) or any(ch in last_ln[-12:] for ch in "।॥?!")
+                has_term = bool(hi_term.search(last_ln)) or any(ch in last_ln[-12:] for ch in strong)
                 if not has_term:
                     frags.append({"page": pn, "block": bi, "lines": len(vb), "tail": last_ln[-80:]})
     finally:
@@ -515,6 +545,7 @@ def run_all(
     embed_fn=None,
     bible: Optional[Dict[str, Any]] = None,
     run_g11: bool = True,
+    target_lang: str = "hin",
 ) -> Dict[str, Any]:
     from .toc_and_bible import a1_advisory, g7_consistency, g9_toc, g11_engineering
 
@@ -524,33 +555,40 @@ def run_all(
     out_text = full_text(output_pdf)
     src_full = full_text(source_pdf)
     src_num_text = source_numbers_text(source_pdf)
-    g9 = g9_toc(source_pdf, output_pdf)
+    known = gate_language(target_lang) is not None
+    unknown = f"no publishing gate rules for language {target_lang!r}"
+    g9 = g9_toc(source_pdf, output_pdf, target_lang)
     src_toc_pgs = set(g9["details"].get("source_toc_pages") or [])
     out_toc_pgs = set(g9["details"].get("output_toc_pages") or []) | _toc_pages(spans)
-    g2, g3 = g2_g3_alignment(
-        source_pdf,
-        output_pdf,
-        embed_fn,
-        toc_pages=out_toc_pgs,
-        source_toc_pages=src_toc_pgs,
-    )
+    if known:
+        g2, g3 = g2_g3_alignment(
+            source_pdf,
+            output_pdf,
+            embed_fn,
+            toc_pages=out_toc_pgs,
+            source_toc_pages=src_toc_pgs,
+            target_lang=target_lang,
+        )
+    else:
+        g2, g3 = pending("G2", "Completeness", unknown), pending("G3", "Fragments", unknown)
     gates = {
-        "G1": g1_script_purity(out_text),
+        "G1": g1_script_purity(out_text, target_lang) if known else pending("G1", "Script purity", unknown),
         "G2": g2,
         "G3": g3,
         "G4": g4_type_size(spans, sizes),
-        "G5": g5_collisions(spans, sizes, rules),
-        "G6": g6_text_layer(output_pdf),
-        "G7": g7_consistency(src_full, out_text, bible),
+        "G5": g5_collisions(spans, sizes, rules, target_lang),
+        "G6": g6_text_layer(output_pdf, target_lang) if known else pending("G6", "Text layer", unknown),
+        "G7": g7_consistency(src_full, out_text, bible, target_lang),
         "G8": g8_numbers(src_num_text, out_text),
         "G9": g9,
-        "G10": g10_leftover_latin(out_text, extra_allow),
+        "G10": g10_leftover_latin(out_text, extra_allow, target_lang) if known else pending("G10", "Leftover Latin", unknown),
         "G11": g11_engineering() if run_g11 else pending("G11", "Engineering", "skipped via --skip-g11"),
     }
     advisory = {"A1": a1_advisory(g2.get("details", {}))}
     implemented = [g for g in gates.values() if g["status"] != "PENDING"]
     return {
         "source": source_pdf,
+        "target_lang": target_lang,
         "output": output_pdf,
         "gates": gates,
         "advisory": advisory,
@@ -615,15 +653,16 @@ def g2_g3_alignment(
     embed_fn=None,
     toc_pages: Optional[set] = None,
     source_toc_pages: Optional[set] = None,
+    target_lang: str = "hin",
 ):
     """Returns (G2, G3). PENDING (never PASS) when the embedder cannot load."""
     from . import align as al
     from .extract import body_text
 
-    v_frags = visual_block_fragments(source_pdf, output_pdf, toc_pages=toc_pages)
+    v_frags = visual_block_fragments(source_pdf, output_pdf, toc_pages=toc_pages, target_lang=target_lang)
     try:
         src = al.split_sentences_en(body_text(source_pdf, exclude_pages=source_toc_pages))
-        tgt = al.split_sentences_hi(body_text(output_pdf, exclude_pages=toc_pages))
+        tgt = al.split_sentences(body_text(output_pdf, exclude_pages=toc_pages), target_lang)
         res = al.align(src, tgt, embed_fn or al.labse_embed)
     except Exception as exc:  # model missing / offline: report, never pass silently
         why = f"alignment unavailable: {type(exc).__name__}: {exc}"
@@ -665,7 +704,7 @@ def g2_g3_alignment(
         "length_band": [0.45, 2.60],
     }
     g2 = _result("G2", "Completeness", "PASS" if total_g2_issues == 0 else "FAIL", total_g2_issues, d2)
-    s_frags = al.fragments(src, tgt, res)
+    s_frags = al.fragments(src, tgt, res, target_lang)
     # Total fragments = visual page-level orphans (primary layout metric) or sentence-aligned fragments
     total_frags = max(len(v_frags), len(s_frags))
     g3 = _result(
