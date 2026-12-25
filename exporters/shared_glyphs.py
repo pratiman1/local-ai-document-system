@@ -20,6 +20,7 @@ _PATH_PART = re.compile(r"([A-Za-z])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)
 _OPERANDS = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "Z": 0}
 _CAPS = {"butt": 0, "round": 1, "square": 2}
 _JOINS = {"miter": 0, "round": 1, "bevel": 2}
+_DRAWING = "KDrawing"  # marks the forms that only draw letters, never hold text
 _UNITS = 1000  # letter forms use whole thousandths of the font size, the precision of the fonts themselves
 
 
@@ -259,9 +260,21 @@ def _drawing(target: "pymupdf.Document", svg: str) -> Tuple[int, float, float]:
     letters = "".join(f"/{name} {xref} 0 R" for xref, name in names.items())
     box = f"0 0 {_num(width)} {_num(height)}"
     drawing = _new_stream(
-        target, f"<</Type/XObject/Subtype/Form/BBox[{box}]/Resources<</XObject<<{letters}>>>>>>", "".join(content)
+        target, f"<</Type/XObject/Subtype/Form/BBox[{box}]/Resources<</XObject<<{letters}>>>>/{_DRAWING} true>>", "".join(content)
     )
     return drawing, width, height
+
+
+def without_letter_shapes(pdf_bytes: bytes) -> bytes:
+    """
+    The same document without its drawn letters, for reading its text only. The text stands apart from the
+    drawings, and a page with thousands of drawn letters takes long to read.
+    """
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for xref in range(1, doc.xref_length()):
+            if doc.xref_get_key(xref, _DRAWING)[1] == "true":
+                doc.update_stream(xref, b" ")
+        return doc.tobytes()
 
 
 def place_svg_with_shared_letters(page: "pymupdf.Page", rect: "pymupdf.Rect", svg: str) -> bool:

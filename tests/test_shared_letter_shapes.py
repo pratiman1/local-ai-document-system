@@ -131,3 +131,13 @@ def test_the_print_file_keeps_the_letters_and_turns_their_color_to_ink():
         for xref in range(1, printed.xref_length()):
             if printed.xref_is_stream(xref):
                 assert not re.search(rb"[\d.]+ [\d.]+ [\d.]+ rg\b", printed.xref_stream(xref) or b"")
+
+
+@pytest.mark.parametrize("lang", ["hin", "urd"])
+def test_the_text_reads_the_same_without_the_drawn_letters(lang):
+    book = layout_math.finalize_pdf_bytes_compact(_book(lang, pages=2))
+    readable = shared_glyphs.without_letter_shapes(book)
+    with pymupdf.open("pdf", book) as full, pymupdf.open("pdf", readable) as light:
+        assert full[0].get_cdrawings() and not light[0].get_cdrawings()
+        assert [p.get_text() for p in light] == [p.get_text() for p in full]
+        assert all(p.get_text().strip() for p in light)

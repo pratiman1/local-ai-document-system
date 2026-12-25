@@ -50,7 +50,7 @@ def test_free_bottom_stops_at_a_block_that_overlaps_slightly():
     page = pymupdf.open().new_page(width=400, height=600)
     upper = {"bbox": [30, 40, 200, 72]}
     lower = {"bbox": [30, 70, 200, 100]}
-    assert _free_bottom(page, upper, [upper, lower], []) == 72
+    assert _free_bottom(page, upper, [upper, lower], [], []) == 72
 
 
 def test_large_heading_is_not_capped_at_24_points():
