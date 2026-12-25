@@ -48,7 +48,7 @@ def page_state(page: Dict[str, Any]) -> str:
     # `approved` is not evidence of a review: the AI pipelines set it on every page.
     if page.get("is_human_locked") or page.get("review_approved"):
         return OK
-    if page.get("ocr_problem"):
+    if page.get("ocr_problem") or is_untranslated(page):
         return NEEDS_REVIEW
     if page.get("needs_manual_review"):
         return NEEDS_REVIEW
@@ -181,6 +181,22 @@ def mark_local_draft(page: Dict[str, Any]) -> None:
     page["literary_polished"] = False
 
 
+def mark_kept_with_wrong_number(page: Dict[str, Any]) -> None:
+    """No attempt passed the number check. A page in the target language with one wrong number beats an empty one."""
+    page["needs_manual_review"] = True
+    page["manual_review_reason"] = "kept_with_wrong_number"
+    page["polish_status"] = NOT_POLISHED
+    page["literary_polished"] = False
+
+
+def is_untranslated(page: Dict[str, Any]) -> bool:
+    """The page has words to translate, but no translation, so the finished book shows it in the source language."""
+    if page.get("keep_original"):
+        return False
+    source = str(page.get("original_text") or "")
+    return any(ch.isalpha() for ch in source) and not str(page.get("translated_text") or "").strip()
+
+
 def mark_not_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = NOT_POLISHED
 
@@ -201,6 +217,7 @@ _REASON_TEXT = (
     ("leftover_letters", "some letters of another script are left in the translation"),
     ("leftover_english", "some English words are left in the translation"),
     ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
+    ("kept_with_wrong_number", "a number in the translation does not match the source"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),
     ("sentence_parity_drop", "the polished text lost a sentence, so the draft was kept"),
     ("coverage_ratio", "the polished text was much shorter or longer, so the draft was kept"),
@@ -211,10 +228,23 @@ _REASON_TEXT = (
 )
 
 
+def page_list(numbers: Sequence[int], limit: int = 12) -> str:
+    """`page 4`, or `pages 4, 5 and 198`, or the first few and how many more."""
+    shown = [str(n) for n in numbers[:limit]]
+    if len(numbers) > limit:
+        return f"pages {', '.join(shown)} and {len(numbers) - limit} more"
+    if len(shown) == 1:
+        return f"page {shown[0]}"
+    return f"pages {', '.join(shown[:-1])} and {shown[-1]}"
+
+
 def describe_open_pages(summary: Dict[str, Any]) -> str:
     """One plain sentence or two for the person who has to decide whether to publish."""
     total, review, waiting = summary["total_pages"], summary["needs_review_pages"], summary["not_polished_pages"]
     parts = [f"This book is not ready to publish. {len(summary['open_pages'])} of {total} pages are still open."]
+    empty = summary.get("untranslated_pages") or []
+    if empty:
+        parts.append(f"Not translated yet: {page_list(empty)}.")
     if review:
         reason = next(iter(summary["review_reasons"])).lower()
         text = next(t for token, t in _REASON_TEXT if token in reason)
@@ -252,6 +282,11 @@ def summarize_book_quality(
         "not_polished_pages": states.count(NOT_POLISHED),
         "not_proofread_pages": states.count(NOT_PROOFREAD),
         "open_pages": open_pages,
+        "untranslated_pages": [
+            int(p.get("page_number") or i)
+            for i, p in enumerate(pages, start=1)
+            if is_untranslated(p) and not (p.get("is_human_locked") or p.get("review_approved"))
+        ],
         "review_reasons": dict(
             Counter(
                 str(p.get("ocr_problem") or p.get("pdf_problem") or p.get("manual_review_reason") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW

@@ -694,6 +694,8 @@ def run_literary_copy_editor_pass(
       - `mode="all_pages"`     : Polishes every page concurrently using sliding context tails.
     Every LLM rewrite is verified via `EnhanceSafetyChecker` + sentence parity; any failed
     or safety-rejected chunk is flagged `needs_manual_review = True` (never silently dropped).
+    A page without a draft whose translation only failed the number check stays empty and gets that text as
+    `rejected_text`, so that the caller can still use it when no attempt succeeds.
     A page that was due for polish but never reached the model gets `polish_status = "not_polished"`.
     With `proofreader_model`, every fully polished page is then proofread by that model.
     `previous_endings` (page number -> text) replaces the end of the previous draft page as context.
@@ -836,6 +838,8 @@ def run_literary_copy_editor_pass(
     breaker = {"answered": False, "failures": 0, "reason": ""}
 
     number_problems: Dict[int, str] = {}
+    # Complete, readable translations whose only fault is a number, for pages that have no other text.
+    wrong_number_texts: Dict[Tuple[int, int], str] = {}
 
     def _polish_one_chunk(
         task_item: Tuple[int, int, str, str, str], rejected: str = ""
@@ -1016,6 +1020,8 @@ def run_literary_copy_editor_pass(
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, purity_flagged_reason
             if c_num_bad and not c_cov_bad:
+                if c_safety.get("is_valid"):
+                    wrong_number_texts[(p_idx, c_idx)] = cleaned_cand
                 if not rejected:
                     return _polish_one_chunk(
                         task_item,
@@ -1067,11 +1073,14 @@ def run_literary_copy_editor_pass(
             if not raw_cs:
                 continue
             rebuilt_cs: List[str] = []
+            complete_cs: List[str] = []
             any_polished_c = False
             any_rejected_c = False
             fail_reasons: List[str] = []
             for c_idx, (_orig_src_c, orig_tgt_c) in enumerate(raw_cs):
                 out_c, rsn_c = chunk_outcomes.get((i, c_idx), (None, "missing_outcome"))
+                accepted = out_c if out_c != "__SAFETY_REJECTED__" else None
+                complete_cs.append(accepted or orig_tgt_c or wrong_number_texts.get((i, c_idx), ""))
                 if out_c == "__SAFETY_REJECTED__":
                     any_rejected_c = True
                     fail_reasons.append(rsn_c or "safety_rejected")
@@ -1083,6 +1092,8 @@ def run_literary_copy_editor_pass(
                     fail_reasons.append(rsn_c or "llm_failed")
                     rebuilt_cs.append(orig_tgt_c)
             reason_summary = ", ".join(dict.fromkeys(r for r in fail_reasons if r))
+            if not trans_i.strip() and all(c.strip() for c in complete_cs):
+                page_copies[i]["rejected_text"] = join_sep.join(complete_cs).strip()
             if not any_polished_c:
                 polish_results[i] = (None, any_rejected_c, reason_summary)
                 continue
@@ -1105,6 +1116,8 @@ def run_literary_copy_editor_pass(
             if safety.get("is_valid") and not num_corrupted and merged_cand:
                 polish_results[i] = (merged_cand, any_rejected_c, reason_summary)
             else:
+                if not safety.get("is_valid"):
+                    page_copies[i].pop("rejected_text", None)
                 polish_results[i] = (None, True, "page_safety_or_number_mismatch")
 
     def _ask_proofreader(system_prompt: str, user_prompt: str) -> Tuple[Optional[str], str]:
@@ -1144,6 +1157,8 @@ def run_literary_copy_editor_pass(
         trans = str(p_copy.get("translated_text") or "")
         if i in polish_results:
             acc_txt, was_rej, rsn_txt = polish_results[i]
+            if acc_txt and not rsn_txt:
+                p_copy.pop("rejected_text", None)
             if acc_txt:
                 trans = acc_txt
                 p_copy["translated_text"] = trans
