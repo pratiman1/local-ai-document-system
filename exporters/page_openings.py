@@ -29,6 +29,8 @@ _SAME_CONTENT = 0.3
 _SHORT_PASSAGE, _SAME_SHORT_CONTENT = 8, 0.5
 # A clause whose words stand on the next page to a smaller share than this is not there.
 _SMALLEST_CLAUSE, _CLAUSE_IS_THERE = 5, 0.25
+# So few words after the last mark are no part of a clause that can stand at a page end.
+_TORN_CLAUSE = 3
 
 Unit = Dict[str, Any]
 
@@ -141,8 +143,13 @@ def _without_repeated_end(
     if not _holds(near, rest, weights):
         return None
     # Saying something twice is better than losing it.
-    kept = rest.split()[: _missing_words(rest, near, weights)]
-    return " ".join([own, *kept]).strip()
+    kept = _missing_words(rest, near, weights)
+    words, rest_words = own.split(), rest.split()
+    begun = next((n for n, word in enumerate(reversed(words)) if _pause_after(word)), len(words))
+    if 0 < begun <= _TORN_CLAUSE:
+        # The page would end with the first words of a clause, perhaps only a name.
+        kept = max(kept, next((i for i, word in enumerate(rest_words, start=1) if _pause_after(word)), len(rest_words)))
+    return " ".join([own, *rest_words[:kept]]).strip()
 
 
 def _joined_part(text: str, units: Sequence[Unit], at: int, clearly_by: float = 0.0) -> str:
@@ -216,8 +223,9 @@ def restore_page_openings(
             start = " ".join(next_text.split()[: 2 * len(rest.split())])
             if _holds(start, rest, weights):
                 unrepeated = _without_repeated_end(whole, start, next_text, share, weights)
-                if unrepeated is not None:
-                    text_by_page[number] = text.replace(whole, unrepeated).strip()
+                if unrepeated is None:
+                    unrepeated = " ".join([own, *rest.split()[: _missing_words(rest, start, weights)]])
+                text_by_page[number] = text.replace(whole, unrepeated).strip()
                 continue
             text_by_page[number] = text.replace(whole, own)
             text_by_page[following] = f"{rest}\n\n{next_text}"
