@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pymupdf
 
@@ -213,8 +213,29 @@ def match_titles_to_headings(
     return changed
 
 
-def restore_navigation(source: pymupdf.Document, target: pymupdf.Document, outline: Sequence[Sequence[Any]]) -> None:
-    """Puts bookmarks, links and page labels back. Erasing text removes the links on it, and merging the others."""
+def _moved_bookmark(entry: Sequence[Any], moved: Mapping[int, int]) -> List[Any]:
+    entry = list(entry)
+    old = int(entry[2])
+    entry[2] = moved.get(old, old)
+    if len(entry) > 3 and isinstance(entry[3], dict) and int(entry[3].get("page", -1)) == old - 1:
+        entry[3] = {**entry[3], "page": entry[2] - 1}
+    return entry
+
+
+def restore_navigation(
+    source: pymupdf.Document,
+    target: pymupdf.Document,
+    outline: Sequence[Sequence[Any]],
+    *,
+    positions: Optional[Mapping[int, int]] = None,
+) -> None:
+    """
+    Puts bookmarks, links and page labels back. Erasing text removes the links on it, and merging the others.
+    `positions` tells on which page of `target` a page of `source` stands (both from 1) when pages were added.
+    """
+    moved = {old: new for old, new in (positions or {}).items() if old != new}
+    if moved:
+        outline = [_moved_bookmark(entry, moved) for entry in outline]
     if outline:
         try:
             target.set_toc([list(entry) for entry in outline])
@@ -227,12 +248,16 @@ def restore_navigation(source: pymupdf.Document, target: pymupdf.Document, outli
         links = [link for link in page.get_links() if link.get("kind") in (pymupdf.LINK_GOTO, pymupdf.LINK_URI)]
         if not links or number >= len(target):
             continue
-        copy = target[number]
+        if moved.get(number + 1, 0) > len(target):
+            continue
+        copy = target[moved.get(number + 1, number + 1) - 1]
         present = [link["from"] for link in copy.get_links()]
         for link in links:
             if link["kind"] == pymupdf.LINK_GOTO and not 0 <= int(link.get("page", -1)) < len(target):
                 continue
             if any(abs(box.x0 - link["from"].x0) < 1 and abs(box.y0 - link["from"].y0) < 1 for box in present):
                 continue
+            if link["kind"] == pymupdf.LINK_GOTO:
+                link = {**link, "page": moved.get(int(link["page"]) + 1, int(link["page"]) + 1) - 1}
             keys = ("kind", "from", "page", "to", "uri")
             copy.insert_link({key: link[key] for key in keys if link.get(key) is not None})

@@ -155,6 +155,24 @@ def _bold_font(target_lang: str) -> Tuple[str, str, Optional["pymupdf.Archive"]]
     return face, "indicbold,sans-serif", pymupdf.Archive(str(file.parent))
 
 
+def _can_be_bold(target_lang: str) -> bool:
+    """False for an Indian script without its bold font: only its Latin letters and digits would turn bold."""
+    base = (target_lang or "").strip().lower().split("_")[0].split("-")[0]
+    return base not in _BOLD_FONTS or _bold_font_file(target_lang) is not None
+
+
+_LABEL = re.compile(r"\s*[^:।॥.!?]{1,100}?(?::|[\u0903\u0983\u0a03\u0a83\u0b03\u0c03\u0c83\u0d03](?=\s))(?=\D)")
+
+
+def _with_bold_label(text: str, target_lang: str, family: str) -> str:
+    """Escaped text whose first words, up to the colon, are bold. AI models may write the colon as a visarga."""
+    label = _LABEL.match(text)
+    if label is None:
+        return html_lib.escape(text)
+    bold = _bold_markup(label.group(), target_lang)
+    return f'<span style="font-weight:bold;font-family:{family}">{bold}</span>{html_lib.escape(text[label.end() :])}'
+
+
 def _bold_markup(text: str, target_lang: str) -> str:
     """Escaped text in which Latin words keep the bold sans serif that they have in regular Indian text."""
     if _bold_font_file(target_lang) is None:
@@ -1282,6 +1300,7 @@ def _draw_line_safe(
             r_int = max(0, min(255, int(round(color[0] * 255))))
             g_int = max(0, min(255, int(round(color[1] * 255))))
             b_int = max(0, min(255, int(round(color[2] * 255))))
+            bold = bold and _can_be_bold(target_lang)
             weight_css = "bold" if bold else "normal"
 
             nastaliq = _htmlbox_font(target_lang)[2] is not None
@@ -1471,7 +1490,10 @@ def _render_region_as_html_paragraphs(
     parts: List[str] = []
     same_paragraphs = bool(source_paragraphs) and len(source_paragraphs or []) == len(paras)
     are_bold = [bool(p.get("bold", bold)) for p in source_paragraphs or []] if same_paragraphs else [bold] * len(paras)
-    if any(are_bold) and _bold_font_file(target_lang) is not None:
+    are_bold = [b and _can_be_bold(target_lang) for b in are_bold]
+    labels = [same_paragraphs and bool(p.get("bold_label")) and _can_be_bold(target_lang) for p in source_paragraphs or []]
+    labels = labels if same_paragraphs else [False] * len(paras)
+    if any(are_bold + labels) and _bold_font_file(target_lang) is not None:
         faces, bold_family, archive = _bold_font(target_lang)
     else:
         bold_family = family
@@ -1487,7 +1509,13 @@ def _render_region_as_html_paragraphs(
             style += "text-align:center;"
         if align_css == "justify":
             ptxt = with_break_points(ptxt, target_lang, (float(bbox[2]) - float(bbox[0])) / fs)
-        parts.append(f'<p style="{style}">{_bold_markup(ptxt, target_lang) if are_bold[i] else html_lib.escape(ptxt)}</p>')
+        if are_bold[i]:
+            markup = _bold_markup(ptxt, target_lang)
+        elif labels[i]:
+            markup = _with_bold_label(ptxt, target_lang, bold_family)
+        else:
+            markup = html_lib.escape(ptxt)
+        parts.append(f'<p style="{style}">{markup}</p>')
     css = (
         f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:normal;"
         f"color:rgb({r_i},{g_i},{b_i});text-align:{align_css};line-height:{line_h:.2f};}}"

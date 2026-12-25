@@ -23,6 +23,8 @@ import re
 import statistics
 from typing import Any, Dict, List, Optional, Sequence
 
+from ocr.bold_type import is_bold_span
+
 _LIST_MARKER_RE = re.compile(r"^\s*((?:[•●▪◦‣·]|[-–*])|(?:\d{1,3}[.)])|(?:[A-Za-z][.)])|(?:[ivxIVX]{1,5}[.)]))\s+")
 _SENTENCE_END_RE = re.compile(r"[.!?।॥۔؟:”\"')]\s*$")
 
@@ -42,9 +44,24 @@ def is_mostly_bold(lines: Sequence[Dict[str, Any]]) -> bool:
     for sp in (sp for line in lines for sp in line.get("spans") or []):
         length = len("".join(str(sp.get("text", "")).split()))
         total += length
-        if int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower():
+        if is_bold_span(sp):
             bold += length
     return total > 0 and bold >= 0.5 * total
+
+
+def has_bold_label(lines: Sequence[Dict[str, Any]]) -> bool:
+    """Whether the paragraph starts with some bold words and a colon, followed by normal type."""
+    label = rest = ""
+    for span in (sp for line in lines for sp in line.get("spans") or []):
+        text = str(span.get("text", ""))
+        if rest or (text.strip() and not is_bold_span(span)):
+            rest += text
+        else:
+            label += text
+    label = label.strip()
+    if rest.lstrip().startswith(":"):
+        label, rest = f"{label}:", rest.lstrip()[1:]
+    return 3 <= len(label) <= 80 and label.endswith(":") and ":" not in label[:-1] and bool(rest.strip())
 
 
 def _join_lines(parts: Sequence[str]) -> str:
@@ -57,7 +74,8 @@ def _join_lines(parts: Sequence[str]) -> str:
         if not out:
             out = part
         elif out.endswith("-") and len(out) > 2 and out[-2].isalpha() and part[:1].islower():
-            out = out[:-1] + part
+            # "intellect-in-" at the end of a line: a word that has a hyphen already keeps this one too.
+            out = (out if "-" in out.split()[-1][:-1] else out[:-1]) + part
         else:
             out = f"{out} {part}"
     return out
@@ -87,6 +105,7 @@ def extract_paragraphs(
             "y1": float(bb[3]),
             "size": _line_font_size(ln),
             "bold": is_mostly_bold([ln]),
+            "line": ln,
         })
     if not infos:
         return []
@@ -166,5 +185,6 @@ def extract_paragraphs(
             "font_size": round(fs, 2),
             "line_count": len(g),
             "bold": all(i["bold"] for i in g),
+            "bold_label": has_bold_label([i["line"] for i in g]),
         })
     return paragraphs

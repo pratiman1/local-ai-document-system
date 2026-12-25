@@ -174,7 +174,7 @@ def test_a_redone_page_that_reads_worse_is_not_used():
 def test_a_sentence_that_stays_split_is_shown_with_its_continuation():
     pages = _pages(2)
     pages[0]["original_text"] = "They laughed for a long time. Then the old gardener, who had seen everything,\n12"
-    pages[1]["original_text"] = "13\nput down his spade at 5 and began to sing. The birds fell silent."
+    pages[1]["original_text"] = "13\nput down his spade and began to sing\n\nThe birds fell silent."
     model = _Model(translate=lambda _p: "वे देर तक हँसते रहे। फिर बूढ़े माली ने, जिसने सब कुछ देखा था,")
     _translate(pages, model, max_workers=1)
     first = next(p for p in model.written if "They laughed" in p["messages"][1]["content"].split("<source_text>")[1])
@@ -198,3 +198,45 @@ def test_a_term_is_found_as_a_word():
     terms = {"Will": "विल", "Ram": "राम", "गाँव": "ଗାଁ"}
     assert terms_for_page("He will call Rams house in the गाँव.", guide_terms=terms) == {"Ram": "राम", "गाँव": "ଗାଁ"}
     assert terms_for_page("Ramesh's Social Workers", approved={"social worker": "x", "Ram": "y"}) == {"social worker": "x"}
+
+
+def test_the_guide_is_asked_for_the_terms_and_running_titles_of_the_book():
+    pages = [
+        {"page_number": n, "original_text": f"{n}\n\nHow Gardens Grow\n\nEvery trellis needs a graft union. Some more words here."}
+        for n in range(1, 10)
+    ]
+    model = _Model(guide=json.dumps({"style": STYLE, "terms": [{"source": "Trellis", "target": "जाफ़री"}]}))
+    pages[0]["original_text"] += " Trellis work."
+    _translate(pages, model, max_workers=1)
+    request = model.guides[0]["messages"][1]["content"]
+    words = request.split("<recurring_words>")[1].split("; ")
+    assert "graft union" in request and "trellis" in request and "every" not in words
+    assert "How Gardens Grow" in request.split("<running_titles>")[1].split("</running_titles>")[0]
+    assert all("trellis => जाफ़री" in p["messages"][1]["content"] for p in model.written)
+
+
+def test_a_concept_matches_at_the_start_of_a_sentence_but_a_name_keeps_its_capital():
+    from services.book_style_guide import terms_for_page
+
+    terms = {"facet": "पक्ष", "Rose": "रोज़"}
+    assert terms_for_page("Facets are listed. A rose is red.", guide_terms=terms) == {"facet": "पक्ष"}
+
+
+def test_terms_of_the_subject_come_before_ordinary_words():
+    from services.book_style_guide import recurring_concepts
+
+    pages = [{"original_text": "The latter course is helpful. Second, see the course."} for _ in range(12)]
+    for page in pages[:4]:
+        page["original_text"] += " Main Class first. The main class and the graft. Grafts differ. Each graft is a Graft; the main classes stay."
+    concepts = recurring_concepts(pages)
+    assert "main class" in concepts and concepts.index("graft") < concepts.index("latter")
+
+
+def test_a_term_that_the_book_only_writes_in_capitals_is_kept():
+    pages = [{"page_number": n, "original_text": "The Verbal Plane matters 5 times. Categories matter."} for n in range(1, 10)]
+    guide = {"style": STYLE, "terms": [{"source": "verbal plane", "target": "शाब्दिक स्तर"}, {"source": "category", "target": "श्रेणी"}]}
+    model = _Model(guide=json.dumps(guide))
+    _translate(pages, model, max_workers=1)
+    request = model.written[0]["messages"][1]["content"]
+    assert "verbal plane => शाब्दिक स्तर" in request and "category => श्रेणी" in request
+    assert terms_for_page("Categories matter.", guide_terms={"category": "श्रेणी"}) == {"category": "श्रेणी"}

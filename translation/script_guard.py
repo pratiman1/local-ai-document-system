@@ -394,7 +394,8 @@ _NOTE_WORDS = {
 
 def without_model_notes(source_text: str, translated_text: str) -> str:
     """
-    The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)".
+    The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)",
+    and without asterisks around words when the source has none.
     A note is in brackets, has no letter of another script, and holds two such words that the source does not have.
     """
     in_source = set(re.findall(r"[a-z]+", (source_text or "").lower()))
@@ -405,7 +406,12 @@ def without_model_notes(source_text: str, translated_text: str) -> str:
         is_note = len(words) >= 3 and len(_NOTE_WORDS.intersection(words) - in_source) >= 2
         return "" if is_note and not any(c.isalpha() and ord(c) > 0x24F for c in note) else note
 
-    return _BRACKETED.sub(drop, translated_text or "")
+    text = _BRACKETED.sub(drop, translated_text or "")
+    if "*" not in (source_text or ""):
+        # Bold, italic and list marks of a chat reply.
+        text = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1", text)
+        text = re.sub(r"\*{1,3}(?=\S)|(?<=\S)\*{1,3}", "", text)
+    return text
 
 
 def audit_pdf_target_script(

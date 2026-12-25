@@ -31,6 +31,7 @@ import pymupdf
 
 from extractors.hidden_text import visible_text
 from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
+from ocr.bold_type import mark_bold_spans
 from ocr.paragraph_structure import extract_paragraphs, is_mostly_bold
 
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
@@ -303,6 +304,73 @@ def _extract_graphic_obstacles(page: pymupdf.Page) -> List[Dict[str, Any]]:
 _CELL_MARKER_RE = re.compile(r"[\[(]?(?:\d{1,4}|[ivxl]{1,7}|[IVXL]{1,7})[\])]?\.?")
 
 
+def _table_rules(page: pymupdf.Page) -> Tuple[List[pymupdf.Rect], List[pymupdf.Rect]]:
+    """The printed vertical and horizontal lines of the page, which part the cells of a table."""
+    upright: List[pymupdf.Rect] = []
+    level: List[pymupdf.Rect] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return [], []
+    for drawing in drawings:
+        for item in drawing.get("items", ()):
+            if item[0] == "l":
+                box = pymupdf.Rect(item[1], item[2])
+                box.normalize()
+            elif item[0] == "re":
+                box = pymupdf.Rect(item[1])
+            else:
+                continue
+            if box.width <= 2.5 and box.height >= 8.0:
+                upright.append(box)
+            elif box.height <= 2.5 and box.width >= 20.0:
+                level.append(box)
+    return upright, level
+
+
+def _split_at_table_rules(
+    block: Dict[str, Any], upright: Sequence[pymupdf.Rect], level: Sequence[pymupdf.Rect]
+) -> List[Dict[str, Any]]:
+    """
+    A block that holds text on both sides of a printed vertical line covers several cells of a table. Each cell
+    becomes a block of its own, or its translation would be drawn over the neighbouring cell.
+    """
+    lines = [ln for ln in block.get("lines", []) if any(str(sp.get("text", "")).strip() for sp in ln.get("spans", []))]
+    x0, y0, x1, y1 = block["bbox"]
+    near = [v for v in upright if x0 < v.x0 < x1 and v.y0 < y1 and v.y1 > y0]
+    if not near or not lines:
+        return [block]
+
+    def cell(line: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+        a, top, b, bottom = line["bbox"]
+        middle, centre = 0.5 * (top + bottom), 0.5 * (a + b)
+        beside = {round(v.x0) for v in near if v.y0 - 2 <= middle <= v.y1 + 2}
+        if any(a + 3 < x < b - 3 for x in beside):
+            return None  # the text itself runs across the line
+        above = {round(h.y0) for h in level if h.x0 - 2 <= centre <= h.x1 + 2 and y0 < h.y0 < middle}
+        return sum(x <= centre for x in beside), len(above)
+
+    places = [cell(ln) for ln in lines]
+    if None in places or len({p[0] for p in places if p}) < 2 and len(lines) == len(block["lines"]):
+        return [block]
+    if len({p[0] for p in places if p}) < 2:
+        places = [(0, 0)] * len(lines)  # one cell, but an empty line makes the box reach over the next one
+    parts: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+    for line, place in zip(lines, places):
+        parts.setdefault(place, []).append(line)
+    return [
+        {
+            **block,
+            "lines": own,
+            "bbox": (
+                min(ln["bbox"][0] for ln in own), min(ln["bbox"][1] for ln in own),
+                max(ln["bbox"][2] for ln in own), max(ln["bbox"][3] for ln in own),
+            ),
+        }
+        for own in parts.values()
+    ]
+
+
 def _split_side_by_side_cells(block: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
     A contents row ("2.  God Almighty  33") or running header ("7    Who is Almighty?") arrives as one
@@ -349,6 +417,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     page_w = round(float(page.rect.width), 2)
     page_h = round(float(page.rect.height), 2)
     raw_dict = visible_text(page)
+    mark_bold_spans(page, raw_dict.get("blocks", []))
     raw_dict["blocks"] = split_table_rows(raw_dict.get("blocks", []))
     text_regions: List[Dict[str, Any]] = []
     formula_obstacles: List[Dict[str, Any]] = []
@@ -363,12 +432,13 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     ]
     page_median_font = sorted(_all_sizes)[len(_all_sizes) // 2] if _all_sizes else 11.0
 
+    rules = _table_rules(page)
     blocks: List[Tuple[str, Dict[str, Any]]] = []
     for b_no, raw_blk in enumerate(raw_dict.get("blocks", [])):
         if TABLE_ROW in raw_blk or raw_blk.get("type", 0) != 0 or is_formula_span_or_block(raw_blk):
             blocks.append((str(b_no), raw_blk))
             continue
-        parts = _split_side_by_side_cells(raw_blk)
+        parts = [part for cell in _split_at_table_rules(raw_blk, *rules) for part in _split_side_by_side_cells(cell)]
         blocks.extend((str(b_no) if len(parts) == 1 else f"{b_no}_{k}", part) for k, part in enumerate(parts))
 
     for b_idx, blk in blocks:
@@ -518,7 +588,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
 def _page_cache_key(page: pymupdf.Page, page_number: int, ocr_quality: str) -> str:
     h = hashlib.sha256()
-    h.update(f"v=3|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
+    h.update(f"v=4|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
     h.update((page.get_text("text") or "").encode("utf-8", errors="ignore"))
     try:
         h.update(str(len(page.get_images(full=True))).encode("ascii"))

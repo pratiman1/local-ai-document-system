@@ -63,3 +63,22 @@ def test_notes_of_the_model_are_left_out():
 def test_brackets_that_belong_to_the_book_stay():
     for text in ("(translated into English by A. Rao)", "(final draft, हिंदी output)", "(Oxford English Dictionary, 1989)"):
         assert without_model_notes("translated into English by A. Rao", text) == text
+
+
+def test_page_is_kept_when_the_second_try_gets_no_answer():
+    result, prompts = _polish([SPOILED])
+    page = result["pages"][0]
+    assert len(prompts) == 2 and page["translated_text"] == SPOILED and page["foreign_words"] == ["アイडिया"]
+
+
+def test_page_with_leftover_english_is_still_proofread():
+    from services.publishing_pipeline import _only_leftover_words
+
+    assert _only_leftover_words("G10 leftover Latin: Colon")
+    assert not _only_leftover_words("") and not _only_leftover_words("number_mismatch")
+    assert not _only_leftover_words("G10 leftover Latin: Colon, number_mismatch")
+
+
+def test_asterisks_of_a_chat_reply_are_left_out():
+    assert without_model_notes("A list.", "* **पहला** शब्द\n*दूसरा* शब्द") == "पहला शब्द\nदूसरा शब्द"
+    assert without_model_notes("A note* here.", "यहाँ टिप्पणी* है") == "यहाँ टिप्पणी* है"
