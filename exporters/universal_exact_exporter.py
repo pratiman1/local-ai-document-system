@@ -1550,7 +1550,7 @@ def export_exact_pdf_copy(
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
-                only_pages=scanned_photo_pages,
+                only_pages=set(scanned_photo_pages) - kept_pages,
             )
         )
         translated_images_count += img_cnt_sc
@@ -1563,7 +1563,7 @@ def export_exact_pdf_copy(
         if pl.get("text_regions"):
             continue
         p_num = int(pl["page_number"])
-        if p_num in already_translated_photo_pages:
+        if p_num in already_translated_photo_pages or p_num in kept_pages:
             # Photo on this page is ALREADY translated in-place — NEVER white it out!
             continue
         scanned_candidates.append(pl)
@@ -1639,6 +1639,14 @@ def export_exact_pdf_copy(
 
     # Build 1-to-1 region translation map
     region_map: Dict[str, str] = dict(translated_regions or {})
+    # A page marked `keep_original`, such as the publisher's details, stays exactly as printed.
+    kept_pages = {
+        int(p.get("page_number", idx + 1)) for idx, p in enumerate(translated_pages or []) if p.get("keep_original")
+    }
+    for pl in page_layouts:
+        if int(pl["page_number"]) in kept_pages:
+            text_by_page.pop(int(pl["page_number"]), None)
+            region_map.update({str(reg["region_id"]): "" for reg in pl.get("text_regions", [])})
 
     def _translate_titles(titles: List[str]) -> List[str]:
         return _translate_unique_texts(
@@ -1992,7 +2000,7 @@ def export_exact_pdf_copy(
         remaining_pages = {
             int(pl["page_number"])
             for pl in page_layouts
-            if int(pl["page_number"]) not in already_translated_photo_pages
+            if int(pl["page_number"]) not in already_translated_photo_pages | kept_pages
         }
         if remaining_pages:
             if callable(progress_cb):

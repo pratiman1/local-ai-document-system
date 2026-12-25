@@ -73,3 +73,18 @@ def test_stacked_fraction_is_detected_only_with_a_rule_inside_it():
     assert not _is_stacked_fraction(region, [])
     prose = {"bbox": [200, 300, 400, 380], "text": "A heading\nand an ordinary sentence of running text here."}
     assert not _is_stacked_fraction(prose, [rule])
+
+
+def test_a_page_marked_to_keep_stays_as_printed():
+    doc = pymupdf.open()
+    for text in ("The first chapter begins here.", "Published by Example House, New Delhi."):
+        doc.new_page().insert_text((72, 100), text, fontsize=12)
+    pages = [
+        {"page_number": 1, "translated_text": SENTENCE},
+        {"page_number": 2, "translated_text": SENTENCE, "keep_original": True},
+    ]
+    result = export_exact_pdf_copy(doc.tobytes(), translated_pages=pages, source_lang="eng", target_lang="hin")
+    data = next(v for v in result.values() if isinstance(v, bytes) and v[:4] == b"%PDF")
+    with pymupdf.open(stream=data, filetype="pdf") as out:
+        assert "first chapter" not in out[0].get_text()
+        assert out[1].get_text().split() == "Published by Example House, New Delhi.".split()
