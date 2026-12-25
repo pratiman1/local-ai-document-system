@@ -1482,6 +1482,18 @@ def translate_page(
             cleaned_text, full_translated, page_number=p_num, target_lang=norm_tgt, domain_profile=profile
         )
     full_translated = cm.enforce_consistency(cleaned_text, full_translated, page_number=p_num)
+    if norm_tgt != norm_src and not page_data.get("is_human_locked"):
+        from translation.unified_glossary import resolve_unified_glossary
+        _ug_fb = resolve_unified_glossary(
+            source_lang=norm_src,
+            target_lang=norm_tgt,
+            domain_profile=profile,
+            glossary_manager=gm,
+            entity_locks=getattr(cm, "_entity_locks", None) or None,
+            extra_glossary=getattr(gm, "extra_glossary", None) or None,
+        )
+        if _ug_fb.has_terms:
+            full_translated, _ = _ug_fb.enforce_deterministic(cleaned_text, full_translated)
     if is_hindi_target:
         full_translated = normalize_visarga_colon(cleaned_text, full_translated, target_lang=norm_tgt)
 

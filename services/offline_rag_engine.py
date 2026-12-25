@@ -480,13 +480,27 @@ class OfflineBookRAG:
             orig_joined = "\n\n".join(ent["orig_parts"]).strip()
             trans_joined = "\n\n".join(ent["trans_parts"]).strip() or orig_joined
             if apply_glossary and glossary_rules and trans_joined:
-                for g in glossary_rules:
-                    src_t = str(g.get("source_term") or "").strip()
-                    tgt_t = str(g.get("target_term") or "").strip()
+                from translation.unified_glossary import (
+                    _shield_protected_spans,
+                    _unshield_protected_spans,
+                    compile_unicode_term_pattern,
+                    normalize_unicode_text,
+                )
+
+                trans_work, rag_vault = _shield_protected_spans(normalize_unicode_text(trans_joined))
+                sorted_rules = sorted(
+                    glossary_rules,
+                    key=lambda g: len(str(g.get("source_term") or "").strip()),
+                    reverse=True,
+                )
+                for g in sorted_rules:
+                    src_t = normalize_unicode_text(str(g.get("source_term") or "").strip())
+                    tgt_t = normalize_unicode_text(str(g.get("target_term") or "").strip())
                     if src_t and tgt_t and src_t != tgt_t:
-                        pat = re.compile(re.escape(src_t), re.IGNORECASE)
-                        trans_joined, cnt = pat.subn(lambda _m, rep=tgt_t: rep, trans_joined)
+                        pat = compile_unicode_term_pattern(src_t, case_sensitive=False)
+                        trans_work, cnt = pat.subn(lambda _m, rep=tgt_t: rep, trans_work)
                         glossary_replacements += cnt
+                trans_joined = _unshield_protected_spans(trans_work, rag_vault)
             pages_list.append({
                 "page_number": pn,
                 "original_text": orig_joined or trans_joined,

@@ -469,10 +469,20 @@ def _translate_diagram_labels(
     domain: str = "general",
     tenant_id: str = "default",
     tm_cache: Optional[TranslationMemoryCache] = None,
+    glossary: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Deduplicated, TM-cached batch translation for diagram label phrases."""
+    """Deduplicated, TM-cached batch translation for diagram label phrases with unified glossary enforcement."""
     if not labels:
         return []
+
+    from translation.unified_glossary import resolve_unified_glossary
+
+    ug = resolve_unified_glossary(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain,
+        extra_glossary=glossary,
+    )
 
     results: List[Optional[str]] = [None] * len(labels)
     key_to_indices: Dict[str, List[int]] = {}
@@ -494,6 +504,8 @@ def _translate_diagram_labels(
         if tm_cache is not None:
             cached = tm_cache.get(t_key)
             if cached is not None:
+                if ug.has_terms:
+                    cached, _ = ug.enforce_deterministic(norm, cached)
                 results[idx] = cached
                 continue
         if t_key in key_to_indices:
@@ -504,17 +516,26 @@ def _translate_diagram_labels(
 
     newly_translated_pairs: List[Tuple[str, str]] = []
     if unique_to_translate:
-        src_batch = [item[1] for item in unique_to_translate]
+        masked_pairs = [
+            ug.mask_for_translation(item[1]) if ug.has_terms else (item[1], {})
+            for item in unique_to_translate
+        ]
+        src_batch = [mp[0] for mp in masked_pairs]
         out_batch = translate_texts_fn(src_batch)
         if len(out_batch) != len(src_batch):
             raise RuntimeError(
                 f"Diagram label translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
             )
-        for (tk, _src_norm), raw_tr in zip(unique_to_translate, out_batch):
+        for (tk, src_norm), (_m_src, g_map), raw_tr in zip(unique_to_translate, masked_pairs, out_batch):
+            restored_tr = str(raw_tr or "")
+            if g_map:
+                restored_tr, _ = ug.restore_from_translation(restored_tr, g_map)
             cleaned = check_and_fix_language_grammar(
-                str(raw_tr or ""), target_lang=target_lang
+                restored_tr, target_lang=target_lang
             )["corrected_text"]
-            final_tr = (cleaned or str(raw_tr or "")).strip()
+            final_tr = (cleaned or restored_tr).strip()
+            if ug.has_terms and final_tr:
+                final_tr, _ = ug.enforce_deterministic(src_norm, final_tr)
             newly_translated_pairs.append((tk, final_tr))
             for orig_idx in key_to_indices[tk]:
                 results[orig_idx] = final_tr
@@ -842,23 +863,34 @@ def translate_image_bytes(
             domain=domain,
             tenant_id=tenant_id,
             tm_cache=tm_cache,
+            glossary=glossary,
         )
 
-    # Check if any label actually changed (applying optional glossary & human label_overrides)
-    norm_glossary = {str(k).strip().lower(): str(v).strip() for k, v in (glossary or {}).items() if str(k).strip() and str(v).strip()}
+    # Check if any label actually changed (applying unified Unicode glossary & human label_overrides)
+    from translation.unified_glossary import normalize_lookup_key, resolve_unified_glossary
+    ug_lbl = resolve_unified_glossary(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain,
+        extra_glossary=glossary,
+    )
+    norm_glossary = {normalize_lookup_key(k): v for k, v in ug_lbl.terms.items()}
     overrides = label_overrides or {}
     label_records: List[Dict[str, Any]] = []
     any_changed = False
     for idx_lbl, (item, tr_text) in enumerate(zip(grouped_labels, translated_texts)):
         src_l = item["text"]
+        src_lk = normalize_lookup_key(src_l)
         if idx_lbl in overrides and str(overrides[idx_lbl]).strip():
             clean_tr = str(overrides[idx_lbl]).strip()
             human_locked = True
-        elif src_l.strip().lower() in norm_glossary:
-            clean_tr = norm_glossary[src_l.strip().lower()]
+        elif src_lk in norm_glossary:
+            clean_tr = norm_glossary[src_lk]
             human_locked = False
         else:
             clean_tr = (tr_text or "").strip()
+            if ug_lbl.has_terms and clean_tr:
+                clean_tr, _ = ug_lbl.enforce_deterministic(src_l, clean_tr)
             human_locked = False
         if clean_tr and clean_tr != src_l:
             any_changed = True
