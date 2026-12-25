@@ -785,9 +785,15 @@ def polish_editorial_blocks_batch(
         except Exception as exc:
             return {"ok": False, "content": "", "provider": "human_only", "error": str(exc)}
 
+    _hi_house_line = ""
+    if (target_lang or "").strip().lower().split("_")[0].split("-")[0] in ("hin", "hi", "hindi"):
+        from services.book_bible_engine import HOUSE_STYLE_SHEET_HI
+        _hi_house_line = f"{HOUSE_STYLE_SHEET_HI}\n"
+
     sys_prompt = (
         f"You are a senior native {tgt_name} proofreader and literary editor post-editing a {src_name}->{tgt_name} translation.\n"
         f"Locked style register: {tone_spec['label']} — {tone_spec['instruction']}\n"
+        f"{_hi_house_line}"
         "Fix grammar, gender/number agreement, matras, and natural word order ONLY. Do NOT change meaning, facts, "
         "numbers, dates, currency amounts, glossary terms, canonical names, or masked placeholders.\n"
         "Return STRICT JSON ONLY: an array of objects with exact 1-to-1 `block_id` parity:\n"

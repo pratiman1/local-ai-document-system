@@ -39,6 +39,11 @@ from services.front_matter_guard import (
     preclean_front_matter_source,
 )
 
+def _norm_hi_house_style(target_lang: str) -> bool:
+    code = (target_lang or "").strip().lower().split("_")[0].split("-")[0]
+    return code in ("hin", "hi", "hindi")
+
+
 FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
     "qwen3.8-max",
     "anthropic-claude-4.6-sonnet",
@@ -94,6 +99,9 @@ def build_publisher_transcreation_prompt(
             "If <draft_translation> contains stray text from another page, translate strictly from <source_text>."
         ),
     ]
+    if _norm_hi_house_style(target_lang):
+        from services.book_bible_engine import HOUSE_STYLE_SHEET_HI
+        parts.append(HOUSE_STYLE_SHEET_HI)
     if book_bible_block.strip():
         parts.append(book_bible_block.strip())
     if glossary_block.strip():
@@ -462,6 +470,9 @@ def build_literary_rewrite_prompt(
             f"Return ONLY the polished {lang_name} translation with zero XML tags or notes."
         ),
     ]
+    if _norm_hi_house_style(target_lang):
+        from services.book_bible_engine import HOUSE_STYLE_SHEET_HI
+        parts.append(HOUSE_STYLE_SHEET_HI)
     if book_bible_block.strip():
         parts.append(book_bible_block.strip())
     if glossary_block.strip():
@@ -588,6 +599,7 @@ def run_literary_copy_editor_pass(
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     max_workers: Optional[int] = None,
+    bible: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Scores every page for human readability and optionally runs the bilingual Pass 2
@@ -938,6 +950,19 @@ def run_literary_copy_editor_pass(
                 target_lang=target_lang,
                 page_number=int(p_copy.get("page_number") or (i + 1)),
             )
+            if bible is not None:
+                from services.book_bible_engine import enforce_book_bible_and_honorifics
+
+                enf_b = enforce_book_bible_and_honorifics(
+                    source_text=orig,
+                    translated_text=cleaned_final,
+                    bible=bible,
+                    is_human_locked=bool(p_copy.get("is_human_locked")),
+                )
+                cleaned_final = str(enf_b["text"] or cleaned_final)
+                p_copy["bible_provisional"] = bool(enf_b.get("provisional", False))
+                if enf_b.get("fuzzy_flags"):
+                    p_copy["bible_fuzzy_flags"] = enf_b["fuzzy_flags"]
             if cleaned_final != trans:
                 trans = cleaned_final
                 p_copy["translated_text"] = trans

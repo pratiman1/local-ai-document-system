@@ -267,16 +267,31 @@ def fragment_heuristic(pdf_path: str) -> int:
 
 
 def source_numbers_text(pdf_path: str) -> str:
-    """Source text for G8: drops header/footer-zone lines and bare first/last-line folios
-    (owner decision, iteration 1). TOC page references stay in."""
+    """Source text for G8: groups spans by visual baseline `(page, round(origin_y))` sorted by
+    `bbox.x0` (so kerning-split digits like `3020` + `20` on the same baseline reconstruct as
+    `302020` instead of scrambling out of stream order), and drops header/footer-zone lines and
+    bare first/last-line folios (owner decision, iteration 1). TOC page references stay in."""
     spans = load_spans(pdf_path)
     sizes = page_sizes(pdf_path)
     lines: Dict[tuple, List[Span]] = {}
     for s in spans:
-        lines.setdefault((s.page, s.block, s.line), []).append(s)
+        base_key = round(float(s.origin_y or s.bbox[1]) * 2.0) / 2.0
+        lines.setdefault((s.page, base_key), []).append(s)
     per_page: Dict[int, List[tuple]] = {}
-    for (pn, b, l), sp in lines.items():
-        per_page.setdefault(pn, []).append((sp[0].bbox[1], " ".join(x.text for x in sp), _zone(sp[0], sizes[pn][1])))
+    for (pn, _bk), sp in lines.items():
+        sp_sorted = sorted(sp, key=lambda x: x.bbox[0])
+        joined_parts: List[str] = []
+        for idx_s, cur_s in enumerate(sp_sorted):
+            if idx_s == 0:
+                joined_parts.append(cur_s.text)
+                continue
+            prev_s = sp_sorted[idx_s - 1]
+            gap = float(cur_s.bbox[0]) - float(prev_s.bbox[2])
+            if gap <= 1.2 and not prev_s.text.endswith(" ") and not cur_s.text.startswith(" "):
+                joined_parts.append(cur_s.text)
+            else:
+                joined_parts.append(" " + cur_s.text)
+        per_page.setdefault(pn, []).append((sp_sorted[0].bbox[1], "".join(joined_parts), _zone(sp_sorted[0], sizes[pn][1])))
     kept: List[str] = []
     bare = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$")
     for pn in sorted(per_page):

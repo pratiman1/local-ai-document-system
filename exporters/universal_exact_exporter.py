@@ -80,6 +80,7 @@ def _translate_embedded_pdf_images_detailed(
     tm_cache: Optional[TranslationMemoryCache],
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
     only_pages: Optional[set] = None,
+    glossary: Optional[Dict[str, str]] = None,
 ) -> Tuple[bytes, int, int, set]:
     """
     Translates text labels inside embedded raster diagrams/pictures in a PDF in-place.
@@ -222,6 +223,7 @@ def _translate_embedded_pdf_images_detailed(
                 domain=domain,
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
+                glossary=glossary,
             )
             for s_lbl, t_lbl in zip(unique_src_labels, pooled_tr):
                 pooled_label_map[s_lbl] = t_lbl
@@ -241,6 +243,7 @@ def _translate_embedded_pdf_images_detailed(
                 tm_cache=tm_cache,
                 output_format=fmt,
                 ocr_boxes_fn=ocr_boxes_fn,
+                glossary=glossary,
                 pregrouped_labels=labels_by_key[ckey_r],
                 pretranslated_label_map=pooled_label_map,
             )
@@ -396,6 +399,8 @@ def _translate_unique_texts(
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
+    unified_glossary: Optional[Any] = None,
+    glossary_stats: Optional[Dict[str, int]] = None,
 ) -> List[str]:
     """
     Translates a list of strings in exact order with:
@@ -594,7 +599,13 @@ def _translate_unique_texts(
             )
             for item in chunk
         ]
-        src_batch = [mp[0] for mp in masked_pairs]
+        if unified_glossary is not None and getattr(unified_glossary, "has_terms", False):
+            gloss_pairs = [unified_glossary.mask_for_translation(mp[0]) for mp in masked_pairs]
+            src_batch = [gp[0] for gp in gloss_pairs]
+            gloss_maps = [gp[1] for gp in gloss_pairs]
+        else:
+            src_batch = [mp[0] for mp in masked_pairs]
+            gloss_maps = [{} for _ in masked_pairs]
         record_profiler_counter("exact_copy_primary_gpu_calls", 1)
         record_profiler_counter("exact_copy_primary_regions", len(src_batch))
         _t_eb0 = time.perf_counter()
@@ -604,12 +615,15 @@ def _translate_unique_texts(
             raise RuntimeError(
                 f"Batch translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
             )
-        for (tk, _src_norm), (_m_src, t_map), raw_tr in zip(chunk, masked_pairs, out_batch):
+        for (tk, _src_norm), (_m_src, t_map), g_map, raw_tr in zip(chunk, masked_pairs, gloss_maps, out_batch):
+            _un_raw = str(raw_tr or "")
+            if g_map and unified_glossary is not None:
+                _un_raw, _ = unified_glossary.restore_from_translation(_un_raw, g_map)
             pending_items.append({
                 "tk": tk,
                 "src_norm": _src_norm,
                 "t_map": t_map,
-                "restored": unmask_non_translatable_tokens(str(raw_tr or ""), t_map),
+                "restored": unmask_non_translatable_tokens(_un_raw, t_map),
             })
         if callable(progress_cb):
             try:
@@ -800,6 +814,10 @@ def _translate_unique_texts(
         final_tr = _apply_target_domain_rules(it["src_norm"], final_tr, target_lang, domain)
         if _is_hi_tgt and final_tr:
             final_tr = repair_glued_joins(final_tr)
+        if unified_glossary is not None and getattr(unified_glossary, "has_terms", False) and final_tr:
+            final_tr, _ut_gs = unified_glossary.enforce_deterministic(it["src_norm"], final_tr)
+            if glossary_stats is not None:
+                glossary_stats["enforced_count"] = int(glossary_stats.get("enforced_count", 0)) + int(_ut_gs.get("applied_count", 0))
         tk = it["tk"]
         newly_translated_pairs.append((tk, final_tr, it["src_norm"]))
         for orig_idx in key_to_indices[tk]:
@@ -1065,6 +1083,9 @@ def export_exact_pdf_copy(
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
+    glossary: Optional[Dict[str, str]] = None,
+    book_context: str = "",
+    bible: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Produces an exact layout- and picture-preserving translated PDF:
@@ -1085,6 +1106,18 @@ def export_exact_pdf_copy(
         is_target_script_clean as _is_tgt_clean_exp,
         repair_page_script_purity as _repair_page_purity_exp,
     )
+    from translation.unified_glossary import resolve_unified_glossary as _resolve_ug_exp
+
+    active_glossary = _resolve_ug_exp(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain,
+        tenant_id=tenant_id if tenant_id != "default" else None,
+        book_context=book_context or doc_stem,
+        extra_glossary=glossary,
+    )
+    human_locked_pages: set = set()
+    glossary_stats: Dict[str, int] = {"enforced_count": 0}
 
     def _span_retry_fn(span_src: str) -> str:
         if translate_texts_fn is None or not (span_src or "").strip():
@@ -1101,7 +1134,10 @@ def export_exact_pdf_copy(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
         page_sr_txt = str(p.get("original_text") or p.get("source_text") or "").strip()
-        if page_tr_txt and not p.get("is_human_locked") and source_lang != target_lang:
+        _is_hl = bool(p.get("is_human_locked"))
+        if _is_hl:
+            human_locked_pages.add(pn)
+        if page_tr_txt and not _is_hl and source_lang != target_lang:
             pur_rep = _repair_page_purity_exp(
                 page_sr_txt,
                 page_tr_txt,
@@ -1111,6 +1147,19 @@ def export_exact_pdf_copy(
             page_tr_txt = str(pur_rep["text"] or page_tr_txt).strip()
             if pur_rep.get("needs_manual_review") and isinstance(p, dict):
                 p["needs_manual_review"] = True
+            if active_glossary.has_terms and page_tr_txt:
+                page_tr_txt, _pg_gs = active_glossary.enforce_deterministic(page_sr_txt, page_tr_txt)
+                glossary_stats["enforced_count"] += int(_pg_gs.get("applied_count", 0))
+            if bible is not None and page_tr_txt:
+                from services.book_bible_engine import enforce_book_bible_and_honorifics as _enf_bible_exp
+
+                _b_res = _enf_bible_exp(
+                    source_text=page_sr_txt,
+                    translated_text=page_tr_txt,
+                    bible=bible,
+                    is_human_locked=_is_hl,
+                )
+                page_tr_txt = str(_b_res["text"] or page_tr_txt).strip()
         page_is_trunc = _looks_trunc_exp(page_tr_txt, page_sr_txt or None)
         text_by_page[pn] = page_tr_txt
         raw_p_units = p.get("units") or p.get("translated_blocks") or []
@@ -1122,6 +1171,9 @@ def export_exact_pdf_copy(
                 u_s = str(u_it.get("english_text") or u_it.get("text") or "").strip()
                 u_t = str(u_it.get("translated_text") or u_it.get("hindi_text") or "").strip()
                 if u_s and u_t and _is_tgt_clean_exp(u_t, target_lang) and not _looks_trunc_exp(u_t, u_s):
+                    if active_glossary.has_terms and not _is_hl and not bool(u_it.get("is_human_locked")):
+                        u_t, _u_gs = active_glossary.enforce_deterministic(u_s, u_t)
+                        glossary_stats["enforced_count"] += int(_u_gs.get("applied_count", 0))
                     valid_u.append((u_s, u_t))
             page_paras = [x.strip() for x in re.split(r"\n\s*\n", page_tr_txt.replace("\r\n", "\n")) if x.strip()]
             use_aligned = (
@@ -1195,6 +1247,7 @@ def export_exact_pdf_copy(
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
                 only_pages=scanned_photo_pages,
+                glossary=active_glossary.terms if active_glossary.has_terms else None,
             )
         )
         translated_images_count += img_cnt_sc
@@ -1367,6 +1420,8 @@ def export_exact_pdf_copy(
                     cancel_check=cancel_check,
                     pause_wait=pause_wait,
                     deadline_monotonic=deadline_monotonic,
+                    unified_glossary=active_glossary,
+                    glossary_stats=glossary_stats,
                 )
                 for u_idx, inf_val in zip(unmatched_indices, inferred_sub):
                     translated_units[u_idx] = inf_val
@@ -1537,12 +1592,38 @@ def export_exact_pdf_copy(
     finally:
         _rule_inspect_doc.close()
 
+    # Phase 20: Deterministic glossary enforcement on every non-human-locked region and
+    # WP1 flow paragraph immediately before PDF reconstruction (zero layout/font/formula changes).
+    if active_glossary.has_terms and source_lang != target_lang:
+        for pl_g in page_layouts:
+            pn_g = int(pl_g["page_number"])
+            if pn_g in human_locked_pages or pn_g in already_translated_photo_pages:
+                continue
+            regs_g = pl_g.get("text_regions") or []
+            src_concat_g = "\n".join(str(rg.get("text") or "") for rg in regs_g)
+            for rg in regs_g:
+                rid_g = str(rg["region_id"])
+                if rid_g in region_map and region_map[rid_g]:
+                    _r_fixed, _r_gs = active_glossary.enforce_deterministic(
+                        str(rg.get("text") or src_concat_g),
+                        str(region_map[rid_g]),
+                    )
+                    region_map[rid_g] = _r_fixed
+                    glossary_stats["enforced_count"] += int(_r_gs.get("applied_count", 0))
+            if pl_g.get("wp1_column_flow") and pl_g.get("wp1_flow_paragraphs"):
+                new_fp: List[str] = []
+                for fp_item in pl_g["wp1_flow_paragraphs"]:
+                    _fp_fixed, _fp_gs = active_glossary.enforce_deterministic(src_concat_g, str(fp_item))
+                    new_fp.append(_fp_fixed)
+                    glossary_stats["enforced_count"] += int(_fp_gs.get("applied_count", 0))
+                pl_g["wp1_flow_paragraphs"] = new_fp
+
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
     truncated_page_nums: set = set()
     for idx_tp, p_tp in enumerate(translated_pages or []):
         pn_tp = int(p_tp.get("page_number", idx_tp + 1))
-        tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p.get("text") or "").strip()
+        tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p_tp.get("text") or "").strip()
         sr_tp = str(p_tp.get("original_text") or p_tp.get("source_text") or "").strip()
         if _looks_trunc_exp(tr_tp, sr_tp or None):
             truncated_page_nums.add(pn_tp)
@@ -1633,6 +1714,7 @@ def export_exact_pdf_copy(
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
                 only_pages=remaining_pages,
+                glossary=active_glossary.terms if active_glossary.has_terms else None,
             )
             translated_images_count += img_cnt_dig
             translated_image_labels_count += lbl_cnt_dig
@@ -1677,6 +1759,11 @@ def export_exact_pdf_copy(
         "translated_images_count": translated_images_count,
         "translated_image_labels_count": translated_image_labels_count,
         "script_audit": script_audit,
+        "glossary_audit": {
+            "terms_loaded": len(active_glossary.terms),
+            "enforced_count": glossary_stats["enforced_count"],
+            "human_locked_pages_skipped": sorted(human_locked_pages),
+        },
         "truncated_pages": truncated_pages_sorted,
         "truncation_warning": truncation_warning,
     }
@@ -2444,6 +2531,9 @@ def build_universal_exact_copy(
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
+    glossary: Optional[Dict[str, str]] = None,
+    book_context: str = "",
+    bible: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Universal entry point: produces an exact same-format translated document preserving
@@ -2578,4 +2668,7 @@ def build_universal_exact_copy(
         cancel_check=cancel_check,
         pause_wait=pause_wait,
         deadline_monotonic=deadline_monotonic,
+        glossary=glossary,
+        book_context=book_context,
+        bible=bible,
     )
