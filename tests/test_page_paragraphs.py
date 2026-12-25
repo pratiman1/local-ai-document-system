@@ -64,3 +64,10 @@ def test_single_lines_become_paragraphs():
     assert with_paragraph_breaks("One paragraph.", "एक\nदो") == "एक\nदो"
     text, prompts = _translate([WHOLE.replace("\n\n", "\n")])
     assert text == WHOLE and len(prompts) == 1
+
+
+def test_word_with_two_hyphens_keeps_the_one_at_the_line_end():
+    from ocr.paragraph_structure import _join_lines
+
+    assert _join_lines(["the intellect-in-", "action of a reader"]) == "the intellect-in-action of a reader"
+    assert _join_lines(["a well-known trans-", "lation"]) == "a well-known translation"

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Sequence
 
 import pymupdf
 
-_STRAIGHT = frozenset("lIiHhdbkLTFEPDB1")  # letters with an upright stroke at a quarter of their height
+_STRAIGHT = frozenset("lIiHhdbkLTFEPDB1nrmpu")  # letters with an upright stroke at a quarter of their height
 _BOLD_STROKE = 0.115  # of the type size; small letters have 0.05 to 0.10 in normal type, 0.12 to 0.17 in bold
 _CAPITAL = 1.2  # capitals have thicker strokes than the small letters of the same font
 _SAMPLES = 7
@@ -82,4 +82,5 @@ def _stroke_width(drawn: pymupdf.DisplayList, char: Dict[str, Any], size: float)
             runs.append(length)
             length = 0
     strokes = [run / _PIXELS_PER_EM for run in runs if run >= 0.03 * _PIXELS_PER_EM]
-    return min(strokes, default=0.0)
+    # The thin strokes of a serif face say nothing about its weight.
+    return min((s for s in strokes if s >= 0.06), default=min(strokes, default=0.0))
