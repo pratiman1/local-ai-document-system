@@ -28,7 +28,7 @@ flowchart LR
 
 | Node | Role | Lifecycle | Holds |
 |---|---|---|---|
-| Node 1 `168.144.24.182` | UI, auth, job queue, library, Pass-2 LLM, final PDF rebuild | Always on | Source of truth: users, jobs, TM, books |
+| Node 1 `<NODE1_PUBLIC_IP>` | UI, auth, job queue, library, Pass-2 LLM, final PDF rebuild | Always on | Source of truth: users, jobs, TM, books |
 | Node 2 (H100) | Pass-1 translation only, headless | Created from golden snapshot per job → destroyed | Nothing permanent (scratch `/tmp/klingua_job_<id>`) |
 | Node 3 | NyayaFlow legal module | Off until Admin toggles | Separate codebase (`nyayaflow/*`) |
 

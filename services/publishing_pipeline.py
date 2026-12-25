@@ -140,7 +140,7 @@ def build_publisher_transcreation_prompt(
             )
         ),
     ]
-    if _norm_hi_house_style(target_lang):
+    if _norm_hi_house_style(target_lang) and not style:
         from services.book_bible_engine import HOUSE_STYLE_SHEET_HI
         parts.append(HOUSE_STYLE_SHEET_HI)
     if style:
@@ -935,14 +935,17 @@ def run_literary_copy_editor_pass(
             rc = re.sub(r"<[\s\S]*?>", "", r_cand).strip()
             return postclean_front_matter_translation(src_chunk, rc, target_lang=target_lang, page_number=pn_eff)
 
-        purity_res = enforce_segment_script_purity(
-            source_text=src_chunk,
-            translated_text=cleaned_cand,
-            target_lang=target_lang,
-            retry_fn=_retry_purity_at_zero,
-        )
-        cleaned_cand = str(purity_res["text"] or cleaned_cand).strip()
-        purity_flagged_reason = str(purity_res["reason"] or "") if purity_res.get("needs_manual_review") else ""
+        if not is_pub_trans or is_target_script_clean(cleaned_cand, target_lang):
+            purity_res = enforce_segment_script_purity(
+                source_text=src_chunk,
+                translated_text=cleaned_cand,
+                target_lang=target_lang,
+                retry_fn=_retry_purity_at_zero,
+            )
+            cleaned_cand = str(purity_res["text"] or cleaned_cand).strip()
+            purity_flagged_reason = str(purity_res["reason"] or "") if purity_res.get("needs_manual_review") else ""
+        else:
+            purity_flagged_reason = "wrong_script"
 
         # Phase 20: Deterministic post-Pass-2 glossary enforcement so LLM drift is always repaired.
         if active_gloss.has_terms and not bool(page_copies[p_idx].get("is_human_locked")):

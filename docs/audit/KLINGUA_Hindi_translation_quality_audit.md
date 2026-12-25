@@ -104,7 +104,7 @@ Agentic memory of this kind works. DelTA locks each proper noun at first occurre
    - use **ऑ** for the English half-open "o" (कॉलेज, हॉल, ऑफ़िस, so Abbott → एबॉट);
    - nukta (क़ ख़ ग़ ज़ फ़) only for foreign sounds, and none on fully absorbed words (rules 2.4, 3.15.1);
    - no word-final halant except Sanskrit avyayas (3.8.3);
-   - anusvara before a same-class consonant (3.6.2.5).
+   - anusvara before a same-class consonant (rule 3.6.2, sub-clause 5).
 3. A human editor approves the list once, and it is locked.
 4. After Pass-2, fuzzy-match every Devanagari token against variants of each locked entry and flag any mismatch.
 5. Lock degree abbreviations explicitly (Ph.M., M.S.W., LL.D.), which would have caught पी.एम.

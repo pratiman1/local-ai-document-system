@@ -439,27 +439,34 @@ def _stamp_htmlbox_with_exact_unicode(
                 # Emit trailing U+0020 space at line ends so content-stream extractors (`pypdf`,
                 # `pdftotext`, `PyMuPDF`) NEVER glue wrapped lines or trailing folio lines together!
                 emit_txt = ltxt + (" " if not ltxt.endswith((" ", "-")) else "")
+                max_x = float(page.rect.x1) - 2.0
+                avail_w = max(8.0, max_x - float(ax))
                 can_single_font = all(
                     (ch == " ") or bool(script_font.has_glyph(ord(ch)))
                     for ch in emit_txt
                 )
                 if can_single_font:
                     try:
-                        tw.append(pymupdf.Point(float(ax), float(ay)), emit_txt, font=script_font, fontsize=eff_fs)
-                        wrote_any = True
-                        continue
+                        if float(script_font.text_length(emit_txt.rstrip(" "), fontsize=eff_fs)) <= avail_w:
+                            tw.append(pymupdf.Point(float(ax), float(ay)), emit_txt, font=script_font, fontsize=eff_fs)
+                            wrote_any = True
+                            continue
                     except Exception:
                         pass
 
                 tokens = re.findall(r"\s+|[\x21-\x7E]+|[^\s\x21-\x7E]+", emit_txt)
                 cur_x = float(ax)
+                cur_y = float(ay)
+                line_start_x = min(float(ax), max(float(rect.x0) + 0.5, float(ax)))
                 for tok in tokens:
                     if tok.isspace():
                         sp_str = " " * max(1, len(tok))
-                        use_sp_f = script_font if script_font.has_glyph(32) else ascii_font
+                        # Always encode ASCII space via ascii_font so scripts like Noto Sans Oriya
+                        # never emit U+00A0 (NBSP) for glyph 32.
+                        use_sp_f = ascii_font
                         sp_adv = max(eff_fs * 0.28, float(use_sp_f.text_length(sp_str, fontsize=eff_fs)))
                         try:
-                            tw.append(pymupdf.Point(cur_x, ay), sp_str, font=use_sp_f, fontsize=eff_fs)
+                            tw.append(pymupdf.Point(cur_x, cur_y), sp_str, font=use_sp_f, fontsize=eff_fs)
                             wrote_any = True
                         except Exception:
                             pass
@@ -467,9 +474,12 @@ def _stamp_htmlbox_with_exact_unicode(
                         continue
                     use_f = script_font if all(bool(script_font.has_glyph(ord(c))) for c in tok) else ascii_font
                     try:
-                        tw.append(pymupdf.Point(cur_x, ay), tok, font=use_f, fontsize=eff_fs)
-                        wrote_any = True
                         adv = float(use_f.text_length(tok, fontsize=eff_fs))
+                        if cur_x > line_start_x + 1.0 and cur_x + adv > max_x:
+                            cur_x = float(rect.x0) + 0.5
+                            cur_y = min(float(page.rect.y1) - 2.0, cur_y + eff_fs * 1.05)
+                        tw.append(pymupdf.Point(cur_x, cur_y), tok, font=use_f, fontsize=eff_fs)
+                        wrote_any = True
                         cur_x += max(0.5, adv) + eff_fs * 0.02
                     except Exception:
                         continue
@@ -2244,7 +2254,7 @@ def _reconstruct_pages_on_doc(
                             next_floor = min(next_floor, float(ob[1]) - 2.0)
                 exp_y1 = max(float(rb[3]), min(page_bottom_lim, next_floor))
                 expanded_bbox = [float(rb[0]), float(rb[1]), float(rb[2]), exp_y1]
-                if allow_continuation_pages:
+                if wp1_flow:
                     drawn_at = (
                         max(float(s_min), 8.0)
                         if _render_region_as_html_paragraphs(

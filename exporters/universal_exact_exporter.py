@@ -2157,7 +2157,10 @@ def export_exact_pdf_copy(
                 )
             ]
             can_wp1_flow = (
-                not is_display_title_pg
+                p_num not in kept_pages
+                and not bool(pl.get("is_index"))
+                and not any(TABLE_ROW in r for r in regs)
+                and not is_display_title_pg
                 and not real_gfx
                 and _is_single_column_regions(body_regs, page_w)
                 and bool(page_txt.strip() or any(str(r["region_id"]) in region_map for r in body_regs))
@@ -2188,37 +2191,52 @@ def export_exact_pdf_copy(
                         min(float(r["bbox"][1]) for r in body_regs),
                         (max(top_rules) + 6.0) if top_rules else page_h * 0.085,
                     )
-                    pl["wp1_column_flow"] = True
-                    pl["wp1_redact_bboxes"] = [r["bbox"] for r in regs]
-                    pl["wp1_flow_paragraphs"] = flow_paras
-                    pl["wp1_is_small_role"] = bool(is_toc_pg)
-                    pl["wp1_strip_midpage_rules"] = bool(is_imprint_pg or is_toc_pg)
-                    pl["wp1_font_size"] = 9.2 if is_toc_pg else (10.2 if is_imprint_pg else max(10.5, min(11.2, avg_body_fs)))
-                    pl["wp1_col_x0"] = round(col_x0, 2)
-                    pl["wp1_col_x1"] = round(col_x1, 2)
-                    pl["wp1_top_y"] = round(top_y, 2)
-                    pl["wp1_alignment"] = "left" if (is_toc_pg or is_imprint_pg) else "justify"
-                    pl["wp1_folio_label"] = extracted_folio or src_folio
-                    for fr in furn_regs:
-                        region_map[str(fr["region_id"])] = ""
-                    for idx_br, br in enumerate(body_regs):
-                        brid = str(br["region_id"])
-                        if brid in missing_rids:
-                            region_map[brid] = "\n\n".join(flow_paras) if idx_br == 0 else ""
-                    continue
+                    wp1_font_sz = 9.2 if is_toc_pg else (10.2 if is_imprint_pg else max(10.5, min(11.2, avg_body_fs)))
+                    wp1_floor_pt = 8.0 if is_toc_pg else 10.0
+                    wp1_align = "left" if (is_toc_pg or is_imprint_pg) else "justify"
+                    from exporters.layout_math import _test_html_paragraphs_fit_in_rect as _wp1_fit_check
+
+                    _wp1_frame = pymupdf.Rect(
+                        max(0.0, col_x0),
+                        max(0.0, top_y),
+                        min(page_w, max(col_x0 + 16.0, col_x1)),
+                        min(page_h, max(top_y + 40.0, page_h * 0.915)),
+                    )
+                    _fits_single_page = _wp1_fit_check(
+                        _wp1_frame,
+                        flow_paras,
+                        font_size=wp1_font_sz,
+                        floor_pt=wp1_floor_pt,
+                        bold=False,
+                        color_rgb=(0.0, 0.0, 0.0),
+                        target_lang=target_lang,
+                        alignment=wp1_align,
+                    )
+                    if not _fits_single_page:
+                        pl["wp1_column_flow"] = True
+                        pl["wp1_redact_bboxes"] = [r["bbox"] for r in regs]
+                        pl["wp1_flow_paragraphs"] = flow_paras
+                        pl["wp1_is_small_role"] = bool(is_toc_pg)
+                        pl["wp1_strip_midpage_rules"] = bool(is_imprint_pg or is_toc_pg)
+                        pl["wp1_font_size"] = wp1_font_sz
+                        pl["wp1_col_x0"] = round(col_x0, 2)
+                        pl["wp1_col_x1"] = round(col_x1, 2)
+                        pl["wp1_top_y"] = round(top_y, 2)
+                        pl["wp1_alignment"] = wp1_align
+                        pl["wp1_folio_label"] = extracted_folio or src_folio
+                        for fr in furn_regs:
+                            region_map[str(fr["region_id"])] = ""
+                        for idx_br, br in enumerate(body_regs):
+                            brid = str(br["region_id"])
+                            if brid in missing_rids:
+                                region_map[brid] = "\n\n".join(flow_paras) if idx_br == 0 else ""
+                        continue
 
             if not missing_rids or not text_by_page:
                 continue
-            for fr in furn_regs:
-                frid = str(fr["region_id"])
-                if frid in missing_rids:
-                    region_map[frid] = ""
-            body_missing = [r for r in body_regs if str(r["region_id"]) in missing_rids]
-            if not body_missing:
-                continue
-            if len(body_missing) == 1:
-                rid = str(body_missing[0]["region_id"])
-                region_map.setdefault(rid, page_txt or str(body_missing[0].get("text", "")))
+            if len(regs) == 1:
+                rid = str(regs[0]["region_id"])
+                region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
             else:
                 shares = _share_page_text(page_txt, pl, running_headers, header_translations, learned_headers)
                 for rid in missing_rids:
