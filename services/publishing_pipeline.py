@@ -54,17 +54,6 @@ def _norm_hi_house_style(target_lang: str) -> bool:
     return code in ("hin", "hi", "hindi")
 
 
-FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
-    "qwen3.8-max",
-    "anthropic-claude-4.6-sonnet",
-    "anthropic-claude-sonnet-5.5",
-    "openai-gpt-4.1",
-    "deepseek-v4-pro-0813",
-    "llama3.3-70b-instruct",
-)
-DEFAULT_FRONTIER_LITERARY_MODEL = "qwen3.8-max"
-
-
 def build_publisher_transcreation_prompt(
     target_lang: str,
     *,
@@ -663,6 +652,17 @@ def _strip_standalone_folio_lines(text: str) -> str:
     return t.strip()
 
 
+def _only_leftover_words(reason: str) -> bool:
+    """True when a translated page is complete and only holds words left in other letters: it is still proofread."""
+    return bool(reason) and not any(
+        name in reason
+        for name in (
+            "wrong_script", "number_mismatch", "coverage_ratio", "safety", "failed", "missing_outcome",
+            "transport_error", "empty", "parity",
+        )
+    ) and reason.startswith(("G1 ", "G10 "))
+
+
 def run_literary_copy_editor_pass(
     pages: Sequence[Dict[str, Any]],
     *,
@@ -936,7 +936,9 @@ def run_literary_copy_editor_pass(
                 model_name=model_name,
                 base_url=base_url,
                 temperature=0.0,
+                timeout=frontier_timeout,
                 transport_fn=transport_fn,
+                cloud_only=cloud_only,
             )
             if not r_cand:
                 return ""
@@ -952,8 +954,10 @@ def run_literary_copy_editor_pass(
             )
             cleaned_cand = str(purity_res["text"] or cleaned_cand).strip()
             purity_flagged_reason = str(purity_res["reason"] or "") if purity_res.get("needs_manual_review") else ""
+            purity_retried = bool(purity_res.get("retried"))
         else:
             purity_flagged_reason = "wrong_script"
+            purity_retried = False
 
         # Phase 20: Deterministic post-Pass-2 glossary enforcement so LLM drift is always repaired.
         if active_gloss.has_terms and not bool(page_copies[p_idx].get("is_human_locked")):
@@ -990,12 +994,14 @@ def run_literary_copy_editor_pass(
             if not is_target_script_clean(cleaned_cand, target_lang):
                 return p_idx, c_idx, "__SAFETY_REJECTED__", "wrong_script"
             foreign = words_in_foreign_letters(src_chunk, cleaned_cand, target_lang)
-            if foreign and not rejected:
-                return _polish_one_chunk(
+            if foreign and not rejected and not purity_retried:
+                again = _polish_one_chunk(
                     task_item,
                     f"had words in the letters of another language: {', '.join(foreign[:10])}. Translate the page again "
                     "and write those words in the target language.",
                 )
+                if again[2] and again[2] != "__SAFETY_REJECTED__":
+                    return again
             cleaned_cand = with_paragraph_breaks(src_chunk, cleaned_cand)
             wanted, kept = paragraph_count(src_chunk), paragraph_count(cleaned_cand)
             if wanted >= 3 and kept < 0.7 * wanted and not rejected and not c_num_bad and not c_cov_bad:
@@ -1118,7 +1124,7 @@ def run_literary_copy_editor_pass(
             {
                 i: (str(page_copies[i].get("original_text") or ""), text)
                 for i, (text, _rejected, reason) in polish_results.items()
-                if text and not reason
+                if text and (not reason or _only_leftover_words(reason))
             },
             target_lang=target_lang,
             ask=_ask_proofreader,
@@ -1150,6 +1156,9 @@ def run_literary_copy_editor_pass(
                 p_copy["polish_status"] = "partly_polished" if acc_txt else "not_polished"
                 if i in number_problems:
                     p_copy["number_problem"] = number_problems[i]
+                if acc_txt and i in proofread:
+                    trans = proofread[i].text
+                    p_copy["translated_text"] = trans
                 manual_review_needed_pages.append(int(p_copy.get("page_number", i + 1)))
             elif acc_txt:
                 mark_polished(p_copy)
