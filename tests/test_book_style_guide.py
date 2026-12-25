@@ -230,3 +230,13 @@ def test_terms_of_the_subject_come_before_ordinary_words():
         page["original_text"] += " Main Class first. The main class and the graft. Grafts differ. Each graft is a Graft; the main classes stay."
     concepts = recurring_concepts(pages)
     assert "main class" in concepts and concepts.index("graft") < concepts.index("latter")
+
+
+def test_a_term_that_the_book_only_writes_in_capitals_is_kept():
+    pages = [{"page_number": n, "original_text": "The Verbal Plane matters 5 times. Categories matter."} for n in range(1, 10)]
+    guide = {"style": STYLE, "terms": [{"source": "verbal plane", "target": "शाब्दिक स्तर"}, {"source": "category", "target": "श्रेणी"}]}
+    model = _Model(guide=json.dumps(guide))
+    _translate(pages, model, max_workers=1)
+    request = model.written[0]["messages"][1]["content"]
+    assert "verbal plane => शाब्दिक स्तर" in request and "category => श्रेणी" in request
+    assert terms_for_page("Categories matter.", guide_terms={"category": "श्रेणी"}) == {"category": "श्रेणी"}

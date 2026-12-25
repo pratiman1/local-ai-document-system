@@ -18,7 +18,10 @@ from typing import Any, List, Mapping, Sequence, Tuple
 _MAX_REST_CHARS = 700
 _MIN_LINE_CHARS = 30
 _MAX_HEADER_CHARS = 120
-_SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)\]]*(?=\s|$)")
+# A colon ends a sentence only when a new paragraph follows it.
+_SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)\]]*(?=\s|$)|:[\"'”’)\]]*(?=\s*\n\s*\n)")
+# "… and Time); 2. Next item": the number belongs to the item after it.
+_ITEM_NUMBER_RE = re.compile(r"(?<=[;:,)])\s+\(?\d{1,3}\.$")
 _ENDS_SENTENCE_RE = re.compile(r"[.!?:;।॥۔][\"'”’)\]]*$")
 # "Dr. ", "H. Glenn", "pp. ": a full stop that does not end the sentence.
 _ABBREVIATION_RE = re.compile(r"(?:^|[\s(])(?:[A-Za-z]|Mr|Mrs|Ms|Dr|Prof|St|vs|etc|cf|pp|vol|no|e\.g|i\.e|Jan|Feb|Mar|Apr|Aug|Sept?|Oct|Nov|Dec|ed|eds|ch|fig|ser)\.$", re.IGNORECASE)
@@ -72,7 +75,8 @@ def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
         rest = body[: end.end()]
         if _ABBREVIATION_RE.search(rest):
             continue
-        remaining = body[end.end() :].lstrip()
+        rest = _ITEM_NUMBER_RE.sub("", rest)
+        remaining = body[len(rest) :].lstrip()
         # A page must keep some text. Numbers may move: each page is checked against the text it was sent with.
         if not remaining or re.search(r"\n\s*\n", rest):
             return whole_word

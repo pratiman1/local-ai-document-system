@@ -95,3 +95,10 @@ def test_a_word_cut_by_the_page_break_is_made_whole():
     long_rest = "and so on " * 80 + f"it went. {NEXT}"
     first, second = sources_with_whole_sentences(_pages(BEGINNING + " unbear-", f"able {long_rest}"))
     assert first.endswith("was unbearable") and second == long_rest
+
+
+def test_a_colon_before_a_new_paragraph_ends_the_rest_and_the_number_of_the_next_item_stays():
+    first, second = sources_with_whole_sentences(_pages(BEGINNING, f"above what is said here:\n\n{NEXT}"))
+    assert first.endswith("above what is said here:") and second == NEXT
+    first, second = sources_with_whole_sentences(_pages(BEGINNING, "too strong (at noon); 2. The rain came later. It stayed."))
+    assert first.endswith("too strong (at noon);") and second.startswith("2. The rain")

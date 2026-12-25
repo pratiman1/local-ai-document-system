@@ -88,7 +88,11 @@ def _samples(pages: Sequence[Mapping[str, Any]]) -> List[str]:
 
 
 def _singular(word: str) -> str:
-    return word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "is", "us")) else word
+    if len(word) <= 4 or not word.endswith("s") or word.endswith(("ss", "is", "us")) or word in ("series", "species"):
+        return word
+    if word.endswith("ies"):
+        return word[:-3] + "y"
+    return word[:-2] if word.endswith(("sses", "ches", "shes", "xes")) else word[:-1]
 
 
 def recurring_concepts(pages: Sequence[Mapping[str, Any]]) -> List[str]:
@@ -177,10 +181,12 @@ def _parse(reply: str, book_text: str, target_lang: str) -> Optional[BookStyleGu
         source, target = (" ".join(str(item.get(key) or "").split()) for key in ("source", "target"))
         if not 2 <= len(source) <= _MAX_TERM_CHARS or not 1 <= len(target) <= _MAX_TERM_CHARS:
             continue
+        if source not in book_text:
+            source = source.lower()
         if source != source.lower() and _word_count(source.lower(), book_text) > _word_count(source, book_text):
             source = source.lower()  # "Facet" from a heading: the pages mostly write "facet"
         # A digit in a term could make a correct page fail the check of its numbers.
-        if re.search(r"[\d<>]", source + target) or source not in book_text:
+        if re.search(r"[\d<>]", source + target) or not _occurs(source, book_text, any_case=True):
             continue
         # "ज़oroastrian": the model fell back to Latin letters in the middle of a name.
         if re.search(r"[A-Za-z]", target) and family in _INDIAN_FAMILIES:
@@ -243,7 +249,8 @@ def book_style_guide(
 def _occurs(term: str, text: str, *, any_case: bool) -> bool:
     if not term.isascii():
         return term in text
-    return bool(re.search(rf"(?<!\w){re.escape(term)}(?:['’]?s|es)?(?!\w)", text, re.IGNORECASE if any_case else 0))
+    stem, ending = (term[:-1], "(?:y|ies)") if len(term) > 4 and term.endswith("y") else (term, "(?:['’]?s|es)?")
+    return bool(re.search(rf"(?<!\w){re.escape(stem)}{ending}(?!\w)", text, re.IGNORECASE if any_case else 0))
 
 
 def terms_for_page(
