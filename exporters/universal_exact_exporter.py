@@ -1926,6 +1926,8 @@ def export_exact_pdf_copy(
     truncated_page_nums: set = set()
     for idx_tp, p_tp in enumerate(translated_pages or []):
         pn_tp = int(p_tp.get("page_number", idx_tp + 1))
+        if pn_tp in kept_pages:
+            continue
         tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p.get("text") or "").strip()
         sr_tp = str(p_tp.get("original_text") or p_tp.get("source_text") or "").strip()
         if sr_tp:
@@ -1935,6 +1937,8 @@ def export_exact_pdf_copy(
 
     for pl_chk in page_layouts:
         pn_pl = int(pl_chk["page_number"])
+        if pn_pl in kept_pages:
+            continue
         regs_pl = pl_chk.get("text_regions") or []
         if not regs_pl or pn_pl in already_translated_photo_pages:
             continue
