@@ -23,13 +23,16 @@ import html as html_lib
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from services.safe_http import urlopen_no_redirect
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from config.languages import SUPPORTED_LANGUAGES
 from services.book_quality_state import OK, mark_not_polished, mark_polished, page_state, summarize_book_quality
@@ -405,7 +408,48 @@ def _is_page_already_publication_clean(
         return False
 
 
-def _call_local_chat_completion_with_reason(
+class AiCallTally:
+    """How many AI calls of a run were answered, and why the last one was not."""
+
+    def __init__(self) -> None:
+        self.answered = 0
+        self.failed = 0
+        self.last_reason = ""
+        self._lock = threading.Lock()
+
+    def add(self, content: Optional[str], reason: str) -> None:
+        with self._lock:
+            if content:
+                self.answered += 1
+            else:
+                self.failed += 1
+                self.last_reason = reason
+
+
+_AI_CALL_TALLY: ContextVar[Optional[AiCallTally]] = ContextVar("localai_ai_call_tally", default=None)
+
+
+@contextmanager
+def tally_ai_calls() -> Iterator[AiCallTally]:
+    """Counts the AI calls made inside the block, worker threads of the page pool included."""
+    tally = AiCallTally()
+    token = _AI_CALL_TALLY.set(tally)
+    try:
+        yield tally
+    finally:
+        _AI_CALL_TALLY.reset(token)
+
+
+def _call_local_chat_completion_with_reason(**request: Any) -> Tuple[Optional[str], str]:
+    """`_request_chat_completion`, counted for a surrounding `tally_ai_calls()`."""
+    content, reason = _request_chat_completion(**request)
+    tally = _AI_CALL_TALLY.get()
+    if tally is not None:
+        tally.add(content, reason)
+    return content, reason
+
+
+def _request_chat_completion(
     *,
     system_prompt: str,
     user_prompt: str,

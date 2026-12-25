@@ -68,6 +68,27 @@ class PublishGateBlockedError(RuntimeError):
         super().__init__(msg)
 
 
+_NO_PAGE_MESSAGE = "🚫 This book cannot be approved: no page of it has been translated yet. Translate it again first."
+
+
+def _has_no_translated_page(row: Dict[str, Any]) -> bool:
+    """True for a book that failed before its first page: nothing of its own could be delivered."""
+    try:
+        failure = json.loads(row.get("failure_checkpoint_json") or "{}")
+        checkpoint = json.loads(row.get("checkpoint_json") or "{}")
+    except ValueError:
+        return False
+    if not (failure or row.get("error_details")) or int(row.get("total_units") or 0) <= 0:
+        return False
+    return not (
+        int(row.get("completed_units") or 0) > 0
+        or row.get("final_output_path")
+        or failure.get("succeeded_pages")
+        or checkpoint.get("completed_pages")
+        or checkpoint.get("released_languages")
+    )
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -902,6 +923,8 @@ class DurableJobStore:
             if row is None:
                 return None
             cur = dict(row)
+            if _has_no_translated_page(cur):
+                raise PublishGateBlockedError({"can_publish": False, "failing_gates": [], "banner_message": _NO_PAGE_MESSAGE})
             existing_arts = {}
             try:
                 existing_arts = json.loads(cur.get("outcome_artifacts_json") or "{}")

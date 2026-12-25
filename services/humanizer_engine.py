@@ -779,8 +779,8 @@ def polish_editorial_blocks_batch(
                 temperature=temp,
             )
             return {
-                "ok": bool(res.get("ok")),
-                "content": str(res.get("text") or res.get("content") or ""),
+                "ok": bool(res.get("text")),
+                "content": str(res.get("text") or ""),
                 "provider": str(res.get("provider") or "human_only"),
             }
         except Exception as exc:

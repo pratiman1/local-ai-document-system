@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from services.ai_usage_ledger import set_ai_job_owner
 from services.durable_job_store import DurableJobStore
 from services.memory_hygiene import release_process_memory, without_bytes_saved_on_disk
 from services.page_queue_store import PageQueueStore
@@ -772,6 +773,7 @@ class BackgroundJobRunner:
             )
             slot_released = False
             try:
+                set_ai_job_owner(clean_tenant, clean_user)
                 bundle = runner_fn(
                     event_cb=_on_event,
                     thread_registry=reg,

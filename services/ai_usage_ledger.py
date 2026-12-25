@@ -79,6 +79,8 @@ _ACTOR_VAR: ContextVar[Optional[Any]] = ContextVar("localai_ai_actor", default=N
 # context, but they always run inside `tenant_job_scope(ctx)`. The web app registers a resolver
 # that maps (tenant_id, user_id) -> authenticated user so those calls are still attributed.
 _ACTOR_RESOLVER: Optional[Callable[[str, str], Optional[Any]]] = None
+# (tenant_id, user_id) of the background job this thread works for, for jobs without a tenant context.
+_JOB_OWNER_VAR: ContextVar[Tuple[str, str]] = ContextVar("localai_ai_job_owner", default=("", ""))
 _ACTOR_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Any]]] = {}
 _ACTOR_CACHE_LOCK = threading.Lock()
 _ACTOR_CACHE_TTL_S = 60.0
@@ -89,6 +91,11 @@ _ACTOR_CACHE_MAX = 512
 def set_current_ai_actor(actor: Optional[Any]) -> None:
     """Binds the authenticated user for the current request/worker context."""
     _ACTOR_VAR.set(actor)
+
+
+def set_ai_job_owner(tenant_id: str, user_id: str) -> None:
+    """Charges the AI calls of this background thread to the owner of its job."""
+    _JOB_OWNER_VAR.set((str(tenant_id or ""), str(user_id or "")))
 
 
 def register_actor_resolver(resolver: Optional[Callable[[str, str], Optional[Any]]]) -> None:
@@ -108,10 +115,10 @@ def _actor_from_tenant_context() -> Optional[Any]:
 
         ctx = get_current_tenant_context()
     except Exception:
+        ctx = None
+    key = (ctx.tenant_id, ctx.user_id) if ctx is not None and ctx.user_id else _JOB_OWNER_VAR.get()
+    if not all(key):
         return None
-    if ctx is None or not ctx.user_id:
-        return None
-    key = (ctx.tenant_id, ctx.user_id)
     now = time.monotonic()
     with _ACTOR_CACHE_LOCK:
         hit = _ACTOR_CACHE.get(key)
@@ -120,9 +127,9 @@ def _actor_from_tenant_context() -> Optional[Any]:
         if now - hit[0] < ttl:
             return hit[1]
     try:
-        actor = resolver(ctx.tenant_id, ctx.user_id)
+        actor = resolver(*key)
     except Exception:
-        logger.warning("AI actor resolver failed for tenant=%s", ctx.tenant_id, exc_info=True)
+        logger.warning("AI actor resolver failed for tenant=%s", key[0], exc_info=True)
         actor = None
     with _ACTOR_CACHE_LOCK:
         if len(_ACTOR_CACHE) >= _ACTOR_CACHE_MAX:
