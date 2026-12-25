@@ -155,6 +155,7 @@ jobs:
             tests/test_one_bad_page_does_not_stop_a_book.py \
             tests/test_paragraph_over_page_break.py \
             tests/test_page_paragraphs.py \
+            tests/test_added_pages.py \
             tests/test_bold_type.py \
             tests/test_foreign_letters.py \
             tests/test_phase1_to_3_publisher_transcreation.py \

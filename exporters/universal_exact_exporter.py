@@ -52,6 +52,7 @@ from exporters.layout_math import (
     ensure_scanned_page_text_region,
     finalize_pdf_bytes_compact,
     is_rtl_language,
+    _reconstruct_pages_on_doc,
     reconstruct_pdf_deterministic,
 )
 from exporters.book_navigation import (
@@ -1416,21 +1417,72 @@ def _script_letters(text: str, target_lang: str) -> int:
     return sum(1 for c in text if _in_ranges(ord(c), spec[1]))
 
 
+# Below this size a printed page is hard to read. An added page shifts every later page, its index and left and
+# right pages, so somewhat small type is the smaller fault.
+_READABLE_PT = 7.0
+
+
+def _final_page_numbers(page_count: int, warnings: Sequence[Dict[str, Any]]) -> Dict[int, int]:
+    """Where each page of the original stands in the finished PDF, after pages were added for text that did not fit."""
+    added = Counter(int(w["page_number"]) for w in warnings if w.get("code") == "WP1_CONTINUATION_PAGE_INSERTED")
+    positions, shift = {}, 0
+    for number in range(1, page_count + 1):
+        positions[number] = number + shift
+        shift += added[number]
+    return positions
+
+
+def _small_type_share(page: pymupdf.Page) -> float:
+    sizes: Counter = Counter()
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", ()):
+            for span in line["spans"]:
+                sizes[float(span["size"]) < _READABLE_PT] += sum(ch.isalpha() for ch in span["text"])
+    return sizes[True] / max(1, sizes[True] + sizes[False])
+
+
+def _fits_in_its_own_places(
+    source: pymupdf.Document, layout: Dict[str, Any], texts: Dict[str, str], page_text: str, target_lang: str
+) -> bool:
+    """
+    True when every paragraph can stay where the original has it, whole and readable. Only a page that fails
+    here is set again as one column, because that loses its header and indents and may add a page to the book.
+    """
+    number = int(layout["page_number"])
+    with pymupdf.open() as trial:
+        trial.insert_pdf(source, from_page=number - 1, to_page=number - 1)
+        drawn = _reconstruct_pages_on_doc(trial, {number: layout}, texts, page_number_offset=number - 1, target_lang=target_lang)
+        if drawn["very_small_type_pages"]:
+            return False
+        if _small_type_share(trial[0]) > _small_type_share(source[number - 1]) + 0.1:
+            return False
+        placed = "\n".join(texts.get(str(r["region_id"]), "") for r in layout.get("text_regions", []))
+        # The header may be shorter on the page than in the saved text, so the shared text counts as well.
+        expected = min((page_text, placed), key=len) if page_text.strip() else placed
+        return not find_pages_missing_text(trial.tobytes(), {1: expected}, target_lang)
+
+
 def find_pages_missing_text(
     pdf_bytes: bytes,
     text_by_page: Dict[int, str],
     target_lang: str,
     *,
     skip_pages: Collection[int] = (),
+    positions: Optional[Dict[int, int]] = None,
 ) -> List[int]:
-    """Pages of the finished PDF that hold clearly less translated text than was saved for them."""
+    """
+    Pages of the finished PDF that hold clearly less translated text than was saved for them.
+    `positions` tells where each page stands when pages were added; the added ones belong to the page before them.
+    """
     missing: List[int] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         for page_number, text in sorted(text_by_page.items()):
             if page_number in skip_pages or not 1 <= page_number <= len(doc):
                 continue
             expected = _script_letters(text, target_lang)
-            drawn = _script_letters(doc[page_number - 1].get_text("text"), target_lang)
+            first = (positions or {}).get(page_number, page_number)
+            after = (positions or {}).get(page_number + 1, len(doc) + 1 if positions else first + 1)
+            drawn = sum(_script_letters(doc[i - 1].get_text("text"), target_lang) for i in range(first, after))
             if expected - drawn > max(20, expected * 0.05):
                 missing.append(page_number)
     return missing
@@ -2213,6 +2265,20 @@ def export_exact_pdf_copy(
                         alignment=wp1_align,
                     )
                     if not _fits_single_page:
+                        own_places = dict(region_map)
+                        if missing_rids and page_txt.strip() and len(regs) > 1:
+                            own_places.update({
+                                rid: text
+                                for rid, text in _share_page_text(
+                                    page_txt, pl, running_headers, header_translations, learned_headers
+                                ).items()
+                                if rid in missing_rids
+                            })
+                        elif missing_rids:
+                            own_places.update(dict.fromkeys(missing_rids, page_txt))
+                        if _fits_in_its_own_places(_rule_inspect_doc, pl, own_places, page_txt, target_lang):
+                            region_map.update({rid: own_places[rid] for rid in missing_rids})
+                            continue
                         pl["wp1_column_flow"] = True
                         pl["wp1_redact_bboxes"] = [r["bbox"] for r in regs]
                         pl["wp1_flow_paragraphs"] = flow_paras
@@ -2378,9 +2444,10 @@ def export_exact_pdf_copy(
         page_layouts,
         region_map,
         target_lang=target_lang,
-        s_min=10.0 if any_wp1_flow else 6.0,
+        s_min=6.0,
         allow_continuation_pages=any_wp1_flow,
     )
+    final_page = _final_page_numbers(int(rec["input_page_count"]), rec["overflow_warnings"])
     final_pdf_bytes = rec["pdf_bytes"]
     # Step C: Translate embedded raster & vector diagrams on remaining digital pages
     # (never skip diagrams just because Step B used up its text-region deadline!)
@@ -2408,7 +2475,7 @@ def export_exact_pdf_copy(
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
-                only_pages=remaining_pages,
+                only_pages={final_page.get(number, number) for number in remaining_pages},
                 glossary=active_glossary.terms if active_glossary.has_terms else None,
             )
             translated_images_count += img_cnt_dig
@@ -2428,7 +2495,7 @@ def export_exact_pdf_copy(
                 standard_titles=_STANDARD_HEADINGS.get(target_lang) if source_lang == "eng" else None,
                 translate=_translate_titles if translate_texts_fn is not None else None,
             )
-        restore_navigation(printed_doc, finished_doc, outline)
+        restore_navigation(printed_doc, finished_doc, outline, positions=final_page)
         finished_doc.set_language(language_tag(target_lang))
         final_pdf_bytes = finalize_pdf_bytes_compact(finished_doc)
 
@@ -2453,7 +2520,7 @@ def export_exact_pdf_copy(
             p_num = int(pl["page_number"])
             expected_text[p_num] = "\n".join([text_by_page.get(p_num, ""), *moved])
     missing_text_pages = find_pages_missing_text(
-        final_pdf_bytes, expected_text, target_lang, skip_pages=already_translated_photo_pages
+        final_pdf_bytes, expected_text, target_lang, skip_pages=already_translated_photo_pages, positions=final_page
     )
     if missing_text_pages:
         pg_csv = ", ".join(str(p) for p in missing_text_pages)
