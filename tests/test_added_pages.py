@@ -9,6 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from exporters import layout_math
 from exporters.book_navigation import restore_navigation
 from exporters.universal_exact_exporter import _final_page_numbers, export_exact_pdf_copy, find_pages_missing_text
 
@@ -40,6 +41,29 @@ def test_a_page_whose_text_fits_with_slightly_smaller_type_keeps_its_place_and_h
     assert result["page_count"] == 3 and result["missing_text_pages"] == []
     with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
         assert "Garden" in out[1].get_text("text")
+
+
+class _WideFont(pymupdf.Font):
+    """Stands for a font with wide letters, for which the invisible text layer is made very small."""
+
+    def text_length(self, *args, **kwargs):
+        return 2.5 * super().text_length(*args, **kwargs)
+
+
+def test_the_size_of_the_invisible_text_does_not_add_a_page(monkeypatch):
+    script_font = _WideFont(fontfile=layout_math.resolve_script_font_path("hin"))
+    monkeypatch.setitem(layout_math._PYMUPDF_FONT_OBJ_CACHE, "hin", script_font)
+    result = _export(24)
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        spans = [s for b in out[1].get_text("dict")["blocks"] for line in b.get("lines", ()) for s in line["spans"]]
+        assert min(s["size"] for s in spans if s["text"].strip()) < 7.0
+    assert result["page_count"] == 3
+
+
+def test_the_regular_cut_of_a_font_is_preferred():
+    names = ["NotoSansDevanagari-Black.ttf", "NotoSansDevanagari[wdth,wght].ttf", "NotoSansDevanagari-Regular.ttf"]
+    ordered = sorted(map(Path, names), key=layout_math._plainest_first)
+    assert [file.name for file in ordered] == [names[2], names[1], names[0]]
 
 
 def test_an_added_page_moves_bookmarks_and_is_not_reported_as_missing_text():
