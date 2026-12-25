@@ -446,6 +446,24 @@ def render_failure_recovery_card(
                         st.error(res.get("error") or "Recovery action failed.")
 
 
+def _show_running_gate_check(st: Any, state_key: str, check_path: str) -> None:
+    """Look again every few seconds while the publishing checks run, and redraw the page once they have finished."""
+    from services.gate_jobs import check_status
+
+    def look() -> None:
+        verdict = check_status(check_path)
+        if verdict.get("pending"):
+            st.info(str(verdict.get("banner_message")))
+            return
+        st.session_state[state_key] = verdict
+        st.rerun()
+
+    if hasattr(st, "fragment"):
+        st.fragment(run_every=10)(look)()
+    else:
+        look()
+
+
 def render_guided_outcome_workspace(
     st: Any,
     *,
@@ -687,7 +705,11 @@ def render_guided_outcome_workspace(
             )
             _blocked_gate_key = f"{key_prefix}_publish_gate_blocked_{jid}"
             _prev_blocked_v = st.session_state.get(_blocked_gate_key)
-            if isinstance(_prev_blocked_v, dict) and not bool(_prev_blocked_v.get("can_publish", True)):
+            if isinstance(_prev_blocked_v, dict) and _prev_blocked_v.get("pending"):
+                _show_running_gate_check(st, _blocked_gate_key, str(_prev_blocked_v.get("check") or ""))
+            elif isinstance(_prev_blocked_v, dict) and _prev_blocked_v.get("can_publish"):
+                st.success("The publishing checks passed. Press Approve to finish.")
+            elif isinstance(_prev_blocked_v, dict) and not bool(_prev_blocked_v.get("can_publish", True)):
                 st.error(str(_prev_blocked_v.get("banner_message") or "🚫 Export Blocked: publishing gates G1–G10 failed."))
                 _g_rows = _prev_blocked_v.get("gate_summaries") or []
                 if _g_rows and hasattr(st, "dataframe"):
@@ -726,6 +748,8 @@ def render_guided_outcome_workspace(
                         st.rerun()
                     except PublishGateBlockedError as _pg_err:
                         st.session_state[_blocked_gate_key] = _pg_err.verdict
+                        if _pg_err.verdict.get("pending"):
+                            st.rerun()
                         st.error(str(_pg_err))
                         _g_rows_now = _pg_err.verdict.get("gate_summaries") or []
                         if _g_rows_now and hasattr(st, "dataframe"):

@@ -12996,20 +12996,23 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         src_pdf_cand = _sv
                         break
                 if src_pdf_cand and out_pdf_p.is_file() and out_pdf_p.suffix.lower() == ".pdf":
-                    from services.publish_gate_enforcer import evaluate_publish_gates_for_export
+                    # The checks take minutes on a long book, so they run beside the app; no verdict means not yet cleared.
+                    try:
+                        from services.gate_jobs import request_check
 
-                    _v = evaluate_publish_gates_for_export(
-                        source_pdf_path=src_pdf_cand,
-                        output_pdf_path=str(out_pdf_p),
-                        target_lang=str(_rj_lang or "hin"),
-                        run_g11=False,
-                    )
-                    meta["publish_gate_verdict"] = {
-                        "can_publish": _v["can_publish"],
-                        "failing_gates": _v["failing_gates"],
-                        "gate_summaries": _v["gate_summaries"],
-                        "banner_message": _v["banner_message"],
-                    }
+                        meta["publish_gate_verdict"] = request_check(
+                            source_pdf=src_pdf_cand,
+                            output_pdf=str(out_pdf_p),
+                            target_lang=str(_rj_lang or "hin"),
+                            state_dir=out_pdf_p.parent / "gate_checks",
+                        )
+                    except Exception as _gate_exc:
+                        meta["publish_gate_verdict"] = {
+                            "can_publish": False,
+                            "failing_gates": [],
+                            "gate_summaries": [],
+                            "banner_message": f"🚫 The publishing checks could not start ({type(_gate_exc).__name__}). Press Approve to try again.",
+                        }
                 return meta
 
             for _cand_p in _existing_candidates:
