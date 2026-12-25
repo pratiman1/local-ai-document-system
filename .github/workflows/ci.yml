@@ -42,13 +42,14 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements-ci.txt
 
-      - name: Install Linux system packages (Tesseract & Noto fonts)
+      - name: Install Linux system packages (Tesseract, Poppler & Noto fonts)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             tesseract-ocr \
             tesseract-ocr-eng \
             tesseract-ocr-hin \
+            poppler-utils \
             fonts-noto-core
 
       - name: Ensure nginx is available (real `nginx -t` check of the HTTPS config)
