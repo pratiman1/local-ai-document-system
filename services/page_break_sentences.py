@@ -15,19 +15,19 @@ from __future__ import annotations
 import re
 from typing import Any, List, Mapping, Sequence, Tuple
 
-_MAX_REST_CHARS = 400
+_MAX_REST_CHARS = 700
 _MIN_LINE_CHARS = 30
-_MAX_HEADER_CHARS = 80
+_MAX_HEADER_CHARS = 120
 _SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)\]]*(?=\s|$)")
 _ENDS_SENTENCE_RE = re.compile(r"[.!?:;।॥۔][\"'”’)\]]*$")
 # "Dr. ", "H. Glenn", "pp. ": a full stop that does not end the sentence.
-_ABBREVIATION_RE = re.compile(r"(?:^|[\s(])(?:[A-Za-z]|Mr|Mrs|Ms|Dr|Prof|St|vs|etc|cf|pp|vol|no|e\.g|i\.e)\.$", re.IGNORECASE)
+_ABBREVIATION_RE = re.compile(r"(?:^|[\s(])(?:[A-Za-z]|Mr|Mrs|Ms|Dr|Prof|St|vs|etc|cf|pp|vol|no|e\.g|i\.e|Jan|Feb|Mar|Apr|Aug|Sept?|Oct|Nov|Dec|ed|eds|ch|fig|ser)\.$", re.IGNORECASE)
 _FOLIO_RE = re.compile(r"\d{1,4}")
 # "non-" at the end of a line and "Western" on the next one are one word that keeps its hyphen.
 _SPLIT_COMPOUND_RE = re.compile(r"(?<=[a-z])-[ \t]*\n[ \t]*(?=[A-Z])")
 
 
-def _split_header(text: str) -> Tuple[str, str]:
+def split_header(text: str) -> Tuple[str, str]:
     """The page number and running title at the top of a page, and the text below them."""
     lines = text.splitlines(keepends=True)
     filled = [i for i, line in enumerate(lines) if line.strip()][:2]
@@ -59,7 +59,7 @@ def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
     # The last line of a page may be short, but then a line of running text stands above it.
     if max(map(len, last_lines)) < _MIN_LINE_CHARS or _ENDS_SENTENCE_RE.search(ending):
         return "", next_text
-    header, body = _split_header(next_text.lstrip())
+    header, body = split_header(next_text.lstrip())
     body = body.lstrip()
     # A small letter is the sure sign of a continued sentence. A heading or a list entry starts with a capital.
     if not re.match(r"[a-z]", body):
@@ -73,8 +73,8 @@ def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
         if _ABBREVIATION_RE.search(rest):
             continue
         remaining = body[end.end() :].lstrip()
-        # Numbers are compared page by page, so they stay where they are. A page must keep some text.
-        if any(ch.isdigit() for ch in rest) or not remaining or re.search(r"\n\s*\n", rest):
+        # A page must keep some text. Numbers may move: each page is checked against the text it was sent with.
+        if not remaining or re.search(r"\n\s*\n", rest):
             return whole_word
         return rest, header + remaining
     return whole_word

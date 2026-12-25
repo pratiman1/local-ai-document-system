@@ -34,10 +34,10 @@ MIN_PAGES = 8
 _SAMPLES = 6
 _SAMPLE_CHARS = 1100
 _MAX_NAMES = 80
-_MAX_TERMS = 120
+_MAX_TERMS = 160
 _MAX_STYLE_CHARS = 900
 _MAX_TERM_CHARS = 80
-_MAX_CONCEPTS = 120
+_MAX_CONCEPTS = 320
 _MAX_TITLES = 8
 _COMMON_WORDS = frozenset(
     """a about above according after again against all almost along already also although always among an and another any
@@ -55,6 +55,15 @@ _COMMON_WORDS = frozenset(
     under until up upon us use used useful uses using various very want was way ways we well went were what when where
     whether which while who whole whom whose why will with within without word words work world would year years yes yet
     you young your""".split()
+)
+# "Main class" and "call number" are terms although each word is ordinary. These words never belong to a term.
+_FUNCTION_WORDS = frozenset(
+    """about above after again against also although always among another because been before being below between
+    both cannot could does done down during each either else even ever every from have having hence here however
+    into itself just like many might more most much must neither never next none only onto other others ought over
+    quite rather said same shall should since some still such than that their them themselves then there therefore
+    these they this those though through thus together upon very want well went were what when where whether which
+    while whom whose will with within without would your""".split()
 )
 _INDIAN_FAMILIES = frozenset({"indo_aryan", "eastern_indic", "dravidian", "perso_arabic"})
 
@@ -78,25 +87,42 @@ def _samples(pages: Sequence[Mapping[str, Any]]) -> List[str]:
     return [prose[i * len(prose) // count][:_SAMPLE_CHARS] for i in range(count)]
 
 
+def _singular(word: str) -> str:
+    return word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "is", "us")) else word
+
+
 def recurring_concepts(pages: Sequence[Mapping[str, Any]]) -> List[str]:
-    """Words and pairs of words in small letters that come back on many pages, such as the terms of a subject."""
+    """
+    Words and pairs of words, in small letters, that the book uses again and again, such as the terms of its
+    subject. A term comes many times on the pages that treat it, an ordinary word a little on every page.
+    """
     on_pages: Counter[str] = Counter()
+    uses: Counter[str] = Counter()
+    in_small: Counter[str] = Counter()
     for text in map(_source, pages):
-        found = set()
+        here: Counter[str] = Counter()
         for sentence in re.split(r"[^\w\s'’-]|\n\s*\n", text):
             words = re.findall(r"[A-Za-z][A-Za-z'’-]*", sentence)
-            for i, word in enumerate(words):
-                if not word.islower() or word in _COMMON_WORDS or len(word) < 4:
+            for word, after in zip(words, words[1:] + [""]):
+                term, follower = _singular(word.lower()), _singular(after.lower())
+                if len(term) < 4 or term in _FUNCTION_WORDS:
                     continue
-                found.add(word)
-                after = words[i + 1] if i + 1 < len(words) else ""
-                if after.islower() and len(after) >= 4 and (after not in _COMMON_WORDS or after == "number"):
-                    found.add(f"{word} {after}")
-        on_pages.update(found)
+                if term not in _COMMON_WORDS:
+                    here[term] += 1
+                    in_small[term] += word.islower()
+                if len(follower) >= 4 and follower not in _FUNCTION_WORDS:
+                    here[f"{term} {follower}"] += 1
+                    in_small[f"{term} {follower}"] += word.islower()
+        on_pages.update(here.keys())
+        uses.update(here)
     wanted = max(3, len(pages) // 40)
-    # A pair says more than a word, so it needs fewer pages to come as far up in the list.
-    ranked = sorted(on_pages.items(), key=lambda item: (-item[1] * (2 if " " in item[0] else 1), item[0]))
-    return [term for term, count in ranked if count >= wanted][:_MAX_CONCEPTS]
+
+    def weight(term: str) -> float:
+        return uses[term] ** 2 / on_pages[term] * (2 if " " in term else 1)
+
+    # A word that never has a small letter is a name, and names are listed apart.
+    chosen = [t for t, count in on_pages.items() if count >= wanted and (" " in t or in_small[t])]
+    return sorted(chosen, key=lambda t: (-weight(t), t))[:_MAX_CONCEPTS]
 
 
 def running_titles(pages: Sequence[Mapping[str, Any]]) -> List[str]:
@@ -158,6 +184,8 @@ def _parse(reply: str, book_text: str, target_lang: str) -> Optional[BookStyleGu
             continue
         # "ज़oroastrian": the model fell back to Latin letters in the middle of a name.
         if re.search(r"[A-Za-z]", target) and family in _INDIAN_FAMILIES:
+            continue
+        if source.casefold() in {term.casefold() for term in terms}:
             continue
         if has_valid_target_script(target, target_lang) and is_target_script_clean(target, target_lang):
             terms[source] = target

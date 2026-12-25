@@ -39,6 +39,7 @@ from services.ai_model_catalog import DEFAULT_FRONTIER_LITERARY_MODEL, FRONTIER_
 from services.book_proofreader import ProofreadResult, proofread_pages
 from services.book_quality_state import mark_not_polished, mark_polished, mark_proofread, summarize_book_quality
 from services.book_style_guide import terms_for_page
+from services.page_break_sentences import split_header
 from services.front_matter_guard import (
     postclean_front_matter_translation,
     preclean_front_matter_source,
@@ -641,7 +642,7 @@ def unfinished_page_continuation(text: str, next_text: str, max_chars: int = 240
     text = _strip_standalone_folio_lines(text)
     if not text or re.search(r"[.!?।॥۔:]['\"’”)\]]*$", text):
         return ""
-    return _strip_standalone_folio_lines(next_text)[:max_chars].rstrip()
+    return _strip_standalone_folio_lines(split_header(next_text.lstrip())[1])[:max_chars].rstrip()
 
 
 def _strip_standalone_folio_lines(text: str) -> str:
