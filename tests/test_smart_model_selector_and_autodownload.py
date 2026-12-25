@@ -105,7 +105,7 @@ def test_disk_only_check_never_loads_model_into_ram(tmp_path: Path) -> None:
 
 
 def test_web_app_active_model_card_autodownload_and_yanfu_guard_present() -> None:
-    src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/web_app.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
     assert "Active Model In Effect:" in src
     assert "gov_auto_download_all_disk_btn" in src
     assert "Do NOT start while downloading models" in src

@@ -94,7 +94,7 @@ def test_live_wysiwyg_html_reflects_ribbon_and_is_xss_safe() -> None:
 
 
 def test_web_app_studio_ribbon_wysiwyg_wired() -> None:
-    src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/web_app.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
     assert "editor_wysiwyg" in src
     assert "word_ribbon_scope" in src
     assert "qc_apply_layout_" in src

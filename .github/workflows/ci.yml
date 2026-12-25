@@ -202,6 +202,12 @@ jobs:
             tests/test_no_undefined_names_ast.py \
             tests/test_grammar_preserves_meaning.py
 
+      # New test files run here without being named anywhere. tests/ci_exclusions.txt has the exceptions.
+      - name: Run all other test files
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python scripts/run_remaining_tests.py
+
       # Same tests as production (APP_EXECUTION_MODE=server). One test builds an unverified
       # context and is rejected earlier in server mode (safe behaviour), so it is deselected here.
       - name: Run tenant/security subset in production server mode

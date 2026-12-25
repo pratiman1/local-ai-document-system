@@ -52,7 +52,7 @@ def test_hitl_presets_and_active_engine_resolution() -> None:
 
 
 def test_web_app_viewer_zoom_and_unlocked_hitl_wired() -> None:
-    src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/web_app.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
     assert "build_zoomable_page_viewer_html" in src
     assert "HITL_QUICK_PRESETS" in src
     assert "Active Validation AI:" in src

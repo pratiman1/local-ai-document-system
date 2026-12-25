@@ -82,7 +82,7 @@ def test_editor_view_next_prev_and_selectbox_sync() -> None:
 
 
 def test_web_app_has_no_stale_widget_overwrite_blocks() -> None:
-    src = Path("/Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System/web_app.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "web_app.py").read_text(encoding="utf-8")
     assert "if int(chosen_pg) != cur_pg:" not in src
     assert "if chosen_p != cur_p_num:" not in src
     assert "step_pagination_state" in src
