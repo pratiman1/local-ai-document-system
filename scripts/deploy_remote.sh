@@ -12,6 +12,7 @@
 #   * refuses to deploy over uncommitted tracked changes
 #   * refuses to restart the app while a translation is running (DEPLOY_OVER_RUNNING_JOBS=1 overrides)
 #   * deploys an exact commit (fast-forward only), never "whatever is newest"
+#   * refuses to replace the live version with an older one (DEPLOY_OLDER_VERSION=1 overrides)
 #   * installs dependencies under a constraints file freezing the ML stack
 #   * FAILS (non-zero) if the systemd unit is missing -- never "success" without a restart
 #   * waits for the Streamlit health endpoint, and AUTO-ROLLS BACK to the previous
@@ -160,6 +161,14 @@ release_deploy() {
   # Hand edits in the live release would silently disappear from the app: refuse, like the git-checkout path does.
   old_sha="$(head -n1 "${old_dir}/RELEASE_SHA" 2>/dev/null || basename "$old_dir")"
   if git --git-dir="$cache" cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
+    # Re-running an old workflow run deploys the commit of that run.
+    if [ "${DEPLOY_OLDER_VERSION:-0}" != "1" ] \
+      && [ "$(git --git-dir="$cache" rev-parse "${old_sha}^{commit}")" != "$TARGET_SHA" ] \
+      && git --git-dir="$cache" merge-base --is-ancestor "$TARGET_SHA" "$old_sha"; then
+      log "ERROR: ${TARGET_SHA:0:7} is older than the live version ${old_sha}; live release left in place."
+      log "Start a new release from ${BRANCH} instead of running an old one again."
+      return 1
+    fi
     index="$(mktemp -u)"
     GIT_INDEX_FILE="$index" git --git-dir="$cache" read-tree "$old_sha" || return 1
     edited="$(GIT_INDEX_FILE="$index" git --git-dir="$cache" --work-tree="$old_dir" \
