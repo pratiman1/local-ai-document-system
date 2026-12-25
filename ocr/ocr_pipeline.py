@@ -48,6 +48,7 @@ from config.settings import (
 from ocr.base_engine import OCREngine
 from ocr.engine_factory import get_engine
 from ocr.language_mapping import map_app_lang_to_tesseract
+from ocr.page_paragraphs import page_text_in_paragraphs
 
 
 def maybe_upgrade_low_confidence_scan_with_do_vlm(
@@ -289,6 +290,7 @@ def process_single_page(
             # 1. Check for real selectable text
             has_text, text = page_has_selectable_text(page, min_chars=min_chars)
             if has_text:
+                text = page_text_in_paragraphs(page, text)
                 doc.close()
                 return {
                     "page_number": page_num,

@@ -30,12 +30,15 @@ _SPLIT_COMPOUND_RE = re.compile(r"(?<=[a-z])-[ \t]*\n[ \t]*(?=[A-Z])")
 def _split_header(text: str) -> Tuple[str, str]:
     """The page number and running title at the top of a page, and the text below them."""
     lines = text.splitlines(keepends=True)
-    top = [line.strip() for line in lines[:2]]
+    filled = [i for i, line in enumerate(lines) if line.strip()][:2]
+    top = [lines[i].strip() for i in filled]
     count = 0
     if top and _FOLIO_RE.fullmatch(top[0]):
-        count = 1
+        count = filled[0] + 1
     elif len(top) == 2 and _FOLIO_RE.fullmatch(top[1]) and top[0][:1].isupper() and len(top[0]) <= _MAX_HEADER_CHARS:
-        count = 2
+        count = filled[1] + 1
+    while 0 < count < len(lines) and not lines[count].strip():
+        count += 1
     return "".join(lines[:count]), "".join(lines[count:])
 
 
@@ -57,7 +60,7 @@ def _rest_of_sentence(text: str, next_text: str) -> Tuple[str, str]:
             continue
         remaining = body[end.end() :].lstrip()
         # Numbers are compared page by page, so they stay where they are. A page must keep some text.
-        if any(ch.isdigit() for ch in rest) or not remaining:
+        if any(ch.isdigit() for ch in rest) or not remaining or re.search(r"\n\s*\n", rest):
             return "", next_text
         return rest, header + remaining
     return "", next_text
@@ -71,6 +74,8 @@ def sources_with_whole_sentences(pages: Sequence[Mapping[str, Any]]) -> List[str
             continue
         rest, remaining = _rest_of_sentence(texts[i], texts[i + 1])
         if rest:
-            texts[i] = re.sub(r"\n\s*\d{1,4}\s*$", "", texts[i].rstrip()) + "\n" + rest
+            # Paragraphs that are already unwrapped are one line each.
+            joint = " " if "\n\n" in texts[i] else "\n"
+            texts[i] = re.sub(r"\n\s*\d{1,4}\s*$", "", texts[i].rstrip()) + joint + rest
             texts[i + 1] = remaining
     return texts

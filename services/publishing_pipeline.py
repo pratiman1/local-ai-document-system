@@ -97,7 +97,12 @@ def build_publisher_transcreation_prompt(
             "vary their length, and use the connecting words, verbs and idioms that the language really uses. "
             "Replace an idiom or image by one that has the same effect. Dialogue sounds spoken, and humour, irony and "
             "feeling stay as strong as in the source. Prefer living, well-known words to rare or bookish ones, unless "
-            "the subject needs the technical term. Keep the paragraph breaks."
+            "the subject needs the technical term."
+        ),
+        (
+            "Keep the form of the page: every heading, paragraph, list entry and table row of <source_text> stays on its "
+            "own and in its place, with an empty line wherever <source_text> has one, and ' | ' stays between the cells "
+            "of a table row."
         ),
         (
             "Keep sentences crisp with proper terminators (no comma-splice run-ons). "
@@ -600,6 +605,19 @@ def _align_source_target_chunks(
     return [(clean_src if idx == 0 else "", tc) for idx, tc in enumerate(tgt_chunks)], join_sep
 
 
+def paragraph_count(text: str) -> int:
+    return sum(1 for part in re.split(r"\n\s*\n", text or "") if part.strip())
+
+
+def with_paragraph_breaks(source: str, translation: str) -> str:
+    """The translation with empty lines between its paragraphs when it has them as single lines."""
+    lines = [line.strip() for line in translation.splitlines() if line.strip()]
+    wanted = paragraph_count(source)
+    if wanted >= 2 and paragraph_count(translation) == 1 and len(lines) == wanted:
+        return "\n\n".join(lines)
+    return translation
+
+
 def page_tail(text: str, max_chars: int = 240) -> str:
     clean = (text or "").strip()
     if len(clean) <= max_chars:
@@ -789,7 +807,7 @@ def run_literary_copy_editor_pass(
     number_problems: Dict[int, str] = {}
 
     def _polish_one_chunk(
-        task_item: Tuple[int, int, str, str, str], number_problem: str = "", foreign_words: str = ""
+        task_item: Tuple[int, int, str, str, str], rejected: str = ""
     ) -> Tuple[int, int, Optional[str], str]:
         p_idx, c_idx, src_chunk, tgt_chunk, prev_tail_c = task_item
         prompt_parts: List[str] = []
@@ -807,18 +825,8 @@ def run_literary_copy_editor_pass(
                 prompt_parts.append(f"<terms>\n{listed}\n</terms>")
         if tgt_chunk.strip() or not is_pub_trans:
             prompt_parts.append(f"<draft_translation>\n{tgt_chunk}\n</draft_translation>")
-        if number_problem:
-            prompt_parts.append(
-                f"<rejected_attempt>\nAn earlier translation of this page failed the number check. {number_problem}. "
-                "Translate the page again. Keep each number that <source_text> writes in digits in digits, and add no other digits.\n"
-                "</rejected_attempt>"
-            )
-        if foreign_words:
-            prompt_parts.append(
-                "<rejected_attempt>\nAn earlier translation of this page had words in the letters of another language: "
-                f"{foreign_words}. Translate the page again and write those words in the target language.\n"
-                "</rejected_attempt>"
-            )
+        if rejected:
+            prompt_parts.append(f"<rejected_attempt>\nAn earlier translation of this page {rejected}\n</rejected_attempt>")
         user_prompt = "\n\n".join(prompt_parts)
 
         with breaker_lock:
@@ -902,13 +910,31 @@ def run_literary_copy_editor_pass(
             if not is_target_script_clean(cleaned_cand, target_lang):
                 return p_idx, c_idx, "__SAFETY_REJECTED__", "wrong_script"
             foreign = words_in_foreign_letters(src_chunk, cleaned_cand, target_lang)
-            if foreign and not foreign_words and not number_problem:
-                return _polish_one_chunk(task_item, foreign_words=", ".join(foreign[:10]))
+            if foreign and not rejected:
+                return _polish_one_chunk(
+                    task_item,
+                    f"had words in the letters of another language: {', '.join(foreign[:10])}. Translate the page again "
+                    "and write those words in the target language.",
+                )
+            cleaned_cand = with_paragraph_breaks(src_chunk, cleaned_cand)
+            wanted, kept = paragraph_count(src_chunk), paragraph_count(cleaned_cand)
+            if wanted >= 3 and kept < 0.7 * wanted and not rejected and not c_num_bad and not c_cov_bad:
+                again = _polish_one_chunk(
+                    task_item,
+                    f"ran paragraphs together: {kept} instead of {wanted}. Translate the page again. Keep every heading, "
+                    "paragraph and table row of <source_text> on its own, with an empty line between them.",
+                )
+                if again[2] and again[2] != "__SAFETY_REJECTED__" and paragraph_count(again[2]) > kept:
+                    return again
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
                 return p_idx, c_idx, cleaned_cand, ""
             if c_num_bad and not c_cov_bad:
-                if not number_problem:
-                    return _polish_one_chunk(task_item, "; ".join(number_flags))
+                if not rejected:
+                    return _polish_one_chunk(
+                        task_item,
+                        f"failed the number check. {'; '.join(number_flags)}. Translate the page again. Keep each number "
+                        "that <source_text> writes in digits in digits, and add no other digits.",
+                    )
                 number_problems[p_idx] = "; ".join(number_flags)
             rej_reason = "coverage_ratio_out_of_bounds" if c_cov_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
             return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
