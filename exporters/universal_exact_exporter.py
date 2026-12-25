@@ -36,6 +36,7 @@ import zipfile
 from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
+from services.book_quality_state import mark_script_leftovers
 from services.file_naming import build_standard_output_filename
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 from xml.etree import ElementTree as ET
@@ -1710,9 +1711,9 @@ def export_exact_pdf_copy(
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
     from translation.quality_checker import looks_truncated as _looks_trunc_exp, without_added_ellipsis
-    from translation.quality_checker import looks_truncated as _looks_trunc_exp
     from translation.script_guard import (
         is_target_script_clean as _is_tgt_clean_exp,
+        bracketed_source_terms as _bracketed_terms_exp,
         repair_page_script_purity as _repair_page_purity_exp,
     )
     from translation.unified_glossary import resolve_unified_glossary as _resolve_ug_exp
@@ -1754,10 +1755,10 @@ def export_exact_pdf_copy(
                 page_tr_txt,
                 target_lang,
                 translate_span_fn=_span_retry_fn if translate_texts_fn is not None else None,
+                extra_latin_allow=_bracketed_terms_exp(page_sr_txt, page_tr_txt),
             )
             page_tr_txt = str(pur_rep["text"] or page_tr_txt).strip()
-            if pur_rep.get("needs_manual_review") and isinstance(p, dict):
-                p["needs_manual_review"] = True
+            mark_script_leftovers(p, pur_rep["foreign_chars"], pur_rep["latin_leftovers"])
             if active_glossary.has_terms and page_tr_txt:
                 page_tr_txt, _pg_gs = active_glossary.enforce_deterministic(page_sr_txt, page_tr_txt)
                 glossary_stats["enforced_count"] += int(_pg_gs.get("applied_count", 0))

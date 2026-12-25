@@ -322,7 +322,7 @@ def run_batch_from_screen(
             pdf_pages = incomplete_pdf_pages(pdf, edition.get("pages") or ())
             rows.append(report_row(
                 batch, book, lang, printed=bool(pdf), problem=problem, pdf_pages=pdf_pages,
-                pdf=pdf, defects=defects,
+                pdf=pdf, defects=defects, printed_pages=edition.get("pages") or (),
             ))
         write_report(batch, rows, defects)
     if not first:

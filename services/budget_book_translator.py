@@ -26,6 +26,7 @@ from services.book_quality_state import (
     NEEDS_REVIEW,
     OK,
     PAGE_STATE_KEYS,
+    mark_local_draft,
     mark_not_polished,
     mark_polished,
     mark_proofread,
@@ -112,7 +113,9 @@ def restore_cloud_page_states(
             continue
         page.update({k: cloud[k] for k in PAGE_STATE_KEYS if k in cloud})
         same = str(page.get("translated_text") or "").strip() == str(cloud.get("translated_text") or "").strip()
-        if (not same or _number(page, i) in rejected) and page_state(page) != NEEDS_REVIEW:
+        if not same and not str(cloud.get("translated_text") or "").strip():
+            mark_local_draft(page)
+        elif (not same or _number(page, i) in rejected) and page_state(page) != NEEDS_REVIEW:
             page["needs_manual_review"] = True
             page["manual_review_reason"] = "cloud_text_rejected"
             page["literary_polished"] = False

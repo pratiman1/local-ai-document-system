@@ -15,6 +15,8 @@ import csv
 import io
 from typing import Any, Dict, List, Optional, Sequence
 
+from services.book_quality_state import LEFTOVER_REASONS
+
 FIELDS = ("page_number", "tag", "blocking", "detail")
 
 _OCR = {
@@ -50,7 +52,7 @@ def build_defect_map(
             rows.append({"page_number": number, "tag": tag, "blocking": blocking, "detail": detail})
 
         saved = str(page.get("pdf_problem") or "")
-        if number in missing or saved == "pdf_missing_text":
+        if number in missing or (saved == "pdf_missing_text" and number not in cut):
             add(*_PDF["missing_text"])
         if number in cut:
             add(*_PDF["cut"])
@@ -69,7 +71,10 @@ def build_defect_map(
         if str(page.get("original_text") or "").strip() and not str(page.get("translated_text") or "").strip():
             add("Not Translated", "The page has text but no translation.")
         if page.get("needs_manual_review"):
-            add("Needs Review", str(page.get("manual_review_reason") or "No reason was recorded."))
+            detail = str(page.get("manual_review_reason") or "No reason was recorded.")
+            if detail in LEFTOVER_REASONS and page.get("leftover_words"):
+                detail = f"{detail}: {', '.join(page['leftover_words'])}"
+            add("Needs Review", detail)
         if page.get("polish_status") == "not_polished" and not page.get("needs_manual_review"):
             add("Not Polished", "The AI polish was due but did not run.")
         if page.get("proofread_status") == "not_proofread":
