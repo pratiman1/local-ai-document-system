@@ -20,6 +20,6 @@ def test_summary_names_missed_and_falsely_flagged_pages():
 
     text = summarize([row(0.2, 96.0, False), row(0.3, 40.0, True), row(0.0, 60.0, True)])
 
-    assert "misses 1 of 2 badly read pages" in text
-    assert "flags 1 of 1 well read pages" in text
+    assert "miss 1 of 2 badly read pages" in text
+    assert "flag 1 of 1 well read pages" in text
     assert "Highest confidence of a missed bad page: 96.0." in text

@@ -37,13 +37,13 @@ from config.settings import OCR_DEFAULT_DPI
 from ocr.language_mapping import map_app_lang_to_tesseract
 from ocr.ocr_pipeline import preprocess_image, render_page_to_image
 from ocr.tesseract_engine import TesseractEngine
-from services.book_quality_state import MIN_OCR_CONFIDENCE
+from services.book_quality_state import MAX_UNREAD_SHARE, MIN_OCR_CONFIDENCE
 
 # A page with more wrong characters than this needs a person; at or below the other it can be trusted.
 BAD_CER = 0.05
 GOOD_CER = 0.02
 MIN_PAGE_CHARS = 200
-FIELDS = ("page_number", "damage", "cer", "wer", "confidence", "flagged")
+FIELDS = ("page_number", "damage", "cer", "wer", "confidence", "unread", "flagged")
 
 
 def _speckle(image: Image.Image) -> Image.Image:
@@ -107,15 +107,19 @@ def measure(pdf_path: Path, language: str, damage: Sequence[str], max_pages: int
             image = render_page_to_image(page, dpi=dpi)
             for name in damage:
                 # A temporary folder makes the engine take the same path as on the server.
+                stats: Dict[str, float] = {}
                 text, confidence = engine.recognize_with_confidence(
                     preprocess_image(DAMAGE[name](image)),
                     map_app_lang_to_tesseract(language),
                     temp_dir=Path(temp_dir),
+                    stats=stats,
                 )
+                unread = stats.get("unread_share", 0.0)
                 cer, wer = error_rates(truth, text)
                 rows.append({
                     "page_number": number, "damage": name, "cer": round(cer, 4), "wer": round(wer, 4),
-                    "confidence": confidence, "flagged": confidence < MIN_OCR_CONFIDENCE or not text.strip(),
+                    "confidence": confidence, "unread": unread,
+                    "flagged": confidence < MIN_OCR_CONFIDENCE or unread > MAX_UNREAD_SHARE or not text.strip(),
                 })
             measured += 1
             if measured >= max_pages:
@@ -135,8 +139,8 @@ def summarize(rows: Sequence[Dict[str, Any]]) -> str:
     bad = [row for row in rows if row["cer"] > BAD_CER]
     good = [row for row in rows if row["cer"] <= GOOD_CER]
     lines.append(
-        f"Limit {MIN_OCR_CONFIDENCE:.0f}: misses {sum(not r['flagged'] for r in bad)} of {len(bad)} badly read "
-        f"pages (CER over {BAD_CER:.0%}), flags {sum(r['flagged'] for r in good)} of {len(good)} well read pages."
+        f"Defect map limits (confidence {MIN_OCR_CONFIDENCE:.0f}, unread {MAX_UNREAD_SHARE:.0%}): miss {sum(not r['flagged'] for r in bad)} of {len(bad)} badly read "
+        f"pages (CER over {BAD_CER:.0%}), flag {sum(r['flagged'] for r in good)} of {len(good)} well read pages."
     )
     missed = [row["confidence"] for row in bad if not row["flagged"]]
     if missed:
