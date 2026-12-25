@@ -88,3 +88,4 @@ def test_a_page_marked_to_keep_stays_as_printed():
     with pymupdf.open(stream=data, filetype="pdf") as out:
         assert "first chapter" not in out[0].get_text()
         assert out[1].get_text().split() == "Published by Example House, New Delhi.".split()
+    assert 2 not in result["truncated_pages"]
