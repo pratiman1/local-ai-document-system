@@ -1325,6 +1325,10 @@ def _render_region_as_html_paragraphs(
     paras = [p.strip() for p in clean_in.splitlines() if p.strip()]
     if not paras:
         return True
+    # A box one line high has no room for a second line: a reference or list number that the translation put on
+    # its own line would shrink the whole region to a size nobody can read.
+    if len(paras) > 1 and float(bbox[3]) - float(bbox[1]) < 2.0 * float(font_size):
+        paras = [" ".join(paras)]
     rtl = is_rtl_language(target_lang)
     indents = map_source_indents_em(source_paragraphs, len(paras))
     spacing_pt: List[float] = []
