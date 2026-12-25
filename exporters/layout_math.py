@@ -296,6 +296,7 @@ def _stamp_htmlbox_with_exact_unicode(
     target_lang: str = "hin",
     archive: Optional["pymupdf.Archive"] = None,
     scales: Optional[List[float]] = None,
+    measure_only: bool = False,
 ) -> bool:
     """
     Renders 100% VECTOR HarfBuzz/FriBidi-shaped Indic/RTL typography via MuPDF `insert_htmlbox`
@@ -330,6 +331,10 @@ def _stamp_htmlbox_with_exact_unicode(
         ):
             return False
         actual_scale = float(rc[1])
+        if measure_only:
+            if scales is not None:
+                scales.append(actual_scale)
+            return True
 
         # Capture laid-out visual line coordinates PER HTML PARAGRAPH BLOCK before path conversion.
         # Group same-baseline shaped glyph fragments inside each block so words of paragraph i
@@ -1458,12 +1463,14 @@ def _render_region_as_html_paragraphs(
     s_min: float = 6.0,
     line_height: Optional[float] = None,
     drawn_sizes: Optional[List[float]] = None,
+    measure_only: bool = False,
 ) -> bool:
     """
     Draws a whole region as real HTML paragraphs via HarfBuzz-shaped `insert_htmlbox`, preserving
     first-line indent (`text-indent`), paragraph spacing, justified alignment and RTL direction.
     Returns True only if everything fit (MuPDF scales down to `s_min` if needed); otherwise the
     caller falls back to the per-line layout so nothing is lost.
+    With `measure_only` nothing is drawn: `drawn_sizes` gets the size that the text would have.
     """
     if not hasattr(page, "insert_htmlbox"):
         return False
@@ -1557,10 +1564,13 @@ def _render_region_as_html_paragraphs(
             target_lang=target_lang,
             archive=archive,
             scales=scales,
+            measure_only=measure_only,
         ):
             if drawn_sizes is not None:
                 drawn_sizes.append(fs * scales[-1])
             return True
+    if measure_only:
+        return False
     try:
         rc = page.insert_htmlbox(
             rect,
@@ -2011,6 +2021,128 @@ def _stamp_clean_folio(page: pymupdf.Page, folio_label: str, *, x_right: float, 
         _rec_inc("exporters.layout_math", "stamp_clean_folio", _fol_exc, severity="debug")
 
 
+def _roomy_box(
+    page: pymupdf.Page,
+    region: Dict[str, Any],
+    regions: Sequence[Dict[str, Any]],
+    obstacles: Sequence[Dict[str, Any]],
+    drawings: Sequence[RectTuple],
+    rtl: bool,
+) -> List[float]:
+    """
+    The box of a region with the empty space around it. Translations often need more lines than the source, so they
+    may use the space below (up to double the height, at least two lines) before the type shrinks.
+    """
+    box = _as_rect(region["bbox"])
+    extra = max(box[3] - box[1], 3.0 * float(region.get("font_size", 11.0)))
+    bottom = min(_free_bottom(page, region, regions, obstacles, drawings), box[3] + extra)
+    if region.get("is_index"):  # already divided into columns that fit
+        bottom = box[3]
+    left, right = _room_beside(region, regions, obstacles, drawings, rtl)
+    return [left, box[1], right, bottom]
+
+
+def _follows_in_one_text(above: Dict[str, Any], below: Dict[str, Any]) -> bool:
+    """True for two paragraphs of running text, one directly below the other, in the same type."""
+    a, b = above["bbox"], below["bbox"]
+    size = float(above.get("font_size", 11.0))
+    return (
+        abs(size - float(below.get("font_size", 11.0))) <= 0.3
+        and above.get("alignment") == below.get("alignment")
+        and above.get("alignment") in ("left", "justify")
+        and above.get("color_rgb") == below.get("color_rgb")
+        and above.get("line_height") == below.get("line_height")
+        and abs(float(a[0]) - float(b[0])) <= 3.0
+        and -0.5 * size <= float(b[1]) - float(a[3]) <= 2.5 * size
+    )
+
+
+def _with_even_type(
+    page: pymupdf.Page,
+    regions: List[Dict[str, Any]],
+    texts: Dict[str, str],
+    obstacles: Sequence[Dict[str, Any]],
+    target_lang: str,
+    s_min: float,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """
+    Paragraphs that have to shrink by different amounts stand beside each other in different sizes. Such a run of
+    paragraphs becomes one region, so that all of them share its space and have one size.
+    """
+
+    def paragraphs(region: Dict[str, Any]) -> List[str]:
+        return [p.strip() for p in str(texts.get(str(region.get("region_id", "")), "") or "").splitlines() if p.strip()]
+
+    def is_running_text(region: Dict[str, Any]) -> bool:
+        source = region.get("paragraphs") or []
+        if region.get("is_index") or "table_row" in region or not source or len(source) != len(paragraphs(region)):
+            return False
+        return not any(o.get("bbox") and compute_rect_intersection_area(region["bbox"], o["bbox"]) > 0.0 for o in obstacles)
+
+    runs: List[List[Dict[str, Any]]] = []
+    previous = None
+    for region in regions:
+        if not is_running_text(region):
+            previous = None
+            continue
+        if previous is not None and _follows_in_one_text(previous, region):
+            runs[-1].append(region)
+        else:
+            runs.append([region])
+        previous = region
+    runs = [run for run in runs if len(run) >= 2]
+    if not runs:
+        return regions, texts
+
+    rtl = is_rtl_language(target_lang)
+    drawings = _drawing_boxes(page)
+
+    def size_of(region: Dict[str, Any], text: str, among: Sequence[Dict[str, Any]]) -> float:
+        sizes: List[float] = []
+        _render_region_as_html_paragraphs(
+            page,
+            _roomy_box(page, region, among, obstacles, drawings, rtl),
+            text,
+            source_paragraphs=region["paragraphs"],
+            font_size=float(region.get("font_size", 11.0)),
+            bold=bool(region.get("bold", False)),
+            color_rgb=region.get("color_rgb", [0.0, 0.0, 0.0]),
+            target_lang=target_lang,
+            alignment=str(region.get("alignment", "left")),
+            s_min=s_min,
+            line_height=region.get("line_height"),
+            drawn_sizes=sizes,
+            measure_only=True,
+        )
+        return sizes[-1] if sizes else 0.0
+
+    regions, texts = list(regions), dict(texts)
+    for run in runs:
+        sizes = [size_of(region, "\n".join(paragraphs(region)), regions) for region in run]
+        if max(sizes) - min(sizes) < 0.4:
+            continue
+        joined_paragraphs: List[Dict[str, Any]] = []
+        for i, region in enumerate(run):
+            gap = max(0.0, float(region["bbox"][1]) - float(run[i - 1]["bbox"][3])) if i else 0.0
+            for k, paragraph in enumerate(region["paragraphs"]):
+                paragraph = {**paragraph, "bold": paragraph.get("bold", bool(region.get("bold", False)))}
+                if i and not k:
+                    paragraph["space_before_pt"] = gap
+                joined_paragraphs.append(paragraph)
+        boxes = [region["bbox"] for region in run]
+        joined = {
+            **run[0],
+            "bbox": [min(b[0] for b in boxes), boxes[0][1], max(b[2] for b in boxes), max(b[3] for b in boxes)],
+            "paragraphs": joined_paragraphs,
+        }
+        text = "\n".join(p for region in run for p in paragraphs(region))
+        others = [joined if r is run[0] else r for r in regions if r is run[0] or all(r is not other for other in run)]
+        if size_of(joined, text, others) > min(sizes) + 0.05:
+            regions = others
+            texts[str(joined.get("region_id", ""))] = text
+    return regions, texts
+
+
 def _reconstruct_pages_on_doc(
     doc: Any,
     layout_by_page: Dict[int, Dict[str, Any]],
@@ -2238,9 +2370,12 @@ def _reconstruct_pages_on_doc(
 
         # Pass 2: Deterministic obstacle-aware fitting & rendering
         _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
+        ordered_regions, page_texts = _with_even_type(
+            page, ordered_regions, translated_texts_by_region, obstacles, target_lang, s_min
+        )
         for reg in ordered_regions:
             rid = str(reg.get("region_id", ""))
-            t_text = translated_texts_by_region.get(rid, reg.get("text", ""))
+            t_text = page_texts.get(rid, reg.get("text", ""))
             if not str(t_text or "").strip():
                 continue
             rb = _as_rect(reg["bbox"])
@@ -2275,18 +2410,10 @@ def _reconstruct_pages_on_doc(
                 for obs in reg_obstacles
                 if obs.get("bbox")
             ):
-                # Translations often need more lines than the source. Let them use empty
-                # space below (up to double the height, at least two lines) before shrinking the type.
-                extra = max(rb[3] - rb[1], 3.0 * float(reg.get("font_size", 11.0)))
-                drawings = _drawing_boxes(page)
-                roomy_y1 = min(_free_bottom(page, reg, ordered_regions, obstacles, drawings), rb[3] + extra)
-                if reg.get("is_index"):  # already divided into columns that fit
-                    roomy_y1 = rb[3]
-                wide_x0, wide_x1 = _room_beside(reg, ordered_regions, obstacles, drawings, rtl)
                 sizes: List[float] = []
                 if _render_region_as_html_paragraphs(
                     page,
-                    [wide_x0, rb[1], wide_x1, roomy_y1],
+                    _roomy_box(page, reg, ordered_regions, obstacles, _drawing_boxes(page), rtl),
                     t_text,
                     source_paragraphs=src_paras,
                     font_size=float(reg.get("font_size", 11.0)),
