@@ -1759,11 +1759,20 @@ def ensure_scanned_page_text_region(
     return rid
 
 
+def _drawing_boxes(page: pymupdf.Page) -> List[RectTuple]:
+    """
+    Boxes of everything drawn on the page: lines, frames, and the letters of the text set so far. A full page has
+    thousands of letters, and `get_drawings()` would build Python objects for every curve of each of them.
+    """
+    return [tuple(d["rect"]) for d in page.get_cdrawings()]
+
+
 def _free_bottom(
     page: pymupdf.Page,
     region: Dict[str, Any],
     regions: Sequence[Dict[str, Any]],
     obstacles: Sequence[Dict[str, Any]],
+    drawings: Sequence[RectTuple],
 ) -> float:
     """
     Lowest y this region's text may reach without touching what lies below it: other
@@ -1783,22 +1792,22 @@ def _free_bottom(
             continue
         if float(ob[1]) > middle:
             floor = min(floor, float(ob[1]) - 2.0)
-    for drawing in page.get_drawings():
-        r = drawing.get("rect")
-        if r is None or not (r.x1 >= x0 and r.x0 <= x1):
+    page_bottom = float(page.rect.y1)
+    for dx0, dy0, dx1, dy1 in drawings:
+        if not (dx1 >= x0 and dx0 <= x1):
             continue
-        if r.y0 > middle:  # a rule or box further down
-            floor = min(floor, r.y0 - 2.0)
-        elif r.y0 <= y0 + 2.0 and r.y1 >= y1 - 2.0 and r.y1 < float(page.rect.y1) - 2.0:  # enclosing cell
-            floor = min(floor, r.y1 - 2.0)
+        if dy0 > middle:  # a rule or box further down
+            floor = min(floor, dy0 - 2.0)
+        elif dy0 <= y0 + 2.0 and dy1 >= y1 - 2.0 and dy1 < page_bottom - 2.0:  # enclosing cell
+            floor = min(floor, dy1 - 2.0)
     return max(y1, floor)
 
 
 def _room_beside(
-    page: pymupdf.Page,
     region: Dict[str, Any],
     regions: Sequence[Dict[str, Any]],
     obstacles: Sequence[Dict[str, Any]],
+    drawings: Sequence[RectTuple],
     rtl: bool,
 ) -> Tuple[float, float]:
     """
@@ -1811,7 +1820,7 @@ def _room_beside(
         return x0, x1
     texts = [r["bbox"] for r in regions]
     left, right = min(float(b[0]) for b in texts), max(float(b[2]) for b in texts)
-    for box in [*texts, *(o["bbox"] for o in obstacles if o.get("bbox")), *(d["rect"] for d in page.get_drawings())]:
+    for box in [*texts, *(o["bbox"] for o in obstacles if o.get("bbox")), *drawings]:
         bx0, by0, bx1, by1 = [float(v) for v in tuple(box)[:4]]
         if by1 <= y0 + 1.0 or by0 >= y1 - 1.0 or by1 - by0 < 1.0:
             continue
@@ -2257,10 +2266,11 @@ def _reconstruct_pages_on_doc(
                 # Translations often need more lines than the source. Let them use empty
                 # space below (up to double the height, at least two lines) before shrinking the type.
                 extra = max(rb[3] - rb[1], 3.0 * float(reg.get("font_size", 11.0)))
-                roomy_y1 = min(_free_bottom(page, reg, ordered_regions, obstacles), rb[3] + extra)
+                drawings = _drawing_boxes(page)
+                roomy_y1 = min(_free_bottom(page, reg, ordered_regions, obstacles, drawings), rb[3] + extra)
                 if reg.get("is_index"):  # already divided into columns that fit
                     roomy_y1 = rb[3]
-                wide_x0, wide_x1 = _room_beside(page, reg, ordered_regions, obstacles, rtl)
+                wide_x0, wide_x1 = _room_beside(reg, ordered_regions, obstacles, drawings, rtl)
                 sizes: List[float] = []
                 if _render_region_as_html_paragraphs(
                     page,

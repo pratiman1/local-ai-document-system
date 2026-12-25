@@ -64,6 +64,7 @@ from exporters.book_navigation import (
 )
 from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
+from exporters.shared_glyphs import without_letter_shapes
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
@@ -1459,7 +1460,7 @@ def _fits_in_its_own_places(
         placed = "\n".join(texts.get(str(r["region_id"]), "") for r in layout.get("text_regions", []))
         # The header may be shorter on the page than in the saved text, so the shared text counts as well.
         expected = min((page_text, placed), key=len) if page_text.strip() else placed
-        return not find_pages_missing_text(trial.tobytes(), {1: expected}, target_lang)
+        return not find_pages_missing_text(without_letter_shapes(trial.tobytes()), {1: expected}, target_lang)
 
 
 def find_pages_missing_text(
@@ -2544,6 +2545,9 @@ def export_exact_pdf_copy(
         from services.runtime_incident_store import record_runtime_incident as _rec_inc
         _rec_inc("exporters.universal_exact_exporter", "line_837", _sup_exc, severity="debug")
 
+    # Every page is read more than once from here on.
+    readable_pdf = without_letter_shapes(final_pdf_bytes)
+
     # Index entries move from page to page, so each of those pages is held against its new entries.
     expected_text = dict(text_by_page)
     for p_num, changes in reworded.items():
@@ -2555,7 +2559,7 @@ def export_exact_pdf_copy(
             p_num = int(pl["page_number"])
             expected_text[p_num] = "\n".join([text_by_page.get(p_num, ""), *moved])
     missing_text_pages = find_pages_missing_text(
-        final_pdf_bytes, expected_text, target_lang, skip_pages=already_translated_photo_pages, positions=final_page
+        readable_pdf, expected_text, target_lang, skip_pages=already_translated_photo_pages, positions=final_page
     )
     if missing_text_pages:
         pg_csv = ", ".join(str(p) for p in missing_text_pages)
@@ -2591,9 +2595,9 @@ def export_exact_pdf_copy(
 
     from translation.script_guard import audit_pdf_target_script, check_strict_script_and_latin_purity
 
-    script_audit = audit_pdf_target_script(final_pdf_bytes, target_lang)
+    script_audit = audit_pdf_target_script(readable_pdf, target_lang)
     try:
-        with pymupdf.open(stream=final_pdf_bytes, filetype="pdf") as _strict_doc:
+        with pymupdf.open(stream=readable_pdf, filetype="pdf") as _strict_doc:
             _rendered_full_txt = "\n".join((pg.get_text("text") or "") for pg in _strict_doc)
         strict_rendered = check_strict_script_and_latin_purity(_rendered_full_txt, target_lang)
         script_audit["strict_purity_ok"] = bool(strict_rendered["ok"])
