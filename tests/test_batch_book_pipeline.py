@@ -18,6 +18,7 @@ for folder in (PROJECT_ROOT, PROJECT_ROOT / "scripts"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
+import bake_h100_image
 import run_batch_books
 import services.batch_book_pipeline as pipeline
 import services.batch_book_run as batch_book_run
@@ -293,6 +294,49 @@ def test_the_model_is_not_reachable_from_the_internet():
     script = remote_start_script()
     compile(script, "remote", "exec")
     assert "--host 127.0.0.1" in script and "0.0.0.0" not in script
+
+
+def test_what_is_on_the_disk_is_not_fetched_again():
+    script = remote_start_script()
+    assert "snapshot_download" in script and "ready-RedHatAI--gemma-4-31B-it-FP8-dynamic ] ||" in script
+    assert "HF_HUB_OFFLINE=1" in script and "vllm serve" in script
+    prepare = remote_start_script(serve=False)
+    compile(prepare, "remote", "exec")
+    assert "stage prepared" in prepare and "vllm serve" not in prepare
+
+
+def test_each_look_at_the_server_is_saved_with_the_time_of_each_step(endpoint, tmp_path, monkeypatch):
+    model = _hosted(endpoint, hours=0.1)
+    saved = {}
+    model.lease.run_ledger.update_run = lambda _run, **fields: saved.update(fields)
+    model.lease.storage_manager = SimpleNamespace(base_dir=tmp_path)
+    model.lease.boot_ready_s, model.lease.setup_seconds = 90.0, 120.0
+    reply = "87, 70000, 81559\n---\n100 install\n160 download\n460 read\n520 load\n---\n36000000000\n---\nok\n---\n700\n"
+    monkeypatch.setattr(model, "_ssh", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=reply))
+    model.note_pages(12)
+    model.record()
+    kept = json.loads(saved["stage_timings_json"])
+    assert kept["step"] == "load" and kept["model_disk_gb"] == 36.0 and kept["code_copy_s"] == 30.0
+    assert kept["step_seconds"] == {"install": 60, "download": 300, "read": 60, "load": 180}
+    assert saved["completed_pages"] == 12 and saved["peak_gpu_mem_mb"] == 70000.0
+    assert (tmp_path / "gpu_telemetry" / "r.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_a_look_that_fails_does_not_stop_the_run(endpoint, monkeypatch):
+    model = _hosted(endpoint)
+
+    def lost(*_a, **_k):
+        raise OSError("connection lost")
+
+    monkeypatch.setattr(model, "_ssh", lost)
+    model.record()
+    assert not model.telemetry and not model.stop_reason
+
+
+def test_building_the_image_spends_nothing_unless_told_to(monkeypatch, capsys):
+    monkeypatch.setattr(bake_h100_image, "rent_h100", lambda *_a, **_k: pytest.fail("rented a server"))
+    assert bake_h100_image.main(["--name", "new-image"]) == 0
+    assert "Nothing was spent" in capsys.readouterr().out
 
 
 # ---- the command ----

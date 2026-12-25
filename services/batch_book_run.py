@@ -198,7 +198,14 @@ def translate_on_h100(
             ctx, storage, repo_root=repo_root, max_usd=max_usd, pages=left.pages, cancel_check=cancel_check
         ) as lease:
             with HostedModel(lease, max_usd=max_usd, on_status=say, cancel_check=cancel_check) as model:
-                translate_all(batch, model, say, on_total, cheaper_only=cheaper_only)
+                note = getattr(model, "note_pages", None)
+
+                def pages_done(done: int) -> None:
+                    if note:
+                        note(done)
+                    on_total(done)
+
+                translate_all(batch, model, say, pages_done, cheaper_only=cheaper_only)
     except Exception as exc:
         say(f"The H100 part ended early: {type(exc).__name__}: {str(exc)[:300]}")
         return False
