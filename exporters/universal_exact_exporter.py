@@ -1453,6 +1453,10 @@ def export_exact_pdf_copy(
     router = HybridPageRouter()
     routed = router.route_pdf(source_pdf_bytes_or_path)
     page_layouts = routed["pages"]
+    # A page marked `keep_original`, such as the publisher's details, stays exactly as printed.
+    kept_pages = {
+        int(p.get("page_number", idx + 1)) for idx, p in enumerate(translated_pages or []) if p.get("keep_original")
+    }
 
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
@@ -1639,10 +1643,6 @@ def export_exact_pdf_copy(
 
     # Build 1-to-1 region translation map
     region_map: Dict[str, str] = dict(translated_regions or {})
-    # A page marked `keep_original`, such as the publisher's details, stays exactly as printed.
-    kept_pages = {
-        int(p.get("page_number", idx + 1)) for idx, p in enumerate(translated_pages or []) if p.get("keep_original")
-    }
     for pl in page_layouts:
         if int(pl["page_number"]) in kept_pages:
             text_by_page.pop(int(pl["page_number"]), None)
