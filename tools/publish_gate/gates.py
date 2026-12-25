@@ -10,10 +10,11 @@ import re
 import numpy as np
 import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from . import config
-from .extract import Span, full_text, load_spans, page_rules, page_sizes
+from .extract import Span, full_text, load_spans, page_rules, page_sizes, read_pages
 from .languages import BIDI_CONTROLS, GateLanguage, ascii_digits, gate_language
 
 _LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z.'\-@:/_]*")
@@ -440,101 +441,97 @@ def visual_block_fragments(
 
     out_rules = page_rules(output_pdf)
     src_rules = page_rules(source_pdf)
-    src_doc = pymupdf.open(source_pdf)
-    out_doc = pymupdf.open(output_pdf)
+    src_pages = read_pages(source_pdf)
+    out_pages = read_pages(output_pdf)
     skip_toc = set(toc_pages or set())
     frags: List[Dict[str, Any]] = []
-    try:
-        for pn in range(1, len(out_doc) + 1):
-            if pn in skip_toc:
+    for pn in range(1, len(out_pages) + 1):
+        if pn in skip_toc:
+            continue
+        pg = out_pages[pn - 1]
+        raw_txt = unicodedata.normalize("NFC", pg.text)
+        if len(raw_txt.split()) < 25 or imprint_re.search(raw_txt) or raw_txt.count("•") >= 5:
+            continue
+        h = pg.height
+        hdr_y = h * config.HEADER_ZONE_FRAC
+        d = pg.dict
+        by_base: Dict[float, List[Dict[str, Any]]] = {}
+        for b in d["blocks"]:
+            for l in b.get("lines", []):
+                for s in l.get("spans", []):
+                    if not s["text"].strip():
+                        continue
+                    cy = (s["bbox"][1] + s["bbox"][3]) / 2.0
+                    if cy < hdr_y or cy > h * (1.0 - config.FOOTER_ZONE_FRAC):
+                        continue
+                    oy = round(s["origin"][1] / 2.5) * 2.5
+                    by_base.setdefault(oy, []).append(s)
+        lines = []
+        for oy in sorted(by_base):
+            sps = by_base[oy] if lang.rtl else sorted(by_base[oy], key=lambda s: s["bbox"][0])
+            txt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
+            sz = max(s["size"] for s in sps)
+            bold = all("bold" in s.get("font", "").lower() or "extrab" in s.get("font", "").lower() for s in sps)
+            lines.append({"oy": oy, "x0": sps[0]["bbox"][0], "x1": sps[-1]["bbox"][2], "sz": sz, "bold": bold, "txt": txt})
+
+        # Nastaliq lines stand far apart for their size, so a paragraph gap is judged by the page's own line pitch.
+        pitches = sorted(b["oy"] - a["oy"] for a, b in zip(lines, lines[1:]) if b["oy"] - a["oy"] >= 12.0)
+        rtl_gap = 1.25 * pitches[len(pitches) // 2] if lang.rtl and pitches else 0.0
+
+        vblocks: List[List[Dict[str, Any]]] = []
+        for ln in lines:
+            if not vblocks:
+                vblocks.append([ln])
                 continue
-            pg = out_doc[pn - 1]
-            raw_txt = unicodedata.normalize("NFC", pg.get_text("text"))
-            if len(raw_txt.split()) < 25 or imprint_re.search(raw_txt) or raw_txt.count("•") >= 5:
+            prev = vblocks[-1][-1]
+            dy = ln["oy"] - prev["oy"]
+            prev_terminated = bool(hi_term.search(prev["txt"])) or any(ch in prev["txt"][-10:] for ch in strong)
+            new_indent = not lang.rtl and prev_terminated and (ln["x0"] - prev["x0"] > 15 and prev["x1"] < pg.width * 0.72)
+            standalone_subhead = (
+                not lang.rtl
+                and prev_terminated
+                and len(ln["txt"].split()) <= 4
+                and ln["x1"] < pg.width * 0.50
+                and not any(ch in ln["txt"] for ch in lang.ends + ",;()")
+            )
+            if dy > max(22.0, 2.5 * max(prev["sz"], ln["sz"]), rtl_gap) or (not lang.rtl and abs(ln["x0"] - prev["x0"]) > 80) or new_indent or standalone_subhead:
+                vblocks.append([ln])
+            else:
+                vblocks[-1].append(ln)
+
+        src_ends_mid = False
+        if pn <= len(src_pages):
+            spg = src_pages[pn - 1]
+            sh = spg.height
+            shdr_y = _header_cutoff_y(sh, src_rules.get(pn))
+            sblks = [
+                " ".join(str(b[4]).split())
+                for b in spg.blocks
+                if shdr_y <= (b[1] + b[3]) / 2.0 <= sh * (1.0 - config.FOOTER_ZONE_FRAC)
+                and str(b[4]).strip()
+            ]
+            if sblks and not en_term.search(sblks[-1]):
+                src_ends_mid = True
+
+        for bi, vb in enumerate(vblocks):
+            full = " ".join(x["txt"] for x in vb).strip()
+            last_ln = vb[-1]["txt"].strip()
+            is_last = (bi == len(vblocks) - 1)
+            if is_last and src_ends_mid:
                 continue
-            h = pg.rect.height
-            hdr_y = h * config.HEADER_ZONE_FRAC
-            d = pg.get_text("dict")
-            by_base: Dict[float, List[Dict[str, Any]]] = {}
-            for b in d["blocks"]:
-                for l in b.get("lines", []):
-                    for s in l.get("spans", []):
-                        if not s["text"].strip():
-                            continue
-                        cy = (s["bbox"][1] + s["bbox"][3]) / 2.0
-                        if cy < hdr_y or cy > h * (1.0 - config.FOOTER_ZONE_FRAC):
-                            continue
-                        oy = round(s["origin"][1] / 2.5) * 2.5
-                        by_base.setdefault(oy, []).append(s)
-            lines = []
-            for oy in sorted(by_base):
-                sps = by_base[oy] if lang.rtl else sorted(by_base[oy], key=lambda s: s["bbox"][0])
-                txt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
-                sz = max(s["size"] for s in sps)
-                bold = all("bold" in s.get("font", "").lower() or "extrab" in s.get("font", "").lower() for s in sps)
-                lines.append({"oy": oy, "x0": sps[0]["bbox"][0], "x1": sps[-1]["bbox"][2], "sz": sz, "bold": bold, "txt": txt})
-
-            # Nastaliq lines stand far apart for their size, so a paragraph gap is judged by the page's own line pitch.
-            pitches = sorted(b["oy"] - a["oy"] for a, b in zip(lines, lines[1:]) if b["oy"] - a["oy"] >= 12.0)
-            rtl_gap = 1.25 * pitches[len(pitches) // 2] if lang.rtl and pitches else 0.0
-
-            vblocks: List[List[Dict[str, Any]]] = []
-            for ln in lines:
-                if not vblocks:
-                    vblocks.append([ln])
-                    continue
-                prev = vblocks[-1][-1]
-                dy = ln["oy"] - prev["oy"]
-                prev_terminated = bool(hi_term.search(prev["txt"])) or any(ch in prev["txt"][-10:] for ch in strong)
-                new_indent = not lang.rtl and prev_terminated and (ln["x0"] - prev["x0"] > 15 and prev["x1"] < pg.rect.width * 0.72)
-                standalone_subhead = (
-                    not lang.rtl
-                    and prev_terminated
-                    and len(ln["txt"].split()) <= 4
-                    and ln["x1"] < pg.rect.width * 0.50
-                    and not any(ch in ln["txt"] for ch in lang.ends + ",;()")
-                )
-                if dy > max(22.0, 2.5 * max(prev["sz"], ln["sz"]), rtl_gap) or (not lang.rtl and abs(ln["x0"] - prev["x0"]) > 80) or new_indent or standalone_subhead:
-                    vblocks.append([ln])
-                else:
-                    vblocks[-1].append(ln)
-
-            src_ends_mid = False
-            if pn <= len(src_doc):
-                spg = src_doc[pn - 1]
-                sh = spg.rect.height
-                shdr_y = _header_cutoff_y(sh, src_rules.get(pn))
-                sblks = [
-                    " ".join(str(b[4]).split())
-                    for b in spg.get_text("blocks")
-                    if shdr_y <= (b[1] + b[3]) / 2.0 <= sh * (1.0 - config.FOOTER_ZONE_FRAC)
-                    and str(b[4]).strip()
-                ]
-                if sblks and not en_term.search(sblks[-1]):
-                    src_ends_mid = True
-
-            for bi, vb in enumerate(vblocks):
-                full = " ".join(x["txt"] for x in vb).strip()
-                last_ln = vb[-1]["txt"].strip()
-                is_last = (bi == len(vblocks) - 1)
-                if is_last and src_ends_mid:
-                    continue
-                words = full.split()
-                # Skip 1-line headings (e.g. chapter/section titles) unless clearly dangling/parenthetical
-                if len(vb) == 1 and len(words) <= 5 and not full.startswith(("(", "•")):
-                    if not dangling_tail_re.search(full) and (vb[0]["bold"] or not re.search(r"[,;:?]", full)):
-                        # Distinguish 2-word truncated bio orphan (e.g. subject + place with unclosed clause)
-                        if len(words) == 1 or vb[0]["bold"] or re.match(r"^(?:अध्याय|खंड|भाग|प्रस्तावना|भूमिका|باب|فصل|حصہ|مقدمہ)\b", full):
-                            continue
-                # Skip complete nominal bullet items (e.g. award titles with year/parenthesis and no dangling tail)
-                if full.startswith("•") and not dangling_tail_re.search(full) and len(words) >= 6:
-                    continue
-                has_term = bool(hi_term.search(last_ln)) or any(ch in last_ln[-12:] for ch in strong)
-                if not has_term:
-                    frags.append({"page": pn, "block": bi, "lines": len(vb), "tail": last_ln[-80:]})
-    finally:
-        src_doc.close()
-        out_doc.close()
+            words = full.split()
+            # Skip 1-line headings (e.g. chapter/section titles) unless clearly dangling/parenthetical
+            if len(vb) == 1 and len(words) <= 5 and not full.startswith(("(", "•")):
+                if not dangling_tail_re.search(full) and (vb[0]["bold"] or not re.search(r"[,;:?]", full)):
+                    # Distinguish 2-word truncated bio orphan (e.g. subject + place with unclosed clause)
+                    if len(words) == 1 or vb[0]["bold"] or re.match(r"^(?:अध्याय|खंड|भाग|प्रस्तावना|भूमिका|باب|فصل|حصہ|مقدمہ)\b", full):
+                        continue
+            # Skip complete nominal bullet items (e.g. award titles with year/parenthesis and no dangling tail)
+            if full.startswith("•") and not dangling_tail_re.search(full) and len(words) >= 6:
+                continue
+            has_term = bool(hi_term.search(last_ln)) or any(ch in last_ln[-12:] for ch in strong)
+            if not has_term:
+                frags.append({"page": pn, "block": bi, "lines": len(vb), "tail": last_ln[-80:]})
     return frags
 
 
@@ -549,6 +546,10 @@ def run_all(
 ) -> Dict[str, Any]:
     from .toc_and_bible import a1_advisory, g7_consistency, g9_toc, g11_engineering
 
+    # The text-layer check waits on another program, so it runs beside the page reading.
+    pool = ThreadPoolExecutor(max_workers=1)
+    text_layer = pool.submit(g6_text_layer, output_pdf, target_lang) if gate_language(target_lang) else None
+    pool.shutdown(wait=False)
     spans = load_spans(output_pdf)
     sizes = page_sizes(output_pdf)
     rules = page_rules(output_pdf)
@@ -577,7 +578,7 @@ def run_all(
         "G3": g3,
         "G4": g4_type_size(spans, sizes),
         "G5": g5_collisions(spans, sizes, rules, target_lang),
-        "G6": g6_text_layer(output_pdf, target_lang) if known else pending("G6", "Text layer", unknown),
+        "G6": text_layer.result() if text_layer else pending("G6", "Text layer", unknown),
         "G7": g7_consistency(src_full, out_text, bible, target_lang),
         "G8": g8_numbers(src_num_text, out_text),
         "G9": g9,
@@ -615,30 +616,24 @@ def _paragraph_ratio_outliers(
 
     src_skip = set(source_toc_pages or set())
     out_skip = set(output_toc_pages or set())
-    sdoc = pymupdf.open(source_pdf)
-    odoc = pymupdf.open(output_pdf)
-    try:
-        src_words = 0
-        for pn, pg in enumerate(sdoc, 1):
-            if pn in src_skip:
-                continue
-            h = pg.rect.height
-            for b in pg.get_text("blocks"):
-                cy = (b[1] + b[3]) / 2.0
-                if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
-                    src_words += len(str(b[4]).split())
-        out_words = 0
-        for pn, pg in enumerate(odoc, 1):
-            if pn in out_skip:
-                continue
-            h = pg.rect.height
-            for b in pg.get_text("blocks"):
-                cy = (b[1] + b[3]) / 2.0
-                if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
-                    out_words += len(str(b[4]).split())
-    finally:
-        sdoc.close()
-        odoc.close()
+    src_words = 0
+    for pn, pg in enumerate(read_pages(source_pdf), 1):
+        if pn in src_skip:
+            continue
+        h = pg.height
+        for b in pg.blocks:
+            cy = (b[1] + b[3]) / 2.0
+            if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
+                src_words += len(str(b[4]).split())
+    out_words = 0
+    for pn, pg in enumerate(read_pages(output_pdf), 1):
+        if pn in out_skip:
+            continue
+        h = pg.height
+        for b in pg.blocks:
+            cy = (b[1] + b[3]) / 2.0
+            if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
+                out_words += len(str(b[4]).split())
     if src_words < 10:
         return []
     ratio = out_words / float(src_words)

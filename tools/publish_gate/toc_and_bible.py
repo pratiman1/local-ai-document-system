@@ -9,9 +9,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import pymupdf
-
 from . import config
+from .extract import read_pages
 from .languages import ascii_digits, gate_language
 
 _NUKTA_STRIP = str.maketrans({
@@ -163,75 +162,72 @@ _SPLIT_DOT_LEADER_RE = re.compile(r"\.{4,}\s*$")
 
 
 def _extract_toc_structure(pdf_path: str, rtl: bool = False) -> Dict[str, Any]:
-    doc = pymupdf.open(pdf_path)
+    doc = read_pages(pdf_path)
     toc_pages: List[int] = []
     sections: List[Dict[str, Any]] = []
     split_leaders: List[Dict[str, Any]] = []
-    try:
-        in_toc = False
-        for pn, pg in enumerate(doc, 1):
-            txt = unicodedata.normalize("NFC", pg.get_text("text"))
-            has_head = bool(_TOC_HEAD_RE.search(txt))
-            has_dots = len(re.findall(r"\.{5,}", txt)) >= 1
-            has_num_entries = len(re.findall(r"(?:^|\n)\s*\d{1,2}\.\s+", txt)) >= 2
-            if has_head or (in_toc and (has_dots or has_num_entries)):
-                in_toc = True
-                toc_pages.append(pn)
-            elif in_toc:
-                break
+    in_toc = False
+    for pn, pg in enumerate(doc, 1):
+        txt = unicodedata.normalize("NFC", pg.text)
+        has_head = bool(_TOC_HEAD_RE.search(txt))
+        has_dots = len(re.findall(r"\.{5,}", txt)) >= 1
+        has_num_entries = len(re.findall(r"(?:^|\n)\s*\d{1,2}\.\s+", txt)) >= 2
+        if has_head or (in_toc and (has_dots or has_num_entries)):
+            in_toc = True
+            toc_pages.append(pn)
+        elif in_toc:
+            break
 
-        for pn in toc_pages:
-            pg = doc[pn - 1]
-            d = pg.get_text("dict")
-            by_y: Dict[float, List[Dict[str, Any]]] = {}
-            for b in d["blocks"]:
-                for l in b.get("lines", []):
-                    for s in l.get("spans", []):
-                        if s["text"].strip():
-                            oy = round(s["origin"][1] / 2.5) * 2.5
-                            by_y.setdefault(oy, []).append(s)
-            lines = []
-            for oy in sorted(by_y):
-                sps = by_y[oy] if rtl else sorted(by_y[oy], key=lambda s: s["bbox"][0])
-                lt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
-                lines.append((oy, lt))
+    for pn in toc_pages:
+        pg = doc[pn - 1]
+        d = pg.dict
+        by_y: Dict[float, List[Dict[str, Any]]] = {}
+        for b in d["blocks"]:
+            for l in b.get("lines", []):
+                for s in l.get("spans", []):
+                    if s["text"].strip():
+                        oy = round(s["origin"][1] / 2.5) * 2.5
+                        by_y.setdefault(oy, []).append(s)
+        lines = []
+        for oy in sorted(by_y):
+            sps = by_y[oy] if rtl else sorted(by_y[oy], key=lambda s: s["bbox"][0])
+            lt = unicodedata.normalize("NFC", " ".join(s["text"].strip() for s in sps)).strip()
+            lines.append((oy, lt))
 
-            for idx, (oy, lt) in enumerate(lines):
-                if _SPLIT_DOT_LEADER_RE.search(lt):
-                    # Check if page number dropped or wrapped to next line
-                    nxt_num = (idx + 1 < len(lines) and re.fullmatch(r"\d{1,4}", lines[idx + 1][1]))
-                    split_leaders.append({"page": pn, "line": lt[:70], "wrapped_page_num": bool(nxt_num)})
-                m = re.match(r"^(\d{1,2})\.\s*(.*)$", lt)
-                if m:
-                    sec_num = int(m.group(1))
-                    rest = m.group(2).strip()
-                    sub_m = re.match(r"^([A-Z]\s*\([ivx]+\)|[A-Z])(?![A-Za-z])", rest)
-                    key = f"{sec_num}:{sub_m.group(1).replace(' ', '')}" if sub_m else str(sec_num)
-                    pnum_m = re.search(r"(\d{1,4})\s*$", rest)
-                    pnum = pnum_m.group(1) if pnum_m else None
-                    if pnum is None and idx + 1 < len(lines) and re.fullmatch(r"\d{1,4}", lines[idx + 1][1]):
-                        pnum = lines[idx + 1][1]
-                    # Also handle multi-line chapter TOC where page number sits 1-3 lines below
-                    if pnum is None:
-                        for k in range(idx + 1, min(idx + 4, len(lines))):
-                            if re.match(r"^\d{1,2}\.\s", lines[k][1]):
-                                break
-                            if re.fullmatch(r"\d{1,4}", lines[k][1]):
-                                pnum = lines[k][1]
-                                break
-                    sections.append({
-                        "key": key,
-                        "num": sec_num,
-                        "page": pn,
-                        "y": oy,
-                        "ref_page": ascii_digits(pnum) if pnum else None,
-                        "bullets": 0,
-                        "raw": lt[:80],
-                    })
-                elif sections:
-                    sections[-1]["bullets"] += lt.count("•")
-    finally:
-        doc.close()
+        for idx, (oy, lt) in enumerate(lines):
+            if _SPLIT_DOT_LEADER_RE.search(lt):
+                # Check if page number dropped or wrapped to next line
+                nxt_num = (idx + 1 < len(lines) and re.fullmatch(r"\d{1,4}", lines[idx + 1][1]))
+                split_leaders.append({"page": pn, "line": lt[:70], "wrapped_page_num": bool(nxt_num)})
+            m = re.match(r"^(\d{1,2})\.\s*(.*)$", lt)
+            if m:
+                sec_num = int(m.group(1))
+                rest = m.group(2).strip()
+                sub_m = re.match(r"^([A-Z]\s*\([ivx]+\)|[A-Z])(?![A-Za-z])", rest)
+                key = f"{sec_num}:{sub_m.group(1).replace(' ', '')}" if sub_m else str(sec_num)
+                pnum_m = re.search(r"(\d{1,4})\s*$", rest)
+                pnum = pnum_m.group(1) if pnum_m else None
+                if pnum is None and idx + 1 < len(lines) and re.fullmatch(r"\d{1,4}", lines[idx + 1][1]):
+                    pnum = lines[idx + 1][1]
+                # Also handle multi-line chapter TOC where page number sits 1-3 lines below
+                if pnum is None:
+                    for k in range(idx + 1, min(idx + 4, len(lines))):
+                        if re.match(r"^\d{1,2}\.\s", lines[k][1]):
+                            break
+                        if re.fullmatch(r"\d{1,4}", lines[k][1]):
+                            pnum = lines[k][1]
+                            break
+                sections.append({
+                    "key": key,
+                    "num": sec_num,
+                    "page": pn,
+                    "y": oy,
+                    "ref_page": ascii_digits(pnum) if pnum else None,
+                    "bullets": 0,
+                    "raw": lt[:80],
+                })
+            elif sections:
+                sections[-1]["bullets"] += lt.count("•")
     return {"toc_pages": toc_pages, "sections": sections, "split_leaders": split_leaders}
 
 
