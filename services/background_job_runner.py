@@ -63,6 +63,20 @@ def _minutes_from_env(name: str, default: float) -> float:
         return default
 
 
+def _untranslated_notice(bundle: Any) -> str:
+    """What the job says at its end when pages stayed in the source language, or an empty text."""
+    from services.book_quality_state import page_list, summarize_book_quality
+
+    languages = bundle.get("languages") if isinstance(bundle, dict) else None
+    found = {
+        lang: summarize_book_quality(one["pages"])["untranslated_pages"]
+        for lang, one in (languages or {}).items()
+        if isinstance(one, dict) and isinstance(one.get("pages"), list)
+    }
+    parts = [f"{page_list(numbers)} ({lang})" if len(found) > 1 else page_list(numbers) for lang, numbers in found.items() if numbers]
+    return f"Translation finished, but not translated: {'; '.join(parts)}. Open the book to complete it." if parts else ""
+
+
 class BackgroundJobRunner:
     """Thread-safe, tenant-isolated non-blocking background conversion runner."""
 
@@ -908,7 +922,10 @@ class BackgroundJobRunner:
                         if _ref_warning:
                             st_rec["message"] = f"Translation complete (partial refinement notice: {_ref_warning})"
                         else:
-                            st_rec["message"] = f"Translation complete — ready for your review{_core_ref_summary}."
+                            st_rec["message"] = (
+                                _untranslated_notice(bundle)
+                                or f"Translation complete — ready for your review{_core_ref_summary}."
+                            )
                         st_rec["language_status"] = {t: "done" for t in targets}
                         st_rec["finished_at"] = _iso_now()
                         st_rec["updated_at"] = st_rec["finished_at"]

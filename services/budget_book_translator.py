@@ -26,6 +26,7 @@ from services.book_quality_state import (
     NEEDS_REVIEW,
     OK,
     PAGE_STATE_KEYS,
+    mark_kept_with_wrong_number,
     mark_local_draft,
     mark_not_polished,
     mark_polished,
@@ -295,6 +296,8 @@ def translate_book_within_budget(
                 if _service_failed(redone):
                     break
                 for i, new in zip(chosen, redone):
+                    if new.get("rejected_text") and not str(book[i].get("translated_text") or "").strip():
+                        book[i]["rejected_text"] = new["rejected_text"]
                     if not new.get("literary_polished") or page_state(new) != OK:
                         continue
                     # The score only finds visible faults, so between two good pages the stronger model wins.
@@ -303,6 +306,12 @@ def translate_book_within_budget(
                     if page_state(book[i]) != OK or as_good:
                         book[i] = new
                         repaired += 1
+    for page in book:
+        # Only now, so that an interrupted book tries these pages again instead of taking them for finished.
+        text = str(page.pop("rejected_text", "") or "")
+        if text and not str(page.get("translated_text") or "").strip():
+            page["translated_text"] = text
+            mark_kept_with_wrong_number(page)
     return {
         **_summary(book),
         "stronger_model_pages": repaired,
