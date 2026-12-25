@@ -25,5 +25,7 @@ Branch protection for `pdf-export-fix_2` (and `main`): require a pull request an
 **Headless Syntax, Security & Offline Suite (Python 3.12)** to pass before merging; block force pushes.
 
 ## Rollback
-The deploy script rolls back automatically if the health check fails. To go back manually, run the workflow on an older green commit's branch, or on
-the server: `git -C $DEPLOY_PATH reset --hard <good sha> && systemctl restart localai-streamlit`.
+The deploy script rolls back automatically if the health check fails. To go back manually, revert the change on
+the branch and deploy that commit. The script refuses a commit that is older than the live version, so running an old workflow
+run again no longer replaces a newer release (runs from before this check still do, because they bring their own script).
+For an emergency, run `scripts/deploy_remote.sh` by hand with `DEPLOY_OLDER_VERSION=1` and the good commit.

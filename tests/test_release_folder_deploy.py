@@ -74,10 +74,10 @@ def server(tmp_path):
         p.write_text(f"#!/bin/sh\n{body}\n")
         p.chmod(0o755)
 
-    def deploy(sha=""):
+    def deploy(sha="", **extra_env):
         env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "REPO_URL": f"file://{repo}",
                "HEALTH_TIMEOUT": "3", "LOCALAI_ETC_DIR": str(tmp_path / "etc"), "SYSTEMD_DIR": str(tmp_path / "sd"),
-               "SKIP_SYSTEMCTL": "1", "SUDO": ""}
+               "SKIP_SYSTEMCTL": "1", "SUDO": "", **extra_env}
         env.pop("FLEET_ENV_B64", None)
         # fed on stdin, exactly as the workflow does over ssh
         return subprocess.run(["bash", "-s", "--", str(app), "deploy", "svc", sha], input=SCRIPT.read_text(),
@@ -98,6 +98,20 @@ def test_deploy_switches_current_and_keeps_data_and_settings(server):
     assert (cur / "uploads").is_symlink() and (cur / "venv").is_symlink()
     assert (cur / ".env").read_text() == "A=1\n"
     assert (app / "releases" / old[:7]).is_dir()
+
+
+def test_an_older_version_does_not_replace_the_live_one(server):
+    repo, app, old, deploy = server
+    new = _commit(repo, "v2")
+    assert deploy(new).returncode == 0
+    r = deploy(old)
+    assert r.returncode == 1 and "older than the live version" in r.stdout, r.stdout + r.stderr
+    assert os.readlink(app / "current") == f"releases/{new[:7]}"
+
+    assert deploy(new).returncode == 0, "the live version itself can be released again"
+    r = deploy(old, DEPLOY_OLDER_VERSION="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (app / "current" / "web_app.py").read_text() == "VERSION = 'v1'\n"
 
 
 def test_unhealthy_release_is_rolled_back(server):
