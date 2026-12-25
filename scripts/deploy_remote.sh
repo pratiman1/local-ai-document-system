@@ -12,6 +12,7 @@
 #   * refuses to deploy over uncommitted tracked changes
 #   * refuses to restart the app while a translation is running (DEPLOY_OVER_RUNNING_JOBS=1 overrides)
 #   * deploys an exact commit (fast-forward only), never "whatever is newest"
+#   * refuses a commit older than the live release, as an old deploy run would send (ALLOW_OLDER_RELEASE=1 overrides)
 #   * installs dependencies under a constraints file freezing the ML stack
 #   * FAILS (non-zero) if the systemd unit is missing -- never "success" without a restart
 #   * waits for the Streamlit health endpoint, and AUTO-ROLLS BACK to the previous
@@ -157,8 +158,16 @@ release_deploy() {
   TARGET_SHA="$(git --git-dir="$cache" rev-parse --verify -q "${TARGET_SHA}^{commit}")" \
     || { log "ERROR: requested commit not found on ${BRANCH}"; return 1; }
 
-  # Hand edits in the live release would silently disappear from the app: refuse, like the git-checkout path does.
   old_sha="$(head -n1 "${old_dir}/RELEASE_SHA" 2>/dev/null || basename "$old_dir")"
+  if [ "${ALLOW_OLDER_RELEASE:-0}" != "1" ] \
+    && git --git-dir="$cache" cat-file -e "${old_sha}^{commit}" 2>/dev/null \
+    && [ "$(git --git-dir="$cache" rev-parse "${old_sha}^{commit}")" != "$TARGET_SHA" ] \
+    && git --git-dir="$cache" merge-base --is-ancestor "$TARGET_SHA" "$old_sha"; then
+    log "ERROR: ${TARGET_SHA:0:7} is older than the live release ${old_sha}; an old deploy run must not replace newer code."
+    return 1
+  fi
+
+  # Hand edits in the live release would silently disappear from the app: refuse, like the git-checkout path does.
   if git --git-dir="$cache" cat-file -e "${old_sha}^{commit}" 2>/dev/null; then
     index="$(mktemp -u)"
     GIT_INDEX_FILE="$index" git --git-dir="$cache" read-tree "$old_sha" || return 1

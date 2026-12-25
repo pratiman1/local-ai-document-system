@@ -100,6 +100,16 @@ def test_deploy_switches_current_and_keeps_data_and_settings(server):
     assert (app / "releases" / old[:7]).is_dir()
 
 
+def test_an_older_commit_does_not_replace_the_live_release(server):
+    repo, app, old, deploy = server
+    middle = _commit(repo, "v2")
+    new = _commit(repo, "v3")
+    assert deploy(new).returncode == 0
+    r = deploy(middle)
+    assert r.returncode == 1 and "older than the live release" in r.stdout, r.stdout + r.stderr
+    assert os.readlink(app / "current") == f"releases/{new[:7]}"
+
+
 def test_unhealthy_release_is_rolled_back(server):
     repo, app, old, deploy = server
     (repo / "UNHEALTHY").write_text("")
