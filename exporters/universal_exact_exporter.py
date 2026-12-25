@@ -103,6 +103,7 @@ def _translate_embedded_pdf_images_detailed(
     tm_cache: Optional[TranslationMemoryCache],
     ocr_boxes_fn: Optional[Callable[..., Any]] = None,
     only_pages: Optional[set] = None,
+    glossary: Optional[Dict[str, str]] = None,
 ) -> Tuple[bytes, int, int, set]:
     """
     Translates text labels inside embedded raster diagrams/pictures in a PDF in-place.
@@ -245,6 +246,7 @@ def _translate_embedded_pdf_images_detailed(
                 domain=domain,
                 tenant_id=tenant_id,
                 tm_cache=tm_cache,
+                glossary=glossary,
             )
             for s_lbl, t_lbl in zip(unique_src_labels, pooled_tr):
                 pooled_label_map[s_lbl] = t_lbl
@@ -264,6 +266,7 @@ def _translate_embedded_pdf_images_detailed(
                 tm_cache=tm_cache,
                 output_format=fmt,
                 ocr_boxes_fn=ocr_boxes_fn,
+                glossary=glossary,
                 pregrouped_labels=labels_by_key[ckey_r],
                 pretranslated_label_map=pooled_label_map,
             )
@@ -486,6 +489,8 @@ def _translate_unique_texts(
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
+    unified_glossary: Optional[Any] = None,
+    glossary_stats: Optional[Dict[str, int]] = None,
 ) -> List[str]:
     """
     Translates a list of strings in exact order with:
@@ -685,7 +690,13 @@ def _translate_unique_texts(
             )
             for item in chunk
         ]
-        src_batch = [mp[0] for mp in masked_pairs]
+        if unified_glossary is not None and getattr(unified_glossary, "has_terms", False):
+            gloss_pairs = [unified_glossary.mask_for_translation(mp[0]) for mp in masked_pairs]
+            src_batch = [gp[0] for gp in gloss_pairs]
+            gloss_maps = [gp[1] for gp in gloss_pairs]
+        else:
+            src_batch = [mp[0] for mp in masked_pairs]
+            gloss_maps = [{} for _ in masked_pairs]
         record_profiler_counter("exact_copy_primary_gpu_calls", 1)
         record_profiler_counter("exact_copy_primary_regions", len(src_batch))
         _t_eb0 = time.perf_counter()
@@ -695,12 +706,15 @@ def _translate_unique_texts(
             raise RuntimeError(
                 f"Batch translator returned {len(out_batch)} outputs for {len(src_batch)} inputs."
             )
-        for (tk, _src_norm), (_m_src, t_map), raw_tr in zip(chunk, masked_pairs, out_batch):
+        for (tk, _src_norm), (_m_src, t_map), g_map, raw_tr in zip(chunk, masked_pairs, gloss_maps, out_batch):
+            _un_raw = str(raw_tr or "")
+            if g_map and unified_glossary is not None:
+                _un_raw, _ = unified_glossary.restore_from_translation(_un_raw, g_map)
             pending_items.append({
                 "tk": tk,
                 "src_norm": _src_norm,
                 "t_map": t_map,
-                "restored": unmask_non_translatable_tokens(str(raw_tr or ""), t_map),
+                "restored": unmask_non_translatable_tokens(_un_raw, t_map),
             })
         if callable(progress_cb):
             try:
@@ -891,6 +905,10 @@ def _translate_unique_texts(
         final_tr = _apply_target_domain_rules(it["src_norm"], final_tr, target_lang, domain)
         if _is_hi_tgt and final_tr:
             final_tr = repair_glued_joins(final_tr)
+        if unified_glossary is not None and getattr(unified_glossary, "has_terms", False) and final_tr:
+            final_tr, _ut_gs = unified_glossary.enforce_deterministic(it["src_norm"], final_tr)
+            if glossary_stats is not None:
+                glossary_stats["enforced_count"] = int(glossary_stats.get("enforced_count", 0)) + int(_ut_gs.get("applied_count", 0))
         tk = it["tk"]
         newly_translated_pairs.append((tk, final_tr, it["src_norm"]))
         for orig_idx in key_to_indices[tk]:
@@ -1421,6 +1439,148 @@ def find_pages_missing_text(
 # ------------------------------------------------------------------
 # 2. Digital & Scanned PDF Exact Copy Exporter
 # ------------------------------------------------------------------
+_WP1_BARE_FOLIO_RE = re.compile(
+    r"^\s*(?:\d{1,4}|(?=[MDCLXVImdclxvi])(?:M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})|m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})))\s*$"
+)
+_WP1_TOC_SEC_HEAD_RE = re.compile(
+    r"^\s*(\d{1,2}\.\s*(?:[A-Z](?:\s*\([ivx]+\))?|[^\n.]{2,72}?))\s*(?:\.{2,}\s*)?(\d{1,4})\s*$"
+)
+
+
+def _extract_page_rule_ys(doc: pymupdf.Document, page_index: int) -> Tuple[List[float], List[float]]:
+    """Returns `(top_rule_ys, bottom_rule_ys)` for thin horizontal furniture rules on `page_index`."""
+    if page_index < 0 or page_index >= len(doc):
+        return [], []
+    pg = doc[page_index]
+    h = float(pg.rect.height)
+    top_ys: List[float] = []
+    bot_ys: List[float] = []
+    try:
+        for dr in pg.get_drawings():
+            r = dr.get("rect")
+            if r is not None and float(r.width) >= 120.0 and float(r.height) <= 3.0:
+                ymid = 0.5 * (float(r.y0) + float(r.y1))
+                if ymid <= h * 0.22:
+                    top_ys.append(float(r.y1))
+                elif ymid >= h * 0.88:
+                    bot_ys.append(float(r.y0))
+    except Exception:
+        pass
+    return top_ys, bot_ys
+
+
+def _is_furniture_region(reg: Dict[str, Any], page_h: float, top_rule_ys: Sequence[float], bot_rule_ys: Sequence[float]) -> bool:
+    """True when `reg` sits inside the running-header or running-footer furniture zone."""
+    bb = reg.get("bbox")
+    if not bb or len(bb) < 4:
+        return False
+    y0, y1 = float(bb[1]), float(bb[3])
+    cy = 0.5 * (y0 + y1)
+    hdr_cut = max(page_h * 0.08, (max(top_rule_ys) + 1.0) if top_rule_ys else 0.0)
+    ftr_cut = min(page_h * 0.92, (min(bot_rule_ys) - 1.0) if bot_rule_ys else page_h)
+    txt = str(reg.get("text") or "").strip()
+    n_lines = len([ln for ln in txt.splitlines() if ln.strip()])
+    if cy < hdr_cut and (n_lines <= 2 or len(txt) <= 110):
+        return True
+    if cy > ftr_cut and (n_lines <= 2 or len(txt) <= 110):
+        return True
+    return False
+
+
+def _prepare_wp1_flow_paragraphs(raw_page_txt: str, *, is_toc_page: bool, has_running_header: bool) -> Tuple[List[str], str]:
+    """
+    Cleans page-level translated text into deterministic logical paragraphs for WP1 column-union flow:
+      - Strips stray leading/trailing bare folios and duplicated running-head labels (returning `folio_label`).
+      - On TOC pages: normalizes short `....` dot leaders to clean `........` leaders so section number,
+        dots, and page reference stay intact on one line, and merges wrapped bullet name lists (`•`)
+        under each TOC section so every bullet name renders cleanly without fragmenting into 40 tiny lines.
+    """
+    txt = (raw_page_txt or "").replace("\r\n", "\n").strip()
+    if not txt:
+        return [], ""
+
+    folio_label = ""
+    raw_blocks = [b.strip() for b in re.split(r"\n\s*\n", txt) if b.strip()]
+    if len(raw_blocks) == 1 and "\n" in raw_blocks[0]:
+        raw_blocks = [ln.strip() for ln in raw_blocks[0].splitlines() if ln.strip()]
+
+    # Strip leading/trailing bare folio numbers or Roman numerals
+    if raw_blocks and _WP1_BARE_FOLIO_RE.match(raw_blocks[0]):
+        folio_label = raw_blocks.pop(0).strip()
+    if raw_blocks and _WP1_BARE_FOLIO_RE.match(raw_blocks[-1]):
+        if not folio_label:
+            folio_label = raw_blocks[-1].strip()
+        raw_blocks.pop()
+
+    if is_toc_page:
+        # Strip repeated running-header "विषय-सूची" on continuation TOC pages (when another TOC entry follows
+        # and the source page had a running header rather than a display title)
+        if has_running_header and raw_blocks and re.fullmatch(r"(?:विषय[\s\-]*सूची|अनुक्रमणिका|contents)", raw_blocks[0], re.I):
+            raw_blocks.pop(0)
+        if raw_blocks and len(raw_blocks) >= 2 and re.fullmatch(r"(?:विषय[\s\-]*सूची|अनुक्रमणिका|contents)", raw_blocks[-1], re.I):
+            raw_blocks.pop()
+
+        toc_paras: List[str] = []
+        idx_b = 0
+        while idx_b < len(raw_blocks):
+            blk = raw_blocks[idx_b]
+            sub_lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+            # Re-attach standalone page ref on next line (e.g. "प्रस्तावना\nxi" or "ग्रंथ-सूची\n913")
+            if (
+                len(sub_lines) == 1
+                and idx_b + 1 < len(raw_blocks)
+                and _WP1_BARE_FOLIO_RE.match(raw_blocks[idx_b + 1])
+                and not _WP1_TOC_SEC_HEAD_RE.match(sub_lines[0])
+            ):
+                toc_paras.append(f"{sub_lines[0]} ........ {raw_blocks[idx_b + 1].strip()}")
+                idx_b += 2
+                continue
+
+            for sl in sub_lines:
+                m_sec = _WP1_TOC_SEC_HEAD_RE.match(sl)
+                if m_sec:
+                    sec_head = m_sec.group(1).strip()
+                    sec_pg = m_sec.group(2).strip()
+                    # Compact dot leader prevents mid-leader line wraps while satisfying G9 dot-leader detection!
+                    toc_paras.append(f"{sec_head} .................... {sec_pg}")
+                elif (
+                    toc_paras
+                    and not re.match(r"^(?:\d{1,2}\.\s|खंड\s+\d+|भाग\s+\d+|volume\s+\d+|ग्रंथ[\s\-]*सूची|अनुक्रमणिका|प्रस्तावना)", sl, re.I)
+                    and ("•" in sl or "•" in toc_paras[-1] or _WP1_TOC_SEC_HEAD_RE.match(toc_paras[-1]))
+                ):
+                    if _WP1_TOC_SEC_HEAD_RE.match(toc_paras[-1]):
+                        toc_paras.append(sl)
+                    else:
+                        prev_t = toc_paras[-1].rstrip()
+                        joiner = " " if (prev_t.endswith("•") or sl.startswith("•")) else " "
+                        toc_paras[-1] = f"{prev_t}{joiner}{sl.lstrip()}".strip()
+                else:
+                    toc_paras.append(sl)
+            idx_b += 1
+        return toc_paras, folio_label
+
+    out_paras: List[str] = []
+    for blk in raw_blocks:
+        # Clean stray embedded source running-header bleed at end of paragraph if present
+        cleaned = " ".join(ln.strip() for ln in blk.splitlines() if ln.strip())
+        if cleaned:
+            out_paras.append(cleaned)
+    return out_paras, folio_label
+
+
+def _is_single_column_regions(body_regs: Sequence[Dict[str, Any]], page_w: float) -> bool:
+    """True when `body_regs` form a single vertical reading column (no side-by-side multi-column gutter)."""
+    if len(body_regs) <= 1:
+        return True
+    for i in range(len(body_regs)):
+        a = body_regs[i]["bbox"]
+        for j in range(i + 1, len(body_regs)):
+            b = body_regs[j]["bbox"]
+            y_overlap = min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1]))
+            x_gap = max(float(a[0]), float(b[0])) - min(float(a[2]), float(b[2]))
+            if y_overlap > 10.0 and x_gap >= max(14.0, page_w * 0.03):
+                return False
+    return True
 
 def export_exact_pdf_copy(
     source_pdf_bytes_or_path: bytes | str | Path,
@@ -1441,6 +1601,9 @@ def export_exact_pdf_copy(
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
     term_variants: Optional[Dict[str, str]] = None,
+    glossary: Optional[Dict[str, str]] = None,
+    book_context: str = "",
+    bible: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Produces an exact layout- and picture-preserving translated PDF:
@@ -1461,7 +1624,32 @@ def export_exact_pdf_copy(
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
     from translation.quality_checker import looks_truncated as _looks_trunc_exp, without_added_ellipsis
-    from translation.script_guard import is_target_script_clean as _is_tgt_clean_exp
+    from translation.quality_checker import looks_truncated as _looks_trunc_exp
+    from translation.script_guard import (
+        is_target_script_clean as _is_tgt_clean_exp,
+        repair_page_script_purity as _repair_page_purity_exp,
+    )
+    from translation.unified_glossary import resolve_unified_glossary as _resolve_ug_exp
+
+    active_glossary = _resolve_ug_exp(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain,
+        tenant_id=tenant_id if tenant_id != "default" else None,
+        book_context=book_context or doc_stem,
+        extra_glossary=glossary,
+    )
+    human_locked_pages: set = set()
+    glossary_stats: Dict[str, int] = {"enforced_count": 0}
+
+    def _span_retry_fn(span_src: str) -> str:
+        if translate_texts_fn is None or not (span_src or "").strip():
+            return ""
+        try:
+            outs = translate_texts_fn([span_src])
+            return str(outs[0] or "").strip() if outs else ""
+        except Exception:
+            return ""
 
     for idx, p in enumerate(translated_pages or []):
         pn = int(p.get("page_number", idx + 1))
@@ -1471,6 +1659,32 @@ def export_exact_pdf_copy(
         page_sr_txt = str(p.get("original_text") or p.get("source_text") or "").strip()
         if page_sr_txt:
             page_tr_txt = without_added_ellipsis(page_tr_txt, page_sr_txt)
+        _is_hl = bool(p.get("is_human_locked"))
+        if _is_hl:
+            human_locked_pages.add(pn)
+        if page_tr_txt and not _is_hl and source_lang != target_lang:
+            pur_rep = _repair_page_purity_exp(
+                page_sr_txt,
+                page_tr_txt,
+                target_lang,
+                translate_span_fn=_span_retry_fn if translate_texts_fn is not None else None,
+            )
+            page_tr_txt = str(pur_rep["text"] or page_tr_txt).strip()
+            if pur_rep.get("needs_manual_review") and isinstance(p, dict):
+                p["needs_manual_review"] = True
+            if active_glossary.has_terms and page_tr_txt:
+                page_tr_txt, _pg_gs = active_glossary.enforce_deterministic(page_sr_txt, page_tr_txt)
+                glossary_stats["enforced_count"] += int(_pg_gs.get("applied_count", 0))
+            if bible is not None and page_tr_txt:
+                from services.book_bible_engine import enforce_book_bible_and_honorifics as _enf_bible_exp
+
+                _b_res = _enf_bible_exp(
+                    source_text=page_sr_txt,
+                    translated_text=page_tr_txt,
+                    bible=bible,
+                    is_human_locked=_is_hl,
+                )
+                page_tr_txt = str(_b_res["text"] or page_tr_txt).strip()
         page_is_trunc = _looks_trunc_exp(page_tr_txt, page_sr_txt or None)
         text_by_page[pn] = page_tr_txt
         raw_p_units = p.get("units") or p.get("translated_blocks") or []
@@ -1482,6 +1696,9 @@ def export_exact_pdf_copy(
                 u_s = str(u_it.get("english_text") or u_it.get("text") or "").strip()
                 u_t = str(u_it.get("translated_text") or u_it.get("hindi_text") or "").strip()
                 if u_s and u_t and _is_tgt_clean_exp(u_t, target_lang) and not _looks_trunc_exp(u_t, u_s):
+                    if active_glossary.has_terms and not _is_hl and not bool(u_it.get("is_human_locked")):
+                        u_t, _u_gs = active_glossary.enforce_deterministic(u_s, u_t)
+                        glossary_stats["enforced_count"] += int(_u_gs.get("applied_count", 0))
                     valid_u.append((u_s, u_t))
             page_paras = [x.strip() for x in re.split(r"\n\s*\n", page_tr_txt.replace("\r\n", "\n")) if x.strip()]
             use_aligned = (
@@ -1555,6 +1772,7 @@ def export_exact_pdf_copy(
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
                 only_pages=set(scanned_photo_pages) - kept_pages,
+                glossary=active_glossary.terms if active_glossary.has_terms else None,
             )
         )
         translated_images_count += img_cnt_sc
@@ -1755,6 +1973,12 @@ def export_exact_pdf_copy(
         unit_texts: List[str] = []
         region_unit_slots: Dict[str, List[int]] = {}
         for pl in page_layouts:
+            p_num_u = int(pl["page_number"])
+            # When a page already has non-empty pre-translated page text and no fine-grained
+            # preseeded unit map, use `text_by_page[p_num_u]` directly in WP1 column-flow instead
+            # of re-translating every raw region from scratch!
+            if bool((text_by_page.get(p_num_u) or "").strip()) and not preseeded_unit_map:
+                continue
             for reg in pl.get("text_regions", []):
                 rid = str(reg["region_id"])
                 if rid in region_map:
@@ -1833,6 +2057,8 @@ def export_exact_pdf_copy(
                     cancel_check=cancel_check,
                     pause_wait=pause_wait,
                     deadline_monotonic=deadline_monotonic,
+                    unified_glossary=active_glossary,
+                    glossary_stats=glossary_stats,
                 )
                 for u_idx, inf_val in zip(unmatched_indices, inferred_sub):
                     translated_units[u_idx] = inf_val
@@ -1861,6 +2087,9 @@ def export_exact_pdf_copy(
     # Fallback mapping from pre-translated page text for any region not yet translated
     # (either no live translator callback was supplied, or Step B hit its time budget).
     # CRITICAL: NEVER overwrite regions already translated into `region_map`!
+    header_translations: Dict[str, str] = {}
+    running_headers: Dict[str, str] = {}
+    learned_headers: Dict[str, str] = {}
     if text_by_page:
         header_translations = {
             _translation_key(str(src)): str(tr).strip()
@@ -1870,15 +2099,141 @@ def export_exact_pdf_copy(
         }
         running_headers = _find_running_headers(page_layouts, {_header_key(src) for src in header_translations})
         learned_headers = _learn_header_translations(page_layouts, text_by_page, running_headers)
+    # WP1 Stage-8 Publisher-Floor Fix:
+    #   - Classify & separate header/footer furniture regions (above top rule or in top/bottom 8%)
+    #     so body paragraphs NEVER pour into 1-line running-header boxes!
+    #   - On single-column book/TOC pages without colliding mid-body figures, enable
+    #     `wp1_column_flow=True` so paragraphs flow cleanly inside the column-union frame at
+    #     >= 10.0 pt body / >= 8.0 pt TOC/imprint floor and route overflow to continuation pages!
+    _rule_inspect_doc = pymupdf.open(stream=working_pdf_bytes, filetype="pdf")
+    try:
         for pl in page_layouts:
             p_num = int(pl["page_number"])
             regs = pl.get("text_regions", [])
-            if not regs:
+            if not regs or p_num in already_translated_photo_pages:
                 continue
+            page_h = float(pl.get("height", 842.0))
+            page_w = float(pl.get("width", 595.0))
+            top_rules, bot_rules = _extract_page_rule_ys(_rule_inspect_doc, p_num - 1)
+            furn_regs = [r for r in regs if _is_furniture_region(r, page_h, top_rules, bot_rules)]
+            body_regs = [r for r in regs if not _is_furniture_region(r, page_h, top_rules, bot_rules)]
+            if not body_regs:
+                body_regs = list(regs)
+                furn_regs = []
+
+            page_txt = text_by_page.get(p_num, "") if text_by_page else ""
             missing_rids = {str(r["region_id"]) for r in regs if str(r["region_id"]) not in region_map}
-            if not missing_rids:
+
+            # Extract source folio digits/roman from stripped running header/footer if needed
+            src_folio = ""
+            for fr in furn_regs:
+                ft = str(fr.get("text") or "").strip()
+                m_f = re.search(r"(?:^|\s)(\d{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$", ft)
+                if m_f:
+                    src_folio = m_f.group(1)
+                    break
+
+            src_concat = "\n".join(str(r.get("text") or "") for r in body_regs)
+            is_toc_pg = (
+                len(re.findall(r"\.{4,}", src_concat)) >= 2
+                or len(re.findall(r"\.{4,}", page_txt)) >= 2
+                or bool(re.search(r"(?:^|\n)\s*(?:contents|विषय[\s\-]*सूची)\s*(?:\n|$)", src_concat + "\n" + page_txt, re.I))
+                and ("•" in page_txt or len(re.findall(r"(?:^|\n)\s*\d{1,2}\.\s+", page_txt)) >= 2)
+            )
+            is_imprint_pg = bool(re.search(r"\bISBN\b|all\s+rights\s+reserved|सर्वाधिकार\s+सुरक्षित", src_concat + "\n" + page_txt, re.I))
+            avg_body_fs = sum(float(r.get("font_size", 10.8)) for r in body_regs) / max(1, len(body_regs))
+            is_display_title_pg = len(body_regs) <= 3 and avg_body_fs >= 14.0 and len(page_txt) < 160
+            real_gfx = [
+                g for g in (pl.get("graphics") or [])
+                if g.get("bbox")
+                and ((float(g["bbox"][2]) - float(g["bbox"][0])) * (float(g["bbox"][3]) - float(g["bbox"][1])))
+                < 0.70 * max(1.0, page_w * page_h)
+                and not (
+                    g.get("kind") == "vector_graphic"
+                    and (
+                        0.5 * (float(g["bbox"][1]) + float(g["bbox"][3])) <= page_h * 0.22
+                        or 0.5 * (float(g["bbox"][1]) + float(g["bbox"][3])) >= page_h * 0.88
+                    )
+                )
+            ]
+            can_wp1_flow = (
+                p_num not in kept_pages
+                and not bool(pl.get("is_index"))
+                and not any(TABLE_ROW in r for r in regs)
+                and not is_display_title_pg
+                and not real_gfx
+                and _is_single_column_regions(body_regs, page_w)
+                and bool(page_txt.strip() or any(str(r["region_id"]) in region_map for r in body_regs))
+            )
+
+            if can_wp1_flow and (bool(page_txt.strip()) or not missing_rids):
+                raw_flow_source = (
+                    page_txt.strip()
+                    if (missing_rids and page_txt.strip())
+                    else "\n\n".join(
+                        str(region_map.get(str(r["region_id"]), "")).strip()
+                        for r in body_regs
+                        if str(region_map.get(str(r["region_id"]), "")).strip()
+                    )
+                )
+                flow_paras, extracted_folio = _prepare_wp1_flow_paragraphs(
+                    raw_flow_source,
+                    is_toc_page=is_toc_pg,
+                    has_running_header=bool(furn_regs),
+                )
+                if flow_paras:
+                    col_x0 = min(float(r["bbox"][0]) for r in body_regs)
+                    col_x1 = max(float(r["bbox"][2]) for r in body_regs)
+                    # Ensure comfortable readable measure (>= 62% of page width on imprint/TOC/body pages)
+                    if is_toc_pg or is_imprint_pg:
+                        col_x1 = max(col_x1, min(page_w - 54.0, page_w * 0.82))
+                    top_y = max(
+                        min(float(r["bbox"][1]) for r in body_regs),
+                        (max(top_rules) + 6.0) if top_rules else page_h * 0.085,
+                    )
+                    wp1_font_sz = 9.2 if is_toc_pg else (10.2 if is_imprint_pg else max(10.5, min(11.2, avg_body_fs)))
+                    wp1_floor_pt = 8.0 if is_toc_pg else 10.0
+                    wp1_align = "left" if (is_toc_pg or is_imprint_pg) else "justify"
+                    from exporters.layout_math import _test_html_paragraphs_fit_in_rect as _wp1_fit_check
+
+                    _wp1_frame = pymupdf.Rect(
+                        max(0.0, col_x0),
+                        max(0.0, top_y),
+                        min(page_w, max(col_x0 + 16.0, col_x1)),
+                        min(page_h, max(top_y + 40.0, page_h * 0.915)),
+                    )
+                    _fits_single_page = _wp1_fit_check(
+                        _wp1_frame,
+                        flow_paras,
+                        font_size=wp1_font_sz,
+                        floor_pt=wp1_floor_pt,
+                        bold=False,
+                        color_rgb=(0.0, 0.0, 0.0),
+                        target_lang=target_lang,
+                        alignment=wp1_align,
+                    )
+                    if not _fits_single_page:
+                        pl["wp1_column_flow"] = True
+                        pl["wp1_redact_bboxes"] = [r["bbox"] for r in regs]
+                        pl["wp1_flow_paragraphs"] = flow_paras
+                        pl["wp1_is_small_role"] = bool(is_toc_pg)
+                        pl["wp1_strip_midpage_rules"] = bool(is_imprint_pg or is_toc_pg)
+                        pl["wp1_font_size"] = wp1_font_sz
+                        pl["wp1_col_x0"] = round(col_x0, 2)
+                        pl["wp1_col_x1"] = round(col_x1, 2)
+                        pl["wp1_top_y"] = round(top_y, 2)
+                        pl["wp1_alignment"] = wp1_align
+                        pl["wp1_folio_label"] = extracted_folio or src_folio
+                        for fr in furn_regs:
+                            region_map[str(fr["region_id"])] = ""
+                        for idx_br, br in enumerate(body_regs):
+                            brid = str(br["region_id"])
+                            if brid in missing_rids:
+                                region_map[brid] = "\n\n".join(flow_paras) if idx_br == 0 else ""
+                        continue
+
+            if not missing_rids or not text_by_page:
                 continue
-            page_txt = text_by_page.get(p_num, "")
             if len(regs) == 1:
                 rid = str(regs[0]["region_id"])
                 region_map.setdefault(rid, page_txt or str(regs[0].get("text", "")))
@@ -1887,6 +2242,8 @@ def export_exact_pdf_copy(
                 for rid in missing_rids:
                     region_map[rid] = shares[rid]
 
+    finally:
+        _rule_inspect_doc.close()
     # A lone title above a contents page or an index is often taken for a running header, which is not translated.
     if source_lang == "eng" and region_map:
         for pl in page_layouts:
@@ -1921,6 +2278,32 @@ def export_exact_pdf_copy(
 
     reworded = match_titles_to_headings(page_layouts, region_map, _is_contents_page)
 
+    # Phase 20: Deterministic glossary enforcement on every non-human-locked region and
+    # WP1 flow paragraph immediately before PDF reconstruction (zero layout/font/formula changes).
+    if active_glossary.has_terms and source_lang != target_lang:
+        for pl_g in page_layouts:
+            pn_g = int(pl_g["page_number"])
+            if pn_g in human_locked_pages or pn_g in already_translated_photo_pages:
+                continue
+            regs_g = pl_g.get("text_regions") or []
+            src_concat_g = "\n".join(str(rg.get("text") or "") for rg in regs_g)
+            for rg in regs_g:
+                rid_g = str(rg["region_id"])
+                if rid_g in region_map and region_map[rid_g]:
+                    _r_fixed, _r_gs = active_glossary.enforce_deterministic(
+                        str(rg.get("text") or src_concat_g),
+                        str(region_map[rid_g]),
+                    )
+                    region_map[rid_g] = _r_fixed
+                    glossary_stats["enforced_count"] += int(_r_gs.get("applied_count", 0))
+            if pl_g.get("wp1_column_flow") and pl_g.get("wp1_flow_paragraphs"):
+                new_fp: List[str] = []
+                for fp_item in pl_g["wp1_flow_paragraphs"]:
+                    _fp_fixed, _fp_gs = active_glossary.enforce_deterministic(src_concat_g, str(fp_item))
+                    new_fp.append(_fp_fixed)
+                    glossary_stats["enforced_count"] += int(_fp_gs.get("applied_count", 0))
+                pl_g["wp1_flow_paragraphs"] = new_fp
+
     # Fix 6: Export-time safety net — scan final page texts BEFORE writing EXACT-DRAFT PDF.
     # Never silently ship a cut page; record severity="error" runtime incident + return UI warning without blocking export.
     truncated_page_nums: set = set()
@@ -1928,7 +2311,7 @@ def export_exact_pdf_copy(
         pn_tp = int(p_tp.get("page_number", idx_tp + 1))
         if pn_tp in kept_pages:
             continue
-        tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p.get("text") or "").strip()
+        tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p_tp.get("text") or "").strip()
         sr_tp = str(p_tp.get("original_text") or p_tp.get("source_text") or "").strip()
         if sr_tp:
             tr_tp = without_added_ellipsis(tr_tp, sr_tp)
@@ -1989,11 +2372,14 @@ def export_exact_pdf_copy(
         except Exception as _sup_exc:
             from services.runtime_incident_store import record_runtime_incident as _rec_inc
             _rec_inc("exporters.universal_exact_exporter", "line_792", _sup_exc, severity="debug")
+    any_wp1_flow = any(bool(pl.get("wp1_column_flow")) for pl in page_layouts)
     rec = reconstruct_pdf_deterministic(
         working_pdf_bytes,
         page_layouts,
         region_map,
         target_lang=target_lang,
+        s_min=10.0 if any_wp1_flow else 6.0,
+        allow_continuation_pages=any_wp1_flow,
     )
     final_pdf_bytes = rec["pdf_bytes"]
     # Step C: Translate embedded raster & vector diagrams on remaining digital pages
@@ -2023,6 +2409,7 @@ def export_exact_pdf_copy(
                 tm_cache=tm_cache,
                 ocr_boxes_fn=ocr_boxes_fn,
                 only_pages=remaining_pages,
+                glossary=active_glossary.terms if active_glossary.has_terms else None,
             )
             translated_images_count += img_cnt_dig
             translated_image_labels_count += lbl_cnt_dig
@@ -2100,9 +2487,20 @@ def export_exact_pdf_copy(
     for note in text_notes:
         truncation_warning = f"{truncation_warning} ⚠️ {note}".strip()
 
-    from translation.script_guard import audit_pdf_target_script
+    from translation.script_guard import audit_pdf_target_script, check_strict_script_and_latin_purity
 
     script_audit = audit_pdf_target_script(final_pdf_bytes, target_lang)
+    try:
+        with pymupdf.open(stream=final_pdf_bytes, filetype="pdf") as _strict_doc:
+            _rendered_full_txt = "\n".join((pg.get_text("text") or "") for pg in _strict_doc)
+        strict_rendered = check_strict_script_and_latin_purity(_rendered_full_txt, target_lang)
+        script_audit["strict_purity_ok"] = bool(strict_rendered["ok"])
+        script_audit["foreign_char_count"] = len(strict_rendered["foreign_chars"])
+        script_audit["latin_leftover_count"] = len(strict_rendered["latin_leftovers"])
+        script_audit["needs_manual_review"] = not bool(strict_rendered["ok"])
+    except Exception as _strict_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("exporters.universal_exact_exporter", "strict_rendered_purity", _strict_exc, severity="debug")
 
     return {
         "filename": build_standard_output_filename(doc_stem, source_lang=source_lang, target_lang=target_lang, stage="EXACT-DRAFT", ext="pdf"),
@@ -2119,6 +2517,11 @@ def export_exact_pdf_copy(
         "translated_images_count": translated_images_count,
         "translated_image_labels_count": translated_image_labels_count,
         "script_audit": script_audit,
+        "glossary_audit": {
+            "terms_loaded": len(active_glossary.terms),
+            "enforced_count": glossary_stats["enforced_count"],
+            "human_locked_pages_skipped": sorted(human_locked_pages),
+        },
         "truncated_pages": truncated_pages_sorted,
         "missing_text_pages": missing_text_pages,
         "very_small_type_pages": very_small_type_pages,
@@ -2891,6 +3294,9 @@ def build_universal_exact_copy(
     pause_wait: Optional[Callable[[], bool]] = None,
     deadline_monotonic: Optional[float] = None,
     term_variants: Optional[Dict[str, str]] = None,
+    glossary: Optional[Dict[str, str]] = None,
+    book_context: str = "",
+    bible: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Universal entry point: produces an exact same-format translated document preserving
@@ -3026,4 +3432,7 @@ def build_universal_exact_copy(
         pause_wait=pause_wait,
         deadline_monotonic=deadline_monotonic,
         term_variants=term_variants,
+        glossary=glossary,
+        book_context=book_context,
+        bible=bible,
     )

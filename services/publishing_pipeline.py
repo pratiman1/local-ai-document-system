@@ -49,6 +49,22 @@ FRONTIER_TIMEOUT_SECONDS = 180.0
 PROVIDER_FAILURE_LIMIT = 8
 
 
+def _norm_hi_house_style(target_lang: str) -> bool:
+    code = (target_lang or "").strip().lower().split("_")[0].split("-")[0]
+    return code in ("hin", "hi", "hindi")
+
+
+FRONTIER_LITERARY_MODELS: Tuple[str, ...] = (
+    "qwen3.8-max",
+    "anthropic-claude-4.6-sonnet",
+    "anthropic-claude-sonnet-5.5",
+    "openai-gpt-4.1",
+    "deepseek-v4-pro-0813",
+    "llama3.3-70b-instruct",
+)
+DEFAULT_FRONTIER_LITERARY_MODEL = "qwen3.8-max"
+
+
 def build_publisher_transcreation_prompt(
     target_lang: str,
     *,
@@ -124,6 +140,9 @@ def build_publisher_transcreation_prompt(
             )
         ),
     ]
+    if _norm_hi_house_style(target_lang) and not style:
+        from services.book_bible_engine import HOUSE_STYLE_SHEET_HI
+        parts.append(HOUSE_STYLE_SHEET_HI)
     if style:
         parts.append(
             f"Style guide of this book, which decides tone, register and forms of address: {style} "
@@ -504,6 +523,9 @@ def build_literary_rewrite_prompt(
             f"Return ONLY the polished {lang_name} translation with zero XML tags or notes."
         ),
     ]
+    if _norm_hi_house_style(target_lang):
+        from services.book_bible_engine import HOUSE_STYLE_SHEET_HI
+        parts.append(HOUSE_STYLE_SHEET_HI)
     if book_bible_block.strip():
         parts.append(book_bible_block.strip())
     if glossary_block.strip():
@@ -643,6 +665,7 @@ def run_literary_copy_editor_pass(
     next_beginnings: Optional[Dict[int, str]] = None,
     style: str = "",
     guide_terms: Optional[Dict[str, str]] = None,
+    bible: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Scores every page for human readability and optionally runs the bilingual Pass 2
@@ -698,6 +721,13 @@ def run_literary_copy_editor_pass(
                 model_name = pulled[0]
 
     sys_prompt_no_draft = ""
+    from translation.unified_glossary import resolve_unified_glossary
+    active_gloss = resolve_unified_glossary(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        domain_profile=domain_profile,
+        extra_glossary=glossary,
+    )
     if is_pub_trans:
         sys_prompt, sys_prompt_no_draft = (
             build_publisher_transcreation_prompt(
@@ -797,6 +827,10 @@ def run_literary_copy_editor_pass(
             prompt_parts.append(f"<previous_page_ending>\n{prev_tail_c}\n</previous_page_ending>")
         if src_chunk.strip():
             prompt_parts.append(f"<source_text>\n{src_chunk}\n</source_text>")
+            if active_gloss.has_terms:
+                _chunk_terms = active_gloss.find_matching_terms(src_chunk, max_terms=40)
+                if _chunk_terms:
+                    prompt_parts.append(f"<approved_terminology>\n{_format_glossary_block(_chunk_terms, max_terms=40)}\n</approved_terminology>")
         if is_pub_trans:
             following = str((next_beginnings or {}).get(int(page_copies[p_idx].get("page_number") or p_idx + 1)) or "")
             if following and c_idx == len(page_raw_chunks[p_idx][0]) - 1:
@@ -833,7 +867,7 @@ def run_literary_copy_editor_pass(
                 user_prompt=user_prompt,
                 model_name=model_name,
                 base_url=base_url,
-                temperature=0.2 if is_pub_trans else 0.1,
+                temperature=0.0,
                 timeout=frontier_timeout,
                 transport_fn=transport_fn,
                 cloud_only=cloud_only,
@@ -875,6 +909,52 @@ def run_literary_copy_editor_pass(
         if not cleaned_cand:
             return p_idx, c_idx, None, "empty_after_cleanup"
 
+        # WP2: Run strict G1+G10 reader-level script_guard on Pass-2 output (including TOC & headings);
+        # retry once at temperature=0.0 if any foreign-script or unapproved Latin token slipped through.
+        from translation.script_guard import enforce_segment_script_purity
+
+        def _retry_purity_at_zero(_seg_src: str, seg_dirty: str, _zero_t: float) -> str:
+            purity_prompt = (
+                f"{user_prompt}\n\n"
+                "<script_purity_correction>\n"
+                f"Your previous output contained foreign-script or untranslated Latin characters:\n{seg_dirty}\n"
+                f"Rewrite ONLY in pure native {target_lang} script (preserving numbers, URLs, emails, ISBNs, "
+                "acronyms, single-letter index headings, and Ph.M./Ph.D. degrees verbatim).\n"
+                "</script_purity_correction>"
+            )
+            r_cand, _ = _call_local_chat_completion_with_reason(
+                system_prompt=sys_prompt,
+                user_prompt=purity_prompt,
+                model_name=model_name,
+                base_url=base_url,
+                temperature=0.0,
+                transport_fn=transport_fn,
+            )
+            if not r_cand:
+                return ""
+            rc = re.sub(r"<[\s\S]*?>", "", r_cand).strip()
+            return postclean_front_matter_translation(src_chunk, rc, target_lang=target_lang, page_number=pn_eff)
+
+        if not is_pub_trans or is_target_script_clean(cleaned_cand, target_lang):
+            purity_res = enforce_segment_script_purity(
+                source_text=src_chunk,
+                translated_text=cleaned_cand,
+                target_lang=target_lang,
+                retry_fn=_retry_purity_at_zero,
+            )
+            cleaned_cand = str(purity_res["text"] or cleaned_cand).strip()
+            purity_flagged_reason = str(purity_res["reason"] or "") if purity_res.get("needs_manual_review") else ""
+        else:
+            purity_flagged_reason = "wrong_script"
+
+        # Phase 20: Deterministic post-Pass-2 glossary enforcement so LLM drift is always repaired.
+        if active_gloss.has_terms and not bool(page_copies[p_idx].get("is_human_locked")):
+            cleaned_cand, _ = active_gloss.enforce_deterministic(
+                src_chunk,
+                cleaned_cand,
+                is_human_locked=bool(page_copies[p_idx].get("is_human_locked")),
+            )
+
         if is_pub_trans and src_chunk.strip():
             safety_ref = _strip_standalone_folio_lines(src_chunk)
             safety_enh = _strip_standalone_folio_lines(cleaned_cand)
@@ -905,7 +985,7 @@ def run_literary_copy_editor_pass(
             if foreign and not foreign_words and not number_problem:
                 return _polish_one_chunk(task_item, foreign_words=", ".join(foreign[:10]))
             if c_safety.get("is_valid") and not c_num_bad and not c_cov_bad:
-                return p_idx, c_idx, cleaned_cand, ""
+                return p_idx, c_idx, cleaned_cand, purity_flagged_reason
             if c_num_bad and not c_cov_bad:
                 if not number_problem:
                     return _polish_one_chunk(task_item, "; ".join(number_flags))
@@ -920,7 +1000,7 @@ def run_literary_copy_editor_pass(
             audit_page_sentence_parity(parity_ref, cleaned_cand, target_lang=target_lang)["dropped_source_indices"]
         )
         if c_safety.get("is_valid") and not c_num_bad and not c_parity_bad:
-            return p_idx, c_idx, cleaned_cand, ""
+            return p_idx, c_idx, cleaned_cand, purity_flagged_reason
         rej_reason = "sentence_parity_drop" if c_parity_bad else ("number_mismatch" if c_num_bad else "safety_check_rejected")
         return p_idx, c_idx, "__SAFETY_REJECTED__", rej_reason
 
@@ -1067,6 +1147,19 @@ def run_literary_copy_editor_pass(
                 target_lang=target_lang,
                 page_number=int(p_copy.get("page_number") or (i + 1)),
             )
+            if bible is not None:
+                from services.book_bible_engine import enforce_book_bible_and_honorifics
+
+                enf_b = enforce_book_bible_and_honorifics(
+                    source_text=orig,
+                    translated_text=cleaned_final,
+                    bible=bible,
+                    is_human_locked=bool(p_copy.get("is_human_locked")),
+                )
+                cleaned_final = str(enf_b["text"] or cleaned_final)
+                p_copy["bible_provisional"] = bool(enf_b.get("provisional", False))
+                if enf_b.get("fuzzy_flags"):
+                    p_copy["bible_fuzzy_flags"] = enf_b["fuzzy_flags"]
             if cleaned_final != trans:
                 trans = cleaned_final
                 p_copy["translated_text"] = trans

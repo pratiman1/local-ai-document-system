@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from services.durable_job_store import DurableJobStore
+from services.durable_job_store import DurableJobStore, PublishGateBlockedError
 from services.job_recovery_engine import build_recovery_options, execute_recovery_action
 from services.workflow_navigator import compute_5step_journey_state, request_tab_navigation
 
@@ -685,6 +685,14 @@ def render_guided_outcome_workspace(
                 value=bool(st.session_state.get(f"{key_prefix}_skip_polish_{jid}", False)),
                 key=f"{key_prefix}_skip_polish_{jid}",
             )
+            _blocked_gate_key = f"{key_prefix}_publish_gate_blocked_{jid}"
+            _prev_blocked_v = st.session_state.get(_blocked_gate_key)
+            if isinstance(_prev_blocked_v, dict) and not bool(_prev_blocked_v.get("can_publish", True)):
+                st.error(str(_prev_blocked_v.get("banner_message") or "🚫 Export Blocked: publishing gates G1–G10 failed."))
+                _g_rows = _prev_blocked_v.get("gate_summaries") or []
+                if _g_rows and hasattr(st, "dataframe"):
+                    st.dataframe(_g_rows, width="stretch")
+
             a1, a2 = st.columns([2.2, 1.4])
             with a1:
                 if st.button(
@@ -697,7 +705,7 @@ def render_guided_outcome_workspace(
                     if callable(on_generate_final_artifacts):
                         try:
                             if hasattr(st, "spinner"):
-                                with st.spinner("Finalizing outcome and linking saved book..."):
+                                with st.spinner("Finalizing outcome and verifying G1–G10 publishing gates..."):
                                     gen = on_generate_final_artifacts(job_record, skip_polish) or {}
                             else:
                                 gen = on_generate_final_artifacts(job_record, skip_polish) or {}
@@ -705,15 +713,23 @@ def render_guided_outcome_workspace(
                         except Exception as _gen_exc:
                             if hasattr(st, "warning"):
                                 st.warning(f"Finalizing used saved output ({type(_gen_exc).__name__}).")
-                    durable_store.approve_review_and_set_outcome(
-                        jid,
-                        approved_by=user_id,
-                        skipped_ai_polish=skip_polish,
-                        outcome_artifacts=artifacts_meta,
-                        expected_user_id=user_id,
-                        expected_tenant_id=tenant_id,
-                    )
-                    st.rerun()
+                    try:
+                        durable_store.approve_review_and_set_outcome(
+                            jid,
+                            approved_by=user_id,
+                            skipped_ai_polish=skip_polish,
+                            outcome_artifacts=artifacts_meta,
+                            expected_user_id=user_id,
+                            expected_tenant_id=tenant_id,
+                        )
+                        st.session_state.pop(_blocked_gate_key, None)
+                        st.rerun()
+                    except PublishGateBlockedError as _pg_err:
+                        st.session_state[_blocked_gate_key] = _pg_err.verdict
+                        st.error(str(_pg_err))
+                        _g_rows_now = _pg_err.verdict.get("gate_summaries") or []
+                        if _g_rows_now and hasattr(st, "dataframe"):
+                            st.dataframe(_g_rows_now, width="stretch")
             with a2:
                 if st.button(
                     "📝 Open Full Page Editing Studio",

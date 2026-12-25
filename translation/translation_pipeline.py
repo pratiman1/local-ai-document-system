@@ -105,7 +105,12 @@ from translation.page_joins import (
     shares_a_paragraph,
     source_without_headers,
 )
-from translation.script_guard import score_translation_fluency, verify_target_script
+from translation.script_guard import (
+    check_strict_script_and_latin_purity,
+    enforce_segment_script_purity,
+    score_translation_fluency,
+    verify_target_script,
+)
 
 
 def chunk_text(text: str, max_chunk_chars: int = TRANSLATION_CHUNK_SIZE) -> List[str]:
@@ -210,22 +215,35 @@ def _mask_terms_with_sorted_glossary(
     glossary: Dict[str, str],
     sorted_terms: List[str],
 ) -> Tuple[str, Dict[int, Tuple[str, str]]]:
+    from translation.unified_glossary import (
+        _shield_protected_spans,
+        _unshield_protected_spans,
+        compile_unicode_term_pattern,
+        normalize_unicode_text,
+    )
+
     t_map: Dict[int, Tuple[str, str]] = {}
+    tag_vault: Dict[str, str] = {}
     counter = 0
-    masked = text
+    masked, span_vault = _shield_protected_spans(normalize_unicode_text(text))
     for term in sorted_terms:
         if not term.strip():
             continue
-        pattern = rf"\b{re.escape(term)}\b"
-        if re.search(pattern, masked, re.IGNORECASE):
-            matches = list(re.finditer(pattern, masked, re.IGNORECASE))
+        pat = compile_unicode_term_pattern(term, case_sensitive=False)
+        if pat.search(masked):
+            matches = list(pat.finditer(masked))
             for m in reversed(matches):
                 orig_matched = m.group(0)
                 tag = f"⟦#{800 + counter:03d}#⟧"
+                sent = f"\x00TPG{counter:04d}\x00"
+                tag_vault[sent] = tag
                 start, end = m.span()
-                masked = masked[:start] + tag + masked[end:]
+                masked = masked[:start] + sent + masked[end:]
                 t_map[counter] = (orig_matched, glossary[term])
                 counter += 1
+    for sent, tag in tag_vault.items():
+        masked = masked.replace(sent, tag)
+    masked = _unshield_protected_spans(masked, span_vault)
     return masked, t_map
 
 
@@ -879,6 +897,41 @@ def translate_units_batch(
         for j, u in enumerate(slice_units):
             fluency_chk = fluency_list[j]
             restored_t = restored_list[j]
+            if norm_tgt != norm_src:
+                def _pass1_retry_zero(_s_src: str, _s_dirty: str, _t0: float) -> str:
+                    try:
+                        m_txt, m_map = mask_non_translatable_tokens(detach_fused_footnote_refs(_s_src))
+                        r_out = translator.translate(m_txt, source=norm_src, target=norm_tgt).translated_text
+                        return repair_spaced_urls(unmask_non_translatable_tokens(r_out, m_map))
+                    except Exception:
+                        return ""
+
+                p1_pure = enforce_segment_script_purity(
+                    source_text=str(u.get("english_text") or ""),
+                    translated_text=restored_t,
+                    target_lang=norm_tgt,
+                    retry_fn=_pass1_retry_zero,
+                )
+                restored_t = str(p1_pure["text"] or restored_t)
+                if p1_pure.get("needs_manual_review"):
+                    u["needs_manual_review"] = True
+                    u["needs_human_review"] = True
+                    u["manual_review_reason"] = str(p1_pure.get("reason") or "")
+                if glossary and not u.get("is_human_locked"):
+                    from translation.unified_glossary import resolve_unified_glossary
+                    _ug_u = resolve_unified_glossary(
+                        source_lang=norm_src,
+                        target_lang=norm_tgt,
+                        domain_profile=profile,
+                        glossary_manager=gm,
+                        entity_locks=getattr(cm, "_entity_locks", None) or None,
+                        extra_glossary=getattr(gm, "extra_glossary", None) or None,
+                    )
+                    restored_t, _ = _ug_u.enforce_deterministic(
+                        str(u.get("english_text") or ""),
+                        restored_t,
+                        is_human_locked=bool(u.get("is_human_locked")),
+                    )
             u["fluency_score"] = int(fluency_chk.get("score", 100))
             u["fluency_issues"] = list(fluency_chk.get("issues", []))
             u["translated_text"] = restored_t
@@ -1339,6 +1392,18 @@ def translate_page(
         final_translated_text = "\n\n".join(page_parts)
         final_translated_text = re.sub(r"\n{3,}", "\n\n", final_translated_text).strip()
         final_translated_text = cm.enforce_consistency(orig_text, final_translated_text, page_number=p_num)
+        if norm_tgt != norm_src and not page_data.get("is_human_locked"):
+            from translation.unified_glossary import resolve_unified_glossary
+            _ug_blk = resolve_unified_glossary(
+                source_lang=norm_src,
+                target_lang=norm_tgt,
+                domain_profile=profile,
+                glossary_manager=gm,
+                entity_locks=getattr(cm, "_entity_locks", None) or None,
+                extra_glossary=getattr(gm, "extra_glossary", None) or None,
+            )
+            if _ug_blk.has_terms:
+                final_translated_text, _ = _ug_blk.enforce_deterministic(orig_text, final_translated_text)
         quality_report = check_translation_quality(
             orig_text,
             final_translated_text,
@@ -1417,6 +1482,18 @@ def translate_page(
             cleaned_text, full_translated, page_number=p_num, target_lang=norm_tgt, domain_profile=profile
         )
     full_translated = cm.enforce_consistency(cleaned_text, full_translated, page_number=p_num)
+    if norm_tgt != norm_src and not page_data.get("is_human_locked"):
+        from translation.unified_glossary import resolve_unified_glossary
+        _ug_fb = resolve_unified_glossary(
+            source_lang=norm_src,
+            target_lang=norm_tgt,
+            domain_profile=profile,
+            glossary_manager=gm,
+            entity_locks=getattr(cm, "_entity_locks", None) or None,
+            extra_glossary=getattr(gm, "extra_glossary", None) or None,
+        )
+        if _ug_fb.has_terms:
+            full_translated, _ = _ug_fb.enforce_deterministic(cleaned_text, full_translated)
     if is_hindi_target:
         full_translated = normalize_visarga_colon(cleaned_text, full_translated, target_lang=norm_tgt)
 
@@ -1890,6 +1967,8 @@ def run_translation_job(
     progress_cb: Optional[Callable[[Dict[str, Any], int, int, float], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     pause_wait: Optional[Callable[[], bool]] = None,
+    extra_glossary: Optional[Dict[str, str]] = None,
+    book_context: str = "",
 ) -> Dict[str, Any]:
     """
     Headless, PySide6-free document translation runner reusable by desktop QThread
@@ -2003,7 +2082,27 @@ def run_translation_job(
         any_pivoted = False
         pivot_notes = set()
         start_time = time.time()
-        gm = GlossaryManager(domain_profile=norm_profile)
+        from translation.unified_glossary import resolve_unified_glossary
+        _base_gm = GlossaryManager(domain_profile=norm_profile)
+        _term_db_p = (
+            (storage_manager.base_dir / "book_terminology.db")
+            if (storage_manager is not None and getattr(storage_manager, "base_dir", None) is not None)
+            else None
+        )
+        _unified_gloss = resolve_unified_glossary(
+            source_lang=norm_source,
+            target_lang=norm_target,
+            domain_profile=norm_profile,
+            glossary_manager=_base_gm,
+            tenant_id=(ctx.tenant_id if ctx is not None else None),
+            book_context=book_context or doc_id,
+            terminology_db_path=_term_db_p,
+            extra_glossary=extra_glossary,
+        )
+        gm = GlossaryManager(
+            domain_profile=norm_profile,
+            extra_glossary=_unified_gloss.terms if _unified_gloss.has_terms else None,
+        )
         cm = ConsistencyMemory(
             glossary_manager=gm,
             source_lang=norm_source,
@@ -2037,11 +2136,17 @@ def run_translation_job(
                     source_lang=norm_source,
                     target_lang=norm_target,
                     translate_terms_fn=_tr_book_entities,
+                    user_overrides=dict(extra_glossary or {}) or None,
                     persist_path=_lock_persist,
                     max_entities=40,
                 )
                 if _book_lock.get("track2_entities"):
                     cm.update_entity_locks(_book_lock["track2_entities"])
+                    _unified_gloss.merge_updates(_book_lock["track2_entities"], layer=2, as_entity_lock=True)
+                    gm = GlossaryManager(
+                        domain_profile=norm_profile,
+                        extra_glossary=_unified_gloss.terms,
+                    )
             except Exception as _gl_exc:
                 from services.runtime_incident_store import record_runtime_incident as _rec_gl
                 _rec_gl("translation.translation_pipeline", "pass0_book_glossary_lock", _gl_exc, severity="debug")

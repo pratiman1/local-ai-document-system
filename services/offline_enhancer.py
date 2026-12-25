@@ -198,7 +198,12 @@ class OfflineEnhancer:
             mode_label = self.OPTIONS["high_quality"]["mode_label"]
         else:
             # Default to rule-based clean-up
-            enhanced = self.apply_rule_based_cleanup(current_text, target_lang=target_lang)
+            enhanced = self.apply_rule_based_cleanup(
+                current_text,
+                target_lang=target_lang,
+                source_text=source_text,
+                source_lang=source_lang,
+            )
             mode_label = self.OPTIONS["rule_based"]["mode_label"]
 
         # Run memory garbage collection after each page
@@ -213,7 +218,12 @@ class OfflineEnhancer:
         target_lang: str,
     ) -> str:
         """Cleans up text using offline rules (single-engine IndicTrans2 setup)."""
-        return self.apply_rule_based_cleanup(current_text, target_lang=target_lang)
+        return self.apply_rule_based_cleanup(
+            current_text,
+            target_lang=target_lang,
+            source_text=source_text,
+            source_lang=source_lang,
+        )
 
     def _run_high_quality_beams(
         self,
@@ -244,20 +254,48 @@ class OfflineEnhancer:
                     translated_str = ""
 
                 if translated_str.strip():
+                    try:
+                        from translation.unified_glossary import resolve_unified_glossary
+                        local_gloss = self.get_glossary(target_lang, source_lang)
+                        ug_beam = resolve_unified_glossary(
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            extra_glossary=local_gloss or None,
+                        )
+                        if ug_beam.has_terms:
+                            translated_str, _ = ug_beam.enforce_deterministic(
+                                source_text,
+                                translated_str,
+                                allow_source_free_leak_fix=not bool((source_text or "").strip()),
+                            )
+                    except Exception as _ug_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("services.offline_enhancer", "high_quality_beams_glossary", _ug_exc, severity="debug")
                     return translated_str
-        except Exception:
-            pass
+        except Exception as _beam_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.offline_enhancer", "high_quality_beams", _beam_exc, severity="debug")
 
-        return self.apply_rule_based_cleanup(current_text, target_lang=target_lang)
+        return self.apply_rule_based_cleanup(
+            current_text,
+            target_lang=target_lang,
+            source_text=source_text,
+            source_lang=source_lang,
+        )
 
     def apply_rule_based_cleanup(
         self,
         text: str,
         target_lang: str = "hin",
+        *,
+        source_text: str = "",
+        source_lang: str = "eng",
+        domain_profile: str = "general",
+        extra_glossary: Optional[Dict[str, str]] = None,
     ) -> str:
         """
         Deterministic, rule-based text clean-up:
-        1. Enforces domain glossary replacements.
+        1. Enforces unified glossary replacements using true Unicode boundaries.
         2. Normalizes spacing around punctuation (spaces before commas, colons, danda).
         3. Normalizes Devanagari sentence endings (replaces trailing period '.' with danda '।').
         4. Removes stutter and immediate repetitive phrases.
@@ -279,14 +317,23 @@ class OfflineEnhancer:
 
         cleaned = _PROTECTED_URI_EMAIL_RE.sub(_stash_uri, cleaned)
 
-        # 1. Glossary term enforcement
-        glossary = self.get_glossary(target_lang)
-        if glossary:
-            for term, replacement in glossary.items():
-                if term and replacement and term.lower() in cleaned.lower():
-                    # Case-insensitive term replacement
-                    pat = re.compile(re.escape(term), re.IGNORECASE)
-                    cleaned = pat.sub(replacement, cleaned)
+        # 1. Unified glossary term enforcement (true Unicode boundaries + protected-span shielding)
+        local_gloss = dict(self.get_glossary(target_lang, source_lang or None) or {})
+        if extra_glossary:
+            local_gloss.update(extra_glossary)
+        from translation.unified_glossary import resolve_unified_glossary
+        ug = resolve_unified_glossary(
+            source_lang=source_lang or "eng",
+            target_lang=target_lang,
+            domain_profile=domain_profile,
+            extra_glossary=local_gloss or None,
+        )
+        if ug.has_terms:
+            cleaned, _ = ug.enforce_deterministic(
+                source_text,
+                cleaned,
+                allow_source_free_leak_fix=not bool((source_text or "").strip()),
+            )
 
         # 2. Remove immediate stutter / duplicate words or short phrases across all scripts:
         # e.g. "कविताओं कविताओं" -> "कविताओं", "in the in the" -> "in the"

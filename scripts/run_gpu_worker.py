@@ -377,6 +377,17 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
     if spec.get("num_beams"):
         os.environ["LOCALAI_INDICTRANS_NUM_BEAMS"] = str(int(spec["num_beams"]))
 
+    approved_glossary_by_lang: Dict[str, Dict[str, str]] = {}
+    _raw_ag = spec.get("approved_glossary_by_lang")
+    if isinstance(_raw_ag, dict):
+        for _lg_k, _lg_map in _raw_ag.items():
+            if isinstance(_lg_map, dict):
+                approved_glossary_by_lang[str(_lg_k).strip().lower()] = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in _lg_map.items()
+                    if str(k or "").strip() and str(v or "").strip()
+                }
+
     # Fresh empty worker TM in `/tmp/klingua_job_<id>/worker_tm.db` — NEVER reads snapshot storage/!
     worker_tm_path = job_dir / "worker_tm.db"
     if worker_tm_path.exists():
@@ -636,6 +647,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                                 {"target_lang": tgt_lang, "completed": done_all, "total": total_pages, "updated_utc": _utc_now()},
                             )
 
+                    _lang_approved_gloss = dict(approved_glossary_by_lang.get(str(tgt_lang).strip().lower()) or {})
                     trans_res = run_translation_job(
                         pages=uncached_pages,
                         source_lang=source_lang,
@@ -649,6 +661,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         storage_manager=storage_manager,
                         progress_cb=_tr_cb,
                         cancel_check=lambda: cancel_flag.exists(),
+                        extra_glossary=_lang_approved_gloss or None,
+                        book_context=clean_book_ctx,
                     )
                     batch_tm_add: List[Tuple[str, str]] = []
                     for tp in trans_res.get("translated_pages", []):
@@ -830,14 +844,17 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                         return [str(getattr(o, "translated_text", o)) for o in outs_g]
                     return [str(_tr.translate(t, _src, _tgt).translated_text) for t in terms_in]
 
+                _lang_approved_gloss = dict(approved_glossary_by_lang.get(str(tgt_lang).strip().lower()) or {})
                 _lang_glossary_lock = build_two_track_book_glossary_lock(
                     extracted_pages,
                     source_lang=source_lang,
                     target_lang=tgt_lang,
                     translate_terms_fn=_glossary_translate_fn,
-                    user_overrides=(spec.get("approved_terms") or {}).get(tgt_lang),
+                    user_overrides=(spec.get("approved_terms") or {}).get(tgt_lang) or _lang_approved_gloss or None,
                     max_entities=40,
                 )
+                _effective_lang_gloss = dict(_lang_glossary_lock.get("track2_entities") or {})
+                _effective_lang_gloss.update(_lang_approved_gloss)
                 _lang_entity_mem = ConsistencyMemory(
                     source_lang=source_lang,
                     target_lang=tgt_lang,
@@ -1091,6 +1108,7 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             for p in _aligned_pages
                         ]
                         exact_deadline = time.monotonic() + (180.0 + 4.0 * float(max(1, len(_aligned_pages))))
+                        _ex_gloss_map = dict(approved_glossary_by_lang.get(str(_tgt_lang).strip().lower()) or {})
                         exact_res = build_universal_exact_copy(
                             original_filename=original_filename,
                             original_file_bytes=file_bytes,
@@ -1114,6 +1132,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             ),
                             cancel_check=lambda: cancel_flag.exists(),
                             deadline_monotonic=exact_deadline,
+                            glossary=_ex_gloss_map or None,
+                            book_context=clean_book_ctx,
                         )
 
                     deliv_name = sanitize_stem(Path(exact_res["filename"]).stem) + Path(exact_res["filename"]).suffix.lower()

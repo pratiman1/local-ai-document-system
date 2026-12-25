@@ -447,6 +447,7 @@ class GlossaryManager:
         self,
         glossaries_dir: Optional[Path] = None,
         domain_profile: Optional[str] = None,
+        extra_glossary: Optional[Dict[str, str]] = None,
     ):
         self.glossaries_dir = glossaries_dir or GLOSSARIES_DIR
         # Default to hospitality when instantiated directly for backward compatibility
@@ -455,6 +456,11 @@ class GlossaryManager:
         self.domain_profile = normalize_domain_profile(
             domain_profile, default=HOSPITALITY_DOMAIN_PROFILE
         )
+        self.extra_glossary: Dict[str, str] = {
+            str(k).strip(): str(v).strip()
+            for k, v in (extra_glossary or {}).items()
+            if str(k or "").strip() and str(v or "").strip()
+        }
         self._cache: Dict[str, Dict[str, str]] = {}
         self._oblique_cache: Dict[str, Dict[str, str]] = {}
         self.damaged_tag_count: int = 0
@@ -497,6 +503,10 @@ class GlossaryManager:
 
         cache_key = f"{src}_{tgt}_{profile}"
         if cache_key in self._cache:
+            if self.extra_glossary:
+                merged = dict(self._cache[cache_key])
+                merged.update(self.extra_glossary)
+                return merged
             return self._cache[cache_key]
 
         glossary_dict: Dict[str, str] = {}
@@ -603,6 +613,10 @@ class GlossaryManager:
 
         self._oblique_cache[cache_key] = oblique_dict
         self._cache[cache_key] = glossary_dict
+        if self.extra_glossary:
+            merged = dict(glossary_dict)
+            merged.update(self.extra_glossary)
+            return merged
         return glossary_dict
 
     def audit_glossaries(self) -> Dict[str, Any]:
@@ -698,13 +712,18 @@ class GlossaryManager:
         Preserves following punctuation context for tag restoration.
         Returns: (masked_sentence, tag_map, matched_source_terms)
         """
+        from translation.unified_glossary import (
+            compile_unicode_term_pattern,
+            normalize_unicode_text,
+        )
+
         glossary = self.get_glossary(source_lang, target_lang, domain_profile=domain_profile)
         oblique_glossary = self.get_oblique_glossary(source_lang, target_lang, domain_profile=domain_profile)
         tag_map: Dict[str, str] = {}
         matched_terms: List[str] = []
         self.last_tag_punct_map: Dict[str, str] = {}
         self.last_tag_oblique_map: Dict[str, str] = {}
-        masked_sentence = sentence
+        masked_sentence = normalize_unicode_text(sentence)
 
         # 1. Protect critical non-translatable entities (ISBN, email, URL, LC/DDC, section numbers)
         entity_patterns = [
@@ -737,16 +756,13 @@ class GlossaryManager:
         tag_counter = 1
 
         for term in sorted_terms:
-            escaped = re.escape(term)
-            is_word = bool(re.match(r"^\w+(?:[\s\-]\w+)*$", term))
-            pat = rf"(?<!\w){escaped}(?!\w)" if is_word else escaped
-
-            if re.search(pat, masked_sentence, flags=re.IGNORECASE):
+            term_pat = compile_unicode_term_pattern(term)
+            if term_pat.search(masked_sentence):
                 tag = f"[T{tag_counter}]"
-                m_punct = re.search(rf"{pat}\s*([,;:—\-])", masked_sentence, flags=re.IGNORECASE)
+                m_punct = re.search(rf"{term_pat.pattern}\s*([,;:—\-])", masked_sentence, flags=re.IGNORECASE)
                 trailing_punct = m_punct.group(1).strip() if m_punct else ""
 
-                new_sent = re.sub(pat, tag, masked_sentence, flags=re.IGNORECASE)
+                new_sent = term_pat.sub(tag, masked_sentence)
                 if new_sent != masked_sentence:
                     masked_sentence = new_sent
                     tag_map[tag] = glossary[term]

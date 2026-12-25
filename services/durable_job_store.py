@@ -55,6 +55,19 @@ JOURNEY_STEP_FOR_STATUS: Dict[str, int] = {
 _SAFE_SEG_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
 
 
+class PublishGateBlockedError(RuntimeError):
+    """Raised when a book attempts to transition to Final (`OUTCOME_READY`) or `CLOSED` while any of G1–G10 fails."""
+
+    def __init__(self, verdict: Dict[str, Any]) -> None:
+        self.verdict = dict(verdict or {})
+        self.failing_gates = list(self.verdict.get("failing_gates") or [])
+        msg = str(
+            self.verdict.get("banner_message")
+            or f"Export blocked: failing publish gates {self.failing_gates}"
+        )
+        super().__init__(msg)
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -858,19 +871,32 @@ class DurableJobStore:
         outcome_artifacts: Optional[Dict[str, Any]] = None,
         expected_user_id: Optional[str] = None,
         expected_tenant_id: Optional[str] = None,
+        publish_gate_verdict: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Explicit Step 3 closure: locks review sign-off, stores final artifacts, advances to Step 4 (`OUTCOME_READY`).
 
-        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory."""
+        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory.
+        WP2 Export Blocking: refuses transition if `publish_gate_verdict` indicates any G1–G10 failure."""
+        eff_verdict = publish_gate_verdict
+        if eff_verdict is None and isinstance(outcome_artifacts, dict):
+            cand_v = outcome_artifacts.get("publish_gate_verdict")
+            if isinstance(cand_v, dict):
+                eff_verdict = cand_v
+        if isinstance(eff_verdict, dict) and not bool(eff_verdict.get("can_publish", True)):
+            raise PublishGateBlockedError(eff_verdict)
+
         now = _iso_now()
         scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id, required_in_server_mode=True)
-        signoff = {
+        signoff: Dict[str, Any] = {
             "approved_by": str(approved_by or "user"),
             "approved_at": now,
             "skipped_ai_polish": bool(skipped_ai_polish),
             "human_locked_count": int(human_locked_count),
             "overflow_warning_count": int(overflow_warning_count),
         }
+        if isinstance(eff_verdict, dict):
+            signoff["publish_gate_passed"] = True
+            signoff["publish_gate_summaries"] = eff_verdict.get("gate_summaries") or []
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
             if row is None:
@@ -919,17 +945,32 @@ class DurableJobStore:
         closed_by: str = "",
         expected_user_id: Optional[str] = None,
         expected_tenant_id: Optional[str] = None,
+        publish_gate_verdict: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Explicit Step 4 -> Step 5 closure: transitions job to `CLOSED` (archived receipt, downloads stay available).
 
-        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory."""
+        User-facing: in server mode `expected_user_id` + `expected_tenant_id` are mandatory.
+        Blocked if any G1–G10 gate failed."""
+        if isinstance(publish_gate_verdict, dict) and not bool(publish_gate_verdict.get("can_publish", True)):
+            raise PublishGateBlockedError(publish_gate_verdict)
         now = _iso_now()
         label = "Closed & Archived (Step 5)"
         scope_sql, scope_params = _owner_scope(expected_user_id, expected_tenant_id, required_in_server_mode=True)
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT user_id FROM background_jobs WHERE id = ?" + scope_sql, (job_id, *scope_params)).fetchone()
+            row = conn.execute(
+                "SELECT user_id, outcome_artifacts_json FROM background_jobs WHERE id = ?" + scope_sql,
+                (job_id, *scope_params),
+            ).fetchone()
             if row is None:
                 return None
+            if publish_gate_verdict is None:
+                try:
+                    saved_arts = json.loads(row["outcome_artifacts_json"] or "{}")
+                except Exception:
+                    saved_arts = {}
+                saved_v = saved_arts.get("publish_gate_verdict") if isinstance(saved_arts, dict) else None
+                if isinstance(saved_v, dict) and not bool(saved_v.get("can_publish", True)):
+                    raise PublishGateBlockedError(saved_v)
             conn.execute(
                 """
                 UPDATE background_jobs

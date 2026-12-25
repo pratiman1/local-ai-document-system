@@ -495,7 +495,7 @@ class RuntimeSecretsService:
         purpose: str = "polish",
         preferred_model: str = "",
         prefer_do_inference: bool = False,
-        temperature: float = 0.25,
+        temperature: float = 0.0,
         timeout: float = 45.0,
         actor: Optional[Any] = None,
         action_label: str = "AI Polish",

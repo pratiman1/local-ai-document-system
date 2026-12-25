@@ -268,24 +268,34 @@ class ConsistencyMemory:
         if not en_text or not hi_text:
             return hi_text
 
-        result_txt = hi_text
+        from translation.unified_glossary import (
+            _UNICODE_WORD_CLASS,
+            compile_unicode_term_pattern,
+            normalize_unicode_text,
+        )
+
+        en_norm = normalize_unicode_text(en_text)
+        result_txt = normalize_unicode_text(hi_text)
 
         # 1. Universal Track-2 Canonical Proper-Entity Enforcement (all domains, all target languages)
         if self._entity_locks and self.target_lang not in ("eng", "en"):
             for en_ent in sorted(self._entity_locks.keys(), key=len, reverse=True):
-                canon_tgt = self._entity_locks[en_ent]
-                if not re.search(rf"\b{re.escape(en_ent)}\b", en_text, re.IGNORECASE):
+                canon_tgt = normalize_unicode_text(self._entity_locks[en_ent])
+                ent_pat = compile_unicode_term_pattern(en_ent, case_sensitive=False)
+                if not ent_pat.search(en_norm):
                     continue
                 # 1a. Replace full Latin leak of `en_ent` directly with `canon_tgt`
-                result_txt = re.sub(rf"\b{re.escape(en_ent)}\b", canon_tgt, result_txt, flags=re.IGNORECASE)
+                result_txt = ent_pat.sub(lambda _m, rep=canon_tgt: rep, result_txt)
 
                 en_parts = en_ent.split()
                 tgt_parts = canon_tgt.split()
                 # 1b. Replace partial Latin token leaks when word counts match (e.g. `श्याम सुंदर Acharya` -> `श्याम सुंदर आचार्य`)
                 if len(en_parts) == len(tgt_parts) and len(en_parts) >= 2:
                     for ep, tp in zip(en_parts, tgt_parts):
-                        if len(ep) >= 4 and re.search(rf"\b{re.escape(ep)}\b", result_txt):
-                            result_txt = re.sub(rf"\b{re.escape(ep)}\b", tp, result_txt)
+                        if len(ep) >= 4:
+                            ep_pat = compile_unicode_term_pattern(ep, case_sensitive=True)
+                            if ep_pat.search(result_txt):
+                                result_txt = ep_pat.sub(lambda _m, rep=tp: rep, result_txt)
 
                 # 1c. Heal close target-script transliteration variants sharing EITHER the canonical
                 # surname/final token OR the canonical first/leading tokens (fixes intra-page drift like
@@ -295,11 +305,9 @@ class ConsistencyMemory:
                     canon_given = " ".join(tgt_parts[:-1])
                     n_given = len(tgt_parts) - 1
                     span_pat = re.compile(
-                        r"((?:[^\s,.;:!?।॥()\[\]\"']+\s+){"
-                        + str(n_given)
-                        + r"})"
+                        rf"(?<!{_UNICODE_WORD_CLASS})((?:[^\s,.;:!?।॥()\[\]\"']+\s+){{{n_given}}})"
                         + re.escape(canon_last)
-                        + r"(?=$|[\s,.;:!?।॥()\[\]\"'])"
+                        + rf"(?!{_UNICODE_WORD_CLASS})"
                     )
 
                     def _heal_variant(m: re.Match[str], _cg: str = canon_given, _ct: str = canon_tgt) -> str:
@@ -342,8 +350,7 @@ class ConsistencyMemory:
         for en_key in sorted(self._term_map.keys(), key=len, reverse=True):
             if len(en_key) < 3:
                 continue
-            pattern = r"\b" + re.escape(en_key) + r"\b"
-            if re.search(pattern, en_text, re.IGNORECASE):
+            if compile_unicode_term_pattern(en_key, case_sensitive=False).search(en_norm):
                 canon_hi = self._term_map[en_key]
                 if en_key in ("front desk", "front desk receptionist", "front desk agent") and "सामने की मेज" in result_hi:
                     result_hi = result_hi.replace("सामने की मेज", canon_hi)

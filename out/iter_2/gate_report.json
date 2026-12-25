@@ -1,0 +1,411 @@
+{
+  "source": "samples/golden/source_EN_p1-20.pdf",
+  "output": "samples/golden/raw_KLINGUA_export_HI_p1-20.pdf",
+  "gates": {
+    "G1": {
+      "id": "G1",
+      "name": "Script purity",
+      "status": "FAIL",
+      "value": 9,
+      "threshold": 0,
+      "details": {
+        "examples": [
+          {
+            "char": "阿",
+            "codepoint": "U+963F",
+            "name": "CJK UNIFIED IDEOGRAPH-963F"
+          },
+          {
+            "char": "克",
+            "codepoint": "U+514B",
+            "name": "CJK UNIFIED IDEOGRAPH-514B"
+          },
+          {
+            "char": "ﯼ",
+            "codepoint": "U+FBFC",
+            "name": "ARABIC LETTER FARSI YEH ISOLATED FORM"
+          },
+          {
+            "char": "ł",
+            "codepoint": "U+0142",
+            "name": "LATIN SMALL LETTER L WITH STROKE"
+          },
+          {
+            "char": "ห",
+            "codepoint": "U+0E2B",
+            "name": "THAI CHARACTER HO HIP"
+          },
+          {
+            "char": "์",
+            "codepoint": "U+0E4C",
+            "name": "THAI CHARACTER THANTHAKHAT"
+          },
+          {
+            "char": "น",
+            "codepoint": "U+0E19",
+            "name": "THAI CHARACTER NO NU"
+          },
+          {
+            "char": "접",
+            "codepoint": "U+C811",
+            "name": "HANGUL SYLLABLE JEOB"
+          },
+          {
+            "char": "근",
+            "codepoint": "U+ADFC",
+            "name": "HANGUL SYLLABLE GEUN"
+          }
+        ]
+      }
+    },
+    "G2": {
+      "id": "G2",
+      "name": "Completeness",
+      "status": "FAIL",
+      "value": 52,
+      "threshold": null,
+      "details": {
+        "source_sentences": 214,
+        "target_sentences": 146,
+        "aligned_pairs": 140,
+        "weak_pairs_below_min_cosine": 0,
+        "min_cosine_used": 0.55,
+        "cosine_mean": 0.8546,
+        "unaligned_source_examples": [
+          "1 Grace Abbott • Edith Abbott • Mimi Abramovitz • Jane Addams • Winona Cargile Alexander •",
+          "B ........................................................................................",
+          "94 Janie Porter Barrett • George Brager • Chris Beckett • Freda Bedi • David Barrett • Man",
+          "C ........................................................................................",
+          "131 James Cappleman • Carmela Marie Cristiano • Margaret Curtis • Caroline Emily Clark • H",
+          "D ........................................................................................",
+          "E. B.” Du Bois • Corinne Dufka • Wyndham Deedes • Farzana Doctor • Madeleine Dubé • Hamid ",
+          "E ........................................................................................",
+          "253 Jeffrey L. Edleson • Evelyn Einstein • Helen Edwards • Edmund Wnuk-Lipinski • Edvard W",
+          "F (i) ....................................................................................",
+          "286 Frank Buttle • Rev.",
+          "Felix Biestek • Samuel Forsyth • Elizabeth Filkin • Asif Farooqui VOLUME 2 6."
+        ],
+        "length_band": "not calibrated: needs approved pages from the editor"
+      }
+    },
+    "G3": {
+      "id": "G3",
+      "name": "Fragments",
+      "status": "FAIL",
+      "value": 1,
+      "threshold": 0,
+      "details": {
+        "examples": [
+          {
+            "tgt_index": 145,
+            "text": "संगठन यह जीर्ण-शीर्ण हवेली चार्ल्स हल ने 1856 में बनवाई थी और इसे मरम्मत तथा नवी",
+            "aligned_src": [
+              211,
+              212
+            ]
+          }
+        ],
+        "heuristic_unterminated_blocks": 237
+      }
+    },
+    "G4": {
+      "id": "G4",
+      "name": "Type size",
+      "status": "FAIL",
+      "value": 21114,
+      "threshold": 0,
+      "details": {
+        "total_chars": 22845,
+        "share_below_floor": 0.9242,
+        "min_pt": 1.2000000476837158,
+        "floors": {
+          "body": 10.0,
+          "small": 8.0
+        },
+        "per_page": {
+          "3": {
+            "chars_below_floor": 16,
+            "min_pt": 8.0
+          },
+          "4": {
+            "chars_below_floor": 789,
+            "min_pt": 3.2321321964263916
+          },
+          "5": {
+            "chars_below_floor": 616,
+            "min_pt": 2.6706748008728027
+          },
+          "6": {
+            "chars_below_floor": 672,
+            "min_pt": 4.170699596405029
+          },
+          "7": {
+            "chars_below_floor": 424,
+            "min_pt": 5.949999809265137
+          },
+          "8": {
+            "chars_below_floor": 355,
+            "min_pt": 4.606863021850586
+          },
+          "9": {
+            "chars_below_floor": 740,
+            "min_pt": 1.2000000476837158
+          },
+          "11": {
+            "chars_below_floor": 1934,
+            "min_pt": 4.957367420196533
+          },
+          "12": {
+            "chars_below_floor": 1481,
+            "min_pt": 2.068965435028076
+          },
+          "13": {
+            "chars_below_floor": 1378,
+            "min_pt": 2.745842695236206
+          },
+          "14": {
+            "chars_below_floor": 1895,
+            "min_pt": 3.9348697662353516
+          },
+          "15": {
+            "chars_below_floor": 1924,
+            "min_pt": 3.756941556930542
+          },
+          "16": {
+            "chars_below_floor": 1716,
+            "min_pt": 2.634986639022827
+          },
+          "17": {
+            "chars_below_floor": 1895,
+            "min_pt": 5.6185503005981445
+          },
+          "18": {
+            "chars_below_floor": 1647,
+            "min_pt": 3.9493885040283203
+          },
+          "19": {
+            "chars_below_floor": 1967,
+            "min_pt": 1.5618221759796143
+          },
+          "20": {
+            "chars_below_floor": 1665,
+            "min_pt": 3.5738353729248047
+          }
+        },
+        "note": "role classification is heuristic: header/footer zones and dot-leader (TOC) pages use the small floor"
+      }
+    },
+    "G5": {
+      "id": "G5",
+      "name": "Collisions",
+      "status": "FAIL",
+      "value": 12,
+      "threshold": 0,
+      "details": {
+        "rule_strike_through": 4,
+        "text_overlap": 4,
+        "devanagari_bbox_overlaps_unverified": 932,
+        "body_in_header_footer": 4,
+        "note": "bbox overlaps involving Devanagari are not counted: extraction bboxes of HarfBuzz-shaped text over-report (verified visually on golden p.4). Raster ink check is the next harness task.",
+        "examples": {
+          "strikes": [
+            {
+              "page": 14,
+              "text": "; ",
+              "rule_y": 155.7
+            },
+            {
+              "page": 16,
+              "text": ". ",
+              "rule_y": 155.7
+            },
+            {
+              "page": 19,
+              "text": " '",
+              "rule_y": 155.7
+            },
+            {
+              "page": 19,
+              "text": "' ",
+              "rule_y": 155.7
+            }
+          ],
+          "overlaps": [
+            {
+              "page": 8,
+              "a": "•",
+              "b": ". ",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            },
+            {
+              "page": 11,
+              "a": ",",
+              "b": ", ",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            },
+            {
+              "page": 11,
+              "a": ", ",
+              "b": ",",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            },
+            {
+              "page": 13,
+              "a": " (1908-1917)",
+              "b": ".",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            }
+          ],
+          "intrusions": [
+            {
+              "page": 12,
+              "block": 28,
+              "lines": 3,
+              "chars": 27
+            },
+            {
+              "page": 17,
+              "block": 26,
+              "lines": 4,
+              "chars": 102
+            },
+            {
+              "page": 17,
+              "block": 28,
+              "lines": 3,
+              "chars": 53
+            },
+            {
+              "page": 19,
+              "block": 30,
+              "lines": 4,
+              "chars": 64
+            }
+          ]
+        }
+      }
+    },
+    "G6": {
+      "id": "G6",
+      "name": "Text layer",
+      "status": "FAIL",
+      "value": 472,
+      "threshold": null,
+      "details": {
+        "cer_pdftotext_vs_pymupdf": 0.07874,
+        "word_count_pdftotext": 4875,
+        "word_count_pymupdf": 4633,
+        "word_parity": false,
+        "glued_line_wraps": 472,
+        "limits": {
+          "cer": 0.001,
+          "word_parity": true,
+          "glued": 0
+        },
+        "note": "compares two extractors; comparison with the document model is added with WP4"
+      }
+    },
+    "G7": {
+      "id": "G7",
+      "name": "Consistency",
+      "status": "PENDING",
+      "value": null,
+      "threshold": null,
+      "details": {
+        "reason": "needs locked bible"
+      }
+    },
+    "G8": {
+      "id": "G8",
+      "name": "Numbers/dates",
+      "status": "FAIL",
+      "value": 0.8163,
+      "threshold": 1.0,
+      "details": {
+        "source_numbers": 147,
+        "missing": {
+          "3020": 1,
+          "11": 1,
+          "455": 1,
+          "12": 1,
+          "499": 1,
+          "13": 1,
+          "513": 1,
+          "16": 1,
+          "628": 1,
+          "679": 1,
+          "18": 1,
+          "754": 1,
+          "827": 1,
+          "22": 1,
+          "854": 1,
+          "23": 1,
+          "899": 1,
+          "24": 1,
+          "903": 1,
+          "913": 1,
+          "917": 1,
+          "26": 1,
+          "1876": 1,
+          "28": 1,
+          "1977": 1,
+          "50000": 1,
+          "1.2": 1
+        }
+      }
+    },
+    "G9": {
+      "id": "G9",
+      "name": "TOC",
+      "status": "PENDING",
+      "value": null,
+      "threshold": null,
+      "details": {
+        "reason": "TOC structure check not implemented yet"
+      }
+    },
+    "G10": {
+      "id": "G10",
+      "name": "Leftover Latin",
+      "status": "FAIL",
+      "value": 3,
+      "threshold": 0,
+      "details": {
+        "top": [
+          [
+            "INTERNATIONAL",
+            1
+          ],
+          [
+            "ii",
+            1
+          ],
+          [
+            "aw",
+            1
+          ]
+        ]
+      }
+    },
+    "G11": {
+      "id": "G11",
+      "name": "Engineering",
+      "status": "PENDING",
+      "value": null,
+      "threshold": null,
+      "details": {
+        "reason": "run pytest suite separately"
+      }
+    }
+  },
+  "summary": {
+    "pass": 0,
+    "fail": 8,
+    "pending": 3,
+    "all_gates_passed": false
+  }
+}

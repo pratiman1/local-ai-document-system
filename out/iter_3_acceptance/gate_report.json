@@ -1,0 +1,882 @@
+{
+  "source": "samples/golden/source_EN_p1-20.pdf",
+  "output": "samples/golden/baseline_HI_p1-20.pdf",
+  "gates": {
+    "G1": {
+      "id": "G1",
+      "name": "Script purity",
+      "status": "FAIL",
+      "value": 9,
+      "threshold": 0,
+      "details": {
+        "examples": [
+          {
+            "char": "阿",
+            "codepoint": "U+963F",
+            "name": "CJK UNIFIED IDEOGRAPH-963F"
+          },
+          {
+            "char": "克",
+            "codepoint": "U+514B",
+            "name": "CJK UNIFIED IDEOGRAPH-514B"
+          },
+          {
+            "char": "ﯼ",
+            "codepoint": "U+FBFC",
+            "name": "ARABIC LETTER FARSI YEH ISOLATED FORM"
+          },
+          {
+            "char": "ł",
+            "codepoint": "U+0142",
+            "name": "LATIN SMALL LETTER L WITH STROKE"
+          },
+          {
+            "char": "ห",
+            "codepoint": "U+0E2B",
+            "name": "THAI CHARACTER HO HIP"
+          },
+          {
+            "char": "์",
+            "codepoint": "U+0E4C",
+            "name": "THAI CHARACTER THANTHAKHAT"
+          },
+          {
+            "char": "น",
+            "codepoint": "U+0E19",
+            "name": "THAI CHARACTER NO NU"
+          },
+          {
+            "char": "접",
+            "codepoint": "U+C811",
+            "name": "HANGUL SYLLABLE JEOB"
+          },
+          {
+            "char": "근",
+            "codepoint": "U+ADFC",
+            "name": "HANGUL SYLLABLE GEUN"
+          }
+        ]
+      }
+    },
+    "G2": {
+      "id": "G2",
+      "name": "Completeness",
+      "status": "FAIL",
+      "value": 52,
+      "threshold": 0,
+      "details": {
+        "source_sentences": 214,
+        "target_sentences": 146,
+        "aligned_pairs": 140,
+        "weak_pairs_below_min_cosine": 0,
+        "min_cosine_used": 0.55,
+        "cosine_mean": 0.8546,
+        "unaligned_source_examples": [
+          "1 Grace Abbott • Edith Abbott • Mimi Abramovitz • Jane Addams • Winona Cargile Alexander •",
+          "B ........................................................................................",
+          "94 Janie Porter Barrett • George Brager • Chris Beckett • Freda Bedi • David Barrett • Man",
+          "C ........................................................................................",
+          "131 James Cappleman • Carmela Marie Cristiano • Margaret Curtis • Caroline Emily Clark • H",
+          "D ........................................................................................",
+          "E. B.” Du Bois • Corinne Dufka • Wyndham Deedes • Farzana Doctor • Madeleine Dubé • Hamid ",
+          "E ........................................................................................",
+          "253 Jeffrey L. Edleson • Evelyn Einstein • Helen Edwards • Edmund Wnuk-Lipinski • Edvard W",
+          "F (i) ....................................................................................",
+          "286 Frank Buttle • Rev.",
+          "Felix Biestek • Samuel Forsyth • Elizabeth Filkin • Asif Farooqui VOLUME 2 6."
+        ],
+        "lowest_cosine_pairs": [
+          {
+            "cos": 0.5868,
+            "src": "Believing that if she told someone her dream, she might finally do something, she told Ellen Gates Starr. Star",
+            "tgt": "यह विश्वास करकि यदि वह किसी को अपना स्वप्न टॉयनबी हॉल देखकर एडम्स मुग्ध हो उठीं।"
+          },
+          {
+            "cos": 0.6709,
+            "src": "Visiting Toynbee Hall, Addams was enchanted. She described it as “a community of University men who live there",
+            "tgt": "उन्होंने इसे इस प्रकार वर्णित किया : \"विश्वविद्यालय के युवकों का ऐसा समुदाय जो वहाँ रहते हैं, अपने मनोरंजन क्ल"
+          },
+          {
+            "cos": 0.6916,
+            "src": "Addams, still filled with vague ambition, sank into depression, unsure of her future and feeling useless leadi",
+            "tgt": "जून 1885 में घर लौटने पर वह उन्होंने रॉकफ़र्ड सेमिनरी की अपनी सहेली एलन गेट्स स्टार को लंबे पत्र लिखे, जिनमें "
+          },
+          {
+            "cos": 0.6994,
+            "src": "Typeset by Shivangi Computers, Jaipur Printed and bound in India by Thomson Press Ltd., New Delhi Contents Pre",
+            "tgt": "टाइपसेटिंग: शिवांगी कंप्यूटर्स, जयपुर मुद्रण एवंजिल्दबंदी: भारत में थॉमसन प्रेस लिमिटेड, नई दिल्ली विषय-सूची प"
+          },
+          {
+            "cos": 0.6996,
+            "src": "Addams decided that she did not have to become a doctor to be able to help the poor.",
+            "tgt": "एडम्स ने निष्कर्ष निकाला कि ग़रीबोंकी सहायता के लिए चिकित्सक बननाअनिवार्य नहीं है।"
+          },
+          {
+            "cos": 0.7072,
+            "src": "Each child inherited roughly $50,000 (equivalent to $1.2 million today). That fall, Addams, her sister Alice, ",
+            "tgt": "1881 में रॉकफ़र्ड से कॉलेजिएट प्रमाणपत्र के साथ स्नातक होने के बाद भी वह उपयुक्त बी.ए. अर्जित करने उसी शरद ऋतु"
+          },
+          {
+            "cos": 0.7174,
+            "src": "Awards and Honours • Outstanding Book award (1977) by the Gustavus Myers Centre For the Study of Human Rights,",
+            "tgt": "पुरस्कार और सम्मान • गुस्तावस मायर्स सेंटर फॉर द • काउंसिल ऑन सोशल वर्क एजुकेशन (CSWE) द्वारा फेमिनिस्ट स्कॉलर"
+          },
+          {
+            "cos": 0.7226,
+            "src": "A brief experiment in weekly prayer among the residents of the settlement house, requested by some of them, wa",
+            "tgt": "कुछ निवासियों के अनुरोध पर बस्ती-गृह के निवासियों के बीच साप्ताहिक प्रार्थना का एक संक्षिप्त प्रयोग किया गया, "
+          },
+          {
+            "cos": 0.7235,
+            "src": "Addams became a role model for middle-class women who volunteered to uplift their communities. She is increasi",
+            "tgt": "एडम्स मध्यम वर्ग की उन महिलाओं के लिए आदर्श बन गईं, जिन्होंने अपने समुदायों के उत्थान हेतु स्वैच्छिक कार्य किय"
+          },
+          {
+            "cos": 0.7269,
+            "src": "Organisation The run-down mansion had been built by Charles Hull in 1856 and needed repairs and upgrading. Add",
+            "tgt": "संगठन यह जीर्ण-शीर्ण हवेली चार्ल्स हल ने 1856 में बनवाई थी और इसे मरम्मत तथा नवीनीकरण"
+          },
+          {
+            "cos": 0.7283,
+            "src": "Whereas social work started on a more scientific footing aimed at controlling and reforming individuals (at on",
+            "tgt": "आधुनिक समाजसेवक इनके तथा अन्य अनेक सामाजिक विकारों के परिणामों से उदाहरण के लिए, इसके फलस्वरूप गरीबी की पुनर्व"
+          },
+          {
+            "cos": 0.7365,
+            "src": "And at one point was appointed “interim lecturer” at the Ethical Society. Addams also established a close rela",
+            "tgt": "एडम्स ने स्थापित यहूदी समुदाय के सदस्यों से भी घनिष्ठ संबंध बनाए, विशेषतः शिकागो सिनाई मंडली के रब्बी एमिल जी."
+          },
+          {
+            "cos": 0.741,
+            "src": "903 Roohi Zuberi • Zari Sarfaraz • Zygmunt Bauman Bibliography 913 Index 917 ix Contents Preface Social work b",
+            "tgt": "यह मनुष्यों और उनके पर्यावरण के बीच होने वाली अंतःक्रियाओं की जटिलता को स्वीकार करता है, और यह भी मानता है कि "
+          },
+          {
+            "cos": 0.7435,
+            "src": "She was a voracious reader.",
+            "tgt": "वह एक अनन्य पाठिका थी।"
+          },
+          {
+            "cos": 0.7451,
+            "src": "Long interested in the poor from her reading of Dickens and inspired by her mother’s kindness to the Cedarvill",
+            "tgt": "यह एक अस्पष्ट विचार था, जिसे कल्पना-साहित्य के आनंद ने पोषित किया था।"
+          }
+        ],
+        "length_band": "not calibrated: needs approved pages from the editor"
+      }
+    },
+    "G3": {
+      "id": "G3",
+      "name": "Fragments",
+      "status": "FAIL",
+      "value": 10,
+      "threshold": 0,
+      "details": {
+        "visual_orphans_count": 10,
+        "visual_orphan_pages": [
+          12,
+          14,
+          16,
+          18,
+          19,
+          20
+        ],
+        "visual_orphans": [
+          {
+            "page": 12,
+            "block": 0,
+            "lines": 1,
+            "tail": "मानसिक क्षमता। आधुनिक समाजसेवक इनके तथा अन्य अनेक सामाजिक के परिणामों विकारों से"
+          },
+          {
+            "page": 14,
+            "block": 0,
+            "lines": 1,
+            "tail": "दों की लॉबिस्ट के रूप में कार्य किया। 1934 वे से 1939 में अपनी मृत्यु तक सामाजिक"
+          },
+          {
+            "page": 14,
+            "block": 1,
+            "lines": 1,
+            "tail": "िनियम का तैयार मसौदा करने में सहयोग दिया तथा बाल कल्याण और सामाजिक मुद्दों पर कई"
+          },
+          {
+            "page": 16,
+            "block": 0,
+            "lines": 1,
+            "tail": "ेशन से जुड़ीं , जिसने कल्याण उन्हें अधिकारों पर केंद्रित ध्यान करने , वाशिंगटन ,"
+          },
+          {
+            "page": 16,
+            "block": 5,
+            "lines": 1,
+            "tail": "• गुस्तावस मायर्स सेंटर फॉर द"
+          },
+          {
+            "page": 18,
+            "block": 0,
+            "lines": 1,
+            "tail": "िकित्सक निर्णय लिया , ताकिवह ग़रीबों के बीच रहकर काम कर सके। यह एक अस्पष्ट विचार"
+          },
+          {
+            "page": 19,
+            "block": 0,
+            "lines": 1,
+            "tail": "में चर्च में। ज्यूज़ेपे मात्सीनी 1886 की गर्मियों"
+          },
+          {
+            "page": 19,
+            "block": 1,
+            "lines": 1,
+            "tail": "ें देखने की सोच से प्रेरित होने लगीं। हालाँकि एक स्त्री , के रूप में अपनी भूमिका"
+          },
+          {
+            "page": 20,
+            "block": 0,
+            "lines": 1,
+            "tail": " ईसाई धर्म में करने दीक्षित में कोई रुचि नहीं थी , किंतु उनका यह दृढ़ विश्वास था"
+          },
+          {
+            "page": 20,
+            "block": 6,
+            "lines": 1,
+            "tail": "( यद्यपि ग्रेट"
+          }
+        ],
+        "aligned_sentence_fragments_count": 1,
+        "aligned_sentence_fragments": [
+          {
+            "tgt_index": 145,
+            "text": "संगठन यह जीर्ण-शीर्ण हवेली चार्ल्स हल ने 1856 में बनवाई थी और इसे मरम्मत तथा नवी",
+            "aligned_src": [
+              211,
+              212
+            ]
+          }
+        ]
+      }
+    },
+    "G4": {
+      "id": "G4",
+      "name": "Type size",
+      "status": "FAIL",
+      "value": 21114,
+      "threshold": 0,
+      "details": {
+        "total_chars": 22845,
+        "share_below_floor": 0.9242,
+        "body_sub_7pt_share": 0.2533,
+        "min_pt": 1.2000000476837158,
+        "floors": {
+          "body": 10.0,
+          "small": 8.0
+        },
+        "per_page": {
+          "3": {
+            "chars_below_floor": 16,
+            "min_pt": 8.0
+          },
+          "4": {
+            "chars_below_floor": 789,
+            "min_pt": 3.2321321964263916
+          },
+          "5": {
+            "chars_below_floor": 616,
+            "min_pt": 2.6706748008728027
+          },
+          "6": {
+            "chars_below_floor": 672,
+            "min_pt": 4.170699596405029
+          },
+          "7": {
+            "chars_below_floor": 424,
+            "min_pt": 5.949999809265137
+          },
+          "8": {
+            "chars_below_floor": 355,
+            "min_pt": 4.606863021850586
+          },
+          "9": {
+            "chars_below_floor": 740,
+            "min_pt": 1.2000000476837158
+          },
+          "11": {
+            "chars_below_floor": 1934,
+            "min_pt": 4.957367420196533
+          },
+          "12": {
+            "chars_below_floor": 1481,
+            "min_pt": 2.068965435028076
+          },
+          "13": {
+            "chars_below_floor": 1378,
+            "min_pt": 2.745842695236206
+          },
+          "14": {
+            "chars_below_floor": 1895,
+            "min_pt": 3.9348697662353516
+          },
+          "15": {
+            "chars_below_floor": 1924,
+            "min_pt": 3.756941556930542
+          },
+          "16": {
+            "chars_below_floor": 1716,
+            "min_pt": 2.634986639022827
+          },
+          "17": {
+            "chars_below_floor": 1895,
+            "min_pt": 5.6185503005981445
+          },
+          "18": {
+            "chars_below_floor": 1647,
+            "min_pt": 3.9493885040283203
+          },
+          "19": {
+            "chars_below_floor": 1967,
+            "min_pt": 1.5618221759796143
+          },
+          "20": {
+            "chars_below_floor": 1665,
+            "min_pt": 3.5738353729248047
+          }
+        },
+        "note": "role classification is heuristic: header/footer zones and dot-leader (TOC) pages use the small floor"
+      }
+    },
+    "G5": {
+      "id": "G5",
+      "name": "Collisions",
+      "status": "FAIL",
+      "value": 25,
+      "threshold": 0,
+      "details": {
+        "rule_strike_through": 4,
+        "text_overlap": 4,
+        "devanagari_bbox_overlaps_unverified": 932,
+        "body_in_header_footer": 17,
+        "note": "bbox overlaps involving Devanagari are not counted: extraction bboxes of HarfBuzz-shaped text over-report (verified visually on golden p.4). Raster ink check is the next harness task.",
+        "examples": {
+          "strikes": [
+            {
+              "page": 14,
+              "text": "; ",
+              "rule_y": 155.7
+            },
+            {
+              "page": 16,
+              "text": ". ",
+              "rule_y": 155.7
+            },
+            {
+              "page": 19,
+              "text": " '",
+              "rule_y": 155.7
+            },
+            {
+              "page": 19,
+              "text": "' ",
+              "rule_y": 155.7
+            }
+          ],
+          "overlaps": [
+            {
+              "page": 8,
+              "a": "•",
+              "b": ". ",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            },
+            {
+              "page": 11,
+              "a": ",",
+              "b": ", ",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            },
+            {
+              "page": 11,
+              "a": ", ",
+              "b": ",",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            },
+            {
+              "page": 13,
+              "a": " (1908-1917)",
+              "b": ".",
+              "baseline_gap": 0.0,
+              "devanagari": false
+            }
+          ],
+          "intrusions": [
+            {
+              "page": 6,
+              "block": 0,
+              "lines": 2,
+              "chars": 69
+            },
+            {
+              "page": 7,
+              "block": 0,
+              "lines": 2,
+              "chars": 35
+            },
+            {
+              "page": 12,
+              "block": 0,
+              "lines": 3,
+              "chars": 70
+            },
+            {
+              "page": 12,
+              "block": 28,
+              "lines": 3,
+              "chars": 27
+            },
+            {
+              "page": 14,
+              "block": 0,
+              "lines": 4,
+              "chars": 97
+            },
+            {
+              "page": 16,
+              "block": 0,
+              "lines": 4,
+              "chars": 104
+            },
+            {
+              "page": 17,
+              "block": 0,
+              "lines": 1,
+              "chars": 80
+            },
+            {
+              "page": 17,
+              "block": 26,
+              "lines": 4,
+              "chars": 102
+            },
+            {
+              "page": 17,
+              "block": 27,
+              "lines": 2,
+              "chars": 87
+            },
+            {
+              "page": 17,
+              "block": 28,
+              "lines": 3,
+              "chars": 53
+            }
+          ]
+        }
+      }
+    },
+    "G6": {
+      "id": "G6",
+      "name": "Text layer",
+      "status": "FAIL",
+      "value": 381,
+      "threshold": 0,
+      "details": {
+        "cer_pdftotext_vs_pymupdf": 0.07874,
+        "word_count_pdftotext": 4875,
+        "word_count_pymupdf": 4633,
+        "word_parity": false,
+        "glued_line_wraps": 381,
+        "limits": {
+          "cer": 0.001,
+          "word_parity": true,
+          "glued": 0
+        },
+        "note": "compares two extractors; comparison with the document model is added with WP4"
+      }
+    },
+    "G7": {
+      "id": "G7",
+      "name": "Consistency",
+      "status": "FAIL",
+      "value": 0.3333,
+      "threshold": 1.0,
+      "details": {
+        "bible_status": "proposed",
+        "active_entries": 15,
+        "consistent_entries": 5,
+        "drifted_entries": [
+          {
+            "source": "Abbott",
+            "canonical": "एबॉट",
+            "canonical_count": 21,
+            "variants": {
+              "ऐबट": 8
+            }
+          },
+          {
+            "source": "Grace Abbott",
+            "canonical": "ग्रेस एबॉट",
+            "canonical_count": 2,
+            "variants": {
+              "ग्रेस ऐबट": 2
+            }
+          },
+          {
+            "source": "Edith Abbott",
+            "canonical": "एडिथ एबॉट",
+            "canonical_count": 1,
+            "variants": {
+              "एडिथ ऐबट": 1
+            }
+          },
+          {
+            "source": "Addams",
+            "canonical": "एडम्स",
+            "canonical_count": 28,
+            "variants": {
+              "ऐडम्स": 3
+            }
+          },
+          {
+            "source": "Jane Addams",
+            "canonical": "जेन एडम्स",
+            "canonical_count": 4,
+            "variants": {
+              "जेन ऐडम्स": 3
+            }
+          },
+          {
+            "source": "Rockford",
+            "canonical": "रॉकफ़ोर्ड",
+            "canonical_count": 2,
+            "variants": {
+              "रॉकफ़र्ड": 5
+            }
+          },
+          {
+            "source": "social worker",
+            "canonical": "सामाजिक कार्यकर्ता",
+            "canonical_count": 1,
+            "variants": {
+              "समाज सेविका": 2,
+              "समाजसेवक": 4
+            }
+          },
+          {
+            "source": "settlement house",
+            "canonical": "सेटलमेंट हाउस",
+            "canonical_count": 4,
+            "variants": {
+              "बस्ती-गृह": 1
+            }
+          },
+          {
+            "source": "Ph.M.",
+            "canonical": "Ph.M.",
+            "canonical_count": 0,
+            "variants": {
+              "पी.एम.": 1
+            }
+          },
+          {
+            "source": "Ph.D.",
+            "canonical": "Ph.D.",
+            "canonical_count": 0,
+            "variants": {
+              "पीएच.डी.": 2
+            }
+          }
+        ],
+        "missing_entries": [],
+        "honorific_violations": 3,
+        "honorific_examples": [
+          "ुणा से प्रेरित होकर, वे उसने चिकित्सक बननेका निर्णय लिया, ताकिव",
+          "पहलेही प्रशिक्षित था और उसने पेनसिल्वेनिया विश्वविद्यालय में आग",
+          "प्रेम को ही दोष दिया कि उसने दुःख के प्रति उनके हृदय को कठोर कर"
+        ]
+      }
+    },
+    "G8": {
+      "id": "G8",
+      "name": "Numbers/dates",
+      "status": "FAIL",
+      "value": 0.8163,
+      "threshold": 1.0,
+      "details": {
+        "source_numbers": 147,
+        "missing": {
+          "3020": 1,
+          "11": 1,
+          "455": 1,
+          "12": 1,
+          "499": 1,
+          "13": 1,
+          "513": 1,
+          "16": 1,
+          "628": 1,
+          "679": 1,
+          "18": 1,
+          "754": 1,
+          "827": 1,
+          "22": 1,
+          "854": 1,
+          "23": 1,
+          "899": 1,
+          "24": 1,
+          "903": 1,
+          "913": 1,
+          "917": 1,
+          "26": 1,
+          "1876": 1,
+          "28": 1,
+          "1977": 1,
+          "50000": 1,
+          "1.2": 1
+        }
+      }
+    },
+    "G9": {
+      "id": "G9",
+      "name": "TOC",
+      "status": "FAIL",
+      "value": 0.32,
+      "threshold": 1.0,
+      "details": {
+        "source_toc_pages": [
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "output_toc_pages": [
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "total_sections": 25,
+        "complete_sections": 8,
+        "missing_sections": [
+          "11:K",
+          "12:L",
+          "13:M",
+          "16:P",
+          "17:R",
+          "18:S",
+          "21:V",
+          "22:W",
+          "23:Y",
+          "24:Z"
+        ],
+        "truncated_sections": [
+          {
+            "section": "4:D",
+            "expected_bullets": 24,
+            "got_bullets": 3
+          },
+          {
+            "section": "6:F",
+            "expected_bullets": 4,
+            "got_bullets": 1
+          },
+          {
+            "section": "6:F",
+            "expected_bullets": 5,
+            "got_bullets": 1
+          },
+          {
+            "section": "8:H",
+            "expected_bullets": 18,
+            "got_bullets": 4
+          },
+          {
+            "section": "10:J",
+            "expected_bullets": 26,
+            "got_bullets": 16
+          },
+          {
+            "section": "15:O",
+            "expected_bullets": 7,
+            "got_bullets": 6
+          }
+        ],
+        "page_ref_mismatches": [
+          {
+            "section": "4:D",
+            "expected": "189",
+            "got": null
+          },
+          {
+            "section": "6:F",
+            "expected": "305",
+            "got": "286"
+          },
+          {
+            "section": "7:G",
+            "expected": "325",
+            "got": null
+          },
+          {
+            "section": "8:H",
+            "expected": "349",
+            "got": null
+          }
+        ],
+        "order_violations": [
+          {
+            "page": 9,
+            "before": "20:U",
+            "after": "19:T"
+          }
+        ],
+        "split_dot_leaders": 1,
+        "split_dot_leader_examples": [
+          {
+            "page": 6,
+            "line": "5. E .................................................................",
+            "wrapped_page_num": true
+          }
+        ]
+      }
+    },
+    "G10": {
+      "id": "G10",
+      "name": "Leftover Latin",
+      "status": "FAIL",
+      "value": 3,
+      "threshold": 0,
+      "details": {
+        "top": [
+          [
+            "INTERNATIONAL",
+            1
+          ],
+          [
+            "ii",
+            1
+          ],
+          [
+            "aw",
+            1
+          ]
+        ]
+      }
+    },
+    "G11": {
+      "id": "G11",
+      "name": "Engineering",
+      "status": "PASS",
+      "value": true,
+      "threshold": true,
+      "details": {
+        "headless_imports": {
+          "ok": true,
+          "rc": 0,
+          "output": "HEADLESS_IMPORTS_CLEAN"
+        },
+        "pytest": {
+          "ok": true,
+          "rc": 0,
+          "summary": "48 passed, 5 warnings in 8.83s"
+        }
+      }
+    }
+  },
+  "advisory": {
+    "A1": {
+      "id": "A1",
+      "name": "Advisory QE ranking (never a gate)",
+      "status": "ADVISORY",
+      "value": 0.8546,
+      "threshold": null,
+      "details": {
+        "note": "Use for routing human post-editor attention only; never a pass/fail gate.",
+        "lowest_similarity_segments": [
+          {
+            "cos": 0.5868,
+            "src": "Believing that if she told someone her dream, she might finally do something, she told Ellen Gates Starr. Star",
+            "tgt": "यह विश्वास करकि यदि वह किसी को अपना स्वप्न टॉयनबी हॉल देखकर एडम्स मुग्ध हो उठीं।"
+          },
+          {
+            "cos": 0.6709,
+            "src": "Visiting Toynbee Hall, Addams was enchanted. She described it as “a community of University men who live there",
+            "tgt": "उन्होंने इसे इस प्रकार वर्णित किया : \"विश्वविद्यालय के युवकों का ऐसा समुदाय जो वहाँ रहते हैं, अपने मनोरंजन क्ल"
+          },
+          {
+            "cos": 0.6916,
+            "src": "Addams, still filled with vague ambition, sank into depression, unsure of her future and feeling useless leadi",
+            "tgt": "जून 1885 में घर लौटने पर वह उन्होंने रॉकफ़र्ड सेमिनरी की अपनी सहेली एलन गेट्स स्टार को लंबे पत्र लिखे, जिनमें "
+          },
+          {
+            "cos": 0.6994,
+            "src": "Typeset by Shivangi Computers, Jaipur Printed and bound in India by Thomson Press Ltd., New Delhi Contents Pre",
+            "tgt": "टाइपसेटिंग: शिवांगी कंप्यूटर्स, जयपुर मुद्रण एवंजिल्दबंदी: भारत में थॉमसन प्रेस लिमिटेड, नई दिल्ली विषय-सूची प"
+          },
+          {
+            "cos": 0.6996,
+            "src": "Addams decided that she did not have to become a doctor to be able to help the poor.",
+            "tgt": "एडम्स ने निष्कर्ष निकाला कि ग़रीबोंकी सहायता के लिए चिकित्सक बननाअनिवार्य नहीं है।"
+          },
+          {
+            "cos": 0.7072,
+            "src": "Each child inherited roughly $50,000 (equivalent to $1.2 million today). That fall, Addams, her sister Alice, ",
+            "tgt": "1881 में रॉकफ़र्ड से कॉलेजिएट प्रमाणपत्र के साथ स्नातक होने के बाद भी वह उपयुक्त बी.ए. अर्जित करने उसी शरद ऋतु"
+          },
+          {
+            "cos": 0.7174,
+            "src": "Awards and Honours • Outstanding Book award (1977) by the Gustavus Myers Centre For the Study of Human Rights,",
+            "tgt": "पुरस्कार और सम्मान • गुस्तावस मायर्स सेंटर फॉर द • काउंसिल ऑन सोशल वर्क एजुकेशन (CSWE) द्वारा फेमिनिस्ट स्कॉलर"
+          },
+          {
+            "cos": 0.7226,
+            "src": "A brief experiment in weekly prayer among the residents of the settlement house, requested by some of them, wa",
+            "tgt": "कुछ निवासियों के अनुरोध पर बस्ती-गृह के निवासियों के बीच साप्ताहिक प्रार्थना का एक संक्षिप्त प्रयोग किया गया, "
+          },
+          {
+            "cos": 0.7235,
+            "src": "Addams became a role model for middle-class women who volunteered to uplift their communities. She is increasi",
+            "tgt": "एडम्स मध्यम वर्ग की उन महिलाओं के लिए आदर्श बन गईं, जिन्होंने अपने समुदायों के उत्थान हेतु स्वैच्छिक कार्य किय"
+          },
+          {
+            "cos": 0.7269,
+            "src": "Organisation The run-down mansion had been built by Charles Hull in 1856 and needed repairs and upgrading. Add",
+            "tgt": "संगठन यह जीर्ण-शीर्ण हवेली चार्ल्स हल ने 1856 में बनवाई थी और इसे मरम्मत तथा नवीनीकरण"
+          },
+          {
+            "cos": 0.7283,
+            "src": "Whereas social work started on a more scientific footing aimed at controlling and reforming individuals (at on",
+            "tgt": "आधुनिक समाजसेवक इनके तथा अन्य अनेक सामाजिक विकारों के परिणामों से उदाहरण के लिए, इसके फलस्वरूप गरीबी की पुनर्व"
+          },
+          {
+            "cos": 0.7365,
+            "src": "And at one point was appointed “interim lecturer” at the Ethical Society. Addams also established a close rela",
+            "tgt": "एडम्स ने स्थापित यहूदी समुदाय के सदस्यों से भी घनिष्ठ संबंध बनाए, विशेषतः शिकागो सिनाई मंडली के रब्बी एमिल जी."
+          },
+          {
+            "cos": 0.741,
+            "src": "903 Roohi Zuberi • Zari Sarfaraz • Zygmunt Bauman Bibliography 913 Index 917 ix Contents Preface Social work b",
+            "tgt": "यह मनुष्यों और उनके पर्यावरण के बीच होने वाली अंतःक्रियाओं की जटिलता को स्वीकार करता है, और यह भी मानता है कि "
+          },
+          {
+            "cos": 0.7435,
+            "src": "She was a voracious reader.",
+            "tgt": "वह एक अनन्य पाठिका थी।"
+          },
+          {
+            "cos": 0.7451,
+            "src": "Long interested in the poor from her reading of Dickens and inspired by her mother’s kindness to the Cedarvill",
+            "tgt": "यह एक अस्पष्ट विचार था, जिसे कल्पना-साहित्य के आनंद ने पोषित किया था।"
+          }
+        ]
+      }
+    }
+  },
+  "summary": {
+    "pass": 1,
+    "fail": 10,
+    "pending": 0,
+    "all_gates_passed": false
+  }
+}
