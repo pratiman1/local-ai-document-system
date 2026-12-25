@@ -24,12 +24,14 @@ import re
 import time
 import unicodedata
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
+from extractors.hidden_text import visible_text
 from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
-from ocr.paragraph_structure import extract_paragraphs
+from ocr.paragraph_structure import extract_paragraphs, is_mostly_bold
 
 _MATH_FONT_TOKENS: Tuple[str, ...] = (
     "cmmi",
@@ -167,6 +169,11 @@ def _alignment_from_lines(
     # Justified lines end exactly on the edge; ragged lines only come close.
     if len(ends) > 2 and start_spread <= 1.0 and _spread(ends[:-1]) <= 1.0:
         return "justify"
+    # Two full lines, the first one perhaps indented: a paragraph that goes on overleaf.
+    if len(ends) == 2 and not rtl and _spread(ends) <= 0.3 and ends[1] - starts[1] >= 200.0:
+        indent = starts[0] - starts[1]
+        if abs(indent) <= 0.1 or 6.0 <= indent <= 0.15 * (ends[1] - starts[1]):
+            return "justify"
     # Otherwise the steadiest of left edge, right edge and centre wins (ties: reading side).
     mids = [(a + b) / 2.0 for a, b in zip(starts, ends)]
     spreads = {"left": start_spread, "right": _spread(ends), "center": _spread(mids)}
@@ -181,17 +188,27 @@ def _align_single_lines_with_peers(regions: Sequence[Dict[str, Any]], tol: float
     A one-line block that shares an edge with its neighbours takes that alignment.
     """
     boxes = [r["bbox"] for r in regions]
+    sizes = [float(r.get("font_size") or 11.0) for r in regions for _ in range(len(str(r.get("text") or "")))]
+    body_size = median(sizes) if sizes else 11.0
+    paragraphs = [r["bbox"] for r in regions if r.get("line_count", 0) >= 3]
     for region in regions:
         if region.pop("line_count", 0) != 1 or TABLE_ROW in region:
             continue
         x0, _y0, x1, _y1 = region["bbox"]
         # A neighbour with the very same extent says nothing about which edge is aligned.
         others = [b for b in boxes if abs(b[0] - x0) > tol or abs(b[2] - x1) > tol]
-        if any(abs(b[0] - x0) <= tol for b in others):
+        # A line in large type that shares its middle with others is a title, also if it is as wide as the text.
+        centred = any(abs((b[0] + b[2]) - (x0 + x1)) <= 2 * tol for b in others)
+        widest = max((b for b in paragraphs if abs(b[2] - x1) <= 0.3), key=lambda b: b[2] - b[0], default=None)
+        if centred and float(region.get("font_size") or 0.0) >= 1.3 * body_size:
+            region["alignment"] = "center"
+        elif widest and 6.0 <= x0 - widest[0] <= 0.12 * (widest[2] - widest[0]):
+            region["alignment"] = "justify"  # the first line of a paragraph that goes on overleaf
+        elif any(abs(b[0] - x0) <= tol for b in others):
             region["alignment"] = "left"
         elif any(abs(b[2] - x1) <= tol for b in others):
             region["alignment"] = "right"
-        elif any(abs((b[0] + b[2]) - (x0 + x1)) <= 2 * tol for b in others):
+        elif centred:
             region["alignment"] = "center"
 
 
@@ -331,7 +348,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     """Fast-path (< 15 ms/page) deterministic extraction of text blocks + graphic obstacles."""
     page_w = round(float(page.rect.width), 2)
     page_h = round(float(page.rect.height), 2)
-    raw_dict = page.get_text("dict")
+    raw_dict = visible_text(page)
     raw_dict["blocks"] = split_table_rows(raw_dict.get("blocks", []))
     text_regions: List[Dict[str, Any]] = []
     formula_obstacles: List[Dict[str, Any]] = []
@@ -364,7 +381,6 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         line_texts: List[str] = []
         font_sizes: List[float] = []
         colors: List[Tuple[float, float, float]] = []
-        is_bold = False
 
         for ln in lines:
             span_parts: List[str] = []
@@ -374,8 +390,6 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
                     span_parts.append(stxt)
                     font_sizes.append(float(sp.get("size", 11.0)))
                     colors.append(_int_color_to_rgb(int(sp.get("color", 0))))
-                    if int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower():
-                        is_bold = True
             joined_line = "".join(span_parts).strip()
             if joined_line:
                 line_texts.append(joined_line)
@@ -436,7 +450,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "text": region_text,
             "paragraphs": paragraphs,
             "font_size": avg_fs,
-            "bold": is_bold,
+            "bold": is_mostly_bold(lines),
             "color_rgb": list(primary_color),
             "alignment": align,
             "line_count": len(line_boxes),

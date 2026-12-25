@@ -4,30 +4,31 @@ from __future__ import annotations
 
 import pymupdf
 
-from exporters.universal_exact_exporter import _is_stacked_fraction, _split_text_by_region_size, export_exact_pdf_copy
+from exporters.universal_exact_exporter import _is_stacked_fraction, export_exact_pdf_copy
+from exporters.text_sharing import split_text_by_region_size
 
 SENTENCE = "यह एक वाक्य है।"
 
 
 def test_share_follows_region_size():
-    out = _split_text_by_region_size([" ".join([SENTENCE] * 20)], ["x" * 100, "x" * 100, "x" * 800])
+    out = split_text_by_region_size([" ".join([SENTENCE] * 20)], ["x" * 100, "x" * 100, "x" * 800])
     assert [chunk.count("।") for chunk in out] == [2, 2, 16]
 
 
 def test_extra_paragraphs_are_not_dumped_into_the_last_region():
-    out = _split_text_by_region_size([SENTENCE] * 10, ["x" * 500, "x" * 500])
+    out = split_text_by_region_size([SENTENCE] * 10, ["x" * 500, "x" * 500])
     assert [chunk.count("।") for chunk in out] == [5, 5]
 
 
 def test_nothing_is_lost_and_order_is_kept():
     paragraphs = [f"वाक्य {i} है।" for i in range(9)]
-    out = _split_text_by_region_size(paragraphs, ["x" * 10, "x" * 300, "x" * 40, "x" * 5])
+    out = split_text_by_region_size(paragraphs, ["x" * 10, "x" * 300, "x" * 40, "x" * 5])
     assert " ".join(out).split() == " ".join(paragraphs).split()
     assert all(out)
 
 
 def test_fewer_sentences_than_regions_leaves_trailing_regions_empty():
-    assert _split_text_by_region_size([SENTENCE], ["a", "b", "c"]) == [SENTENCE, "", ""]
+    assert split_text_by_region_size([SENTENCE], ["a", "b", "c"]) == [SENTENCE, "", ""]
 
 
 def test_headings_keep_their_place_when_the_page_text_lacks_the_header():
@@ -35,12 +36,12 @@ def test_headings_keep_their_place_when_the_page_text_lacks_the_header():
     body, longer = " ".join([long_sentence] * 2), " ".join([long_sentence] * 4)
     regions = ["THE RUNNING HEADER", "First heading", "x" * 190 + ".", "Second heading", "x" * 370 + "."]
     text = ["पहला शीर्षक", body, "दूसरा शीर्षक", longer]
-    assert _split_text_by_region_size(text, regions) == ["", *text]
+    assert split_text_by_region_size(text, regions) == ["", *text]
 
 
 def test_paragraph_split_across_two_boxes_is_divided_and_not_crammed_into_one():
     sentence = " ".join(["शब्द"] * 80)
-    first, second = _split_text_by_region_size([sentence], ["x" * 200, "x" * 200])
+    first, second = split_text_by_region_size([sentence], ["x" * 200, "x" * 200])
     assert f"{first} {second}" == sentence
     assert 150 < len(first) < 250
 

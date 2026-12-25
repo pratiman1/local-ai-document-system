@@ -122,6 +122,77 @@ def _htmlbox_font(target_lang: str) -> Tuple[str, str, Optional["pymupdf.Archive
     return faces, "urdunastaliq", pymupdf.Archive(str(folder))
 
 
+# MuPDF has the Indian scripts in a regular weight only, so bold text needs a font of its own.
+_BOLD_FONTS = {
+    "hin": "Devanagari", "mar": "Devanagari", "nep": "Devanagari", "san": "Devanagari", "ben": "Bengali",
+    "asm": "Bengali", "tam": "Tamil", "tel": "Telugu", "mal": "Malayalam", "kan": "Kannada", "guj": "Gujarati",
+    "pan": "Gurmukhi", "ori": "Oriya",
+}  # fmt: skip
+_BOLD_FONT_PATHS: Dict[str, Optional[Path]] = {}
+_LATIN_RUN = re.compile(r"[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f0-9 .,:;&'’()/-]*")
+
+
+def _bold_font_file(target_lang: str) -> Optional[Path]:
+    """The bold cut of the font that MuPDF uses for this script, or its sans serif sister. None if not installed."""
+    script = _BOLD_FONTS.get((target_lang or "").strip().lower().split("_")[0].split("-")[0])
+    if not script:
+        return None
+    if script not in _BOLD_FONT_PATHS:
+        folders = [Path(__file__).resolve().parents[1] / "fonts", Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
+        folders += [Path.home() / ".local/share/fonts", Path.home() / "Library/Fonts", Path("/Library/Fonts")]
+        names = [f"Noto{kind}{script}-Bold.ttf" for kind in ("Serif", "Sans")]
+        found = (file for name in names for folder in folders if folder.is_dir() for file in folder.rglob(name))
+        _BOLD_FONT_PATHS[script] = next(found, None)
+    return _BOLD_FONT_PATHS[script]
+
+
+def _bold_font(target_lang: str) -> Tuple[str, str, Optional["pymupdf.Archive"]]:
+    """`(@font-face css, font-family, archive)` for bold text, as `_htmlbox_font` for regular text."""
+    file = _bold_font_file(target_lang)
+    if file is None:
+        return _htmlbox_font(target_lang)
+    face = f"@font-face{{font-family:indicbold;font-weight:bold;src:url({file.name});}}"
+    return face, "indicbold,sans-serif", pymupdf.Archive(str(file.parent))
+
+
+def _bold_markup(text: str, target_lang: str) -> str:
+    """Escaped text in which Latin words keep the bold sans serif that they have in regular Indian text."""
+    if _bold_font_file(target_lang) is None:
+        return html_lib.escape(text)
+    parts, at = [], 0
+    for run in _LATIN_RUN.finditer(text):
+        latin = html_lib.escape(run.group())
+        parts += [html_lib.escape(text[at : run.start()]), f'<span style="font-family:sans-serif">{latin}</span>']
+        at = run.end()
+    return "".join([*parts, html_lib.escape(text[at:])])
+
+
+_HTML_TOKEN = re.compile(r"<[^>]*>|&[#\w]+;|.", re.DOTALL)
+
+
+def with_visible_full_stops(html: str) -> str:
+    """
+    MuPDF draws "।" and "॥" in the font of the letter before them. After a Latin letter, or in a line of digits, that
+    font does not have them, and a gap is printed. An unseen Indian letter before the sign brings the right font back.
+    """
+    if "।" not in html and "॥" not in html:
+        return html
+    letter = next((c for c in html if c.isalpha() and 0x0900 <= ord(c) < 0x0E00), "क")
+    out: List[str] = []
+    after_foreign_letter = True
+    for token in _HTML_TOKEN.findall(html):
+        if token[:2] in ("<p", "<h", "<d"):
+            after_foreign_letter = True
+        elif token in ("।", "॥"):
+            if after_foreign_letter:
+                out.append(f'<span style="font-size:0.01px">{letter}</span>')
+                after_foreign_letter = False
+        elif len(token) == 1 and token.isalpha():
+            after_foreign_letter = not 0x0900 <= ord(token) < 0x0E00
+        out.append(token)
+    return "".join(out)
+
+
 def check_indic_shaping_readiness() -> Dict[str, Any]:
     """
     Runtime readiness check for Indic/Urdu complex-script shaping & font availability.
@@ -213,7 +284,7 @@ def _stamp_htmlbox_with_exact_unicode(
         local_rect = pymupdf.Rect(0.0, 0.0, sp.rect.width, sp.rect.height)
         rc = sp.insert_htmlbox(
             local_rect,
-            html_body,
+            with_visible_full_stops(html_body),
             css=css,
             scale_low=scale_low,
             archive=archive,
@@ -1121,8 +1192,9 @@ def _draw_line_safe(
             b_int = max(0, min(255, int(round(color[2] * 255))))
             weight_css = "bold" if bold else "normal"
 
-            faces, family, archive = _htmlbox_font(target_lang)
-            line_height = NASTALIQ_LINE_HEIGHT if archive else 1.25
+            nastaliq = _htmlbox_font(target_lang)[2] is not None
+            faces, family, archive = _bold_font(target_lang) if bold else _htmlbox_font(target_lang)
+            line_height = NASTALIQ_LINE_HEIGHT if nastaliq else 1.25
 
             pr = page.rect
             if line_bbox and len(line_bbox) >= 4:
@@ -1138,11 +1210,11 @@ def _draw_line_safe(
                 rx1 = pr.x1 - 4.0
                 ry1 = min(pr.y1, baseline_y + font_size * 0.65)
 
-            if archive:  # room for Nastaliq's slope, so a single line is not shrunk
+            if nastaliq:  # room for Nastaliq's slope, so a single line is not shrunk
                 ry1 = min(pr.y1, max(ry1, ry0 + font_size * (NASTALIQ_LINE_HEIGHT + 0.2)))
             if rx1 > rx0 + 2.0 and ry1 > ry0 + 2.0:
                 rect = pymupdf.Rect(rx0, ry0, rx1, ry1)
-                safe_html = f'<div dir="{dir_attr}">{html_lib.escape(text)}</div>'
+                safe_html = f'<div dir="{dir_attr}">{_bold_markup(text, target_lang) if bold else html_lib.escape(text)}</div>'
                 css = (
                     f"{faces}div {{ font-family: {family}; font-size: {font_size:.2f}pt; "
                     f"font-weight: {weight_css}; color: rgb({r_int},{g_int},{b_int}); "
@@ -1159,7 +1231,7 @@ def _draw_line_safe(
                     archive=archive,
                 ):
                     return
-                rc = page.insert_htmlbox(rect, safe_html, css=css, archive=archive)
+                rc = page.insert_htmlbox(rect, with_visible_full_stops(safe_html), css=css, archive=archive)
                 # insert_htmlbox returns (spare_height, scale) where scale > 0 indicates success
                 if isinstance(rc, tuple) and len(rc) >= 2 and float(rc[1]) > 0.0:
                     return
@@ -1278,17 +1350,26 @@ def _render_region_as_html_paragraphs(
     line_h = line_height or (NASTALIQ_LINE_HEIGHT if archive else get_script_line_height(target_lang))
     parts: List[str] = []
     same_paragraphs = bool(source_paragraphs) and len(source_paragraphs or []) == len(paras)
+    are_bold = [bool(p.get("bold", bold)) for p in source_paragraphs or []] if same_paragraphs else [bold] * len(paras)
+    if any(are_bold) and _bold_font_file(target_lang) is not None:
+        faces, bold_family, archive = _bold_font(target_lang)
+    else:
+        bold_family = family
     for i, ptxt in enumerate(paras):
         ind = indents[i] if i < len(indents) else 0.0
         side = float(source_paragraphs[i].get("left_indent_em", 0.0)) * fs if same_paragraphs else 0.0
         right, left = (side, 0.0) if rtl else (0.0, side)
         above = spacing_pt[i] if i else 0.0
         style = f"text-indent:{ind * fs:.2f}pt;margin:{above:.2f}pt {right:.2f}pt 0 {left:.2f}pt;"
+        if are_bold[i]:
+            style += f"font-weight:bold;font-family:{bold_family};"
+        if same_paragraphs and source_paragraphs[i].get("centred"):
+            style += "text-align:center;"
         if align_css == "justify":
             ptxt = with_break_points(ptxt, target_lang, (float(bbox[2]) - float(bbox[0])) / fs)
-        parts.append(f'<p style="{style}">{html_lib.escape(ptxt)}</p>')
+        parts.append(f'<p style="{style}">{_bold_markup(ptxt, target_lang) if are_bold[i] else html_lib.escape(ptxt)}</p>')
     css = (
-        f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:{'bold' if bold else 'normal'};"
+        f"{faces}div{{font-family:{family};font-size:{fs:.2f}pt;font-weight:normal;"
         f"color:rgb({r_i},{g_i},{b_i});text-align:{align_css};line-height:{line_h:.2f};}}"
         "p{padding:0;}"
     )
@@ -1319,7 +1400,7 @@ def _render_region_as_html_paragraphs(
     try:
         rc = page.insert_htmlbox(
             rect,
-            html_body,
+            with_visible_full_stops(html_body),
             css=css,
             scale_low=min_scale,
             archive=archive,
@@ -1424,19 +1505,54 @@ def solve_text_fit_3tier(
     return fit_final
 
 
+def drawn_words(page: pymupdf.Page) -> List[pymupdf.Rect]:
+    """Places of lines whose letters are drawn as shapes. They cannot be read, so they stay in the source language."""
+    return [
+        d["rect"]
+        for d in page.get_drawings()
+        if "f" in d["type"] and len(d["items"]) > 30 and 6.0 <= d["rect"].height <= 40.0 < d["rect"].width
+        and d["rect"].width >= 2.5 * d["rect"].height
+    ]  # fmt: skip
+
+
+def _drawn_title(page: pymupdf.Page) -> Optional[Dict[str, Any]]:
+    """
+    The place and size of a title page whose letters are drawn as shapes: a few filled drawings, one for each line,
+    in the middle of an otherwise empty page.
+    """
+    width, height = page.rect.width, page.rect.height
+    shapes = [d for d in page.get_drawings() if d["rect"].width > 1.0 and d["rect"].height > 1.0]
+    boxes = sorted((pymupdf.Rect(d["rect"]) for d in shapes), key=lambda r: r.y0)
+    if not 1 <= len(boxes) <= 8 or page.get_images() or not all("f" in d["type"] and len(d["items"]) > 8 for d in shapes):
+        return None
+    lines_apart = all(above.y1 <= below.y0 + 2.0 for above, below in zip(boxes, boxes[1:]))
+    like_lines = all(8.0 <= b.height <= 0.1 * height and b.width >= 1.5 * b.height for b in boxes)
+    centred = all(abs((b.x0 + b.x1) / 2 - (boxes[0].x0 + boxes[0].x1) / 2) <= 0.05 * width for b in boxes)
+    if not (lines_apart and like_lines and centred):
+        return None
+    middle, half = (boxes[0].x0 + boxes[0].x1) / 2, min(boxes[0].x0 + boxes[0].x1, 2 * width - boxes[0].x0 - boxes[0].x1) / 2 - 36.0
+    return {
+        "bbox": [middle - half, boxes[0].y0 - 2.0, middle + half, boxes[-1].y1 + 2.0],
+        "font_size": float(sorted(b.height for b in boxes)[len(boxes) // 2]),
+        "alignment": "center",
+    }
+
+
 def ensure_scanned_page_text_region(
     page_layout: Dict[str, Any],
     translated_text: str,
     *,
     target_lang: str = "eng",
     margin_pt: float = 36.0,
+    page: Optional[pymupdf.Page] = None,
 ) -> Optional[str]:
     """
     Handles scanned/image-only PDF pages where PyMuPDF extracted 0 native `text_regions`.
     When `page_layout["text_regions"]` is empty and `translated_text` is non-empty:
       - Removes full-page background scan images (>= 70% of page area) from `graphics`
         so obstacle avoidance does not block 100% of the page.
-      - Synthesizes a clean full-page text region (`p{n}_scan_body`) and returns its `region_id`.
+      - Synthesizes a clean full-page text region (`p{n}_scan_body`) and returns its `region_id`. With `page`,
+        a title that is drawn as shapes gives the region its place and size.
     Returns None if the page already has native text regions or `translated_text` is empty.
     """
     if page_layout.get("text_regions") or not (translated_text or "").strip():
@@ -1474,6 +1590,10 @@ def ensure_scanned_page_text_region(
             "synthetic_scanned_fallback": True,
         }
     ]
+    title = _drawn_title(page) if page is not None else None
+    if title:
+        page_layout["text_regions"][0].update(title)
+        page_layout["graphics"] = [g for g in kept_graphics if g.get("kind") != "vector_graphic"]
     return rid
 
 

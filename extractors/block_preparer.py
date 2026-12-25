@@ -22,6 +22,7 @@ import re
 import pymupdf as fitz
 
 from extractors.pdf_layout_analyzer import PDFLayoutAnalyzer
+from extractors.hidden_text import visible_text
 from extractors.index_pages import read_index_page, without_index_lines
 from extractors.table_cells import TABLE_PLACE, TABLE_ROW, split_table_rows
 from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, JOINED_TYPE, OWN_TEXT
@@ -33,7 +34,7 @@ SIDEBOX_LABELS = {
 
 
 # Raised when saved units can no longer be read as they are, so that they are built again.
-UNIT_FORMAT = 5
+UNIT_FORMAT = 6
 
 
 @dataclass
@@ -292,7 +293,7 @@ class BlockPreparer:
         width = p_rect.width
         height = p_rect.height
 
-        raw_dict = page.get_text("dict")
+        raw_dict = visible_text(page)
         text_blocks = [b for b in raw_dict.get("blocks", []) if b.get("type") == 0]
         index = read_index_page(raw_dict)
         if index:
@@ -422,8 +423,15 @@ class BlockPreparer:
             is_margin_box = False
             if rect.width < 140.0:
                 # Left margin on even pages (x0 < 155) or Right margin on odd pages (x0 > 350)
-                if (rect.x0 < 155.0 and rect.x1 < 165.0) or (rect.x0 > 350.0):
-                    is_margin_box = True
+                in_margin = (rect.x0 < 155.0 and rect.x1 < 165.0) or rect.x0 > 350.0
+                # A short heading is just as narrow, but nothing is printed beside it.
+                is_margin_box = in_margin and any(
+                    other["bbox"][1] < rect.y1 - 2.0
+                    and other["bbox"][3] > rect.y0 + 2.0
+                    and (other["bbox"][0] >= rect.x1 or other["bbox"][2] <= rect.x0)
+                    for other in raw_blocks
+                    if other.get("lines")
+                )
 
             if is_margin_box:
                 sidebox_bodies.append((raw_text, rect, avg_fs, is_bold))

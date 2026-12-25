@@ -36,11 +36,15 @@ def _line_font_size(line: Dict[str, Any], default: float = 11.0) -> float:
     return sum(sizes) / len(sizes) if sizes else default
 
 
-def _line_is_bold(line: Dict[str, Any]) -> bool:
-    for sp in line.get("spans") or []:
-        if sp.get("text") and (int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower()):
-            return True
-    return False
+def is_mostly_bold(lines: Sequence[Dict[str, Any]]) -> bool:
+    """Whether at least half of the letters are bold. One bold word does not make a paragraph bold."""
+    bold = total = 0
+    for sp in (sp for line in lines for sp in line.get("spans") or []):
+        length = len("".join(str(sp.get("text", "")).split()))
+        total += length
+        if int(sp.get("flags", 0)) & 16 or "bold" in str(sp.get("font", "")).lower():
+            bold += length
+    return total > 0 and bold >= 0.5 * total
 
 
 def _join_lines(parts: Sequence[str]) -> str:
@@ -82,7 +86,7 @@ def extract_paragraphs(
             "x1": float(bb[2]),
             "y1": float(bb[3]),
             "size": _line_font_size(ln),
-            "bold": _line_is_bold(ln),
+            "bold": is_mostly_bold([ln]),
         })
     if not infos:
         return []

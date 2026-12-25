@@ -5,10 +5,11 @@ import re
 import pymupdf
 import pytest
 
-from exporters.index_order import collation_key, find_index_pages, match_translations
+from exporters.index_matching import match_index
+from exporters.index_order import collation_key, find_index_pages
 from exporters.universal_exact_exporter import export_exact_pdf_copy
 from extractors.block_preparer import BlockPreparer
-from extractors.index_pages import read_index_page
+from extractors.index_pages import IndexEntry, read_index_page
 
 # English entry, level, Hindi
 ENTRIES = [
@@ -91,14 +92,29 @@ def test_right_to_left_index_starts_in_the_right_hand_column():
     assert boxes["آم"][0].x0 > boxes["ندی"][0].x0
 
 
-def test_index_with_an_entry_nobody_translated_is_reported_and_not_reordered():
+def test_an_entry_nobody_translated_is_reported_and_the_rest_is_sorted():
     pages = _pages()
     pages[0]["translated_text"] = pages[0]["translated_text"].replace(_hindi(ENTRIES[2]) + "\n", "")
 
     result = export_exact_pdf_copy(_index_pdf().tobytes(), translated_pages=pages, target_lang="hin")
 
+    lines = [line for page in (1, 2) for column in _drawn(result, page) for line in column]
+    # Its sub-entries stay with it.
+    assert [line.split(",")[0] for line in lines[-3:]] == ["canal", "उत्तर की", "सूखे वर्षों में"]
+    assert result["unsorted_index_pages"] == []
+    assert "entries of page(s) 1 have no translation" in result["truncation_warning"]
+
+
+def test_an_index_without_translations_keeps_its_order_and_repeats_no_number():
+    pages = _pages()
+    kept = [_hindi(e) for e in ENTRIES[:10] if e[2] not in ("पुल", "दरबार", "बेटी")]
+    pages[0]["translated_text"] = "\n".join(kept)
+
+    result = export_exact_pdf_copy(_index_pdf().tobytes(), translated_pages=pages, target_lang="hin")
+
     assert result["unsorted_index_pages"] == [1, 2]
     assert "index on page(s) 1, 2" in result["truncation_warning"]
+    assert [line for column in _drawn(result, 1) for line in column] == kept
 
 
 def test_letters_above_the_groups_become_letters_of_the_target_language():
@@ -159,10 +175,10 @@ def test_wrong_page_numbers_in_a_translation_are_put_right():
     entries = read_index_page(doc[0].get_text("dict")).entries
     text = "\n".join(_hindi(e) for e in ENTRIES[:10]).replace("29", "92")
 
-    texts, rest = match_translations(entries, f"अनुक्रमणिका\n{text}")
+    match = match_index([(1, e) for e in entries], {1: f"अनुक्रमणिका\n{text}"})
 
-    assert texts[5] == "दरबार, 29"
-    assert rest == "अनुक्रमणिका"
+    assert match.texts[5] == "दरबार, 29"
+    assert match.rest == {1: ["अनुक्रमणिका"]}
 
 
 @pytest.mark.parametrize(
@@ -195,3 +211,125 @@ def test_longer_title_keeps_its_type_size():
         title = out[0].get_pixmap(clip=pymupdf.Rect(0, 55, 432, 95), dpi=72, colorspace="gray")
     ink = [x for x in range(title.width) if any(title.pixel(x, y)[0] < 128 for y in range(title.height))]
     assert max(ink) - min(ink) > 140
+
+
+# English lines as printed, Hindi heading
+WRAPPED = [
+    (["army, 12, 40, 44, 51,", "60, 71"], "सेना"),
+    (["bridge, 7, 9"], "पुल"),
+    (["canals and rivers of the", "north, 18, 55, 61"], "उत्तर की नहरें और नदियाँ"),
+    (["court, 29, 33, 41, 42,", "57, 58"], "दरबार"),
+    (["Delhi, 31, 62"], "दिल्ली"),
+    (["Dhaka, 31, 62"], "ढाका"),
+    (["forest, 50, 52"], "वन"),
+    (["garden, 52, 53, 54, 55,", "56, 59"], "उद्यान"),
+    (["island, 67, 104"], "द्वीप"),
+    (["lamp, 76, 81"], "दीपक"),
+]
+
+
+def _wrapped_pdf(headers=True):
+    """Two pages. The entry "garden" goes on at the top of the second one, below a page header."""
+    printed = [line for lines, _ in WRAPPED for line in lines]
+    cut = printed.index("56, 59")
+    doc = pymupdf.open()
+    for number, lines in enumerate((printed[:cut], printed[cut:])):
+        page = doc.new_page(width=432, height=648)
+        if headers:
+            page.insert_text((54, 70), ["282", "Index"][number], fontsize=9)
+            page.insert_text((200, 70), ["A Book of Towns", "283"][number], fontsize=9)
+        for row, line in enumerate(lines):
+            page.insert_text((54, 90 + 13.1 * row), line, fontsize=9)
+    return doc
+
+
+def _wrapped_text(order=None):
+    """The translation in the printed lines: the first words, then the numbers of each line."""
+    out = []
+    for lines, hindi in WRAPPED:
+        words = hindi.split()
+        if not re.search(r"\d", lines[0]):
+            out.append([" ".join(words[:3]), " ".join(words[3:]) + lines[1][lines[1].index(",") :]])
+        else:
+            out.append([hindi + lines[0][lines[0].index(",") :], *lines[1:]])
+    if order:
+        out = [out[i] for i in order]
+    return out
+
+
+def _sorted_wrapped(blocks, cut):
+    doc = _wrapped_pdf()
+    pages = [
+        {"page_number": 1, "translated_text": "\n".join(line for b in blocks[:cut] for line in b)},
+        {"page_number": 2, "translated_text": "\n".join(line for b in blocks[cut:] for line in b)},
+    ]
+    result = export_exact_pdf_copy(doc.tobytes(), translated_pages=pages, target_lang="hin")
+    lines = [line for page in (1, 2) for column in _drawn(result, page) for line in column]
+    return result, lines
+
+
+@pytest.mark.parametrize("order", [None, [1, 0, 3, 2, 7, 5, 4, 6, 9, 8]])
+def test_wrapped_and_moved_lines_find_their_entries(order):
+    result, lines = _sorted_wrapped(_wrapped_text(order), 8)
+
+    expected = [hindi + ", " + ", ".join(re.findall(r"\d+", " ".join(printed))) for printed, hindi in WRAPPED]
+    assert sorted(lines) == sorted(expected)
+    assert lines[0].startswith("उत्तर की नहरें")
+    assert result["unsorted_index_pages"] == []
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        text = "\n".join(page.get_text() for page in out)
+    assert text.count("104") == 1 and text.count("71") == 1
+    assert "282" in text and "283" in text
+
+
+def test_index_keeps_the_line_distance_of_the_print():
+    result, _ = _sorted_wrapped(_wrapped_text(), 8)
+
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        lines = sorted({round(w[3]) for w in out[0].get_text("words") if w[1] > 78})
+    steps = [b - a for a, b in zip(lines, lines[1:])]
+    assert 12 <= sorted(steps)[len(steps) // 2] <= 14
+
+
+@pytest.mark.parametrize("gap", [16, 17.5, 24])
+def test_a_header_close_to_the_entries_is_no_entry(gap):
+    doc = _wrapped_pdf(headers=False)
+    page = doc[0]
+    page.insert_text((54, 90 - gap), "Index", fontsize=10)
+    page.insert_text((250, 90 - gap), "283", fontsize=10)
+
+    assert read_index_page(page.get_text("dict")).entries[0].text.startswith("army, 12")
+
+
+def test_page_headers_are_no_entries():
+    entries = [e.text for page in find_index_pages(_wrapped_pdf()).values() for e in page.entries]
+
+    assert not any("Towns" in e or e in ("282", "283", "Index") for e in entries)
+
+
+def test_same_page_numbers_that_nothing_tells_apart_are_reported():
+    blocks = _wrapped_text([1, 0, 3, 2, 7, 5, 4, 6, 9, 8])
+    blocks = [["राजधानी, 31, 62"] if b[0].startswith("दिल्ली") else ["पुराना नगर, 31, 62"] if b[0].startswith("ढाका") else b for b in blocks]
+
+    result, _ = _sorted_wrapped(blocks, 8)
+
+    assert "may be exchanged" in result["truncation_warning"]
+
+
+def test_entry_whose_two_lines_were_translated_far_apart_is_whole_again():
+    def entry(*lines):
+        text = " ".join(lines)
+        return IndexEntry(**{**{f: getattr(sample, f) for f in sample.__dataclass_fields__}, "text": text,
+                             "lines": list(lines)})  # fmt: skip
+
+    sample = read_index_page(_wrapped_pdf(headers=False)[0].get_text("dict")).entries[0]
+    entries = [entry("canal, 7, 9."), entry("lamp makers and the keepers of the", "towers, 65."), entry("river, 12, 40.")]
+    text = "नहर, 7, 9।\nदीपक बनाने वाले और रखवाले\nनदी, 12, 40।\nमीनार, 65।"
+    match = match_index([(1, e) for e in entries], {1: text})
+    assert match.texts == ["नहर, 7, 9।", "दीपक बनाने वाले और रखवाले मीनार, 65।", "नदी, 12, 40।"]
+    assert match.rest[1] == []
+
+
+def test_letter_above_the_entries_is_not_taken_for_the_title():
+    entries = [(9, IndexEntry("Canal, 7", lines=["Canal, 7"]))]
+    assert match_index(entries, {9: "सूचकांक\nए.\nनहर, 7"}).rest == {9: ["सूचकांक"]}

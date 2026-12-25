@@ -48,18 +48,33 @@ from exporters.image_text_translator import (
     translate_image_bytes,
 )
 from exporters.layout_math import (
+    drawn_words,
     ensure_scanned_page_text_region,
     finalize_pdf_bytes_compact,
     is_rtl_language,
     reconstruct_pdf_deterministic,
 )
-from exporters.book_navigation import language_tag, match_titles_to_headings, restore_navigation, translated_outline
+from exporters.book_navigation import (
+    fill_known_titles,
+    language_tag,
+    match_titles_to_headings,
+    restore_navigation,
+    translated_outline,
+)
 from exporters.index_order import sort_index
-from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
+from exporters.page_openings import restore_page_openings
+from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows
+from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.book_glossary import unify_terms
-from translation.script_guard import _TARGET_SCRIPT_RANGES, _in_ranges, _norm_lang
+from translation.script_guard import (
+    _TARGET_SCRIPT_RANGES,
+    _in_ranges,
+    _norm_lang,
+    without_model_notes,
+    words_in_foreign_letters,
+)
 from translation.batch_optimizer import (
     TranslationMemoryCache,
     compute_tm_key,
@@ -1088,8 +1103,21 @@ def _header_translation(translations: Dict[str, str], source: str) -> str:
 
 def _is_contents_page(page_layout: Dict[str, Any]) -> bool:
     """Many lines that end with a page number. Their titles look like headers, but none of them is one."""
-    lines = [ln.strip() for r in page_layout.get("text_regions", []) for ln in str(r.get("text") or "").splitlines()]
-    return sum(1 for ln in lines if re.search(r"(?:^|\D[\s.…])\d{1,4}$", ln)) >= 5
+    regions = page_layout.get("text_regions", [])
+    titled, alone = 0, []
+    for region in regions:
+        for line in (ln.strip() for ln in str(region.get("text") or "").splitlines()):
+            if re.fullmatch(r"\d{1,4}", line):
+                alone.append((region["bbox"][1], int(line), region["bbox"][0]))
+            elif re.search(r"[\s.…]\d{1,4}$", line) and any(c.isalpha() for c in line):
+                titled += 1
+    if titled >= 5:
+        return True
+    # Page numbers in a column of their own rise and stand right of the titles. The figures of a table do not.
+    left = sorted(r["bbox"][0] for r in regions if any(c.isalpha() for c in str(r.get("text") or "")))
+    beside = [number for _, number, x in sorted(alone, key=lambda a: a[0]) if left and x > left[len(left) // 2] + 40.0]
+    rising = all(a <= b for a, b in zip(beside, beside[1:]))
+    return titled + len(beside) >= 5 and rising
 
 
 def _fits_header(
@@ -1103,6 +1131,33 @@ def _fits_header(
     scale = sum(len(ln) for block in blocks for ln in block) / max(1, source_length)
     first_title = str(min(titles, key=lambda r: (r["bbox"][1], r["bbox"][0]))["text"]).splitlines()[0]
     return abs(len(line) - scale * len(_header_text(header))) < abs(len(line) - scale * len(first_title))
+
+
+# Title pages stand among the first pages of a book.
+_FRONT_PAGES = 10
+# How much better a page must fit without a line that is not worded like its header.
+_CLEARLY_WITHOUT = 1.5
+
+
+def _fits_without(
+    blocks: List[List[str]],
+    at: int,
+    regions: Sequence[Dict[str, Any]],
+    running_headers: Dict[str, str],
+    clearly_by: float = 0.0,
+) -> bool:
+    """
+    Whether a line is no text of the regions of a page: the first line of its first block, or the last one of its
+    last block. Page text is mostly saved without headers.
+    """
+    body = [
+        r for r in regions if str(r["region_id"]) not in running_headers and any(c.isalpha() for c in str(r.get("text") or ""))
+    ]
+    if not body:
+        return True
+    rest = [list(block) for block in blocks]
+    rest[at].pop(-1 if at == -1 else 0)
+    return align_with_regions([b for b in rest if b], body)[1] <= align_with_regions(blocks, body)[1] - clearly_by
 
 
 def _likeness(a: str, b: str) -> float:
@@ -1157,14 +1212,43 @@ def _learn_header_translations(
     return learned
 
 
+def _goes_on_after(text: str, page_text: str) -> bool:
+    """Dots that the saved text has inside, such as in a list of dates, do not mean that a region was cut off."""
+    end = " ".join(text.split())[-20:]
+    return end.endswith(("...", "…")) and end in page_text and not page_text.endswith(end)
+
+
 def _text_blocks(page_text: str, page_layout: Dict[str, Any]) -> List[List[str]]:
     """The paragraphs of a translated page as lines, without lines that only repeat a printed page number."""
-    markers = {str(r["text"]).strip() for r in page_layout.get("text_regions", []) if _is_page_marker(r)}
+    # A translation may write the "1" above a chapter title as "1.".
+    markers = {str(r["text"]).strip().rstrip(".") for r in page_layout.get("text_regions", []) if _is_page_marker(r)}
     blocks = [
-        [line.strip() for line in block.splitlines() if line.strip() and line.strip() not in markers]
+        [line.strip() for line in block.splitlines() if line.strip() and line.strip().rstrip(".") not in markers]
         for block in page_text.split("\n\n")
     ]
-    return [block for block in blocks if block]
+    return _without_text_above_the_chapter_number([block for block in blocks if block], page_text, page_layout)
+
+
+def _without_text_above_the_chapter_number(
+    blocks: List[List[str]], page_text: str, page_layout: Dict[str, Any]
+) -> List[List[str]]:
+    """A chapter page starts with its number. A header that the translation puts above it is not on the page."""
+    regions = [r for r in page_layout.get("text_regions", []) if str(r.get("text") or "").strip()]
+    top = min(regions, key=lambda r: r["bbox"][1], default={})
+    sizes = sorted(float(r.get("font_size") or 11.0) for r in regions)
+    in_large_type = bool(sizes) and float(top.get("font_size") or 11.0) >= 1.3 * sizes[len(sizes) // 2]
+    first = str(top.get("text") or "").strip().rstrip(".") if in_large_type else ""
+    lines = [line.strip().rstrip(".") for line in page_text.splitlines() if line.strip()]
+    if not first.isdigit() or first not in lines[1:4]:
+        return blocks
+    above = lines[: lines.index(first)]
+    rest = [list(block) for block in blocks]
+    for line in above:
+        if len(line) > 80 or not rest or rest[0][0].rstrip(".") != line:
+            return blocks
+        rest[0].pop(0)
+        rest = [block for block in rest if block]
+    return rest
 
 
 def _without_printed_numbers(
@@ -1188,6 +1272,17 @@ def _without_printed_numbers(
             blocks[at].pop(at)
             blocks = [block for block in blocks if block]
     return blocks
+
+
+def _line_beside_page_number(page_text: str, regions: Sequence[Dict[str, Any]]) -> str:
+    """The short line that the saved text has directly above the printed page number: the running header."""
+    top = min((float(r["bbox"][1]) for r in regions), default=0.0)
+    numbers = {str(r["text"]).strip() for r in regions if _is_page_marker(r) and r["bbox"][1] <= top + 5.0}
+    lines = [line.strip() for line in page_text.splitlines() if line.strip()]
+    for line, below in zip(lines, lines[1:]):
+        if below in numbers and len(line) <= 80 and line[-1] not in ".!?।॥۔:,;":
+            return line
+    return ""
 
 
 def _share_page_text(
@@ -1219,6 +1314,32 @@ def _share_page_text(
         known = _header_translation(header_translations, source)
         learned = _header_translation(learned_headers, source)
         at = 0 if running_headers[rid] == "top" else -1
+        wording = known or learned
+        if wording and running_headers[rid] == "top":
+            # Lines that were given back to the top of the page stand above a header that was saved with its text.
+            # It may be saved in other words than on most pages.
+            same_source = any(
+                r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
+            )
+            alike = [
+                _likeness(_without_page_number(block[0], source), wording) if len(block) == 1 or not i else 0.0
+                for i, block in enumerate(blocks)
+            ]
+            beside_number = _line_beside_page_number(page_text, regions)
+            i = next((i for i, block in enumerate(blocks[:4]) if block[0] == beside_number), None)
+            if i and len(blocks[i]) > 1:
+                # Saved without an empty line below the page number: the header holds the heading in its block.
+                blocks = [*blocks[:i], blocks[i][:1], blocks[i][1:], *blocks[i + 1 :]]
+                alike.insert(i, 0.0)
+            printed_beside_number = i is not None
+            if i is None:
+                i = max(range(len(alike)), key=alike.__getitem__, default=0)
+            if i and not same_source and (
+                printed_beside_number
+                or alike[i] >= 0.8 and i < 3
+                or alike[i] >= 0.4 and _fits_without(blocks, i, regions, running_headers, _CLEARLY_WITHOUT)
+            ):
+                blocks = [*blocks[:i], *blocks[i + 1 :]]
         line = _header_line(blocks, running_headers[rid], source) if blocks else ""
         if line and _translation_key(line) == _translation_key(source):
             # The header was left untranslated in the page text: it is dropped, not drawn as a body paragraph.
@@ -1232,8 +1353,19 @@ def _share_page_text(
             is_header = bool(line) and _likeness(_without_page_number(line, source), learned) >= 0.5
         else:
             is_header = bool(line) and (not _is_contents_page(page_layout) or _fits_header(line, reg, regions, blocks))
+        if line and not is_header and wording and not any(TABLE_ROW in r for r in regions):
+            is_header = _likeness(_without_page_number(line, source), wording) >= 0.25 and _fits_without(
+                blocks, at, regions, running_headers, _CLEARLY_WITHOUT
+            )
+        # The title "Index" below the header "Index" is often translated only once.
+        twice = any(
+            r is not reg and _translation_key(str(r.get("text") or "")) == _translation_key(source) for r in regions
+        )
+        if is_header and not known and not twice and not any(TABLE_ROW in r for r in regions):
+            is_header = _fits_without(blocks, at, regions, running_headers)
         if is_header:
-            blocks[at].pop(at)
+            if not twice or sum(line in block for block in blocks) > 1:
+                blocks[at].pop(at)
             blocks = [block for block in blocks if block]
             known = known or learned or _without_page_number(line, source)
         translation = known or learned
@@ -1248,77 +1380,15 @@ def _share_page_text(
     rows: Dict[int, List[Dict[str, Any]]] = {}
     for reg in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], r["bbox"][0])):
         rows.setdefault(reg[TABLE_ROW], []).append(reg)
-    table_shares, blocks = _share_table_rows(blocks, list(rows.values()))
+    table_shares, blocks = share_table_rows(blocks, list(rows.values()))
     shares.update(table_shares)
     body = [r for r in body if str(r["region_id"]) not in table_shares]
 
     # Regions without a single letter (equation rules, bare numbers) get no share, so no prose is stamped
     # on top of the lines around them.
     body = [r for r in body if any(c.isalpha() for c in str(r.get("text") or ""))] or body
-    paragraphs = ["\n".join(block) for block in blocks]
-    # Older translations hold a table row as one paragraph, so its cells first share a part and then divide it.
-    # Cells without letters stay as printed, so their numbers are taken out of that part.
-    units: List[List[Dict[str, Any]]] = []
-    for reg in body:
-        if TABLE_ROW in reg and units and units[-1][0].get(TABLE_ROW) == reg[TABLE_ROW]:
-            units[-1].append(reg)
-        else:
-            units.append([reg])
-    sizes = [" ".join(str(r.get("text") or "") for r in unit) for unit in units]
-    for unit, text in zip(units, _split_text_by_region_size(paragraphs, sizes)):
-        parts = [text]
-        if TABLE_ROW in unit[0]:
-            printed = Counter(
-                str(r.get("text") or "").strip() for r in rows[unit[0][TABLE_ROW]] if all(r is not cell for cell in unit)
-            )
-            words = []
-            for word in text.split():
-                if printed[word] > 0:
-                    printed[word] -= 1
-                else:
-                    words.append(word)
-            parts = _divide_words(words, [len(str(r.get("text") or "")) for r in unit])
-        for region, part in zip(unit, parts):
-            shares[str(region["region_id"])] = part
+    shares.update(share_among_regions(blocks, body, list(rows.values())))
     return shares
-
-
-def _divide_words(words: List[str], sizes: Sequence[int]) -> List[str]:
-    """Deals the words out in order, in proportion to the sizes."""
-    parts: List[List[str]] = [[] for _ in sizes]
-    ends = [sum(sizes[: i + 1]) / max(1, sum(sizes)) for i in range(len(sizes))]
-    length, done = sum(len(w) for w in words), 0
-    for word in words:
-        middle = (done + len(word) / 2) / max(1, length)
-        parts[next((i for i, end in enumerate(ends) if middle <= end), len(sizes) - 1)].append(word)
-        done += len(word)
-    return [" ".join(part) for part in parts]
-
-
-def _share_table_rows(
-    blocks: List[List[str]], rows: List[List[Dict[str, Any]]]
-) -> Tuple[Dict[str, str], List[List[str]]]:
-    """
-    Puts each cell of the page text into its own cell of the page, and returns the text that is left. If the
-    rows do not match, for example after an edit, the cells go back into the text as ordinary pieces.
-    """
-
-    def split(line: str) -> List[str]:
-        return [cell.strip() for cell in line.split(CELL_SEPARATOR.strip())]
-
-    if not rows:
-        return {}, blocks
-    text_rows = [split(line) for block in blocks for line in block if CELL_SEPARATOR in line]
-    if [len(row) for row in text_rows] != [len(row) for row in rows]:
-        return {}, [[" ".join(split(line)) if CELL_SEPARATOR in line else line for line in block] for block in blocks]
-    shares = {
-        # Numbers stay as printed.
-        str(region["region_id"]): cell if any(c.isalpha() for c in str(region.get("text") or "")) else ""
-        for row, text_row in zip(rows, text_rows)
-        for region, cell in zip(row, text_row)
-    }
-    left = [[line for line in block if CELL_SEPARATOR not in line] for block in blocks]
-    return shares, [block for block in left if block]
 
 
 def _script_letters(text: str, target_lang: str) -> int:
@@ -1346,101 +1416,6 @@ def find_pages_missing_text(
             if expected - drawn > max(20, expected * 0.05):
                 missing.append(page_number)
     return missing
-
-
-# What it costs to end a region's text at each kind of place, on the scale of the length cost below.
-_PARAGRAPH_END, _LINE_END, _SENTENCE_END, _CLAUSE_END, _WORD_END = 0.0, 0.5, 4.0, 7.0, 10.0
-_EMPTY_REGION_COST, _EMPTY_REGION_COST_PER_CHAR = 6.0, 0.05
-# For a full stop at the end of a heading, or none at the end of a paragraph: the texts do not belong together.
-_ENDING_MISMATCH_COST = 3.0
-_SENTENCE_MARKS = ".!?।॥۔"
-# Spread of translated length around its expected length per character (Gale and Church, 1993).
-_LENGTH_VARIANCE = 6.8
-
-
-def _cut_points(paragraphs: Sequence[str]) -> List[Tuple[str, float]]:
-    """The text in pieces that may go to different regions, each with the cost of cutting after it."""
-    pieces: List[Tuple[str, float]] = []
-    for paragraph in paragraphs:
-        for line in (ln.strip() for ln in paragraph.splitlines()):
-            if not line:
-                continue
-            for sentence in (s for s in re.split(r"(?<=[.!?।॥۔])\s+", line) if s):
-                for clause in (c for c in re.split(r"(?<=[,;:،؛])\s+", sentence) if c):
-                    piece = ""
-                    for word in clause.split():
-                        if len(piece) >= 40:
-                            pieces.append((piece, _WORD_END))
-                            piece = ""
-                        piece = f"{piece} {word}".strip()
-                    pieces.append((piece, _CLAUSE_END))
-                pieces[-1] = (pieces[-1][0], _SENTENCE_END)
-            pieces[-1] = (pieces[-1][0], _LINE_END)
-        if pieces:
-            pieces[-1] = (pieces[-1][0], _PARAGRAPH_END)
-    return pieces
-
-
-def _split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequence[str]) -> List[str]:
-    """
-    Shares translated page text across regions in reading order. Each region gets about as much text as its
-    source text needs, and a cut falls between paragraphs where possible, then between sentences. A region is
-    left empty ("") when no text of a fitting length exists for it, such as a heading missing from the page text.
-    """
-    pieces = _cut_points(paragraphs)
-    count, total = len(region_sources), len(pieces)
-    if not count or not total:
-        return [""] * count
-    ends = [0]
-    for piece, _ in pieces:
-        ends.append(ends[-1] + len(piece) + 1)
-    weights = [max(1, len(t.strip())) for t in region_sources]
-    scale = ends[-1] / float(sum(weights))
-
-    ends_sentence = [piece.rstrip("\"'”’)»")[-1:] in tuple(_SENTENCE_MARKS) for piece, _ in pieces]
-
-    # best[i]: lowest cost of placing the first i pieces into the regions seen so far.
-    best = [0.0] + [float("inf")] * total
-    choices: List[List[int]] = []
-    for r_idx, weight in enumerate(weights):
-        expected = weight * scale
-        source_ends_sentence = region_sources[r_idx].rstrip(" \n\"'”’)»")[-1:] in tuple(_SENTENCE_MARKS)
-        nxt = [float("inf")] * (total + 1)
-        came_from = [0] * (total + 1)
-        for start, cost_so_far in enumerate(best):
-            if cost_so_far == float("inf"):
-                continue
-            for end in range(start, total + 1):
-                length = ends[end] - ends[start]
-                if end == start:
-                    cost = cost_so_far + _EMPTY_REGION_COST + _EMPTY_REGION_COST_PER_CHAR * expected
-                    if cost <= nxt[end] + 1e-9:  # on a tie the later region stays empty
-                        nxt[end], came_from[end] = cost, start
-                    continue
-                cost = (length - expected) ** 2 / (_LENGTH_VARIANCE * (length + expected) / 2.0)
-                if length > expected and cost > 400.0 and end > start + 1 and r_idx < count - 1:
-                    break
-                cost += cost_so_far
-                if end < total:
-                    cost += pieces[end - 1][1]
-                if ends_sentence[end - 1] != source_ends_sentence:
-                    cost += _ENDING_MISMATCH_COST
-                if cost < nxt[end]:
-                    nxt[end], came_from[end] = cost, start
-        best = nxt
-        choices.append(came_from)
-
-    out: List[str] = []
-    end = total
-    for came_from in reversed(choices):
-        start = came_from[end]
-        text = ""
-        for i in range(start, end):
-            joint = "" if i == start else ("\n" if pieces[i - 1][1] <= _LINE_END else " ")
-            text += joint + pieces[i][0]
-        out.append(text)
-        end = start
-    return out[::-1]
 
 
 # ------------------------------------------------------------------
@@ -1481,7 +1456,7 @@ def export_exact_pdf_copy(
 
     text_by_page: Dict[int, str] = {}
     preseeded_unit_map: Dict[str, str] = {}
-    from translation.quality_checker import looks_truncated as _looks_trunc_exp
+    from translation.quality_checker import looks_truncated as _looks_trunc_exp, without_added_ellipsis
     from translation.script_guard import is_target_script_clean as _is_tgt_clean_exp
 
     for idx, p in enumerate(translated_pages or []):
@@ -1490,6 +1465,8 @@ def export_exact_pdf_copy(
             p.get("translated_text") or p.get("edited_text") or p.get("text") or ""
         ).strip()
         page_sr_txt = str(p.get("original_text") or p.get("source_text") or "").strip()
+        if page_sr_txt:
+            page_tr_txt = without_added_ellipsis(page_tr_txt, page_sr_txt)
         page_is_trunc = _looks_trunc_exp(page_tr_txt, page_sr_txt or None)
         text_by_page[pn] = page_tr_txt
         raw_p_units = p.get("units") or p.get("translated_blocks") or []
@@ -1655,7 +1632,9 @@ def export_exact_pdf_copy(
                 and bool(text_by_page.get(p_num, "").strip())
             ):
                 page_txt = text_by_page.get(p_num, "")
-                ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang)
+                with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as drawn_doc:
+                    drawn_page = drawn_doc[int(pl["page_number"]) - 1]
+                    ensure_scanned_page_text_region(pl, page_txt, target_lang=target_lang, page=drawn_page)
             # If has_embedded_photo and 0 OCR blocks: leave photo 100% intact (never paint a white box over it!)
 
     # Build 1-to-1 region translation map
@@ -1676,6 +1655,63 @@ def export_exact_pdf_copy(
         )
 
     unsorted_index_pages: List[int] = []
+    text_notes: List[str] = []
+    if source_lang != target_lang and text_by_page:
+        layout_text = {
+            int(pl["page_number"]): " ".join(str(r.get("text") or "") for r in pl.get("text_regions", []))
+            for pl in page_layouts
+        }
+        with_notes = []
+        for number, text in sorted(text_by_page.items()):
+            cleaned = without_model_notes(layout_text[number], text) if number in layout_text else text
+            if cleaned != text:
+                text_by_page[number] = cleaned
+                with_notes.append(str(number))
+        if with_notes:
+            text_notes.append(
+                f"Page(s) {', '.join(with_notes)} held notes of the translation program in brackets. They were left "
+                "out. Please read the sentences around them."
+            )
+        foreign = {
+            number: words_in_foreign_letters(layout_text[number], text, target_lang)
+            for number, text in sorted(text_by_page.items())
+            if number in layout_text
+        }
+        listed = [f"{number} ({', '.join(words[:3])})" for number, words in foreign.items() if words]
+        if listed:
+            text_notes.append(
+                f"Words in the letters of another language stand on page(s) {'; '.join(listed)}. Please correct them."
+            )
+    # Later steps move sentences between the pages.
+    saved_text = {number: " ".join(text.split()) for number, text in text_by_page.items()}
+    index_terms: List[Tuple[str, str]] = []
+    if source_lang != target_lang:
+        with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as front_doc:
+            drawn = [
+                n + 1
+                for n in range(min(_FRONT_PAGES, front_doc.page_count))
+                if front_doc[n].get_text().strip() and len(drawn_words(front_doc[n])) >= 2
+            ]
+        if drawn:
+            text_notes.append(
+                f"Page(s) {', '.join(map(str, drawn))} have words that are drawn as shapes, perhaps the title of the "
+                "book. They stay in the source language."
+            )
+    # Pages with units got the parts of their joined paragraphs when they were translated.
+    if source_lang != target_lang and text_by_page and not any(p.get("units") for p in translated_pages or []):
+        drafts, by_editor = {}, []
+        for idx, p in enumerate(translated_pages or []):
+            number = int(p.get("page_number", idx + 1))
+            drafts[number] = str(p.get("initial_translated_text") or "")
+            if p.get("is_human_locked") or p.get("edited_text"):
+                by_editor.append(number)
+        with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as joined_doc:
+            _, from_draft = restore_page_openings(joined_doc, text_by_page, drafts, by_editor)
+        if from_draft:
+            text_notes.append(
+                f"The first lines of page(s) {', '.join(map(str, from_draft))} were missing and come from the first "
+                "translation. Please read them."
+            )
     if source_lang != target_lang and (text_by_page or translate_texts_fn is not None):
         with pymupdf.open(stream=working_pdf_bytes, filetype="pdf") as index_doc:
             sorted_index = sort_index(
@@ -1686,6 +1722,17 @@ def export_exact_pdf_copy(
                 translate=_translate_titles if translate_texts_fn is not None else None,
             )
         unsorted_index_pages = sorted_index.unsorted_pages
+        index_terms = sorted_index.terms
+        if sorted_index.untranslated_pages:
+            text_notes.append(
+                f"Some index entries of page(s) {', '.join(map(str, sorted_index.untranslated_pages))} have no "
+                "translation and stand in the source language."
+            )
+        if sorted_index.doubtful_pages:
+            text_notes.append(
+                f"Index entries of page(s) {', '.join(map(str, sorted_index.doubtful_pages))} that share their page "
+                "numbers may be exchanged. Please check them."
+            )
         region_map.update(sorted_index.texts)
         page_layouts = [
             {**pl, "text_regions": sorted_index.regions.get(int(pl["page_number"]), pl.get("text_regions", []))}
@@ -1841,6 +1888,9 @@ def export_exact_pdf_copy(
                 if title and not region_map.get(rid, "").strip():
                     region_map[rid] = title
 
+    if source_lang != target_lang:
+        fill_known_titles(page_layouts, region_map, _is_contents_page, index_terms)
+
     # Page numbers and list markers need no translation, and their boxes are often too narrow to redraw
     # them in, so they are left exactly as printed.
     for pl in page_layouts:
@@ -1870,6 +1920,8 @@ def export_exact_pdf_copy(
         pn_tp = int(p_tp.get("page_number", idx_tp + 1))
         tr_tp = str(p_tp.get("translated_text") or p_tp.get("edited_text") or p.get("text") or "").strip()
         sr_tp = str(p_tp.get("original_text") or p_tp.get("source_text") or "").strip()
+        if sr_tp:
+            tr_tp = without_added_ellipsis(tr_tp, sr_tp)
         if _looks_trunc_exp(tr_tp, sr_tp or None):
             truncated_page_nums.add(pn_tp)
 
@@ -1878,6 +1930,7 @@ def export_exact_pdf_copy(
         regs_pl = pl_chk.get("text_regions") or []
         if not regs_pl or pn_pl in already_translated_photo_pages:
             continue
+        saved = saved_text.get(pn_pl, "")
         src_pl_parts: List[str] = []
         fin_pl_parts: List[str] = []
         for r_chk in regs_pl:
@@ -1888,10 +1941,12 @@ def export_exact_pdf_copy(
                 src_pl_parts.append(r_src)
             if r_fin:
                 fin_pl_parts.append(r_fin)
-            if r_fin.endswith((" …", "...", "…")) and _looks_trunc_exp(r_fin, r_src or None):
+            if r_fin.endswith(("...", "…")) and not _goes_on_after(r_fin, saved) and _looks_trunc_exp(r_fin, r_src or None):
                 truncated_page_nums.add(pn_pl)
         src_pl_joined = "\n\n".join(src_pl_parts)
         fin_pl_joined = "\n\n".join(fin_pl_parts)
+        if _goes_on_after(fin_pl_joined, saved):
+            fin_pl_joined = fin_pl_joined.rstrip(".… ")
         if src_pl_joined and _looks_trunc_exp(fin_pl_joined, src_pl_joined):
             truncated_page_nums.add(pn_pl)
 
@@ -2027,8 +2082,11 @@ def export_exact_pdf_copy(
         pg_csv = ", ".join(str(p) for p in unsorted_index_pages)
         truncation_warning = (
             f"{truncation_warning} ⚠️ The index on page(s) {pg_csv} is still in the order of the source language, "
-            "because some of its entries have no translation or do not fit."
+            "because too many of its entries have no translation or they do not fit."
         ).strip()
+
+    for note in text_notes:
+        truncation_warning = f"{truncation_warning} ⚠️ {note}".strip()
 
     from translation.script_guard import audit_pdf_target_script
 

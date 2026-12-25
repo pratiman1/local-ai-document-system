@@ -10,13 +10,14 @@ from __future__ import annotations
 import io
 import re
 import zipfile
-from html import escape
+from html import escape, unescape
 from typing import Dict, List, Optional, Tuple
 
 import pymupdf
 from lxml import etree
 
 from exporters.book_navigation import language_tag
+from exporters.layout_math import _stamp_htmlbox_with_exact_unicode
 from exporters.print_ready import embed_standard_fonts
 from services.edition_store import Edition, isbn_digits
 
@@ -94,11 +95,25 @@ def _draw_copyright_page(page: pymupdf.Page, edition: Edition, language: str) ->
     html = _copyright_page_html(edition, language)
     side, end = page.rect.width * 0.14, page.rect.height * 0.12
     box = pymupdf.Rect(side, end, page.rect.width - side, page.rect.height - end)
+    groups = re.findall(r"<p>.*?</p>", html, re.DOTALL)
+    heights = []
     with pymupdf.open() as trial:
-        spare, _ = trial.new_page(width=page.rect.width, height=page.rect.height).insert_htmlbox(box, html, css=css)
+        for group in groups:
+            sheet = trial.new_page(width=page.rect.width, height=page.rect.height)
+            spare, _ = sheet.insert_htmlbox(box, group, css=css)
+            heights.append(box.height - max(0.0, spare) + 1.0)
     # It stands at the foot of the page, as in most books.
-    box.y0 += max(0.0, spare - 2)
-    page.insert_htmlbox(box, html, css=css)
+    top = max(box.y0, box.y1 - sum(heights))
+    fit = min(1.0, box.height / max(1.0, sum(heights)))
+    for group, height in zip(groups, heights):
+        place = pymupdf.Rect(box.x0, top, box.x1, top + height * fit)
+        top = place.y1
+        plain = unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br/>", "\n", group)))
+        # Indian and Arabic letters are drawn as on the other pages, so that the title can be searched and copied.
+        if not any(ord(c) > 0x24F and c.isalpha() for c in plain) or not _stamp_htmlbox_with_exact_unicode(
+            page, place, group, css, plain, scale_low=0.3, target_lang=language
+        ):
+            page.insert_htmlbox(place, group, css=css)
 
 
 def _labels_with_leaf(doc: pymupdf.Document, position: int) -> List[Dict]:

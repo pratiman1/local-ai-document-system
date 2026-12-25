@@ -172,3 +172,62 @@ NOT_TABLES = {
 def test_other_pages_are_no_tables(kind, height, tmp_path):
     rows, columns = NOT_TABLES[kind]
     assert _table_cells(_units(_page(rows, columns, height=height), tmp_path)) == []
+
+
+def test_table_with_serial_numbers_and_wrapped_labels_is_found(tmp_path):
+    rows = [["No.", "Town", "Trade", "River"]]
+    rows += [[str(i + 1), name, trade, river] for i, (name, trade, river) in enumerate(zip(NAMES, TRADES, RIVERS))]
+    doc = _page(rows, [(60, "left"), (90, "left"), (200, "left"), (310, "left")])
+    cells = _table_cells(_units(doc, tmp_path))
+    assert cells[:4] == rows[0] and cells[4:8] == rows[1]
+
+
+@pytest.mark.parametrize("own_block", [False, True])
+def test_label_in_two_lines_is_one_cell(own_block):
+    def line(text, x, y):
+        return {"bbox": (x, y, x + 5 * len(text), y + 10), "spans": [{"text": text}]}
+
+    lines = []
+    for i, (name, trade) in enumerate(zip(NAMES, TRADES)):
+        lines += [line(name, 60, 100 + 30 * i), line(trade, 200, 100 + 30 * i)]
+    label = line("and around", 60, 111)
+    blocks = [{"type": 0, "bbox": (60, 100, 260, 270), "lines": lines if own_block else [*lines, label]}]
+    if own_block:
+        blocks.append({"type": 0, "bbox": label["bbox"], "lines": [label]})
+    cells = [" ".join(ln["spans"][0]["text"] for ln in b["lines"]) for b in split_table_rows(blocks) if TABLE_ROW in b]
+    assert cells[:4] == ["Delhi and around", "Paper", "Agra", "Marble"]
+    assert len(cells) == 2 * len(NAMES)
+
+
+def test_page_header_above_a_table_is_no_row(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page(width=460, height=640)
+    page.insert_text((70, 80), "Towns of the Province", fontsize=9)
+    page.insert_text((230, 80), "217", fontsize=9)
+    for i, (name, trade, _) in enumerate(TOWNS):
+        page.insert_text((70, 110 + 16 * i), name, fontsize=9)
+        page.insert_text((230, 110 + 16 * i), trade, fontsize=9)
+    page.insert_textbox(pymupdf.Rect(60, 260, 400, 320), AFTER, fontsize=11)
+    assert _table_cells(_units(doc, tmp_path))[:4] == ["Town", "Trade", "Delhi", "Paper"]
+
+
+def test_figures_beside_the_second_line_of_a_label_belong_to_the_same_row():
+    def row_block(y, *cells):
+        lines = [{"bbox": (x, y, x + 5 * len(t), y + 10), "spans": [{"text": t}]} for x, t in cells]
+        return {"type": 0, "bbox": (cells[0][0], y, lines[-1]["bbox"][2], y + 10), "lines": lines}
+
+    # All lines stand at one distance, and a word of the heading reaches over the names.
+    blocks = [row_block(85, (40, "No"), (70, "Name"), (150, "Page where"), (260, "Year"))]
+    y = 100
+    for i, name in enumerate(NAMES):
+        figures = [(185, str(311 + i)), (260, str(2 + i))]
+        if i == 2:
+            blocks += [row_block(y, (40, "3"), (70, name)), row_block(y + 16, (70, "and other places"), *figures)]
+            y += 32
+        else:
+            blocks.append(row_block(y, (40, str(i + 1)), (70, f"{name} and villages"), *figures))
+            y += 16
+    rows = {}
+    for block in split_table_rows(blocks):
+        rows.setdefault(block.get(TABLE_ROW), []).append(" ".join(ln["spans"][0]["text"] for ln in block["lines"]))
+    assert ["3", "Jhansi and other places", "313", "4"] in rows.values() and len(rows) == len(NAMES) + 1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape
@@ -360,6 +361,12 @@ def _pdf_box(box: Sequence[float]) -> str:
     return "[" + " ".join(f"{v:.4f}" for v in box) + "]"
 
 
+def _crop_from_below(doc: pymupdf.Document, page: pymupdf.Page) -> pymupdf.Rect:
+    """The crop box in the coordinates of the file. PyMuPDF counts it from the top of the page."""
+    kind, value = doc.xref_get_key(page.xref, "CropBox")
+    return pymupdf.Rect(*(float(v) for v in value.strip("[]").split())) if kind == "array" else pymupdf.Rect(page.mediabox)
+
+
 def _set_up_page(doc: pymupdf.Document, page: pymupdf.Page, bleed: float, marks: bool) -> Tuple[pymupdf.Rect, bool]:
     """Adds bleed, boxes and crop marks. Returns the trim size and whether the bleed had to be made."""
     if page.rotation:
@@ -367,10 +374,9 @@ def _set_up_page(doc: pymupdf.Document, page: pymupdf.Page, bleed: float, marks:
     xref = page.xref
     media = pymupdf.Rect(page.mediabox)
     kind, value = doc.xref_get_key(xref, "TrimBox")
-    trim = pymupdf.Rect(*(float(v) for v in value.strip("[]").split())) if kind == "array" else pymupdf.Rect(page.cropbox)
-    if kind != "array":  # PyMuPDF counts the crop box from the top of the page
-        crop_kind, crop_value = doc.xref_get_key(xref, "CropBox")
-        trim = pymupdf.Rect(*(float(v) for v in crop_value.strip("[]").split())) if crop_kind == "array" else media
+    trim = (
+        pymupdf.Rect(*(float(v) for v in value.strip("[]").split())) if kind == "array" else _crop_from_below(doc, page)
+    )
     trim = (trim & media) if not (trim & media).is_empty else media
     has_bleed = media.x0 <= trim.x0 - bleed + 0.5 and media.y0 <= trim.y0 - bleed + 0.5
     has_bleed = has_bleed and media.x1 >= trim.x1 + bleed - 0.5 and media.y1 >= trim.y1 + bleed - 0.5
@@ -406,6 +412,45 @@ def _set_up_page(doc: pymupdf.Document, page: pymupdf.Page, bleed: float, marks:
     for place, picture in strips:
         page.insert_image(place + (slug, slug, slug, slug), stream=picture, overlay=False, keep_proportion=False)
     return trim, made
+
+
+def _same_size_for_all(doc: pymupdf.Document) -> Tuple[List[int], Tuple[float, float]]:
+    """
+    Scales single pages of nearly the same shape to the size that most pages have: a book is cut to one size.
+    Pages of another shape, such as a folded map, stay as they are.
+    """
+    sizes = [(round(p.rect.width, 1), round(p.rect.height, 1)) for p in doc]
+    (width, height), count = Counter(sizes).most_common(1)[0]
+    scaled: List[int] = []
+    if count <= len(sizes) / 2:
+        return scaled, (width, height)
+    for number, (w, h) in enumerate(sizes):
+        if abs(w - width) <= 1 and abs(h - height) <= 1 or abs(w / h * height / width - 1) > 0.05:
+            continue
+        page = doc[number]
+        if page.rotation:
+            page.remove_rotation()
+        bottom_up = _crop_from_below(doc, page)
+        kind, value = doc.xref_get_key(page.xref, "TrimBox")
+        if kind == "array" and any(abs(float(a) - b) > 1 for a, b in zip(value.strip("[]").split(), bottom_up)):
+            continue  # already set up for print, with its own bleed
+        scale = min(width / w, height / h)
+        x = (width - w * scale) / 2 - bottom_up.x0 * scale
+        y = (height - h * scale) / 2 - bottom_up.y0 * scale
+        page.wrap_contents()
+        contents = page.get_contents()
+        before, after = doc.get_new_xref(), doc.get_new_xref()
+        for new in (before, after):
+            doc.update_object(new, "<<>>")
+        clip = " ".join(f"{v:.4f}" for v in (bottom_up.x0, bottom_up.y0, bottom_up.width, bottom_up.height))
+        doc.update_stream(before, f"q {scale:.6f} 0 0 {scale:.6f} {x:.4f} {y:.4f} cm {clip} re W n\n".encode(), new=True)
+        doc.update_stream(after, b"\nQ\n", new=True)
+        doc.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{c} 0 R" for c in (before, *contents, after)) + "]")
+        for key in ("CropBox", "TrimBox", "BleedBox", "ArtBox"):
+            doc.xref_set_key(page.xref, key, "null")
+        doc.xref_set_key(page.xref, "MediaBox", _pdf_box((0, 0, width, height)))
+        scaled.append(number + 1)
+    return scaled, (width, height)
 
 
 def _crop_marks(trim: pymupdf.Rect, bleed: float) -> bytes:
@@ -541,6 +586,7 @@ def build_print_file(
                 page.delete_link(link)
         for name in list(doc.embfile_names()):
             doc.embfile_del(name)
+        scaled, (width, height) = _same_size_for_all(doc)
         sizes = {(round(p.rect.width / MM), round(p.rect.height / MM)) for p in doc}
         coarse, near_edge = _coarse_pictures(doc), _text_near_the_edge(doc)
 
@@ -585,6 +631,11 @@ def build_print_file(
     if made_bleed:
         notes.append(
             f"Page(s) {_page_list(made_bleed)} print up to the edge without bleed. The edge was mirrored outward, please look at it."
+        )
+    if scaled:
+        notes.append(
+            f"Page(s) {_page_list(scaled)} had another size than the rest of the book. They were scaled to "
+            f"{width / MM:.0f} x {height / MM:.0f} mm."
         )
     if len(sizes) > 1:
         notes.append("The pages have different sizes: " + ", ".join(f"{w} x {h} mm" for w, h in sorted(sizes)) + ".")

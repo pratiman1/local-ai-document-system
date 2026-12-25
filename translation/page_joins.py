@@ -80,7 +80,7 @@ def source_without_headers(text: str, units: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(kept).strip()
 
 
-def _cut(text: str, share: float) -> Tuple[str, str]:
+def cut_text(text: str, share: float) -> Tuple[str, str]:
     """Divides a text near `share` of its length, preferably after a sentence or a clause."""
     target = len(text) * share
     best: Optional[Tuple[float, int]] = None
@@ -117,7 +117,7 @@ def give_back_joined_text(
         next_page, own = int(meta.pop(CONTINUES_ON_PAGE)), str(meta.pop(OWN_TEXT, ""))
         whole = str(unit.get("english_text") or "")
         text = str(unit.get("translated_text") or "").strip()
-        head, tail = _cut(text, len(own) / max(1.0, float(len(whole))))
+        head, tail = cut_text(text, len(own) / max(1.0, float(len(whole))))
         unit.update(english_text=own, translated_text=head, hindi_text=head, meta=meta)
         page["units"] = [*units[:joined], unit, *units[joined + 1 :]]
         tails[next_page] = tail

@@ -13,7 +13,8 @@ Unicode letters in the expected target script range (excluding punctuation like 
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Tuple
+import unicodedata
+from typing import Any, Dict, List, Tuple
 
 # Unicode letter ranges for non-Latin target scripts: (script_name, ((lo, hi), ...))
 _TARGET_SCRIPT_RANGES: Dict[str, Tuple[str, Tuple[Tuple[int, int], ...]]] = {
@@ -355,6 +356,56 @@ def is_target_script_clean(
         return False
     foreign_ratio = other_hits / float(tgt_hits + other_hits)
     return foreign_ratio <= float(max_foreign_ratio)
+
+
+# How the Unicode names of the letters begin. Signs of formulas and Greek letters belong to scientific text.
+_SCRIPT_NAMES = (
+    "ARABIC", "ARMENIAN", "BENGALI", "CJK", "CYRILLIC", "DEVANAGARI", "ETHIOPIC", "GEORGIAN", "GUJARATI", "GURMUKHI",
+    "HALFWIDTH KATAKANA", "HANGUL", "HEBREW", "HIRAGANA", "KANNADA", "KATAKANA", "KHMER", "LAO", "MALAYALAM", "MYANMAR",
+    "ORIYA", "SINHALA", "TAMIL", "TELUGU", "THAI", "TIBETAN",
+)  # fmt: skip
+
+
+def words_in_foreign_letters(source_text: str, translated_text: str, target_lang: str) -> List[str]:
+    """
+    Words with letters that are neither of the target script nor Latin nor Greek, such as a Japanese or Russian
+    word that an AI model put into a Hindi sentence. Words that the source holds as well are quotations.
+    """
+    spec = _TARGET_SCRIPT_RANGES.get(_norm_lang(target_lang))
+    if spec is None:
+        return []
+    in_source = set(source_text or "")
+
+    def is_foreign(char: str) -> bool:
+        if not char.isalpha() or char in in_source or _in_ranges(ord(char), spec[1]):
+            return False
+        return unicodedata.name(char, "").startswith(_SCRIPT_NAMES)
+
+    words = (word.strip(".,;:!?()[]{}\"'“”‘’«»।॥۔،؛-–—") for word in (translated_text or "").split())
+    return list(dict.fromkeys(word for word in words if any(map(is_foreign, word))))
+
+
+_BRACKETED = re.compile(r"[ \t]*(?:\([^()\n]{8,200}\)|\[[^\[\]\n]{8,200}\])")
+_NOTE_WORDS = {
+    "stray", "rewrite", "rewritten", "redo", "final", "draft", "output", "translate", "translated", "translation",
+    "english", "hindi", "korean", "chinese", "japanese", "arabic", "russian", "typo", "fix", "retry", "correction",
+}  # fmt: skip
+
+
+def without_model_notes(source_text: str, translated_text: str) -> str:
+    """
+    The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)".
+    A note is in brackets, has no letter of another script, and holds two such words that the source does not have.
+    """
+    in_source = set(re.findall(r"[a-z]+", (source_text or "").lower()))
+
+    def drop(match: "re.Match[str]") -> str:
+        note = match.group()
+        words = re.findall(r"[a-z]+", note.lower())
+        is_note = len(words) >= 3 and len(_NOTE_WORDS.intersection(words) - in_source) >= 2
+        return "" if is_note and not any(c.isalpha() and ord(c) > 0x24F for c in note) else note
+
+    return _BRACKETED.sub(drop, translated_text or "")
 
 
 def audit_pdf_target_script(

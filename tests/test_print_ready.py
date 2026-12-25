@@ -137,3 +137,23 @@ def test_turned_pages_and_gradients():
     page.set_rotation(90)
     made = build_print_file(doc.tobytes(), title="Book")
     assert made.trim_mm == (209.9, 148.2) and made.problems == []
+
+
+def test_pages_of_another_size_are_scaled_to_the_size_of_the_book():
+    doc = pymupdf.open()
+    for width, height in ((612, 792), (504, 648), (504, 648), (504, 648), (900, 648)):
+        page = doc.new_page(width=width, height=height)
+        page.draw_rect(pymupdf.Rect(width / 2 - 50, height / 2 - 50, width / 2 + 50, height / 2 + 50), fill=(0, 0, 0))
+        page.insert_text((width / 4, height / 4), "Word")
+    doc[0].set_cropbox(pymupdf.Rect(6, 6, 606, 786))
+    doc.xref_set_key(doc[0].xref, "TrimBox", "[6 6 606 786]")  # as large as the page: no bleed is set up
+    made = build_print_file(doc.tobytes(), title="Book", marks=False)
+    notes = " ".join(made.notes)
+    assert "Page(s) 1 had another size" in notes and "178 x 229 mm" in notes and not made.problems
+    with pymupdf.open(stream=made.pdf_bytes) as out:
+        trims = [tuple(float(v) for v in out.xref_get_key(p.xref, "TrimBox")[1].strip("[]").split()) for p in out]
+        assert trims[0] == trims[1] == (0, 0, 504, 648) and trims[4][2] == 900
+        black = out[0].get_pixmap(colorspace=pymupdf.csGRAY)
+        rows = [y for y in range(black.height) if black.pixel(black.width // 2, y)[0] < 50]
+        assert abs((rows[0] + rows[-1]) / 2 - black.height / 2) < 2 and abs(len(rows) - 84) <= 2
+        assert "Word" in out[0].get_text()
