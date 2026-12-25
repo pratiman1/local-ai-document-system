@@ -35,6 +35,10 @@ def _split_header(text: str) -> Tuple[str, str]:
     count = 0
     if top and _FOLIO_RE.fullmatch(top[0]):
         count = filled[0] + 1
+        # A running title below the page number, when the end of a sentence follows it.
+        if len(top) == 2 and top[1][:1].isupper() and len(top[1]) <= _MAX_HEADER_CHARS and not _ENDS_SENTENCE_RE.search(top[1]):
+            if re.match(r"[ \t]*\n\s*[a-z]", "".join(lines[filled[1] + 1 :])):
+                count = filled[1] + 1
     elif len(top) == 2 and _FOLIO_RE.fullmatch(top[1]) and top[0][:1].isupper() and len(top[0]) <= _MAX_HEADER_CHARS:
         count = filled[1] + 1
     elif top and len(top[0]) <= _MAX_HEADER_CHARS and top[0][:1].isalnum() and not _ENDS_SENTENCE_RE.search(top[0]):
