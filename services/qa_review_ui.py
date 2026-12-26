@@ -269,15 +269,19 @@ def render_studio_qa_and_terminology_panel(
                     st.toast(f"Added {n_added} starter term(s) (existing edits preserved).")
                     st.rerun()
 
-            with st.form(key=f"term_add_form_{key_suffix}", clear_on_submit=True):
+            # The boxes are emptied by giving the form a new key after a save, so that a refused
+            # entry keeps what was typed.
+            saved_key = f"term_saved_{key_suffix}"
+            form_no = st.session_state.get(saved_key, 0)
+            with st.form(key=f"term_add_form_{key_suffix}_{form_no}", clear_on_submit=False):
                 tc1, tc2, tc3 = st.columns(3)
-                in_src = tc1.text_input(f"{src_profile.name} Term", placeholder="e.g. Social Worker")
-                in_tgt = tc2.text_input(f"Approved {tgt_profile.name}", placeholder="e.g. सामाजिक कार्यकर्ता")
-                in_cat = tc3.selectbox("Category", list(TERM_CATEGORIES))
+                in_src = tc1.text_input(f"{src_profile.name} Term", placeholder="e.g. Social Worker", key=f"term_src_{key_suffix}_{form_no}")
+                in_tgt = tc2.text_input(f"Approved {tgt_profile.name}", placeholder="e.g. सामाजिक कार्यकर्ता", key=f"term_tgt_{key_suffix}_{form_no}")
+                in_cat = tc3.selectbox("Category", list(TERM_CATEGORIES), key=f"term_cat_{key_suffix}_{form_no}")
                 tc4, tc5, tc6 = st.columns([1.4, 1.6, 0.8])
-                in_tr = tc4.text_input("Transliteration (optional)")
-                in_ctx = tc5.text_input("Usage Context (optional)")
-                in_app = tc6.checkbox("Approved", value=True)
+                in_tr = tc4.text_input("Transliteration (optional)", key=f"term_tr_{key_suffix}_{form_no}")
+                in_ctx = tc5.text_input("Usage Context (optional)", key=f"term_ctx_{key_suffix}_{form_no}")
+                in_app = tc6.checkbox("Approved", value=True, key=f"term_app_{key_suffix}_{form_no}")
                 if st.form_submit_button("💾 Save Glossary Term", type="primary"):
                     if in_src.strip() and in_tgt.strip():
                         t_store.upsert_term(
@@ -294,6 +298,7 @@ def render_studio_qa_and_terminology_panel(
                             updated_by=user_id,
                         )
                         st.toast(f"Saved term: {in_src.strip()} → {in_tgt.strip()}")
+                        st.session_state[saved_key] = form_no + 1
                         st.rerun()
                     else:
                         st.error("Both source term and approved translation are required.")
