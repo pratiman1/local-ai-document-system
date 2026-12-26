@@ -24,6 +24,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 
 from services.book_quality_benchmark import run_book_deliverable_benchmark
+from services.book_quality_state import page_list
+from services.budget_book_translator import translate_empty_pages
 from services.local_ai_formatter import (
     auto_format_and_align_entire_book,
     correct_translation_entire_book,
@@ -114,6 +116,13 @@ def launch_studio_ai_background_job(
         suggestions_out = []
 
         smart_skip_clean = bool(transport_fn is None)
+
+        added = []
+        if clean_action in ("all4", "translate"):
+            _emit(0.01, "Translating pages that have no translation yet...", 1, 1, 0)
+            added = translate_empty_pages(
+                pages, source_lang=src_lang, target_lang=tlang, check_cancelled=_check_ctrl, transport_fn=transport_fn
+            )
 
         if clean_action == "all4":
             from services.studio_pipeline_orchestrator import run_strict_studio_rework_orchestrator
@@ -206,6 +215,9 @@ def launch_studio_ai_background_job(
             )
             suggestions_out = list(sres.get("suggestions") or [])
             detail = f"Scanned {sres['total_pages']} page(s) · Found {len(suggestions_out)} word/phrasing suggestion(s)."
+
+        if added:
+            detail = f"Translated for the first time: {page_list(added)}. {detail}"
 
         work_bundle["studio_ai_job_result"] = {
             "action": STUDIO_ACTION_LABELS[clean_action],

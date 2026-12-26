@@ -68,6 +68,8 @@ def _untranslated_notice(bundle: Any) -> str:
     from services.book_quality_state import page_list, summarize_book_quality
 
     languages = bundle.get("languages") if isinstance(bundle, dict) else None
+    if not languages and isinstance(bundle, dict):
+        languages = {str(bundle.get("target_lang") or ""): bundle}  # a Studio job works on one language
     found = {
         lang: summarize_book_quality(one["pages"])["untranslated_pages"]
         for lang, one in (languages or {}).items()
