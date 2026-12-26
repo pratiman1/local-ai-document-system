@@ -72,6 +72,7 @@ from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
 from translation.book_glossary import unify_terms
 from translation.script_guard import (
+    check_strict_script_and_latin_purity,
     _TARGET_SCRIPT_RANGES,
     _in_ranges,
     _norm_lang,
@@ -1094,6 +1095,61 @@ def _header_line(blocks: List[List[str]], edge: str, source: str) -> str:
     return line if len(line) <= max(40, 2 * len(source)) and line[-1:] not in ".!?।॥۔:,;" else ""
 
 
+def _edge_line(text: str, at: int) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not _PAGE_MARKER_RE.fullmatch(ln.strip())]
+    return lines[at] if len(lines) > 1 else ""
+
+
+def translate_leftover_headers(
+    pages: Sequence[Dict[str, Any]], target_lang: str, translate: Callable[[str], str]
+) -> int:
+    """
+    Puts the translation in place of a running header that the translation still has in the words of the source.
+    A header is the same first or last line on three or more pages. The other pages of the book give its
+    translation, so that it reads the same everywhere; only a header that no page has translated is asked for.
+    Pages that a person locked are not changed. Returns the number of pages that were.
+    """
+    found: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
+    for page in pages:
+        source = str(page.get("original_text") or page.get("source_text") or "")
+        for at in (0, -1):
+            line = _edge_line(source, at)
+            if _header_key(line) and len(line) <= 90 and line[-1] not in ".!?;,":
+                found.setdefault((at, _header_key(line)), []).append(page)
+
+    def is_clean(line: str) -> bool:
+        return bool(check_strict_script_and_latin_purity(line, target_lang)["ok"])
+
+    changed: set = set()
+    for (at, key), same in found.items():
+        if len(same) < 3:
+            continue
+        left, translated = [], Counter()
+        for page in same:
+            line = _edge_line(str(page.get("translated_text") or ""), at)
+            if _header_key(line) == key:
+                if not page.get("is_human_locked"):
+                    left.append((page, line))
+            elif line and line[-1] not in ".!?।॥۔:,;" and len(line) <= 90 and is_clean(line):
+                translated[_without_page_number(line, "")] += 1
+        if not left or is_clean(left[0][1]):
+            continue
+        # A line that stands on one page only may be the first line of its text.
+        best = next((line for line, count in translated.most_common(1) if line and count >= 2), "")
+        if not best:
+            words = _without_page_number(left[0][1], "")
+            best = translate(words).strip()
+            if not best or "\n" in best or not is_clean(best):
+                continue
+        for page, line in left:
+            lead, trail = re.match(r"(?:\d+\s+)?", line).group(), re.search(r"(?:\s+\d+)?$", line).group()
+            text = str(page["translated_text"])
+            before, _, after = text.partition(line) if at == 0 else text.rpartition(line)
+            page["translated_text"] = f"{before}{lead}{best}{trail}{after}"
+            changed.add(id(page))
+    return len(changed)
+
+
 def _header_text(region: Dict[str, Any]) -> str:
     """The text of a region without a page number that has its own line in it."""
     lines = [ln.strip() for ln in str(region.get("text") or "").splitlines() if ln.strip()]
@@ -1723,6 +1779,7 @@ def export_exact_pdf_copy(
     from translation.script_guard import (
         is_target_script_clean as _is_tgt_clean_exp,
         bracketed_source_terms as _bracketed_terms_exp,
+        source_symbols as _source_symbols_exp,
         repair_page_script_purity as _repair_page_purity_exp,
     )
     from translation.unified_glossary import resolve_unified_glossary as _resolve_ug_exp
@@ -1747,6 +1804,9 @@ def export_exact_pdf_copy(
         except Exception:
             return ""
 
+    if source_lang != target_lang:
+        translate_leftover_headers(translated_pages or [], target_lang, _span_retry_fn)
+
     for idx, p in enumerate(translated_pages or []):
         pn = int(p.get("page_number", idx + 1))
         page_tr_txt = str(
@@ -1764,7 +1824,7 @@ def export_exact_pdf_copy(
                 page_tr_txt,
                 target_lang,
                 translate_span_fn=_span_retry_fn if translate_texts_fn is not None else None,
-                extra_latin_allow=_bracketed_terms_exp(page_sr_txt, page_tr_txt),
+                extra_latin_allow=_bracketed_terms_exp(page_sr_txt, page_tr_txt) | _source_symbols_exp(page_sr_txt),
             )
             page_tr_txt = str(pur_rep["text"] or page_tr_txt).strip()
             mark_script_leftovers(p, pur_rep["foreign_chars"], pur_rep["latin_leftovers"])
