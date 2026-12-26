@@ -690,7 +690,7 @@ def translate_units_batch(
                         [v[0] for v in t_map.values()],
                         domain_profile=profile,
                     )
-            except TenantIsolationError:
+            except (JobCancelledByUser, TenantIsolationError):
                 raise
             except Exception as _ph_retry_exc:
                 from services.runtime_incident_store import record_runtime_incident
@@ -849,7 +849,7 @@ def translate_units_batch(
                             if is_english_target:
                                 restored_t = postprocess_english_translation(restored_t, return_records=False)
                             restored_list[j] = restored_t
-            except TenantIsolationError:
+            except (JobCancelledByUser, TenantIsolationError):
                 raise
             except Exception as _retry_exc:
                 from services.runtime_incident_store import record_runtime_incident
@@ -904,6 +904,8 @@ def translate_units_batch(
                         m_txt, m_map = mask_non_translatable_tokens(detach_fused_footnote_refs(_s_src))
                         r_out = translator.translate(m_txt, source=norm_src, target=norm_tgt).translated_text
                         return repair_spaced_urls(unmask_non_translatable_tokens(r_out, m_map))
+                    except JobCancelledByUser:
+                        raise
                     except Exception:
                         return ""
 
@@ -1535,6 +1537,8 @@ def translate_page(
                 "chrf_score": agree_res.chrf_score,
                 "notice": agree_res.notice,
             }
+        except JobCancelledByUser:
+            raise
         except Exception as e:
             comparison_info = {
                 "primary_engine": translator.get_name(),

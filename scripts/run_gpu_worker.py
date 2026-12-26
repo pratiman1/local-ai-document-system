@@ -681,6 +681,8 @@ def execute_headless_gpu_job(job_dir: Path) -> Dict[str, Any]:
                             new_machine_tm_pairs.append({"tm_key": tk, "tenant_id": tenant_id, "translated_text": tr_val})
                     if batch_tm_add:
                         worker_tm.put_many(tenant_id, batch_tm_add, is_human_locked=False)
+                    # Finished pages are kept for the next run; a stopped book must not go on to the repairs below.
+                    _check_cancelled()
 
                 translated_pages: List[Dict[str, Any]] = []
                 for p_idx_r, pg_item in enumerate(pages_copy, start=1):

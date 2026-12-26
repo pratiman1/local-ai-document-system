@@ -7,7 +7,7 @@ import pytest
 from services.pipeline_controller import JobCancelledByUser, active_cancel_check_scope
 from translation.base_translator import TranslationOutput
 from translation.indictrans2_translator import IndicTrans2Translator
-from translation.translation_pipeline import run_translation_job
+from translation.translation_pipeline import run_translation_job, translate_page, translate_units_batch
 
 
 class _StopsInsidePage:
@@ -59,3 +59,47 @@ def test_the_model_reports_a_stop_as_a_stop(monkeypatch):
     monkeypatch.setattr(engine, "_load_model_for_direction", lambda direction: None)
     with active_cancel_check_scope(lambda: True), pytest.raises(JobCancelledByUser):
         engine.translate_batch(["The second page is about the harvest."], "eng", "hin")
+
+
+class _StopsInRetry(_StopsInsidePage):
+    """Gives a poor first answer, so that the pipeline asks again, and is stopped in that second question."""
+
+    def __init__(self, first_answer):
+        super().__init__("")
+        self.first_answer = first_answer
+        self.calls = 0
+
+    def translate_batch(self, texts, source, target, max_length=512):
+        self.calls += 1
+        if self.calls > 1:
+            raise JobCancelledByUser("Translation aborted mid-generation.")
+        return [TranslationOutput(self.first_answer, source, target) for _ in texts]
+
+
+@pytest.mark.parametrize(
+    ("source", "first_answer"),
+    [
+        ("Farmers bring the harvest home before the rain. " * 6, "किसान।"),
+        ("The harvest came home before the rain.", "वर्षा से पहले harvest घर आ गई है।"),
+        ("The hotel gave the VIP a new room.", "होटल ने अतिथि को एक नया कमरा दिया।"),
+    ],
+    ids=["too short", "wrong script", "lost term"],
+)
+def test_a_stop_in_a_second_attempt_is_not_hidden(source, first_answer):
+    engine = _StopsInRetry(first_answer)
+    with pytest.raises(JobCancelledByUser):
+        translate_units_batch(
+            [{"unit_id": "u1", "english_text": source, "type": "paragraph"}],
+            page_number=1,
+            translator=engine,
+            domain_profile="hospitality",
+        )
+    assert engine.calls == 2
+
+
+def test_a_stop_in_the_comparison_is_not_hidden():
+    page = {"page_number": 1, "text": "The first page of the book is short."}
+    with pytest.raises(JobCancelledByUser):
+        translate_page(
+            page, "eng", "hin", _StopsInsidePage("nothing"), compare_mode=True, secondary_translator=_StopsInsidePage("first")
+        )
