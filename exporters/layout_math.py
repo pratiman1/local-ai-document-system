@@ -1788,6 +1788,24 @@ def _drawing_boxes(page: pymupdf.Page) -> List[RectTuple]:
     return [tuple(d["rect"]) for d in page.get_cdrawings()]
 
 
+# Translated text may grow downwards, but not into the bottom margin: the band the printed book leaves empty.
+_BOTTOM_MARGIN_FRAC = 0.08
+
+
+def _lowest_text_y(page: pymupdf.Page, regions: Sequence[Dict[str, Any]]) -> float:
+    """
+    How low text may be set on this page: down to the bottom margin, or as low as the source's own text goes where
+    that is lower (a footnote). A bare page number does not count: it stands in the margin.
+    """
+    height = float(page.rect.y1)
+    printed = [
+        float(r["bbox"][3])
+        for r in regions
+        if r.get("bbox") and any(c.isalpha() for c in str(r.get("text", "")))
+    ]
+    return min(height - 20.0, max([height * (1.0 - _BOTTOM_MARGIN_FRAC), *printed]))
+
+
 def _free_bottom(
     page: pymupdf.Page,
     region: Dict[str, Any],
@@ -1804,7 +1822,7 @@ def _free_bottom(
     def _shares_column(bx0: float, bx1: float) -> bool:
         return bx1 > x0 + 1.0 and bx0 < x1 - 1.0
 
-    floor = float(page.rect.y1) - 20.0
+    floor = _lowest_text_y(page, regions)
     # Tightly set blocks overlap by a point or two, so "below" means past the middle.
     middle = (y0 + y1) / 2.0
     for other in list(regions) + list(obstacles):
@@ -2467,7 +2485,7 @@ def _reconstruct_pages_on_doc(
             if (not placed_lines or not fit.get("fits_strictly", True)) and str(t_text or "").strip():
                 # Hard anti-truncation & anti-blank guard: NEVER drop overflowing lines!
                 exp_y1 = float(rb[3])
-                page_bottom_lim = float(page.rect.y1) - 20.0
+                page_bottom_lim = _lowest_text_y(page, ordered_regions)
                 next_floor = page_bottom_lim
                 for obs in reg_obstacles:
                     ob = obs.get("bbox")
