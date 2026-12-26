@@ -22,6 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+# "debug" marks a harmless note: a step that failed and has a fallback. It is kept, but is not an open incident.
+_SEVERITIES = ("debug", "info", "warning", "error", "critical")
+
 _SECRET_PATTERNS = (
     re.compile(r"\b(hf_[A-Za-z0-9]{10,})\b"),
     re.compile(r"\b(sk-[A-Za-z0-9_-]{12,})\b"),
@@ -127,7 +130,7 @@ class RuntimeIncidentStore:
         err_type = type(exc).__name__ if isinstance(exc, BaseException) else "RuntimeWarning"
         msg = sanitize_incident_message(exc)
         clean_ctx = sanitize_incident_message(context, max_len=180) if context else ""
-        sev = severity if severity in ("info", "warning", "error", "critical") else "warning"
+        sev = severity if severity in _SEVERITIES else "warning"
         fix = suggest_fix_for_exception(err_type, msg, clean_mod)
         fp_raw = f"{clean_mod}|{clean_fn}|{err_type}|{msg[:120]}"
         fp = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:24]
@@ -168,7 +171,17 @@ class RuntimeIncidentStore:
             row = conn.execute("SELECT * FROM runtime_incidents WHERE id = ?", (inc_id,)).fetchone()
             return dict(row) if row else None
 
+    def list_minor_notes(self, *, limit: int = 50) -> List[Dict[str, Any]]:
+        """Open rows of severity "debug", newest first."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runtime_incidents WHERE resolved = 0 AND severity = 'debug' ORDER BY last_seen DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def list_incidents(self, *, include_resolved: bool = False, limit: int = 50) -> List[Dict[str, Any]]:
+        """Open incidents without the minor notes; with `include_resolved`, every row."""
         with self._lock, self._connect() as conn:
             if include_resolved:
                 rows = conn.execute(
@@ -177,7 +190,8 @@ class RuntimeIncidentStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM runtime_incidents WHERE resolved = 0 ORDER BY last_seen DESC LIMIT ?",
+                    "SELECT * FROM runtime_incidents WHERE resolved = 0 AND severity != 'debug' "
+                    "ORDER BY last_seen DESC LIMIT ?",
                     (max(1, int(limit)),),
                 ).fetchall()
             return [dict(r) for r in rows]
@@ -185,7 +199,11 @@ class RuntimeIncidentStore:
     def get_summary(self) -> Dict[str, Any]:
         with self._lock, self._connect() as conn:
             open_row = conn.execute(
-                "SELECT COUNT(*) AS cnt, COALESCE(SUM(occurrence_count), 0) AS hits FROM runtime_incidents WHERE resolved = 0"
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(occurrence_count), 0) AS hits FROM runtime_incidents "
+                "WHERE resolved = 0 AND severity != 'debug'"
+            ).fetchone()
+            minor_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM runtime_incidents WHERE resolved = 0 AND severity = 'debug'"
             ).fetchone()
             res_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM runtime_incidents WHERE resolved = 1"
@@ -193,6 +211,7 @@ class RuntimeIncidentStore:
             return {
                 "open_incidents": int(open_row["cnt"] or 0) if open_row else 0,
                 "open_occurrences": int(open_row["hits"] or 0) if open_row else 0,
+                "minor_notes": int(minor_row["cnt"] or 0) if minor_row else 0,
                 "resolved_incidents": int(res_row["cnt"] or 0) if res_row else 0,
             }
 
