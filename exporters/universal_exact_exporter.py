@@ -2609,7 +2609,9 @@ def export_exact_pdf_copy(
             )
         restore_navigation(printed_doc, finished_doc, outline, positions=final_page)
         finished_doc.set_language(language_tag(target_lang))
-        final_pdf_bytes = finalize_pdf_bytes_compact(finished_doc)
+        # The pages were cleaned when they were drawn. Only bookmarks and links are new, so cleaning them again, the
+        # slowest part of a save, would change nothing.
+        final_pdf_bytes = finalize_pdf_bytes_compact(finished_doc, clean=False)
 
     # Accurately count actual embedded images preserved in the final PDF (never falsely report 0!)
     actual_preserved_images = int(rec.get("preserved_images", 0))
