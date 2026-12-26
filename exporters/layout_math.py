@@ -1780,12 +1780,38 @@ def ensure_scanned_page_text_region(
     return rid
 
 
-def _drawing_boxes(page: pymupdf.Page) -> List[RectTuple]:
+class _DrawingBoxes:
     """
-    Boxes of everything drawn on the page: lines, frames, and the letters of the text set so far. A full page has
-    thousands of letters, and `get_drawings()` would build Python objects for every curve of each of them.
+    Boxes of everything drawn on a page: lines, frames, and the letters of the text set so far. A full page has
+    thousands of letters, so after the first look only what was added to the page since the last one is read.
+    `get_drawings()` would build Python objects for every curve of each of them.
     """
-    return [tuple(d["rect"]) for d in page.get_cdrawings()]
+
+    def __init__(self, page: pymupdf.Page) -> None:
+        self._page = page
+        self._seen: List[int] = []
+        self._boxes: List[RectTuple] = []
+
+    def now(self) -> List[RectTuple]:
+        doc, page = self._page.parent, self._page
+        streams = page.get_contents()
+        added = [xref for xref in streams if xref not in set(self._seen)]
+        if len(streams) - len(added) != len(self._seen):  # the page was written anew
+            added, self._boxes = streams, []
+        self._seen = streams
+        if added == streams:
+            self._boxes = self._read()
+        elif added:
+            _kind, contents = doc.xref_get_key(page.xref, "Contents")
+            doc.xref_set_key(page.xref, "Contents", f"[{' '.join(f'{xref} 0 R' for xref in added)}]")
+            try:
+                self._boxes = self._boxes + self._read()
+            finally:
+                doc.xref_set_key(page.xref, "Contents", contents)
+        return self._boxes
+
+    def _read(self) -> List[RectTuple]:
+        return [tuple(d["rect"]) for d in self._page.get_cdrawings()]
 
 
 def _free_bottom(
@@ -2064,6 +2090,7 @@ def _with_even_type(
     obstacles: Sequence[Dict[str, Any]],
     target_lang: str,
     s_min: float,
+    drawing_boxes: _DrawingBoxes,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """
     Paragraphs that have to shrink by different amounts stand beside each other in different sizes. Such a run of
@@ -2095,7 +2122,7 @@ def _with_even_type(
         return regions, texts
 
     rtl = is_rtl_language(target_lang)
-    drawings = _drawing_boxes(page)
+    drawings = drawing_boxes.now()
 
     def size_of(region: Dict[str, Any], text: str, among: Sequence[Dict[str, Any]]) -> float:
         sizes: List[float] = []
@@ -2371,8 +2398,9 @@ def _reconstruct_pages_on_doc(
 
         # Pass 2: Deterministic obstacle-aware fitting & rendering
         _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
+        drawing_boxes = _DrawingBoxes(page)
         ordered_regions, page_texts = _with_even_type(
-            page, ordered_regions, translated_texts_by_region, obstacles, target_lang, s_min
+            page, ordered_regions, translated_texts_by_region, obstacles, target_lang, s_min, drawing_boxes
         )
         for reg in ordered_regions:
             rid = str(reg.get("region_id", ""))
@@ -2414,7 +2442,7 @@ def _reconstruct_pages_on_doc(
                 sizes: List[float] = []
                 if _render_region_as_html_paragraphs(
                     page,
-                    _roomy_box(page, reg, ordered_regions, obstacles, _drawing_boxes(page), rtl),
+                    _roomy_box(page, reg, ordered_regions, obstacles, drawing_boxes.now(), rtl),
                     t_text,
                     source_paragraphs=src_paras,
                     font_size=float(reg.get("font_size", 11.0)),
@@ -2583,8 +2611,9 @@ def _reconstruct_pdf_chunk_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
             s_min=float(payload["s_min"]),
             allow_continuation_pages=bool(payload.get("allow_continuation_pages", False)),
         )
-        # Fast uncompressed in-memory handoff; parent runs `finalize_pdf_bytes_compact` once after merge
-        stats["chunk_pdf_bytes"] = sub_doc.tobytes(garbage=1, deflate=False)
+        # Uncompressed in-memory handoff. Cleaning takes most of the time of saving a book, so each worker cleans its
+        # own pages, and `finalize_pdf_bytes_compact` only has to merge what the chunks have in common.
+        stats["chunk_pdf_bytes"] = sub_doc.tobytes(garbage=1, deflate=False, clean=True)
         stats["chunk_index"] = int(payload["chunk_index"])
         return stats
     finally:
@@ -2731,7 +2760,7 @@ def reconstruct_pdf_deterministic(
                                 except Exception as _toc_exc:
                                     from services.runtime_incident_store import record_runtime_incident as _rec_inc
                                     _rec_inc("exporters.layout_math", "restore_pdf_toc", _toc_exc, severity="debug")
-                    pdf_bytes = finalize_pdf_bytes_compact(merged_doc)
+                    pdf_bytes = finalize_pdf_bytes_compact(merged_doc, clean=False)
                     output_page_count = len(merged_doc)
                     parallel_workers_used = len(chunk_payloads)
                     ran_parallel = True
@@ -2822,12 +2851,13 @@ def reconstruct_pdf_deterministic(
     }
 
 
-def finalize_pdf_bytes_compact(doc: Any) -> bytes:
+def finalize_pdf_bytes_compact(doc: Any, *, clean: bool = True) -> bytes:
     """
     Serializes a PyMuPDF document with full object deduplication (`garbage=4`) and
     stream/image/font deflation (`deflate=True, deflate_images=True, deflate_fonts=True`).
     Intentionally avoids `doc.subset_fonts()` on `insert_htmlbox` Indic fonts because
     MuPDF's font subsetter can produce blank/invisible Indic glyphs in Chrome PDFium / Preview.
+    `clean=False` is for a document whose pages were cleaned before.
     """
     try:
         return doc.tobytes(
@@ -2835,10 +2865,10 @@ def finalize_pdf_bytes_compact(doc: Any) -> bytes:
             deflate=True,
             deflate_images=True,
             deflate_fonts=True,
-            clean=True,
+            clean=clean,
         )
     except TypeError:
-        return doc.tobytes(garbage=3, deflate=True, clean=True)
+        return doc.tobytes(garbage=3, deflate=True, clean=clean)
 
 
 def compress_existing_pdf_file(pdf_path: Path | str) -> Dict[str, Any]:
