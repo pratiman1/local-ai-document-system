@@ -13,6 +13,8 @@ from difflib import SequenceMatcher
 from statistics import median
 from typing import Any, Dict, List, Sequence, Tuple
 
+import numpy as np
+
 from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 
 Region = Dict[str, Any]
@@ -31,6 +33,8 @@ _CLEARLY_BETTER = 3.0
 _SENTENCE_MARKS = ".!?।॥۔"
 # Spread of translated length around its expected length per character (Gale and Church, 1993).
 _LENGTH_VARIANCE = 6.8
+# A region other than the last gets no text that is so much too long, unless it is a single piece.
+_MOST_LENGTH_COST = 400.0
 
 
 def _numbers(text: str) -> List[str]:
@@ -61,6 +65,12 @@ def _cut_points(paragraphs: Sequence[str]) -> List[Tuple[str, float]]:
     return pieces
 
 
+def _longest_text(expected: float) -> float:
+    """The length above `expected` at which the length cost reaches its limit, rounded up."""
+    half = _MOST_LENGTH_COST * _LENGTH_VARIANCE / 4.0
+    return expected + half + (half * half + 4.0 * half * expected) ** 0.5 + 1.0
+
+
 def align_text(paragraphs: Sequence[str], region_sources: Sequence[str]) -> Tuple[List[str], float]:
     """
     Shares translated page text across regions in reading order, and tells how badly the result fits. Each region
@@ -80,64 +90,78 @@ def align_text(paragraphs: Sequence[str], region_sources: Sequence[str]) -> Tupl
 
     ends_sentence = [piece.rstrip("\"'”’)»")[-1:] in tuple(_SENTENCE_MARKS) for piece, _ in pieces]
 
-    # Paragraph ends and numbers before each piece, to count those of any part of the text at once.
-    breaks, numbers = [0], [Counter()]
-    for piece, cut in pieces:
-        breaks.append(breaks[-1] + (cut <= _LINE_END))
-        numbers.append(numbers[-1] + Counter(_numbers(piece)))
-    number_totals = [sum(n.values()) for n in numbers]
+    # Everything below is counted from the start of the text up to each piece, so that a difference of two entries
+    # tells it for the part between them.
+    ends_at = np.array(ends, dtype=float)
+    cut_costs = np.array([cut for _, cut in pieces[:-1]] + [0.0])
+    ends_with_mark = np.array(ends_sentence)
+    breaks = np.cumsum([0] + [cut <= _LINE_END for _, cut in pieces])
+    piece_numbers = [Counter(_numbers(piece)) for piece, _ in pieces]
+    number_totals = np.cumsum([0] + [sum(n.values()) for n in piece_numbers])
+    number_counts = {
+        number: np.cumsum([0] + [n[number] for n in piece_numbers]) for number in set().union(*piece_numbers)
+    }
 
     # best[i]: lowest cost of placing the first i pieces into the regions seen so far.
-    best = [0.0] + [float("inf")] * total
-    choices: List[List[int]] = []
+    best = np.full(total + 1, np.inf)
+    best[0] = 0.0
+    choices: List[np.ndarray] = []
     for r_idx, weight in enumerate(weights):
         expected = weight * scale
         source_ends_sentence = region_sources[r_idx].rstrip(" \n\"'”’)»")[-1:] in tuple(_SENTENCE_MARKS)
         source_breaks = region_sources[r_idx].strip().count("\n")
         source_numbers = Counter(_numbers(region_sources[r_idx]))
-        source_number_total = sum(source_numbers.values())
-        nxt = [float("inf")] * (total + 1)
-        came_from = [0] * (total + 1)
-        for start, cost_so_far in enumerate(best):
-            if cost_so_far == float("inf"):
-                continue
-            for end in range(start, total + 1):
-                length = ends[end] - ends[start]
-                if end == start:
-                    cost = cost_so_far + _EMPTY_REGION_COST + _EMPTY_REGION_COST_PER_CHAR * expected
-                    if cost <= nxt[end] + 1e-9:  # on a tie the later region stays empty
-                        nxt[end], came_from[end] = cost, start
-                    continue
-                cost = (length - expected) ** 2 / (_LENGTH_VARIANCE * (length + expected) / 2.0)
-                if length > expected and cost > 400.0 and end > start + 1 and r_idx < count - 1:
-                    break
-                cost += cost_so_far
-                if end < total:
-                    cost += pieces[end - 1][1]
-                if ends_sentence[end - 1] != source_ends_sentence:
-                    cost += _ENDING_MISMATCH_COST
-                if cost >= nxt[end]:
-                    continue
-                cost += _EXTRA_PARAGRAPH_COST * max(0, breaks[end - 1] - breaks[start] - source_breaks)
-                shared = sum(min(n, numbers[end][k] - numbers[start][k]) for k, n in source_numbers.items())
-                unshared = source_number_total + number_totals[end] - number_totals[start] - 2 * shared
-                cost += _NUMBER_MISMATCH_COST * min(_MOST_NUMBER_MISMATCHES, unshared)
-                if cost < nxt[end]:
-                    nxt[end], came_from[end] = cost, start
+
+        # Row by row the places where the region may end, and in each row those where it may start, first to last.
+        if r_idx == count - 1:
+            stops, most_pieces = np.array([total]), total
+        else:
+            stops = np.arange(1, total + 1)
+            far = np.searchsorted(ends_at, ends_at + _longest_text(expected), side="right") - 1
+            most_pieces = max(1, int((far - np.arange(total + 1)).max()))
+        stop = stops[:, None]
+        start = stop - np.arange(most_pieces, 0, -1)
+        possible = start >= 0
+        start = np.maximum(start, 0)
+
+        length = ends_at[stop] - ends_at[start]
+        cost = (length - expected) ** 2 / (_LENGTH_VARIANCE * (length + expected) / 2.0)
+        if r_idx < count - 1:
+            possible &= (length <= expected) | (cost <= _MOST_LENGTH_COST) | (stop == start + 1)
+        cost += best[start]
+        cost += cut_costs[stop - 1]
+        cost += np.where(ends_with_mark[stop - 1] != source_ends_sentence, _ENDING_MISMATCH_COST, 0.0)
+        cost += _EXTRA_PARAGRAPH_COST * np.maximum(0, breaks[stop - 1] - breaks[start] - source_breaks)
+        unshared = sum(source_numbers.values()) + number_totals[stop] - number_totals[start]
+        for number, times in source_numbers.items():
+            if number in number_counts:
+                counts = number_counts[number]
+                unshared -= 2 * np.minimum(times, counts[stop] - counts[start])
+        cost += _NUMBER_MISMATCH_COST * np.minimum(_MOST_NUMBER_MISMATCHES, unshared)
+        cost[~possible] = np.inf
+
+        cheapest = cost.argmin(axis=1)
+        rows = np.arange(len(stops))
+        nxt, came_from = np.full(total + 1, np.inf), np.arange(total + 1)
+        nxt[stops], came_from[stops] = cost[rows, cheapest], start[rows, cheapest]
+        empty = best + _EMPTY_REGION_COST + _EMPTY_REGION_COST_PER_CHAR * expected
+        stays_empty = empty <= nxt + 1e-9  # on a tie the later region stays empty
+        nxt[stays_empty] = empty[stays_empty]
+        came_from[stays_empty] = np.arange(total + 1)[stays_empty]
         best = nxt
         choices.append(came_from)
 
     out: List[str] = []
     end = total
     for came_from in reversed(choices):
-        start = came_from[end]
+        start = int(came_from[end])
         text = ""
         for i in range(start, end):
             joint = "" if i == start else ("\n" if pieces[i - 1][1] <= _LINE_END else " ")
             text += joint + pieces[i][0]
         out.append(text)
         end = start
-    return out[::-1], best[total]
+    return out[::-1], float(best[total])
 
 
 def split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequence[str]) -> List[str]:
