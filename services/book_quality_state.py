@@ -25,6 +25,7 @@ NOT_PROOFREAD = "not_proofread"
 PAGE_STATE_KEYS = (
     "literary_polished", "polish_status", "needs_manual_review", "manual_review_reason", "proofread_status",
     "proofread_corrections", "proofread_missing_text", "naturalness", "proofread_problem", "number_problem", "pdf_problem",
+    "table_problem",
     "foreign_words", "leftover_words", "ocr_problem", "ocr_confidence", "ocr_unread_share",
     "readability_score", "readability_grade", "readability_flags",
 )
@@ -50,7 +51,7 @@ def page_state(page: Dict[str, Any]) -> str:
         return OK
     if page.get("ocr_problem") or is_untranslated(page):
         return NEEDS_REVIEW
-    if page.get("needs_manual_review"):
+    if page.get("needs_manual_review") or page.get("table_problem"):
         return NEEDS_REVIEW
     if page.get("polish_status") == NOT_POLISHED:
         return NOT_POLISHED
@@ -112,18 +113,24 @@ def mark_script_leftovers(
 
 
 PDF_REASONS = ("pdf_missing_text", "pdf_very_small_type")
+TABLE_MISMATCH = "table_mismatch"
 
 
 def mark_pdf_problems(pages: Sequence[Dict[str, Any]], pdf_result: Dict[str, Any]) -> bool:
     """
     Keeps pages open whose finished PDF leaves out text or prints it too small, and clears repaired ones.
-    True when a page is affected.
+    True when a page is affected. A table with other rows or cells than the original keeps its page open only until
+    a person approves the page, because that is a fault of the text.
     """
     missing = set(pdf_result.get("missing_text_pages") or ())
     tiny = set(pdf_result.get("very_small_type_pages") or ())
+    tables = set(pdf_result.get("table_mismatch_pages") or ())
     for i, page in enumerate(pages, start=1):
         number = int(page.get("page_number") or i)
         page.pop("pdf_problem", None)
+        page.pop("table_problem", None)
+        if number in tables:
+            page["table_problem"] = TABLE_MISMATCH
         if number in missing:
             page["pdf_problem"] = PDF_REASONS[0]
         elif number in tiny:
@@ -210,6 +217,7 @@ _REASON_TEXT = (
     ("page_not_translated", "the translation model gave no usable text for the page"),
     ("pdf_missing_text", "the finished PDF leaves out part of the saved translation"),
     ("pdf_very_small_type", "some text only fits into the PDF in very small type"),
+    (TABLE_MISMATCH, "the rows or cells of a table could not be matched with the original"),
     ("proofreader_missing_text", "the proofreader found source sentences that the translation leaves out"),
     ("reads_like_a_translation", "the text is correct but reads like a word-for-word translation"),
     ("foreign_letters", "some words are written in the letters of another language"),
@@ -290,7 +298,7 @@ def summarize_book_quality(
         ],
         "review_reasons": dict(
             Counter(
-                str(p.get("ocr_problem") or p.get("pdf_problem") or p.get("manual_review_reason") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW
+                str(p.get("ocr_problem") or p.get("pdf_problem") or p.get("manual_review_reason") or p.get("table_problem") or "unknown") for p, s in zip(pages, states) if s == NEEDS_REVIEW
             ).most_common(5)
         ),
         "is_ready": total > 0 and not open_pages,

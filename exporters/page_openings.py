@@ -17,7 +17,7 @@ import pymupdf
 
 from exporters.text_sharing import align_with_regions
 from extractors.block_preparer import build_document_translation_units
-from extractors.table_cells import TABLE_ROW
+from extractors.table_cells import CELL_SEPARATOR, TABLE_ROW
 from translation.page_joins import CONTINUATION, CONTINUES_ON_PAGE, OWN_TEXT, cut_text
 
 _NOT_IN_PAGE_TEXT = ("header", "footer", "page_number")
@@ -188,7 +188,9 @@ def _joined_part(text: str, units: Sequence[Unit], at: int, clearly_by: float = 
     shares, cost = _fit(text, units, {})
     if not text.strip() or cost >= _fit(text, units, {at: own})[1] - clearly_by:
         return ""
-    return _paragraph(shares, at)
+    joined = _paragraph(shares, at)
+    # A row of a table is never part of a paragraph that runs over the page break.
+    return "" if CELL_SEPARATOR in joined else joined
 
 
 def _word_weights(texts: Sequence[str]) -> Dict[str, float]:

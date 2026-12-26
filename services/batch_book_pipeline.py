@@ -40,6 +40,7 @@ from services.book_cost_budget import BookBudget, limit_inr_for_pages
 from services.book_quality_state import (
     OK,
     PDF_REASONS,
+    TABLE_MISMATCH,
     mark_local_draft,
     mark_ocr_problems,
     page_state,
@@ -471,6 +472,7 @@ def report_row(
     printed_by_number = {int(p["page_number"]): p for p in printed_pages}
     incomplete = {int(n) for key in ("truncated_pages", "missing_text_pages") for n in (pdf or {}).get(key) or ()}
     tiny = {int(n) for n in (pdf or {}).get("very_small_type_pages") or ()}
+    tables = {int(n) for n in (pdf or {}).get("table_mismatch_pages") or ()}
     for page in pages:
         number = int(page["page_number"])
         in_pdf = printed_by_number.get(number) or {}
@@ -478,6 +480,8 @@ def report_row(
         if not str(page.get("translated_text") or "").strip() and str(in_pdf.get("translated_text") or "").strip():
             page["translated_text"] = in_pdf["translated_text"]
             mark_local_draft(page)
+        if number in tables or in_pdf.get("table_problem"):
+            page["table_problem"] = TABLE_MISMATCH
         if number in pdf_pages:
             only_tiny = number not in incomplete and (number in tiny or in_pdf.get("pdf_problem") == PDF_REASONS[1])
             page["pdf_problem"] = PDF_REASONS[1 if only_tiny else 0]
