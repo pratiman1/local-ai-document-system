@@ -39,6 +39,7 @@ from services.local_ai_formatter import (
 )
 from services.pipeline_controller import JobCancelledByUser, JobExecutionController
 from services.runtime_incident_store import record_runtime_incident
+from services.studio_page_store import forget_loaded_state
 
 _STUDIO_SMART_V1 = True
 
@@ -91,6 +92,7 @@ def launch_studio_ai_background_job(
         raise ValueError(f"Unsupported Studio AI action: {action}")
 
     work_bundle = copy.deepcopy(active_bundle)
+    forget_loaded_state(work_bundle)
     pages = work_bundle.get("pages") if isinstance(work_bundle.get("pages"), list) else []
     total_pages = len(pages)
     title = str(
@@ -381,6 +383,7 @@ def apply_completed_studio_job_to_bundle(
         return res_b["studio_ai_job_result"]
     if isinstance(res_b.get("pages"), list) and res_b["pages"]:
         active_bundle["pages"] = res_b["pages"]
+        forget_loaded_state(active_bundle)
     for flag in (
         "step_translation_checked",
         "step_grammar_checked",

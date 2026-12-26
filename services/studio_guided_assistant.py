@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
-from services.book_quality_state import page_state
+from services.book_quality_state import only_pdf_is_open, page_state
 
 
 STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -121,12 +121,13 @@ def analyze_page_editing_recommendations(
 
     flagged_pages: List[int] = []
     unapproved_pages: List[int] = []
+    pdf_pages = [int(p.get("page_number", 0)) for p in all_pages or [] if only_pdf_is_open(p)]
     for p in all_pages or []:
         pn = int(p.get("page_number", 0))
         if not p.get("approved"):
             unapproved_pages.append(pn)
         sc = p.get("readability_score")
-        if page_state(p) != "ok" or (sc is not None and int(sc) < flagged_threshold and not p.get("approved")):
+        if (page_state(p) != "ok" and not only_pdf_is_open(p)) or (sc is not None and int(sc) < flagged_threshold and not p.get("approved")):
             flagged_pages.append(pn)
 
     flagged_pages.sort()
@@ -196,6 +197,7 @@ def analyze_page_editing_recommendations(
         "quick_fixes": quick_fixes,
         "flagged_pages": flagged_pages,
         "unapproved_pages": unapproved_pages,
+        "pdf_pages": pdf_pages,
         "next_flagged_page": next_flagged,
         "next_unapproved_page": next_unapproved,
         "severity": severity,

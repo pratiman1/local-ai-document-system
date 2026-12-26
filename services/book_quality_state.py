@@ -61,6 +61,11 @@ def page_state(page: Dict[str, Any]) -> str:
     return OK
 
 
+def only_pdf_is_open(page: Dict[str, Any]) -> bool:
+    """The text needs nobody any more, but the PDF that was made from it is faulty or out of date."""
+    return bool(page.get("pdf_problem")) and page_state({**page, "pdf_problem": None}) == OK
+
+
 def mark_polished(page: Dict[str, Any]) -> None:
     """Records an accepted AI polish of the whole page, which settles an earlier failed one."""
     page["polish_status"] = "polished"
@@ -264,7 +269,7 @@ def why_open(page: Dict[str, Any]) -> str:
     if state == OK:
         return ""
     if page.get("pdf_problem"):
-        token, action = str(page["pdf_problem"]), "Approving does not clear this. Shorten the text or change its layout, then make the PDF again."
+        token, action = str(page["pdf_problem"]), "Approving does not clear this. Make the PDF again. If the warning comes back, shorten the text or change its layout."
     else:
         action = "Check the page against the original, then approve it."
         if page.get("ocr_problem"):
