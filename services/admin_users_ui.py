@@ -16,7 +16,14 @@ from typing import Any, Dict, List
 
 import streamlit as st
 
-from services.access_control import ADMIN_ROLE, MODULE_KEYS, MODULE_LABELS, md_escape
+from services.access_control import (
+    ADMIN_ROLE,
+    MODULE_KEYS,
+    MODULE_LABELS,
+    ValidationError,
+    md_escape,
+    validate_password_strength,
+)
 from services.auth_db import AuthDatabase, AuthError, AuthenticatedUser
 from services.email_service import EmailConfigError, build_email_sender, is_smtp_configured
 from services.thread_manager import sanitize_error_message
@@ -56,6 +63,19 @@ def _apply(action: Dict[str, Any], actor: AuthenticatedUser, auth_db: AuthDataba
                 stopped = bg_runner.cancel_jobs_of_user(row["tenant_id"], target)
                 if stopped:
                     done += f" Stopped {stopped} running or queued job(s); saved pages are kept."
+        elif kind == "password":
+            auth_db.reset_user_password(actor, target, action["value"])
+            done = (
+                f"Password of `{action['name']}` was reset and they were signed out. Give them the temporary "
+                "password; they must choose a new one when they sign in."
+            )
+        elif kind == "delete_user":
+            row = auth_db.delete_user(actor, target, action["value"])
+            done = f"Deleted the user `{action['name']}`."
+            if bg_runner is not None:
+                stopped = bg_runner.cancel_jobs_of_user(row["tenant_id"], target)
+                if stopped:
+                    done += f" Stopped {stopped} running or queued job(s)."
         elif kind == "role_modules":
             auth_db.set_role_modules(actor, target, action["value"])
             done = f"Saved the modules of role `{target}`."
@@ -77,7 +97,7 @@ def _confirmation(
     if not action or action["card"] != target_key:
         return
     st.warning(action["question"])
-    c1, c2, _ = st.columns([1, 1, 4])
+    c1, c2, _ = st.columns([1.4, 1.4, 3])
     with c1:
         if st.button("Confirm", type="primary", key=f"gov_confirm_{target_key}"):
             _forget_pending()
@@ -325,7 +345,55 @@ def _render_user_card(
                         st.success(f"Verification code resent to {md_escape(user['email'])}.")
                     except (AuthError, EmailConfigError) as err:
                         st.error(sanitize_error_message(err))
+        if not is_self:
+            _render_password_and_delete(user, card)
         _confirmation(card, actor, auth_db, bg_runner)
+
+
+def _render_password_and_delete(user: Dict[str, Any], card: str) -> None:
+    uid, name = user["id"], user["username"]
+    with st.expander("🔑 Reset password / delete user", expanded=False):
+        if (user.get("auth_provider") or "local") == "google":
+            st.caption("Signs in with Google, so there is no password to reset.")
+        else:
+            temporary = st.text_input(
+                f"Temporary password for {name}", type="password", key=f"gov_newpw_{uid}"
+            )
+            # Never disabled: the typed text only reaches the server when the box loses focus.
+            if st.button("Reset password", key=f"gov_pwreset_{uid}"):
+                try:
+                    validate_password_strength(temporary, username=name, email=user["email"])
+                except ValidationError as err:
+                    st.error(str(err))
+                    return
+                _ask(
+                    {
+                        "kind": "password",
+                        "target": uid,
+                        "value": temporary,
+                        "name": name,
+                        "card": card,
+                        "question": f"Reset the password of `{name}`? They are signed out everywhere.",
+                    }
+                )
+        typed = st.text_input(f"Type {name} to delete this user", key=f"gov_delname_{uid}")
+        if st.button("Delete user", key=f"gov_delete_{uid}"):
+            if typed.strip().lower() != name.lower():
+                st.error("Type the username exactly to confirm the deletion.")
+                return
+            _ask(
+                {
+                    "kind": "delete_user",
+                    "target": uid,
+                    "value": typed,
+                    "name": name,
+                    "card": card,
+                    "question": (
+                        f"Permanently delete `{name}`? This cannot be undone. Their running or queued jobs stop. "
+                        "Books, job history and audit entries are kept."
+                    ),
+                }
+            )
 
 
 def render_user_management(*, current_user: AuthenticatedUser, auth_db: AuthDatabase, bg_runner: Any = None) -> None:

@@ -563,6 +563,10 @@ class AuthDatabase:
                     "UPDATE users SET deactivated_at = ? WHERE is_active = 0 AND email_verified = 1",
                     (_iso_now(),),
                 )
+            if "deleted_at" not in user_cols:
+                self._backup_before_migration()
+                conn.execute("ALTER TABLE users ADD COLUMN deleted_at TEXT")
+                conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL"
             )
@@ -1646,8 +1650,15 @@ class AuthDatabase:
         require_admin(actor)
         if isinstance(actor, _CliActor):
             return
-        row = conn.execute("SELECT role, is_active FROM users WHERE id = ?", (actor.user_id,)).fetchone()
-        if row is None or not row["is_active"] or str(row["role"]).lower() != ADMIN_ROLE:
+        row = conn.execute(
+            "SELECT role, is_active, must_change_password FROM users WHERE id = ?", (actor.user_id,)
+        ).fetchone()
+        if (
+            row is None
+            or not row["is_active"]
+            or row["must_change_password"]
+            or str(row["role"]).lower() != ADMIN_ROLE
+        ):
             raise AuthError("Administrator privileges are required for this operation.")
 
     def _log_refusal(self, actor: Optional[AuthenticatedUser], action: str, exc: Exception) -> None:
@@ -1686,8 +1697,8 @@ class AuthDatabase:
     @staticmethod
     def _target_user(conn: sqlite3.Connection, user_id: str) -> sqlite3.Row:
         row = conn.execute(
-            "SELECT id, tenant_id, username, role, is_active, email_verified, deactivated_at "
-            "FROM users WHERE id = ?",
+            "SELECT id, tenant_id, username, email, role, is_active, email_verified, deactivated_at, auth_provider "
+            "FROM users WHERE id = ? AND deleted_at IS NULL",
             (user_id,),
         ).fetchone()
         if row is None:
@@ -1715,6 +1726,7 @@ class AuthDatabase:
                        email_verified, auth_provider, failed_login_attempts,
                        locked_until, created_at, last_login_at, deactivated_at
                 FROM users
+                WHERE deleted_at IS NULL
                 ORDER BY created_at ASC
                 """
             ).fetchall()
@@ -1842,6 +1854,145 @@ class AuthDatabase:
     # Roles & module access
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Passwords and account deletion
+    # ------------------------------------------------------------------
+    def password_status(self, user_id: str) -> Dict[str, bool]:
+        """Whether this account has a password of its own, and whether it must be replaced now."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT auth_provider, must_change_password FROM users WHERE id = ?", (str(user_id),)
+            ).fetchone()
+        return {
+            "has_password": row is not None and row["auth_provider"] != "google",
+            "must_change": row is not None and bool(row["must_change_password"]),
+        }
+
+    def change_own_password(self, session_token: str, current_password: str, new_password: str) -> None:
+        """
+        Changes the signed-in user's password. The current one must be given; wrong guesses count
+        towards the login lockout. Every other session of the account is signed out.
+        """
+        user = self.verify_session(session_token)
+        if user is None:
+            raise AuthError("Session is invalid or expired. Please sign in again.")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT password_hash, auth_provider, failed_login_attempts, locked_until FROM users WHERE id = ?",
+                (user.user_id,),
+            ).fetchone()
+        if row["auth_provider"] == "google":
+            raise AuthError("This account signs in with Google and has no password here.")
+        now_ts = time.time()
+        if row["locked_until"] is not None and row["locked_until"] > now_ts:
+            raise AuthError("Account temporarily locked due to failed attempts. Try again later.")
+        if not verify_password(current_password, row["password_hash"]):
+            attempts = int(row["failed_login_attempts"] or 0) + 1
+            new_lock = (now_ts + LOCKOUT_SECONDS) if attempts >= MAX_FAILED_LOGINS else None
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?",
+                    (attempts, new_lock, user.user_id),
+                )
+            self.log_event(
+                tenant_id=user.tenant_id,
+                user_id=user.user_id,
+                event_type="auth.password_change",
+                outcome="denied",
+                details={"attempts": attempts},
+            )
+            raise AuthError("The current password is not correct.")
+        with _as_auth_error():
+            validate_password_strength(new_password, username=user.username, email=user.email)
+        if new_password == current_password:
+            raise AuthError("The new password must differ from the current one.")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = 0, "
+                "failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
+                (hash_password(new_password), user.user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL",
+                (time.time(), user.user_id, _hash_session_token(session_token)),
+            )
+        self.log_event(
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            event_type="auth.password_change",
+            outcome="success",
+            details={},
+        )
+
+    def reset_user_password(self, actor: AuthenticatedUser, target_user_id: str, temporary_password: str) -> None:
+        """
+        Admin-only: sets a temporary password, clears a lockout and signs the user out. The user
+        has to choose their own password at the next sign-in.
+        """
+        with self._admin_tx(actor, "reset_user_password") as conn:
+            row = self._target_user(conn, target_user_id)
+            if row["id"] == actor.user_id:
+                raise SelfProtectionError("Use 'Change password' for your own account.")
+            if row["auth_provider"] == "google":
+                raise AuthError("This account signs in with Google and has no password here.")
+            with _as_auth_error():
+                validate_password_strength(temporary_password, username=row["username"], email=row["email"])
+            conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = 1, "
+                "failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
+                (hash_password(temporary_password), target_user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (time.time(), target_user_id),
+            )
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_password_reset",
+                outcome="success",
+                details={"target_user_id": target_user_id, "target_tenant_id": row["tenant_id"]},
+            )
+
+    def delete_user(self, actor: AuthenticatedUser, target_user_id: str, confirm_username: str) -> Dict[str, Any]:
+        """
+        Admin-only, irreversible. Removes the person's sign-in and personal details and frees the
+        username and email. The row itself stays, because documents and job history hang off it.
+        """
+        with self._admin_tx(actor, "delete_user") as conn:
+            row = self._target_user(conn, target_user_id)
+            self._protect_admin_access(conn, actor, row, "delete")
+            if (confirm_username or "").strip().lower() != str(row["username"]).lower():
+                raise AuthError("Type the username exactly to confirm the deletion.")
+            now_iso = _iso_now()
+            conn.execute(
+                "UPDATE users SET username = ?, email = ?, full_name = 'Deleted user', password_hash = '!', "
+                "google_sub = NULL, role = 'member', is_active = 0, email_verified = 0, "
+                "must_change_password = 0, failed_login_attempts = 0, locked_until = NULL, "
+                "deactivated_at = ?, deleted_at = ? WHERE id = ?",
+                (f"deleted-{target_user_id}", f"deleted-{target_user_id}@deleted.invalid",
+                 now_iso, now_iso, target_user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (time.time(), target_user_id),
+            )
+            conn.execute("DELETE FROM email_verifications WHERE user_id = ?", (target_user_id,))
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_deleted",
+                outcome="success",
+                details={
+                    "target_user_id": target_user_id,
+                    "target_tenant_id": row["tenant_id"],
+                    "target_username": row["username"],
+                },
+            )
+        return dict(row)
+
     def modules_for_role(self, role: str) -> tuple:
         """Module keys a role may use. Unknown roles get none."""
         with self._connect() as conn:
@@ -1891,7 +2042,7 @@ class AuthDatabase:
         with self._connect() as conn:
             counts = {
                 r["role"]: int(r["n"])
-                for r in conn.execute("SELECT LOWER(role) AS role, COUNT(*) AS n FROM users GROUP BY LOWER(role)")
+                for r in conn.execute("SELECT LOWER(role) AS role, COUNT(*) AS n FROM users WHERE deleted_at IS NULL GROUP BY LOWER(role)")
             }
             return [
                 {

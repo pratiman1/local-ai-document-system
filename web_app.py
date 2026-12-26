@@ -116,6 +116,7 @@ from extractors.universal_parser import (
 from ocr.hybrid_page_router import HybridPageRouter
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
 from services.access_control import md_escape
+from services.account_ui import render_change_password_form, render_forced_password_change
 from services.admin_users_ui import render_user_management
 from services.auth_db import (
     AuthDatabase,
@@ -11681,6 +11682,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception:
             pass
 
+    password_status = auth_db.password_status(current_user.user_id)
+    if password_status["must_change"]:
+        # A password set by an administrator opens nothing until its owner has replaced it.
+        render_forced_password_change(auth_db=auth_db, session_token=session_token)
+        return
+
     is_admin = (current_user.role or "").strip().lower() == "admin"
     bg_runner.set_access_check(auth_db.require_job_access)
     role_modules = auth_db.modules_for_user(current_user.tenant_id, current_user.user_id)
@@ -11768,6 +11775,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ):
                 st.session_state.pop(key, None)
             st.rerun()
+        if password_status["has_password"]:
+            with st.expander("🔑 Change password", expanded=False):
+                render_change_password_form(auth_db=auth_db, session_token=session_token)
 
         st.divider()
         st.header("Pipeline Settings")

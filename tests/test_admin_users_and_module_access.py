@@ -452,3 +452,139 @@ def test_whole_app_shows_only_the_modules_of_the_role(db, admin, tmp_path, monke
     from services.background_job_runner import get_default_background_job_runner
 
     get_default_background_job_runner().set_access_check(None)
+
+
+# ---------------------------------------------------------------- passwords and deletion
+
+NEW_PW = "An0ther-Secret-88"
+
+
+def test_reset_signs_the_user_out_and_forces_their_own_password(db, admin):
+    member = _user(db, admin, "jane")
+    token = db.create_session(member)
+    db.reset_user_password(admin, member.user_id, NEW_PW)
+    assert db.verify_session(token) is None
+    with pytest.raises(AuthError):
+        db.authenticate(identifier="jane", password=PW)
+    fresh = db.create_session(db.authenticate(identifier="jane", password=NEW_PW))
+    assert db.password_status(member.user_id)["must_change"]
+    with pytest.raises(AuthError, match="differ"):
+        db.change_own_password(fresh, NEW_PW, NEW_PW)
+    db.change_own_password(fresh, NEW_PW, "Mine-0nly-Secret")
+    assert not db.password_status(member.user_id)["must_change"]
+    assert db.authenticate(identifier="jane", password="Mine-0nly-Secret")
+    assert NEW_PW not in str(db.list_all_audit_events(admin, limit=500))
+
+
+def test_reset_is_admin_only_and_never_for_oneself(db, admin):
+    member = _user(db, admin, "jane")
+    with pytest.raises(AuthError):
+        db.reset_user_password(member, admin.user_id, NEW_PW)
+    with pytest.raises(SelfProtectionError):
+        db.reset_user_password(admin, admin.user_id, NEW_PW)
+    with pytest.raises(AuthError):
+        db.reset_user_password(admin, member.user_id, "weak")
+    assert db.authenticate(identifier="jane", password=PW)
+
+
+def test_changing_the_password_needs_the_current_one_and_locks_after_guesses(db, admin):
+    member = _user(db, admin, "jane")
+    token, other = db.create_session(member), db.create_session(member)
+    with pytest.raises(AuthError, match="current password"):
+        db.change_own_password(token, "Wrong-Guess-11", NEW_PW)
+    db.change_own_password(token, PW, NEW_PW)
+    assert db.verify_session(token) and db.verify_session(other) is None
+    for _ in range(5):
+        with pytest.raises(AuthError):
+            db.change_own_password(token, "Wrong-Guess-11", PW)
+    with pytest.raises(AuthError, match="locked"):
+        db.change_own_password(token, NEW_PW, PW)
+
+
+def test_delete_removes_the_person_keeps_their_records_and_frees_the_name(db, admin):
+    db.create_role(admin, "reader", ["books"])
+    member = _user(db, admin, "jane", role="reader")
+    token = db.create_session(member)
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO documents (id, tenant_id, user_id, original_filename, sha256, size_bytes, "
+            "storage_path, created_at) VALUES ('doc_1', ?, ?, 'b.pdf', 'x', 1, 'p', 'now')",
+            (member.tenant_id, member.user_id),
+        )
+        before = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+    with pytest.raises(AuthError, match="username exactly"):
+        db.delete_user(admin, member.user_id, "jan")
+    db.delete_user(admin, member.user_id, "jane")
+
+    assert db.verify_session(token) is None
+    assert [u["username"] for u in db.list_all_users(admin)] == ["root_admin"]
+    with pytest.raises(AuthError):
+        db.authenticate(identifier="jane", password=PW)
+    with pytest.raises(AuthError, match="not found"):
+        db.set_user_active(admin, member.user_id, True)
+    with db._connect() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (member.user_id,)).fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == before == 1
+    assert "jane" not in f"{row['username']} {row['email']} {row['full_name']}"
+    db.delete_role(admin, "reader")
+    again = _user(db, admin, "jane")
+    assert again.tenant_id != member.tenant_id, "a new account never inherits the old workspace"
+    assert _events(db, admin, "governance.user_deleted")
+
+
+def test_delete_is_refused_for_oneself_and_for_non_admins(db, admin):
+    member = _user(db, admin, "jane")
+    with pytest.raises(LastAdminProtectionError):
+        db.delete_user(admin, admin.user_id, "root_admin")
+    _user(db, admin, "second", role="admin")
+    with pytest.raises(SelfProtectionError):
+        db.delete_user(admin, admin.user_id, "root_admin")
+    with pytest.raises(AuthError):
+        db.delete_user(member, admin.user_id, "root_admin")
+
+
+def test_screen_resets_and_deletes_only_after_confirmation(db, admin):
+    member = _user(db, admin, "jane")
+    app = _screen(db, admin)
+    app.button(key=f"gov_delete_{member.user_id}").click().run()
+    assert any("username exactly" in e.value for e in app.error)
+    app.button(key=f"gov_pwreset_{member.user_id}").click().run()
+    assert app.error and not [b for b in app.button if b.key == f"gov_confirm_user_{member.user_id}"]
+    app.text_input(key=f"gov_newpw_{member.user_id}").set_value(NEW_PW).run()
+    app.button(key=f"gov_pwreset_{member.user_id}").click().run()
+    assert db.authenticate(identifier="jane", password=PW), "nothing changes before Confirm"
+    app.button(key=f"gov_confirm_user_{member.user_id}").click().run()
+    assert db.authenticate(identifier="jane", password=NEW_PW)
+
+    app.text_input(key=f"gov_delname_{member.user_id}").set_value("jane").run()
+    app.button(key=f"gov_delete_{member.user_id}").click().run()
+    assert len(db.list_all_users(admin)) == 2
+    app.button(key=f"gov_confirm_user_{member.user_id}").click().run()
+    assert not app.exception
+    assert len(db.list_all_users(admin)) == 1
+
+
+def test_whole_app_opens_nothing_until_a_reset_password_is_replaced(db, admin, tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_EXECUTION_MODE", "server")
+    monkeypatch.setenv("LOCALAI_AUTH_DB_PATH", str(db.db_path))
+    monkeypatch.setenv("LOCALAI_STORAGE_ROOT", str(tmp_path / "storage"))
+    member = _user(db, admin, "jane")
+    db.reset_user_password(admin, member.user_id, NEW_PW)
+
+    app = AppTest.from_file(os.path.join(_REPO_ROOT, "web_app.py"), default_timeout=180)
+    app.session_state["auth_session_token"] = db.create_session(member)
+    app.run()
+    assert not app.exception
+    assert [s.value for s in app.subheader] == ["Choose a new password"]
+    assert not [r for r in app.radio if r.key == "active_main_tab"]
+
+    for label, value in [("Current password", NEW_PW), ("New password", "Mine-0nly-Secret"),
+                         ("Repeat new password", "Mine-0nly-Secret")]:
+        next(t for t in app.text_input if t.label == label).set_value(value)
+    next(b for b in app.button if b.label == "Change password").click().run()
+    assert not app.exception
+    assert app.radio(key="active_main_tab").options
+
+    from services.background_job_runner import get_default_background_job_runner
+
+    get_default_background_job_runner().set_access_check(None)
