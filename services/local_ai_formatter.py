@@ -35,7 +35,7 @@ from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from config.languages import SUPPORTED_LANGUAGES
-from services.book_quality_state import OK, mark_not_polished, mark_polished, page_state, summarize_book_quality
+from services.book_quality_state import OK, is_untranslated, mark_not_polished, mark_polished, page_state, summarize_book_quality
 from services.enhance_safety_checker import EnhanceSafetyChecker
 from services.offline_enhancer import OfflineEnhancer
 from services.proofreading_suggester import generate_offline_suggestions
@@ -1488,7 +1488,7 @@ def run_complete_book_ai_pipeline(
         r4 = humanize_literary_entire_book(bundle, model_name=model_name, progress_cb=_stage_cb(0.75, 0.25), transport_fn=transport_fn, book_bible_terms=bible_terms)
 
     for pg in pages:
-        pg["approved"] = True
+        pg["approved"] = not is_untranslated(pg)
     if progress_cb is not None:
         progress_cb(1.0, "All 4 AI enhancement stages complete!")
 

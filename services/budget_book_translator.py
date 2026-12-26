@@ -19,13 +19,14 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
-from services.ai_model_catalog import BUDGET_TRANSLATION_MODEL
-from services.book_cost_budget import BookBudget, book_budget_scope
+from services.ai_model_catalog import BUDGET_TRANSLATION_MODEL, DEFAULT_FRONTIER_LITERARY_MODEL
+from services.book_cost_budget import BookBudget, book_budget_scope, limit_inr_for_pages
 from services.book_proofreader import proofread_pages
 from services.book_quality_state import (
     NEEDS_REVIEW,
     OK,
     PAGE_STATE_KEYS,
+    is_untranslated,
     mark_kept_with_wrong_number,
     mark_local_draft,
     mark_not_polished,
@@ -53,6 +54,8 @@ LOCAL_DRAFT_MINUTES = 10
 GOOD_NATURALNESS = 4
 # From this size on, one request to the stronger model is a small part of the limit.
 _STRONG_GUIDE_PAGES = 200
+# Set aside for the style guide of the whole book when only a few pages are translated.
+_GUIDE_INR = 5.0
 _NO_ANSWER_SIGNS = ("cloud ai", "ai_provider_unavailable", "transport_error", "empty_response")
 CLOUD_SUMMARY_KEYS = (
     "proofread_pages", "proofread_corrections", "stronger_model_pages", "ai_cost_inr", "ai_cost_limit_inr",
@@ -98,6 +101,45 @@ def local_draft_limit(
     """
     deadline = time.monotonic() + minutes * 60.0
     return lambda: time.monotonic() > deadline or bool(user_cancelled is not None and user_cancelled())
+
+
+def translate_empty_pages(
+    pages: List[Dict[str, Any]],
+    *,
+    source_lang: str,
+    target_lang: str,
+    check_cancelled: Optional[Callable[[], None]] = None,
+    transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
+) -> List[int]:
+    """
+    Translates the pages that have a source text but no translation, in place, and returns the numbers of those
+    that now have one. Polishing cannot help such a page, because there is no draft to polish.
+    """
+    empty = {_number(p, i) for i, p in enumerate(pages) if is_untranslated(p) and not p.get("is_human_locked")}
+    if not empty or (transport_fn is None and not cloud_translation_ready()):
+        return []
+    try:
+        result = translate_book_within_budget(
+            # An earlier run may have settled the page as proofread without a text, which would skip it.
+            [{k: v for k, v in p.items() if k != "proofread_status"} if _number(p, i) in empty else p for i, p in enumerate(pages)],
+            source_lang=source_lang,
+            target_lang=target_lang,
+            budget=BookBudget.for_inr(limit_inr_for_pages(len(empty)) + _GUIDE_INR),
+            stronger_model=DEFAULT_FRONTIER_LITERARY_MODEL,
+            spend_to_limit=False,
+            only_pages=empty,
+            check_cancelled=check_cancelled,
+            transport_fn=transport_fn,
+        )
+    except CloudTranslationUnavailable:
+        return []
+    done = []
+    for i, new in enumerate(result["pages"]):
+        if _number(new, i) in empty and str(new.get("translated_text") or "").strip():
+            pages[i].clear()
+            pages[i].update(new)
+            done.append(_number(new, i))
+    return done
 
 
 def restore_cloud_page_states(
@@ -161,6 +203,7 @@ def translate_book_within_budget(
     max_workers: int = 10,
     spend_to_limit: bool = True,
     guide_path: Optional[Path] = None,
+    only_pages: Optional[Collection[int]] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
     """
@@ -168,6 +211,7 @@ def translate_book_within_budget(
     `finished_pages` were translated before the job was interrupted, so they are only proofread, once.
     `spend_to_limit=False` gives the stronger model only open and weak pages, not every page it can pay for.
     `guide_path` keeps the style guide, so that a book which is continued keeps its names and is not charged twice.
+    `only_pages` leaves every other page as it is. The others still give context and cost nothing by themselves.
     `on_pages_done(new pages, pages done so far)` is called after each batch, `check_cancelled` may raise.
     Raises `CloudTranslationUnavailable` when the first pages fail and there is no draft to keep.
     """
@@ -213,18 +257,21 @@ def translate_book_within_budget(
             cloud_only=True,
         )
 
-    for page in book:
+    wanted = [only_pages is None or _number(p, i) in only_pages for i, p in enumerate(book)]
+    for i, page in enumerate(book):
         text = str(page.get("original_text") or "").strip()
-        if text and not any(ch.isalpha() for ch in text):
+        if wanted[i] and text and not any(ch.isalpha() for ch in text):
             # Only a page number or a rule: there is nothing to translate, and the safety check would reject it.
             page.update(translated_text=text, literary_polished=True)
             mark_polished(page)
             page["proofread_status"] = "proofread"
 
-    finished = [i for i, p in enumerate(book) if _number(p, i) in finished_pages and p.get("translated_text")]
+    finished = [i for i, p in enumerate(book) if wanted[i] and _number(p, i) in finished_pages and p.get("translated_text")]
     unread = [i for i in finished if book[i].get("proofread_status") != "proofread"]
     waiting = [
-        i for i in range(len(book)) if i not in set(finished) and book[i].get("proofread_status") != "proofread"
+        i
+        for i in range(len(book))
+        if wanted[i] and i not in set(finished) and book[i].get("proofread_status") != "proofread"
     ]
     guide_model = stronger_model if stronger_model and len(book) >= _STRONG_GUIDE_PAGES else BUDGET_TRANSLATION_MODEL
     with book_budget_scope(budget):
@@ -272,7 +319,8 @@ def translate_book_within_budget(
             redo = [
                 i
                 for i, p in enumerate(book)
-                if str(p.get("original_text") or "").strip()
+                if wanted[i]
+                and str(p.get("original_text") or "").strip()
                 and not p.get("is_human_locked")
                 and (
                     spend_to_limit
