@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
+import pymupdf
 import pytest
 
+from scripts import run_gpu_worker as worker
 from services.pipeline_controller import JobCancelledByUser, active_cancel_check_scope
 from translation.base_translator import TranslationOutput
 from translation.indictrans2_translator import IndicTrans2Translator
@@ -103,3 +107,30 @@ def test_a_stop_in_the_comparison_is_not_hidden():
         translate_page(
             page, "eng", "hin", _StopsInsidePage("nothing"), compare_mode=True, secondary_translator=_StopsInsidePage("first")
         )
+
+
+def test_a_stopped_gpu_worker_reports_the_stop_and_translates_no_more(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    job = tmp_path / "job"
+    (job / "in").mkdir(parents=True)
+    with pymupdf.open() as book:
+        for text in ("The first page of the book is short.", "The second page is about the harvest."):
+            book.new_page().insert_text((72, 100), text, fontsize=12)
+        book.save(job / "in" / "source_input.pdf")
+    spec = {"job_id": "job_stop", "tenant_id": "tenant_stop", "original_filename": "book.pdf", "target_langs": ["hin"]}
+
+    class Engine(_StopsInsidePage):
+        def translate_batch(self, texts, source, target, max_length=512):
+            (job / "CANCEL").touch()
+            return super().translate_batch(texts, source, target, max_length)
+
+    repaired = []
+    monkeypatch.setattr(worker, "build_translator_for_selection", lambda *a, **k: Engine("harvest"))
+    monkeypatch.setattr(worker, "_repair_missing_lines_on_page", lambda page, **k: repaired.append(page) or 0)
+    for place in (job, job / "in"):
+        (place / "job_spec.json").write_text(json.dumps(spec), encoding="utf-8")
+
+    assert worker.main(["--job-dir", str(job)]) == 1
+    progress = json.loads((job / "progress.json").read_text(encoding="utf-8"))
+    assert progress["error"].startswith("JobCancelledByUser")
+    assert repaired == []
