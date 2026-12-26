@@ -100,3 +100,20 @@ def test_pages_cleaned_before_need_no_second_cleaning():
     with pymupdf.open(stream=merged, filetype="pdf") as a, pymupdf.open(stream=whole, filetype="pdf") as b:
         assert [p.get_text() for p in a] == [p.get_text() for p in b]
         assert [len(_boxes_on(p)) for p in a] == [len(_boxes_on(p)) for p in b]
+
+
+def test_letters_that_rise_out_of_their_box_are_drawn_in_full():
+    def ink_above(page, top):
+        strip = page.get_pixmap(clip=pymupdf.Rect(50, top - 30, 300, top), colorspace=pymupdf.csGRAY)
+        return sum(value < 128 for value in strip.samples)
+
+    with pymupdf.open() as scratch, pymupdf.open() as doc:
+        # As a line of Nastaliq, whose letters are higher than the line.
+        page = scratch.new_page(width=200, height=40)
+        page.insert_htmlbox(page.rect, "<p style='font-size:20px;line-height:0.3;margin:0'>Äpfel</p>")
+        target = doc.new_page()
+        assert shared_glyphs.place_svg_with_shared_letters(
+            target, pymupdf.Rect(60, 200, 260, 240), page.get_svg_image(text_as_path=True)
+        )
+        assert ink_above(target, 199) > 20
+        assert ink_above(target, 160) == 0

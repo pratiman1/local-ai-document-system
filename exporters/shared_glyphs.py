@@ -21,6 +21,9 @@ _OPERANDS = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "Z": 0}
 _CAPS = {"butt": 0, "round": 1, "square": 2}
 _JOINS = {"miter": 0, "round": 1, "bevel": 2}
 _DRAWING = "KDrawing"  # marks the forms that only draw letters, never hold text
+# Letters may rise out of the box of their text, in Nastaliq most of all. They are drawn in full up to this many points
+# around it, as a letter without its dots is another letter.
+_ROOM_AROUND = 40
 _UNITS = 1000  # letter forms use whole thousandths of the font size, the precision of the fonts themselves
 
 
@@ -261,7 +264,7 @@ def _drawing(target: "pymupdf.Document", svg: str) -> Tuple[int, float, float]:
         content.append("Q\n")
 
     letters = "".join(f"/{name} {xref} 0 R" for xref, name in names.items())
-    box = f"0 0 {_num(width)} {_num(height)}"
+    box = " ".join(_num(v) for v in (-_ROOM_AROUND, -_ROOM_AROUND, width + _ROOM_AROUND, height + _ROOM_AROUND))
     drawing = _new_stream(
         target, f"<</Type/XObject/Subtype/Form/BBox[{box}]/Resources<</XObject<<{letters}>>>>/{_DRAWING} true>>", "".join(content)
     )
