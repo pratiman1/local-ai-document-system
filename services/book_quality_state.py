@@ -232,6 +232,7 @@ _REASON_TEXT = (
     ("coverage_ratio", "the polished text was much shorter or longer, so the draft was kept"),
     ("safety", "the polished text failed a safety check, so the draft was kept"),
     ("cost limit", "the cost limit for this book was reached"),
+    ("monthly ai budget", "the monthly AI budget was used up"),
     ("http 402", "the AI service refused the request because its balance is empty"),
     ("", "the AI service did not give a usable answer"),
 )
