@@ -568,10 +568,11 @@ def check_strict_script_and_latin_purity(
         }
 
     expected_script, allowed_ranges = spec
+    allow_set = set(extra_latin_allow or set())
     foreign_hits: List[Dict[str, str]] = []
     for ch in nfc:
         cp = ord(ch)
-        if cp < 0x80 or _in_ranges(cp, allowed_ranges) or ch in _WP2_ALLOWED_FORMAT_CHARS:
+        if cp < 0x80 or _in_ranges(cp, allowed_ranges) or ch in _WP2_ALLOWED_FORMAT_CHARS or ch in allow_set:
             continue
         cat = unicodedata.category(ch)
         if cat[0] in ("L", "M") or cat == "Cf":
@@ -581,7 +582,6 @@ def check_strict_script_and_latin_purity(
                 "name": unicodedata.name(ch, "?"),
             })
 
-    allow_set = set(extra_latin_allow or set())
     # Allow masked sentinels during intermediate Pass-1 checks
     cleaned_for_latin = re.sub(r"⟦#[0-9]{3}#⟧|⟦T[0-9]{3}⟧", " ", nfc)
     leftovers: List[str] = []
@@ -637,6 +637,32 @@ def bracketed_source_terms(source_text: str, translated_text: str) -> set:
 
     outside = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", blank, unicodedata.normalize("NFC", translated_text or ""))
     return kept - set(_latin_tokens(outside))
+
+
+_UNITS = frozenset(
+    "nm mm cm km mg kg ng ml mL dl dL kJ kcal cal mol mmol nmol pmol mM nM pM kDa Da kb bp Mb Hz kHz MHz GHz Pa kPa mV kV "
+    "eV keV MeV rpm ppm ppb pH pK pI min sec hr".split()
+)
+# An abbreviation has a capital letter after its first letter, or in its middle: mRNA, NaCl, tRNAs, McII. A word does not.
+_MIXED_CASE = re.compile(r"[a-z]{1,3}[A-Z]{2,6}s?|(?:[A-Z][a-z]?){2,6}")
+_SHORT_SPECIES = re.compile(r"(?<![A-Za-z.])([A-Z])\. ?([a-z]{3,})\b")
+_GREEK_SYMBOL = re.compile(r"(?<![\u0370-\u03ff])[\u0370-\u03ff](?![\u0370-\u03ff])")
+
+
+def source_symbols(source_text: str) -> set:
+    """
+    What the source writes in letters that stay the same in every language: units, chemical symbols, abbreviations
+    such as mRNA, names of species ("E. coli", and "Escherichia coli" beside it), single Greek letters, and Å.
+    """
+    source = unicodedata.normalize("NFC", source_text or "")
+    words = set(_latin_tokens(source))
+    kept = {w for w in words if w in _UNITS or (_MIXED_CASE.fullmatch(w) and not w.istitle())}
+    for initial, species in _SHORT_SPECIES.findall(source):
+        genus = set(re.findall(rf"\b({initial}[a-z]{{3,}}) {species}\b", source))
+        # "Vitamin A. the" is no species: only a name written out in full, or used again, is one.
+        if genus or len(re.findall(rf"\b{initial}\. ?{species}\b", source)) >= 2:
+            kept |= genus | {species, f"{initial}.{species}"}
+    return kept | set(_GREEK_SYMBOL.findall(source)) | ({"Å", "µ"} & set(source))
 
 
 def enforce_segment_script_purity(
