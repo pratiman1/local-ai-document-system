@@ -11282,8 +11282,8 @@ def resolve_preferred_job_bundle_or_pages(
     Fix 4: Resolves the cleanest available page bundle for rebuilds & Studio/Library exports.
     Whenever `partial_bundle` (or `session_bundle`) has `is_partial_live=True` or any page failing
     `looks_truncated`, prefers the full saved `*_editable.json` on disk when it exists and passes
-    `not _pages_list_has_truncation(...)`. Preserves fallback behavior when no full file exists
-    on disk and logs a runtime incident warning that pages may be truncated.
+    `not _pages_list_has_truncation(...)`. When no copy is complete, prefers the open book, then the saved
+    one, and logs a runtime incident warning if only the partial copy of the job is left.
     """
     import json as _json_pref
 
@@ -11356,18 +11356,22 @@ def resolve_preferred_job_bundle_or_pages(
         except Exception:
             continue
 
-    chosen_fallback: Optional[Dict[str, Any]] = None
-    if has_partial_pages:
-        chosen_fallback = partial_bundle
-    elif session_matches:
-        chosen_fallback = session_bundle
-    elif fallback_disk_bundle is not None:
-        chosen_fallback = fallback_disk_bundle
+    # No copy is complete. The open book comes first and the saved book second: both hold corrections and approvals,
+    # which the pages of the job do not have. A copy that lacks over a tenth of the pages another one has is passed over.
+    def _translated_pages(bundle: Dict[str, Any]) -> int:
+        return sum(1 for p in bundle["pages"] if isinstance(p, dict) and not _pages_list_has_truncation([p]))
 
-    if chosen_fallback is not None and (
-        bool(chosen_fallback.get("is_partial_live"))
-        or _pages_list_has_truncation(chosen_fallback.get("pages"))
-    ):
+    by_trust = [
+        session_bundle if session_matches and not session_bundle.get("is_partial_live") else None,
+        fallback_disk_bundle,
+        partial_bundle if has_partial_pages else None,
+        session_bundle if session_matches else None,
+    ]
+    counted = [(_translated_pages(c), c) for c in by_trust if c is not None]
+    most = max((count for count, _ in counted), default=0)
+    chosen_fallback = next((c for count, c in counted if count >= 0.9 * most), None)
+
+    if chosen_fallback is not None and bool(chosen_fallback.get("is_partial_live")):
         from services.runtime_incident_store import record_runtime_incident
 
         record_runtime_incident(
