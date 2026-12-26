@@ -2,14 +2,18 @@
 
 A check takes minutes on a long book, so the page that asks for it does not wait. Until a verdict exists the
 answer is "cannot publish yet". The verdict is kept on disk, so it survives a reload, another login and a restart,
-and it is used again only while the two PDFs, the language, the book bible and the gate code are unchanged.
+and it is used again only while the two PDFs, the language, the book bible, the gate code and the installed tools
+the gates depend on are unchanged. A verdict in which a gate could not run is used again for a short while only,
+because the reason may have passed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +32,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 _BEAT_EVERY_S = 10.0
 _DEAD_AFTER_S = 180.0
 _LONGEST_CHECK_S = 3600.0
+_UNFINISHED_KEPT_S = 3600.0  # how long a verdict with a gate that could not run still answers
 _QUEUE = Path(tempfile.gettempdir()) / f"klingua-gates-{os.getuid() if hasattr(os, 'getuid') else 0}.lock"
 
 _start_lock = threading.Lock()
@@ -82,6 +87,27 @@ def _alive(state_path: Path, state: Dict[str, Any]) -> bool:
     return time.time() - beat < _DEAD_AFTER_S
 
 
+def _installed_tools() -> str:
+    """What the gates find on this machine: the sentence model for G2 and `pdftotext` for G6."""
+    found = [str(shutil.which("pdftotext"))]
+    found += [str(bool(importlib.util.find_spec(name))) for name in ("torch", "transformers")]
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        for name in ("model.safetensors", "pytorch_model.bin"):
+            found.append(str(try_to_load_from_cache("setu4993/LaBSE", name)))
+    except ImportError:
+        pass
+    return "|".join(found)
+
+
+def _still_answers(state: Dict[str, Any]) -> bool:
+    gates = state["verdict"].get("gate_summaries") or []
+    if gates and all(gate.get("status") != "PENDING" for gate in gates):
+        return True
+    return time.time() - float(state.get("finished") or 0) < _UNFINISHED_KEPT_S
+
+
 def _fingerprint(source_pdf: str, output_pdf: str, target_lang: str) -> str:
     from services.publish_gate_enforcer import _load_optional_book_bible
 
@@ -91,6 +117,7 @@ def _fingerprint(source_pdf: str, output_pdf: str, target_lang: str) -> str:
         digest.update(f"{name}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
     bible = _load_optional_book_bible(None, source_pdf_path=source_pdf)
     digest.update(f"{target_lang}\n{json.dumps(bible, sort_keys=True, default=str)}\n".encode())
+    digest.update(f"{_installed_tools()}\n".encode())
     for code in sorted((_ROOT / "tools" / "publish_gate").glob("*.py")) + [_ROOT / "services" / "publish_gate_enforcer.py"]:
         digest.update(code.read_bytes())
     return digest.hexdigest()
@@ -117,7 +144,7 @@ def request_check(*, source_pdf: str, output_pdf: str, target_lang: str, state_d
         _children[:] = [child for child in _children if child.poll() is None]
         state = _read(path)
         if state.get("key") == key:
-            if state.get("state") == "done":
+            if state.get("state") == "done" and _still_answers(state):
                 return state["verdict"]
             if state.get("state") == "running" and _alive(path, state):
                 return _waiting(path)
@@ -157,7 +184,7 @@ def _run(state_path: Path, token: str) -> None:
             verdict = evaluate_publish_gates_for_export(
                 source_pdf_path=request["source"], output_pdf_path=request["output"], target_lang=request["lang"]
             )
-        outcome = {"state": "done", "verdict": {name: verdict[name] for name in _VERDICT_FIELDS}}
+        outcome = {"state": "done", "finished": time.time(), "verdict": {name: verdict[name] for name in _VERDICT_FIELDS}}
     except Exception as exc:
         outcome = {"state": "failed", "error": type(exc).__name__}
         raise

@@ -42,7 +42,9 @@ def _finish(monkeypatch, verdict):
     gate_jobs._run(gate_jobs.Path(state_path), token)
 
 
-_PASSED = {"can_publish": True, "failing_gates": [], "gate_summaries": [], "banner_message": "ok"}
+_PASSED = {"can_publish": True, "failing_gates": [], "gate_summaries": [{"id": "G1", "status": "PASS"}], "banner_message": "ok"}
+_UNFINISHED = {"can_publish": False, "failing_gates": ["G2"], "gate_summaries": [{"id": "G2", "status": "PENDING"}],
+               "banner_message": "blocked"}  # fmt: skip
 
 
 def test_nothing_is_cleared_until_the_check_has_finished(check, monkeypatch):
@@ -59,6 +61,32 @@ def test_a_changed_pdf_is_checked_again(check, monkeypatch):
     _finish(monkeypatch, _PASSED)
     check.output.write_bytes(b"another output")
     assert check()["pending"] and len(_Child.started) == 2
+
+
+def test_an_installed_tool_makes_the_kept_verdict_stale(check, monkeypatch):
+    monkeypatch.setattr(gate_jobs, "_installed_tools", lambda: "no model")
+    check()
+    _finish(monkeypatch, _UNFINISHED)
+    assert check() == _UNFINISHED and len(_Child.started) == 1
+    monkeypatch.setattr(gate_jobs, "_installed_tools", lambda: "model installed")
+    assert check()["pending"] and len(_Child.started) == 2
+
+
+def test_a_verdict_with_a_gate_that_could_not_run_expires(check, monkeypatch):
+    first = check()
+    _finish(monkeypatch, _UNFINISHED)
+    later = time.time() + gate_jobs._UNFINISHED_KEPT_S + 1
+    monkeypatch.setattr(gate_jobs.time, "time", lambda: later)
+    assert gate_jobs.check_status(first["check"]) == _UNFINISHED  # the page still shows it
+    assert check()["pending"] and len(_Child.started) == 2  # pressing Approve again runs the check again
+
+
+def test_a_complete_verdict_does_not_expire(check, monkeypatch):
+    check()
+    _finish(monkeypatch, _PASSED)
+    later = time.time() + 30 * 24 * 3600
+    monkeypatch.setattr(gate_jobs.time, "time", lambda: later)
+    assert check() == _PASSED and len(_Child.started) == 1
 
 
 def test_an_older_check_cannot_answer_for_a_newer_file(check, monkeypatch):
