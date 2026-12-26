@@ -420,8 +420,13 @@ def _add_range_readings(text: str, numbers: List[_Number]) -> List[_Number]:
     return numbers
 
 
+# A scan reads the 1 in "100" as the letter l. Behind a number, "5l" may be 5 litres.
+_SCANNED_ONE_RE = re.compile(r"(?<![^\W_])l(?=\d\d)|(?<=\d)l(?=\d)")
+
+
 def _prepare(text: str) -> str:
-    clean = _FORMULA_RE.sub(" ", ascii_digits(text))
+    clean = _FORMULA_RE.sub(" ", _SCANNED_ONE_RE.sub("1", ascii_digits(text)))
+    clean = re.sub(r"(?<![\d/.])11/111(?![\d/.])", "II/III", clean)  # a scan of the Roman numerals
     # 1756-57 is 1756-1757 (but 1950-12 may be a month, and 1756-23 is not a range of years).
     return _YEAR_RANGE_RE.sub(
         lambda m: f"{m[1]}{m[2]}{m[3]}{m[1]}{m[4]}" if int(m[4]) > int(m[2]) and int(m[4]) > 12 else m[0], clean

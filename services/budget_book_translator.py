@@ -447,6 +447,9 @@ def translate_book_within_budget(
         if text and not str(page.get("translated_text") or "").strip():
             page["translated_text"] = text
             mark_kept_with_wrong_number(page)
+            # The score was given while the page was still empty.
+            quality = score_human_readability(str(page.get("original_text") or ""), text, target_lang=target_lang)
+            page["readability_score"], page["readability_flags"] = quality["score"], quality["flags"]
     return {
         **_summary(book),
         "stronger_model_pages": repaired,
