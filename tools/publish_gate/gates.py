@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from . import config
-from .extract import Span, full_text, load_spans, page_rules, page_sizes, read_pages
+from .extract import Span, body_blocks, full_text, load_spans, page_rules, page_sizes, read_pages
 from .languages import BIDI_CONTROLS, GateLanguage, ascii_digits, gate_language
 
 _LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z.'\-@:/_]*")
@@ -614,26 +614,12 @@ def _paragraph_ratio_outliers(
     """Checks body-prose page/block word-ratio band (excluding TOC/blank pages) so severe truncation or bloat fails G2."""
     import pymupdf
 
-    src_skip = set(source_toc_pages or set())
-    out_skip = set(output_toc_pages or set())
-    src_words = 0
-    for pn, pg in enumerate(read_pages(source_pdf), 1):
-        if pn in src_skip:
-            continue
-        h = pg.height
-        for b in pg.blocks:
-            cy = (b[1] + b[3]) / 2.0
-            if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
-                src_words += len(str(b[4]).split())
-    out_words = 0
-    for pn, pg in enumerate(read_pages(output_pdf), 1):
-        if pn in out_skip:
-            continue
-        h = pg.height
-        for b in pg.blocks:
-            cy = (b[1] + b[3]) / 2.0
-            if h * config.HEADER_ZONE_FRAC <= cy <= h * (1.0 - config.FOOTER_ZONE_FRAC):
-                out_words += len(str(b[4]).split())
+    def words(pdf_path: str, toc: Optional[set]) -> int:
+        blocks = body_blocks(pdf_path, config.HEADER_ZONE_FRAC, config.FOOTER_ZONE_FRAC, toc)
+        return sum(len(text.split()) for text in blocks)
+
+    src_words = words(source_pdf, source_toc_pages)
+    out_words = words(output_pdf, output_toc_pages)
     if src_words < 10:
         return []
     ratio = out_words / float(src_words)

@@ -45,3 +45,24 @@ def test_pages_are_read_one_by_one_if_a_reader_process_fails(tmp_path, monkeypat
 
     monkeypatch.setattr(extract, "_read_in_processes", broken)
     assert len(extract.read_pages(path)) == extract._PARALLEL_FROM_PAGES
+
+
+def test_text_that_runs_into_the_bottom_band_is_read_and_folios_are_not(tmp_path):
+    path = tmp_path / "low.pdf"
+    doc = pymupdf.open()
+    for n in range(4):
+        page = doc.new_page(width=400, height=600)
+        page.insert_text((50, 30), "Head of the chapter", fontsize=11)
+        page.insert_text((50, 200), f"Sentence {n + 1} in the middle.", fontsize=11)
+        if n == 2:
+            page.insert_text((50, 570), "This line ran long and is still part of the book.", fontsize=11)
+        page.insert_text((50, 590), f"Running foot {n + 1}" if n < 3 else "iv", fontsize=9)
+        page.insert_text((300, 590), str(n + 1), fontsize=9)
+    doc.save(str(path))
+    doc.close()
+    text = extract.body_text(str(path))
+    assert "ran long and is still part of the book." in text
+    assert "Running foot" not in text and "Head of" not in text and "iv" not in text.split()
+    assert text.endswith("Sentence 4 in the middle.")  # no folio follows the last page's text
+    assert "Sentence 4 in the middle." in extract.body_text(str(path), exclude_pages={3})
+    assert "ran long" not in extract.body_text(str(path), exclude_pages={3})
