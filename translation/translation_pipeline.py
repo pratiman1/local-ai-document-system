@@ -42,6 +42,7 @@ from config.settings import (
     RECOVERY_DIR,
     is_server_mode,
 )
+from services.pipeline_controller import JobCancelledByUser
 from services.tenant_context import (
     CrossTenantAccessError,
     TenantJobContext,
@@ -636,7 +637,7 @@ def translate_units_batch(
                     raw_translations[s_i] = tr_s
                     if masked_translation_cache is not None:
                         masked_translation_cache[masked_batch[s_i]] = tr_s
-            except (TenantIsolationError, TranslationJobError):
+            except (JobCancelledByUser, TenantIsolationError, TranslationJobError):
                 raise
             except Exception as e:
                 log_human_review_flag(page_number, "Batch Translation Failed", str(e))
@@ -1143,7 +1144,7 @@ def translate_page(
                 if not out.translated_text and sent.strip():
                     raise TranslationError(f"IndicTrans2 returned empty output on page {p_num}")
                 return out.translated_text, out.was_pivoted, out.notice
-        except TenantIsolationError:
+        except (JobCancelledByUser, TenantIsolationError):
             raise
         except Exception as e:
             err_msg = f"IndicTrans2 translation failure on page {p_num}: {e}"
@@ -2219,7 +2220,7 @@ def run_translation_job(
         newly_translated_since_ckpt = 0
         resumed_count = 0
 
-        from services.pipeline_controller import JobCancelledByUser, active_cancel_check_scope
+        from services.pipeline_controller import active_cancel_check_scope
 
         eff_pipeline_bs = resolve_pipeline_batch_size(primary_translator)
         try:

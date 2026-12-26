@@ -1130,6 +1130,8 @@ class IndicTrans2Translator(Translator):
         """
         Translates a batch of texts directly in slices of 4-8 items on CPU.
         """
+        from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
+
         if not texts:
             return []
 
@@ -1247,8 +1249,6 @@ class IndicTrans2Translator(Translator):
                     continue
 
                 # Phase 23: Mid-token cooperative cancellation via transformers.StoppingCriteria (<200ms abort)
-                from services.pipeline_controller import JobCancelledByUser, get_active_cancel_check
-
                 cancel_fn = get_active_cancel_check()
                 if cancel_fn is not None and cancel_fn():
                     raise JobCancelledByUser("Translation cancelled before inference batch.")
@@ -1411,6 +1411,8 @@ class IndicTrans2Translator(Translator):
                 assert len(merged_results) == orig_len
                 return merged_results
             return results
+        except JobCancelledByUser:
+            raise
         except Exception as e:
             raise TranslationError(f"IndicTrans2 batch translation failed: {str(e)}")
 
