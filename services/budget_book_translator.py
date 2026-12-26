@@ -142,6 +142,44 @@ def translate_empty_pages(
     return done
 
 
+def draft_empty_pages(
+    pages: List[Dict[str, Any]],
+    *,
+    source_lang: str,
+    target_lang: str,
+    job_id: str,
+    tenant_id: str,
+    cancelled: Optional[Callable[[], bool]] = None,
+    translator: Optional[Any] = None,
+) -> List[int]:
+    """
+    Fills pages that cloud AI left empty with a draft of the translation model on this server, which costs nothing,
+    and returns their numbers. Each stays open for review. Pages that have a translation are never touched.
+    """
+    from services.thread_manager import indictrans2_inference_slot
+    from translation.translation_pipeline import translate_page
+    from translation.translator_factory import get_translator
+
+    empty = [i for i, p in enumerate(pages) if is_untranslated(p) and not p.get("is_human_locked")]
+    engine = (translator or get_translator("indictrans2")) if empty else None
+    if engine is None or not engine.is_available() or not engine.is_pair_supported(source_lang, target_lang):
+        return []
+    done: List[int] = []
+    with indictrans2_inference_slot(job_id=job_id, tenant_id=tenant_id):
+        stop = local_draft_limit(cancelled)
+        for i in empty:
+            if stop():
+                break
+            page = pages[i]
+            draft = translate_page({**page, "text": page["original_text"]}, source_lang, target_lang, engine)
+            text = str(draft.get("translated_text") or "").strip()
+            if text and text != str(page["original_text"]).strip():
+                page["translated_text"] = text
+                mark_local_draft(page)
+                done.append(_number(page, i))
+    return done
+
+
 def restore_cloud_page_states(
     pages: Sequence[Dict[str, Any]], cloud_pages: Sequence[Dict[str, Any]], *, rejected: Collection[int] = ()
 ) -> None:

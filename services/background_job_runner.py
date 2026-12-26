@@ -79,6 +79,11 @@ def _untranslated_notice(bundle: Any) -> str:
     return f"Translation finished, but not translated: {'; '.join(parts)}. Open the book to complete it." if parts else ""
 
 
+def _studio_notice(bundle: Any) -> str:
+    result = bundle.get("studio_ai_job_result") if isinstance(bundle, dict) else None
+    return str(result.get("notice") or "") if isinstance(result, dict) else ""
+
+
 class BackgroundJobRunner:
     """Thread-safe, tenant-isolated non-blocking background conversion runner."""
 
@@ -926,6 +931,7 @@ class BackgroundJobRunner:
                         else:
                             st_rec["message"] = (
                                 _untranslated_notice(bundle)
+                                or _studio_notice(bundle)
                                 or f"Translation complete — ready for your review{_core_ref_summary}."
                             )
                         st_rec["language_status"] = {t: "done" for t in targets}

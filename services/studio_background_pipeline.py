@@ -25,8 +25,9 @@ from typing import Any, Callable, Dict, Optional
 
 from services.book_quality_benchmark import run_book_deliverable_benchmark
 from services.book_quality_state import page_list
-from services.budget_book_translator import translate_empty_pages
+from services.budget_book_translator import draft_empty_pages, translate_empty_pages
 from services.local_ai_formatter import (
+    AiCallTally,
     auto_format_and_align_entire_book,
     correct_translation_entire_book,
     fix_grammar_entire_book,
@@ -86,6 +87,7 @@ def launch_studio_ai_background_job(
 
     def _studio_runner(
         *,
+        tally: AiCallTally,
         event_cb: Optional[Callable[[Any], None]] = None,
         controller: Optional[JobExecutionController] = None,
         **_: Any,
@@ -117,14 +119,33 @@ def launch_studio_ai_background_job(
 
         smart_skip_clean = bool(transport_fn is None)
 
-        added = []
+        added, drafted = [], []
+        ai_is_down = False
         if clean_action in ("all4", "translate"):
             _emit(0.01, "Translating pages that have no translation yet...", 1, 1, 0)
             added = translate_empty_pages(
                 pages, source_lang=src_lang, target_lang=tlang, check_cancelled=_check_ctrl, transport_fn=transport_fn
             )
+            try:
+                drafted = draft_empty_pages(
+                    pages,
+                    source_lang=src_lang,
+                    target_lang=tlang,
+                    job_id=f"studio-{clean_action}",
+                    tenant_id=tenant_id,
+                    cancelled=controller.is_cancelled_fn if controller is not None else None,
+                )
+            except Exception as exc:
+                # The polish of the other pages must not depend on the server's own model.
+                record_runtime_incident(
+                    "services.studio_background_pipeline", "draft_empty_pages", exc, context=clean_action, severity="warning"
+                )
+            _check_ctrl()
+            ai_is_down = bool(drafted and tally.failed and not tally.answered)
 
-        if clean_action == "all4":
+        if ai_is_down:
+            detail = "The other pages were not changed, because the AI did not answer."
+        elif clean_action == "all4":
             from services.studio_pipeline_orchestrator import run_strict_studio_rework_orchestrator
 
             _emit(0.02, f"Starting 7-Gate Smart Rework Orchestrator ({total_pages} pages — targeting <92/100 pages)...", 1, 7, 0)
@@ -219,7 +240,18 @@ def launch_studio_ai_background_job(
         if added:
             detail = f"Translated for the first time: {page_list(added)}. {detail}"
 
+        notice = ""
+        if drafted:
+            notice = (
+                f"Drafts of the server's own translation model were added on {page_list(drafted)}. "
+                "An editor must correct them."
+            )
+            if tally.failed and not tally.answered:
+                notice += f" The AI answered no request. Reason: {tally.last_reason or 'unknown'}"
+            detail = f"{notice} {detail}"
+
         work_bundle["studio_ai_job_result"] = {
+            "notice": notice,
             "action": STUDIO_ACTION_LABELS[clean_action],
             "action_code": clean_action,
             "book": title,
@@ -233,8 +265,9 @@ def launch_studio_ai_background_job(
     def _studio_runner_with_ai(**kwargs: Any) -> Dict[str, Any]:
         """A run in which no AI call was answered fails, so that nobody takes the book for edited."""
         with tally_ai_calls() as tally:
-            result = _studio_runner(**kwargs)
-        if tally.failed and not tally.answered:
+            result = _studio_runner(tally=tally, **kwargs)
+        # Drafts for empty pages are worth keeping. The notice of the job says that the AI did not answer.
+        if tally.failed and not tally.answered and not result["studio_ai_job_result"]["notice"]:
             error = RuntimeError(
                 f"The AI answered none of {tally.failed} requests, so your text was not changed. "
                 f"Reason: {tally.last_reason or 'unknown'}"
