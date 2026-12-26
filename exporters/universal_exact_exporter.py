@@ -1053,7 +1053,7 @@ def _edge_lines(page_layout: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]
     top = min(r["bbox"][1] for r in worded)
     bottom = max(r["bbox"][3] for r in worded)
     out: List[Tuple[str, Dict[str, Any]]] = []
-    for reg in (r for r in worded if TABLE_ROW not in r):
+    for reg in (r for r in worded if TABLE_ROW not in r and r.get("turn") not in (90, 270)):
         text = _header_text(reg)
         if len(text) > 90 or "\n" in text or text[-1] in ".!?;,":
             continue
@@ -1455,7 +1455,7 @@ def _share_page_text(
         shares[rid] = translation
 
     rows: Dict[int, List[Dict[str, Any]]] = {}
-    for reg in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], r["bbox"][0])):
+    for reg in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], (r.get("reading_box") or r["bbox"])[0])):
         rows.setdefault(reg[TABLE_ROW], []).append(reg)
     table_shares, blocks = share_table_rows(blocks, list(rows.values()))
     shares.update(table_shares)
@@ -2322,7 +2322,7 @@ def export_exact_pdf_copy(
             can_wp1_flow = (
                 p_num not in kept_pages
                 and not bool(pl.get("is_index"))
-                and not any(TABLE_ROW in r for r in regs)
+                and not any(TABLE_ROW in r or r.get("turn") for r in regs)
                 and not other_table
                 and not is_display_title_pg
                 and not real_gfx
