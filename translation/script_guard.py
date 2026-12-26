@@ -16,6 +16,8 @@ import re
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from services.pipeline_controller import JobCancelledByUser
+
 # Unicode letter ranges for non-Latin target scripts: (script_name, ((lo, hi), ...))
 _TARGET_SCRIPT_RANGES: Dict[str, Tuple[str, Tuple[Tuple[int, int], ...]]] = {
     "hin": ("Devanagari", ((0x0900, 0x097F),)),
@@ -696,6 +698,8 @@ def enforce_segment_script_purity(
         retried = True
         try:
             cand = unicodedata.normalize("NFC", str(retry_fn(source_text or "", cur, 0.0) or "").strip())
+        except JobCancelledByUser:
+            raise
         except Exception:
             cand = ""
         if cand:

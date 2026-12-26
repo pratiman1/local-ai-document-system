@@ -42,6 +42,7 @@ from config.settings import (
     RECOVERY_DIR,
     is_server_mode,
 )
+from services.pipeline_controller import JobCancelledByUser
 from services.tenant_context import (
     CrossTenantAccessError,
     TenantJobContext,
@@ -636,7 +637,7 @@ def translate_units_batch(
                     raw_translations[s_i] = tr_s
                     if masked_translation_cache is not None:
                         masked_translation_cache[masked_batch[s_i]] = tr_s
-            except (TenantIsolationError, TranslationJobError):
+            except (JobCancelledByUser, TenantIsolationError, TranslationJobError):
                 raise
             except Exception as e:
                 log_human_review_flag(page_number, "Batch Translation Failed", str(e))
@@ -689,7 +690,7 @@ def translate_units_batch(
                         [v[0] for v in t_map.values()],
                         domain_profile=profile,
                     )
-            except TenantIsolationError:
+            except (JobCancelledByUser, TenantIsolationError):
                 raise
             except Exception as _ph_retry_exc:
                 from services.runtime_incident_store import record_runtime_incident
@@ -848,7 +849,7 @@ def translate_units_batch(
                             if is_english_target:
                                 restored_t = postprocess_english_translation(restored_t, return_records=False)
                             restored_list[j] = restored_t
-            except TenantIsolationError:
+            except (JobCancelledByUser, TenantIsolationError):
                 raise
             except Exception as _retry_exc:
                 from services.runtime_incident_store import record_runtime_incident
@@ -903,6 +904,8 @@ def translate_units_batch(
                         m_txt, m_map = mask_non_translatable_tokens(detach_fused_footnote_refs(_s_src))
                         r_out = translator.translate(m_txt, source=norm_src, target=norm_tgt).translated_text
                         return repair_spaced_urls(unmask_non_translatable_tokens(r_out, m_map))
+                    except JobCancelledByUser:
+                        raise
                     except Exception:
                         return ""
 
@@ -1143,7 +1146,7 @@ def translate_page(
                 if not out.translated_text and sent.strip():
                     raise TranslationError(f"IndicTrans2 returned empty output on page {p_num}")
                 return out.translated_text, out.was_pivoted, out.notice
-        except TenantIsolationError:
+        except (JobCancelledByUser, TenantIsolationError):
             raise
         except Exception as e:
             err_msg = f"IndicTrans2 translation failure on page {p_num}: {e}"
@@ -1534,6 +1537,8 @@ def translate_page(
                 "chrf_score": agree_res.chrf_score,
                 "notice": agree_res.notice,
             }
+        except JobCancelledByUser:
+            raise
         except Exception as e:
             comparison_info = {
                 "primary_engine": translator.get_name(),
@@ -2219,7 +2224,7 @@ def run_translation_job(
         newly_translated_since_ckpt = 0
         resumed_count = 0
 
-        from services.pipeline_controller import JobCancelledByUser, active_cancel_check_scope
+        from services.pipeline_controller import active_cancel_check_scope
 
         eff_pipeline_bs = resolve_pipeline_batch_size(primary_translator)
         try:
