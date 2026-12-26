@@ -30,6 +30,11 @@ def _boxes_on(page):
     return sorted(tuple(d["rect"]) for d in page.get_cdrawings())
 
 
+def _same_boxes(found, expected):
+    numbers = [[v for box in sorted(boxes) for v in box] for boxes in (found, expected)]
+    return numbers[0] == pytest.approx(numbers[1], abs=0.001)
+
+
 def test_boxes_are_those_of_a_full_scan_after_each_addition():
     with pymupdf.open() as doc:
         page = _page(doc)
@@ -40,7 +45,7 @@ def test_boxes_are_those_of_a_full_scan_after_each_addition():
             page.insert_text((60, 500 + 20 * i), "text", render_mode=3)
             page.draw_line((50, 600 + i), (300, 600 + i))
             contents = page.get_contents()
-            assert sorted(boxes.now()) == pytest.approx(_boxes_on(page))
+            assert _same_boxes(boxes.now(), _boxes_on(page))
             assert page.get_contents() == contents, "the page keeps all its content"
         assert len(boxes.now()) > 30
 
@@ -54,7 +59,7 @@ def test_a_page_that_was_written_anew_is_read_in_full():
         boxes.now()
         page.clean_contents()
         page.draw_line((50, 700), (300, 700))
-        assert sorted(boxes.now()) == pytest.approx(_boxes_on(page))
+        assert _same_boxes(boxes.now(), _boxes_on(page))
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
