@@ -162,7 +162,7 @@ from services.page_defect_map import build_defect_map, defect_map_csv
 from services.runtime_incident_store import record_runtime_incident
 from services.studio_page_store import StudioPageStore
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
-from services.translation_choice_ui import H100, render_last_batch_report, render_translation_choice
+from services.translation_choice_ui import H100, SERVER_KEY, render_last_batch_report, render_translation_choice
 from services.cloud_advisor import recommend_cloud_infra
 from services.email_service import EmailConfigError, build_email_sender, is_smtp_configured
 from services.google_auth import (
@@ -14086,6 +14086,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             source_lang=source_lang,
                             languages=target_langs,
                         )
+                        _h100_batch.server = st.session_state.get(SERVER_KEY, "H100")
                         st.session_state["active_journey_job_id"] = _start_h100_batch(_h100_batch, ctx_h100)
                         st.session_state.pop("_hide_journey_card_jid", None)
                         st.rerun()

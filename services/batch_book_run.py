@@ -31,7 +31,7 @@ from services.batch_book_pipeline import (
     write_report,
 )
 from services.book_cost_budget import limit_inr_for_pages
-from services.gpu_ephemeral_orchestrator import H100_HOURLY_USD_ESTIMATE, EphemeralGpuLease
+from services.gpu_ephemeral_orchestrator import GPU_SERVERS, H100_HOURLY_USD_ESTIMATE, EphemeralGpuLease
 from services.hosted_translation_model import HostedModel
 from services.pipeline_controller import JobCancelledByUser
 
@@ -152,6 +152,7 @@ def rent_h100(
     max_usd: float,
     pages: int,
     cancel_check: Optional[Callable[[], bool]] = None,
+    server: str = "H100",
 ) -> EphemeralGpuLease:
     if not h100_server_ready():
         raise RuntimeError("The DigitalOcean token (Admin, Cloud keys) or LOCALAI_NODE1_DROPLET_ID is missing.")
@@ -162,9 +163,10 @@ def rent_h100(
         api_token=_do_token(),
         node1_droplet_id=os.environ["LOCALAI_NODE1_DROPLET_ID"].strip(),
         total_pages_hint=pages,
+        server=server,
         cancel_check=cancel_check,
         # The watchdog destroys the server after this time even if this program is gone.
-        max_runtime_minutes=int(max_usd / H100_HOURLY_USD_ESTIMATE * 60) + 15,
+        max_runtime_minutes=int(max_usd / GPU_SERVERS[server][1] * 60) + 15,
     )
 
 
@@ -192,10 +194,11 @@ def translate_on_h100(
     if not left.pages:
         return True
     max_usd = max_inr / USD_TO_INR_APPROX
-    say("Renting an H100. The model takes up to 45 minutes to start.")
+    say(f"Renting an {batch.server}. The model takes up to 45 minutes to start.")
     try:
         with rent_h100(
-            ctx, storage, repo_root=repo_root, max_usd=max_usd, pages=left.pages, cancel_check=cancel_check
+            ctx, storage, repo_root=repo_root, max_usd=max_usd, pages=left.pages, cancel_check=cancel_check,
+            server=batch.server,
         ) as lease:
             with HostedModel(lease, max_usd=max_usd, on_status=say, cancel_check=cancel_check) as model:
                 note = getattr(model, "note_pages", None)

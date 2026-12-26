@@ -285,7 +285,7 @@ class HostedModel:
     @property
     def spent_usd(self) -> float:
         """What the server has cost since it was ordered, start-up included."""
-        return max(0.0, time.monotonic() - self.lease.t_burst0) / 3600.0 * H100_HOURLY_USD_ESTIMATE
+        return max(0.0, time.monotonic() - self.lease.t_burst0) / 3600.0 * getattr(self.lease, "hourly_usd", H100_HOURLY_USD_ESTIMATE)
 
     @property
     def spent_inr(self) -> float:

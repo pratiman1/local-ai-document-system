@@ -101,6 +101,7 @@ class BookBatch:
         self.books = list(books)
         self._cost_lock = threading.Lock()
         self.domain_profile = "general"
+        self.server = "H100"  # the GPU server this batch is rented on
         # Approved terms for a book and language; the translate screen sets it from the terminology store.
         self.glossary: Callable[[Book, str], Dict[str, str]] = lambda _book, _lang: {}
 
@@ -155,7 +156,7 @@ class BookBatch:
         return batch
 
     def remember_job(self, job_id: str) -> None:
-        _write_json(self.root / "job.json", {"job_id": job_id, "languages": self.languages})
+        _write_json(self.root / "job.json", {"job_id": job_id, "languages": self.languages, "server": self.server})
 
     @classmethod
     def of_job(cls, batches_root: Path, job_id: str) -> Optional["BookBatch"]:
@@ -163,7 +164,9 @@ class BookBatch:
         for path in Path(batches_root).glob("*/job.json"):
             job, saved = _read_json(path), _read_json(path.parent / "batch.json")
             if saved and job["job_id"] == job_id:
-                return cls(path.parent, saved["source_lang"], job["languages"], [Book(**b) for b in saved["books"]])
+                batch = cls(path.parent, saved["source_lang"], job["languages"], [Book(**b) for b in saved["books"]])
+                batch.server = job.get("server", "H100")
+                return batch
         return None
 
     @contextmanager
