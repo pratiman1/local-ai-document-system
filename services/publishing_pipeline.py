@@ -155,7 +155,7 @@ from services.local_ai_formatter import (
     _resolve_language_name,
     check_local_llm_health,
 )
-from translation.script_guard import is_target_script_clean, without_model_notes, words_in_foreign_letters
+from translation.script_guard import has_invented_table, is_target_script_clean, without_model_notes, words_in_foreign_letters
 
 # Common English stopwords / sentence-starters excluded from Book Bible proper-noun extraction
 _STOP_CAPS = frozenset({
@@ -1007,6 +1007,16 @@ def run_literary_copy_editor_pass(
                 )
                 if again[2] and again[2] != "__SAFETY_REJECTED__":
                     return again
+            if has_invented_table(src_chunk, cleaned_cand):
+                if not rejected:
+                    again = _polish_one_chunk(
+                        task_item,
+                        "wrote a Markdown table. Translate the page again. Write each table row of <source_text> as one "
+                        "line of its own with the same cells in the same order, and add no lines such as |---|---|.",
+                    )
+                    if again[2] and again[2] != "__SAFETY_REJECTED__":
+                        return again
+                purity_flagged_reason = "invented_table"
             cleaned_cand = with_paragraph_breaks(src_chunk, cleaned_cand)
             wanted, kept = paragraph_count(src_chunk), paragraph_count(cleaned_cand)
             if wanted >= 3 and kept < 0.7 * wanted and not rejected and not c_num_bad and not c_cov_bad:
@@ -1088,6 +1098,9 @@ def run_literary_copy_editor_pass(
                 elif out_c:
                     any_polished_c = True
                     rebuilt_cs.append(out_c)
+                    # Leftover words are marked when the PDF is made; a wrong table can only be seen here.
+                    if rsn_c == "invented_table":
+                        fail_reasons.append(rsn_c)
                 else:
                     fail_reasons.append(rsn_c or "llm_failed")
                     rebuilt_cs.append(orig_tgt_c)
@@ -1138,7 +1151,7 @@ def run_literary_copy_editor_pass(
             {
                 i: (str(page_copies[i].get("original_text") or ""), text)
                 for i, (text, _rejected, reason) in polish_results.items()
-                if text and (not reason or _only_leftover_words(reason))
+                if text and (reason in ("", "invented_table") or _only_leftover_words(reason))
             },
             target_lang=target_lang,
             ask=_ask_proofreader,

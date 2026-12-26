@@ -224,6 +224,7 @@ _REASON_TEXT = (
     ("local_draft", "the text is an unpolished draft from the server's small model"),
     ("leftover_letters", "some letters of another script are left in the translation"),
     ("leftover_english", "some English words are left in the translation"),
+    ("invented_table", "the AI wrote a table in another form than the original, so its rows may not match"),
     ("cut off", "the AI reply was cut off before the end of the page, so the draft was kept"),
     ("kept_with_wrong_number", "a number in the translation does not match the source"),
     ("number_mismatch", "the polished text changed or lost a number, so the draft was kept"),

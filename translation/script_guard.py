@@ -392,10 +392,20 @@ _NOTE_WORDS = {
 }  # fmt: skip
 
 
+# `**words**`, also when the words end with a star of the source, which the model then writes as `\*`.
+_BOLD = re.compile(r"(?<![^\s(\[|\"'“‘])(\*{2,3})(?=[^\s*])((?:\\\*|[^*\n])*(?:\\\*|[^\s*]))\1")
+_TABLE_RULE = re.compile(r"\|[ \t]*:?-{3,}:?[ \t]*(?:\||$)", re.MULTILINE)
+
+
+def has_invented_table(source_text: str, translated_text: str) -> bool:
+    """True when a model wrote a Markdown table, whose rows then no longer match those of the page."""
+    return bool(_TABLE_RULE.search(translated_text or "")) and not _TABLE_RULE.search(source_text or "")
+
+
 def without_model_notes(source_text: str, translated_text: str) -> str:
     """
     The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)",
-    and without asterisks around words when the source has none.
+    and without the marks for bold text around words when the source has none.
     A note is in brackets, has no letter of another script, and holds two such words that the source does not have.
     """
     in_source = set(re.findall(r"[a-z]+", (source_text or "").lower()))
@@ -411,6 +421,12 @@ def without_model_notes(source_text: str, translated_text: str) -> str:
         # Bold, italic and list marks of a chat reply.
         text = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1", text)
         text = re.sub(r"\*{1,3}(?=\S)|(?<=\S)\*{1,3}", "", text)
+    elif not _BOLD.search(source_text or ""):
+        # The stars of the source belong to notes or figures, such as "0.45**". They stand at the end of a word
+        # and never around one.
+        text = _BOLD.sub(r"\2", text)
+        if "\\*" not in source_text:
+            text = text.replace("\\*", "*")
     return text
 
 
