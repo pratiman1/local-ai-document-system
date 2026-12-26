@@ -6305,7 +6305,7 @@ def _render_word_studio_tab(
             for _apg in active_bundle.get("pages", []):
                 _apn = int(_apg.get("page_number", 0))
                 if _apn > 0:
-                    st.session_state[f"_pending_sync_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
+                    st.session_state[f"_pending_sync_word_edit_{_lk_top}_{_apn}"] = _apg.get("translated_text", "")
             if editing_local_file:
                 st.session_state["studio_local_bundle"] = active_bundle
             elif multi_bundle and active_lang:
@@ -6357,7 +6357,17 @@ def _render_word_studio_tab(
         if _studio_bg_snap is not None and _studio_bg_status == "completed":
             _applied_jid = str(_studio_bg_snap.get("job_id") or "")
             if _applied_jid and st.session_state.get("_last_applied_studio_bg_jid") != _applied_jid:
+                _texts_before = {int(p["page_number"]): p.get("translated_text") for p in active_bundle.get("pages", [])}
                 _res_meta = _apply_studio_bg_res(active_bundle, _studio_bg_snap)
+                # An older saved draft of a page would otherwise come back over its new text.
+                for _p in active_bundle.get("pages", []):
+                    _pn = int(_p["page_number"])
+                    if _p.get("translated_text") != _texts_before.get(_pn) and current_user is not None:
+                        auth_db.clear_studio_draft(
+                            tenant_id=current_user.tenant_id,
+                            doc_key=f"{active_bundle.get('doc_stem', 'doc')}_{_lk_top}",
+                            page_number=_pn,
+                        )
                 _sync_bundle_state()
                 if isinstance(_res_meta, dict):
                     st.session_state["studio_book_ai_result"] = _res_meta
@@ -6372,7 +6382,7 @@ def _render_word_studio_tab(
                 st.warning(f"Studio AI background job stopped: {_err_st}")
             st.session_state.pop("active_studio_bg_job_id", None)
 
-        def _trigger_studio_bg(action_code: str) -> None:
+        def _trigger_studio_bg(action_code: str, page_number: Optional[int] = None) -> None:
             if current_user is None:
                 st.error("Sign in required to launch background AI enhancement.")
                 return
@@ -6387,6 +6397,7 @@ def _render_word_studio_tab(
                     model_name=_chosen_ai_m,
                     book_title=_bk_title_top,
                     target_lang=_bk_lang_top,
+                    page_number=page_number,
                 )
                 st.session_state["active_studio_bg_job_id"] = _new_sjid
                 st.session_state.pop("_last_applied_studio_bg_jid", None)
@@ -7090,6 +7101,7 @@ def _render_word_studio_tab(
         analyze_page_editing_recommendations as _analyze_page_recs,
         build_book_publish_summary as _build_publish_summary,
     )
+    from services.studio_page_translation import render_page_translation as _render_page_translation
     from services.studio_ribbon_actions import (
         apply_bulk_cleanup_action as _studio_bulk_clean,
         build_live_wysiwyg_page_html as _studio_wysiwyg_html,
@@ -7492,6 +7504,31 @@ def _render_word_studio_tab(
 
             # ---- TAB 1: ✨ Assist (Guided Recommendations + Scoped AI Quick-Fix) ----
             with _insp_assist:
+                def _save_translated_words(new_text: str) -> None:
+                    cur_page["translated_text"] = new_text
+                    cur_page["edited"] = True
+                    cur_page["approved"] = cur_page["review_approved"] = False
+                    _queue_editor_sync(new_text, page_num=cur_p_num)
+                    _persist_manual_bundle()
+                    st.session_state["studio_action_notice"] = (
+                        "success",
+                        f"Translated the selected words on Page {cur_p_num}. Please check them.",
+                    )
+                    st.rerun()
+
+                _render_page_translation(
+                    st,
+                    page=cur_page,
+                    text=edited_text or "",
+                    source_lang=str(active_bundle.get("source_lang") or "eng"),
+                    target_lang=str(active_bundle.get("target_lang") or "hin"),
+                    tenant_id=current_user.tenant_id if current_user is not None else "local",
+                    key=f"{lang_key}_{cur_p_num}",
+                    job_active=_studio_bg_active,
+                    translate_page=lambda: _trigger_studio_bg("draft_page", cur_p_num),
+                    save_text=_save_translated_words,
+                )
+                st.divider()
                 _qfixes = _page_recs["quick_fixes"]
                 if _qfixes:
                     st.markdown(f"**Guided Fixes — Page {cur_p_num}**")

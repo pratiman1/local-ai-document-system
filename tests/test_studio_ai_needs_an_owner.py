@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from services import runtime_secrets, studio_background_pipeline
+from services import local_ai_formatter, runtime_secrets, studio_background_pipeline
 from services.ai_usage_ledger import get_current_ai_actor, register_actor_resolver, set_current_ai_actor
 from services.background_job_runner import BackgroundJobRunner
 from services.durable_job_store import DurableJobStore, PublishGateBlockedError
@@ -87,6 +87,25 @@ def test_an_answer_of_the_ai_service_is_used(monkeypatch):
     block = {"block_id": "b1", "source_text": "The river is very wide.", "raw_translated_text": "नदी चौड़ी है।"}
     done = polish_editorial_blocks_batch([block], source_lang="eng", target_lang="hin")
     assert done["blocks"][0]["polished_text"] == "नदी बहुत चौड़ी है।"
+
+
+def test_a_used_up_monthly_budget_is_named_as_the_reason(monkeypatch):
+    limit = "Monthly AI budget limit ($5.00) reached for `ann` (used $5.00). Contact Admin to increase your monthly budget."
+    service = SimpleNamespace(
+        get_do_inference_config=lambda: {"configured": True},
+        resolve=lambda *_a, **_k: ("", ""),
+        get_available_do_models=lambda: [],
+        call_active_ai_polisher=lambda **_k: {
+            "text": "", "used_fallback": True, "budget_blocked": True,
+            "fallback_reason": f"{limit}; Local Ollama is stopped/offline",
+        },
+    )
+    monkeypatch.setattr(runtime_secrets, "get_runtime_secrets_service", lambda: service)
+    monkeypatch.setattr(local_ai_formatter, "get_configured_local_llm_url", lambda: "")
+    text, reason = local_ai_formatter._call_local_chat_completion_with_reason(
+        system_prompt="Polish.", user_prompt="text", model_name="some-model"
+    )
+    assert text is None and reason == f"cloud AI: {limit}"
 
 
 @pytest.mark.parametrize(("pages_done", "allowed"), [(0, False), (1, True)])

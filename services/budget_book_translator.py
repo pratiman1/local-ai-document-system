@@ -15,7 +15,9 @@ Pages that could not be translated, checked or paid for stay open for a person t
 
 from __future__ import annotations
 
+from itertools import groupby
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +28,7 @@ from services.book_quality_state import (
     NEEDS_REVIEW,
     OK,
     PAGE_STATE_KEYS,
+    holds_only_source_text,
     is_untranslated,
     mark_kept_with_wrong_number,
     mark_local_draft,
@@ -103,6 +106,16 @@ def local_draft_limit(
     return lambda: time.monotonic() > deadline or bool(user_cancelled is not None and user_cancelled())
 
 
+def _without_translation(pages: Sequence[Dict[str, Any]], source_lang: str, target_lang: str) -> List[int]:
+    """Indexes of the pages nobody translated: empty, or with the original text saved as the translation."""
+    return [
+        i
+        for i, p in enumerate(pages)
+        if not p.get("is_human_locked")
+        and (is_untranslated(p) or (not p.get("review_approved") and holds_only_source_text(p, source_lang, target_lang)))
+    ]
+
+
 def translate_empty_pages(
     pages: List[Dict[str, Any]],
     *,
@@ -115,13 +128,18 @@ def translate_empty_pages(
     Translates the pages that have a source text but no translation, in place, and returns the numbers of those
     that now have one. Polishing cannot help such a page, because there is no draft to polish.
     """
-    empty = {_number(p, i) for i, p in enumerate(pages) if is_untranslated(p) and not p.get("is_human_locked")}
+    empty = {_number(pages[i], i) for i in _without_translation(pages, source_lang, target_lang)}
     if not empty or (transport_fn is None and not cloud_translation_ready()):
         return []
     try:
         result = translate_book_within_budget(
             # An earlier run may have settled the page as proofread without a text, which would skip it.
-            [{k: v for k, v in p.items() if k != "proofread_status"} if _number(p, i) in empty else p for i, p in enumerate(pages)],
+            [
+                {**{k: v for k, v in p.items() if k != "proofread_status"}, "translated_text": ""}
+                if _number(p, i) in empty
+                else p
+                for i, p in enumerate(pages)
+            ],
             source_lang=source_lang,
             target_lang=target_lang,
             budget=BookBudget.for_inr(limit_inr_for_pages(len(empty)) + _GUIDE_INR),
@@ -139,6 +157,75 @@ def translate_empty_pages(
             pages[i].clear()
             pages[i].update(new)
             done.append(_number(new, i))
+    return done
+
+
+_IMPRINT_PAGE = re.compile(r"\bISBN\b|\S@\S", re.I)
+_CONTACT_LINE = re.compile(
+    r"@|www\.|https?:|\bISBN\b|\d{5,}|\b(?:Ph|Tel|Telefax|Fax|Road|Street|Floor|House|Nagar|Marg|Office|Off|Gate|Residency)\b",
+    re.I,
+)
+
+
+def _draft_imprint_page(source: str, draft: Callable[[str], str]) -> str:
+    """
+    The small model garbles addresses, e-mail addresses and the ISBN, and it joins all lines of such a page. So
+    those lines stay as they are, and only the text between them is translated.
+    """
+    out: List[str] = []
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    for is_contact, group in groupby(lines, key=lambda line: len(line) < 90 and bool(_CONTACT_LINE.search(line))):
+        part = "\n".join(group)
+        out.append(part if is_contact or not any(ch.isalpha() for ch in part) else draft(part) or part)
+    return "\n".join(out)
+
+
+def draft_empty_pages(
+    pages: List[Dict[str, Any]],
+    *,
+    source_lang: str,
+    target_lang: str,
+    job_id: str,
+    tenant_id: str,
+    cancelled: Optional[Callable[[], bool]] = None,
+    translator: Optional[Any] = None,
+    only_page: Optional[int] = None,
+) -> List[int]:
+    """
+    Fills pages that cloud AI left empty with a draft of the translation model on this server, which costs nothing,
+    and returns their numbers. Each stays open for review. Pages that have a translation are never touched.
+    `only_page` is a page that a person asked for, so it is translated even when it was approved.
+    """
+    from services.thread_manager import indictrans2_inference_slot
+    from translation.translation_pipeline import translate_page
+    from translation.translator_factory import get_translator
+
+    if only_page is None:
+        empty = _without_translation(pages, source_lang, target_lang)
+    else:
+        empty = [i for i, p in enumerate(pages) if _number(p, i) == only_page and not p.get("is_human_locked")]
+    engine = (translator or get_translator("indictrans2")) if empty else None
+    if engine is None or not engine.is_available() or not engine.is_pair_supported(source_lang, target_lang):
+        return []
+    done: List[int] = []
+    with indictrans2_inference_slot(job_id=job_id, tenant_id=tenant_id):
+        stop = local_draft_limit(cancelled)
+        for i in empty:
+            if stop():
+                break
+            page = pages[i]
+            source = str(page["original_text"])
+
+            def draft(text: str) -> str:
+                result = translate_page({**page, "text": text}, source_lang, target_lang, engine)
+                return str(result.get("translated_text") or "").strip()
+
+            text = _draft_imprint_page(source, draft) if _IMPRINT_PAGE.search(source) else draft(source)
+            if text and " ".join(text.split()) != " ".join(source.split()):
+                page["translated_text"] = text
+                page["approved"] = page["review_approved"] = False
+                mark_local_draft(page)
+                done.append(_number(page, i))
     return done
 
 

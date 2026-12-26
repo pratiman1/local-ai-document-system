@@ -181,6 +181,7 @@ def test_studio_run_polishes_open_pages_even_when_their_text_looks_clean():
     "reason,expected",
     [
         ("Local LLM is disabled [cloud AI: HTTP 402 Payment Required]", "balance is empty"),
+        ("cloud AI: Monthly AI budget limit ($5.00) reached for `ann`", "monthly AI budget was used up"),
         ("transport_error: TimeoutError", "did not give a usable answer"),
         ("number_mismatch", "changed or lost a number"),
     ],

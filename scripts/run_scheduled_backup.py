@@ -27,6 +27,24 @@ from services.runtime_incident_store import record_runtime_incident
 from services.runtime_secrets import get_runtime_secrets_service
 
 
+_INCOMPLETE = 20  # INCOMPLETE_BACKUP in scripts/do_cloud_orchestrator.sh
+
+
+def _what_failed(out: Dict[str, Any]) -> str:
+    """The reason as the backup reported it. File names stay in the backup log, where only an admin reads them."""
+    if out.get("spaces_incomplete"):
+        return (
+            "The backup outside this server is incomplete. The main database is stored there, but some files or "
+            "databases are not. The log of localai-backup names them."
+        )
+    if not out.get("spaces_tried"):
+        return "No backup copy was stored outside this server. DigitalOcean Spaces is not set up in Admin Vault."
+    lines = [line.strip() for line in str(out.get("spaces_log") or "").splitlines() if line.strip()]
+    errors = [line for line in lines if "ERROR" in line.upper()] or lines
+    reason = f" Last message: {errors[-1][:300]}" if errors else ""
+    return f"No backup copy was stored outside this server.{reason}"
+
+
 def run_automated_backup(
     *,
     storage_root: Optional[Path] = None,
@@ -65,7 +83,7 @@ def run_automated_backup(
     # 2. If DigitalOcean Spaces is configured in the encrypted vault, sync offsite too
     rts = runtime_secrets if runtime_secrets is not None else get_runtime_secrets_service()
     creds = rts.get_do_cloud_credentials()
-    spaces_synced = False
+    spaces_synced = spaces_tried = spaces_incomplete = False
     spaces_log = "DigitalOcean Spaces not configured in Admin Vault; local snapshot saved."
 
     if creds.get("do_spaces_key") and creds.get("do_spaces_secret"):
@@ -81,7 +99,9 @@ def run_automated_backup(
             subprocess_runner=subprocess_runner,
             timeout=3600,  # the first copy of the whole library is far longer than the 300 s default
         )
+        spaces_tried = True
         spaces_synced = bool(res.get("ok"))
+        spaces_incomplete = res.get("returncode") == _INCOMPLETE
         spaces_log = str(res.get("log") or "")
 
     return {
@@ -89,22 +109,24 @@ def run_automated_backup(
         "timestamp_utc": ts,
         "local_snapshots": snapped,
         "spaces_synced": spaces_synced,
+        "spaces_tried": spaces_tried,
+        "spaces_incomplete": spaces_incomplete,
         "spaces_log": spaces_log,
     }
 
 
 def main() -> int:
-    """Fails unless a copy left the server: a backup that dies with the server is not a backup."""
+    """Fails unless a complete copy left the server: a backup that dies with the server is not a backup."""
     out = run_automated_backup()
     print(f"[BACKUP] {out['timestamp_utc']} | local={len(out['local_snapshots'])} | spaces_synced={out['spaces_synced']}")
     if out["spaces_log"]:
         print(out["spaces_log"])
     if not out["spaces_synced"]:
-        print("[BACKUP] FAILED: no copy was stored outside this server.")
+        print(f"[BACKUP] FAILED: {_what_failed(out)}")
         record_runtime_incident(
             "scripts.run_scheduled_backup",
             "main",
-            "No backup copy was stored outside this server. Check the DigitalOcean Spaces keys and bucket in Admin Vault.",
+            _what_failed(out),
             severity="error",
         )
         return 1

@@ -25,9 +25,10 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 
 from services.book_quality_benchmark import run_book_deliverable_benchmark
-from services.book_quality_state import page_list
-from services.budget_book_translator import translate_empty_pages
+from services.book_quality_state import holds_only_source_text, mark_not_translated, page_list
+from services.budget_book_translator import draft_empty_pages, translate_empty_pages
 from services.local_ai_formatter import (
+    AiCallTally,
     auto_format_and_align_entire_book,
     correct_translation_entire_book,
     fix_grammar_entire_book,
@@ -48,6 +49,7 @@ STUDIO_ACTION_LABELS: Dict[str, str] = {
     "align": "3. 📐 Input-Matched Alignment & Typography",
     "humanize": "4. 🏆 Human-Grade Literary Polish",
     "suggestions": "💡 Better Word Suggestions (Entire Book)",
+    "draft_page": "🌐 Translate one page with the server's own model",
 }
 
 
@@ -76,10 +78,11 @@ def launch_studio_ai_background_job(
     model_name: str = "",
     book_title: str = "",
     target_lang: str = "hin",
+    page_number: Optional[int] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> str:
     """
-    Launches one of the 6 Page Editing Studio whole-book AI actions in a durable
+    Launches one of the Page Editing Studio AI actions (`draft_page` needs `page_number`) in a durable
     background daemon thread registered in `BackgroundJobRunner` + `ThreadRegistry`.
     Returns `job_id` immediately (<50ms).
     """
@@ -101,6 +104,7 @@ def launch_studio_ai_background_job(
 
     def _studio_runner(
         *,
+        tally: AiCallTally,
         event_cb: Optional[Callable[[Any], None]] = None,
         controller: Optional[JobExecutionController] = None,
         **_: Any,
@@ -132,14 +136,49 @@ def launch_studio_ai_background_job(
 
         smart_skip_clean = bool(transport_fn is None)
 
-        added = []
+        added, drafted = [], []
+        ai_is_down = False
         if clean_action in ("all4", "translate"):
             _emit(0.01, "Translating pages that have no translation yet...", 1, 1, 0)
             added = translate_empty_pages(
                 pages, source_lang=src_lang, target_lang=tlang, check_cancelled=_check_ctrl, transport_fn=transport_fn
             )
+            try:
+                drafted = draft_empty_pages(
+                    pages,
+                    source_lang=src_lang,
+                    target_lang=tlang,
+                    job_id=f"studio-{clean_action}",
+                    tenant_id=tenant_id,
+                    cancelled=controller.is_cancelled_fn if controller is not None else None,
+                )
+            except Exception as exc:
+                # The polish of the other pages must not depend on the server's own model.
+                record_runtime_incident(
+                    "services.studio_background_pipeline", "draft_empty_pages", exc, context=clean_action, severity="warning"
+                )
+            _check_ctrl()
+            ai_is_down = bool(drafted and tally.failed and not tally.answered)
 
-        if clean_action == "all4":
+        if clean_action == "draft_page":
+            _emit(0.05, f"Translating page {page_number} on this server. A full page can take several minutes...", 1, 1, 0)
+            drafted = draft_empty_pages(
+                pages,
+                source_lang=src_lang,
+                target_lang=tlang,
+                job_id=f"studio-page-{page_number}",
+                tenant_id=tenant_id,
+                cancelled=controller.is_cancelled_fn if controller is not None else None,
+                only_page=page_number,
+            )
+            _check_ctrl()
+            if not drafted:
+                raise RuntimeError(
+                    f"The server's translation model gave no translation for page {page_number}. The page was not changed."
+                )
+        elif ai_is_down:
+            detail = "The other pages were not changed, because the AI did not answer."
+        elif clean_action == "all4":
             from services.studio_pipeline_orchestrator import run_strict_studio_rework_orchestrator
 
             _emit(0.02, f"Starting 7-Gate Smart Rework Orchestrator ({total_pages} pages — targeting <92/100 pages)...", 1, 7, 0)
@@ -231,12 +270,29 @@ def launch_studio_ai_background_job(
             suggestions_out = list(sres.get("suggestions") or [])
             detail = f"Scanned {sres['total_pages']} page(s) · Found {len(suggestions_out)} word/phrasing suggestion(s)."
 
+        if clean_action in ("all4", "translate"):
+            for page in pages:
+                if not page.get("review_approved") and holds_only_source_text(page, src_lang, tlang):
+                    mark_not_translated(page)
+
         if added:
             detail = f"Translated for the first time: {page_list(added)}. {detail}"
 
+        notice = ""
+        if drafted:
+            notice = (
+                f"Drafts of the server's own translation model were added on {page_list(drafted)}. "
+                "An editor must correct them."
+            )
+            if tally.failed and not tally.answered:
+                notice += f" The AI answered no request. Reason: {tally.last_reason or 'unknown'}"
+            detail = f"{notice} {detail}"
+
         work_bundle["studio_ai_job_result"] = {
+            "notice": notice,
             "action": STUDIO_ACTION_LABELS[clean_action],
             "action_code": clean_action,
+            "only_page": page_number if clean_action == "draft_page" else None,
             "book": title,
             "pages": total_pages,
             "detail": detail,
@@ -248,8 +304,9 @@ def launch_studio_ai_background_job(
     def _studio_runner_with_ai(**kwargs: Any) -> Dict[str, Any]:
         """A run in which no AI call was answered fails, so that nobody takes the book for edited."""
         with tally_ai_calls() as tally:
-            result = _studio_runner(**kwargs)
-        if tally.failed and not tally.answered:
+            result = _studio_runner(tally=tally, **kwargs)
+        # Drafts for empty pages are worth keeping. The notice of the job says that the AI did not answer.
+        if tally.failed and not tally.answered and not result["studio_ai_job_result"]["notice"]:
             error = RuntimeError(_no_answer_message(tally.failed, tally.last_reason))
             record_runtime_incident(
                 "services.studio_background_pipeline", clean_action, error, context="no AI answer", severity="error"
@@ -316,6 +373,12 @@ def apply_completed_studio_job_to_bundle(
     res_b = job_snapshot.get("result_bundle")
     if not isinstance(res_b, dict):
         return None
+    only_page = (res_b.get("studio_ai_job_result") or {}).get("only_page")
+    if only_page is not None:
+        # The rest of the book may have been edited while the page was translated.
+        new = {int(p["page_number"]): p for p in res_b["pages"]}[only_page]
+        active_bundle["pages"] = [new if int(p["page_number"]) == only_page else p for p in active_bundle["pages"]]
+        return res_b["studio_ai_job_result"]
     if isinstance(res_b.get("pages"), list) and res_b["pages"]:
         active_bundle["pages"] = res_b["pages"]
     for flag in (

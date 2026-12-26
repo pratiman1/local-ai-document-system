@@ -488,8 +488,13 @@ def _request_chat_completion(
 
     # Why the cloud provider was not used; reported with a local failure so it is not lost.
     cloud_reason = ""
+    over_budget = False
 
     def _local_failure(reason: str) -> Tuple[Optional[str], str]:
+        if over_budget:
+            # The one thing a person can act on. That no local model stepped in only hides it.
+            parts = cloud_reason.split("; ")
+            return None, "cloud AI: " + next((p for p in parts if "budget" in p or "limit" in p), cloud_reason)[:300]
         return None, f"{reason} [cloud AI: {cloud_reason[:200]}]" if cloud_reason else reason
 
     # Zero-SSH Admin Vault Priority Resolution (DO Serverless Inference -> Ollama -> External AI)
@@ -517,6 +522,7 @@ def _request_chat_completion(
                 if not vres.get("used_fallback") and vres.get("text"):
                     return str(vres["text"]).strip(), ""
                 cloud_reason = str(vres.get("fallback_reason") or "")
+                over_budget = bool(vres.get("budget_blocked"))
         except Exception as exc:
             cloud_reason = type(exc).__name__
     if cloud_only:
