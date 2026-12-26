@@ -1,3 +1,5 @@
+import tracemalloc
+
 import numpy as np
 
 from tools.publish_gate import align as al
@@ -48,3 +50,38 @@ def test_fragments_flags_unterminated_target_with_complete_source():
     res = al.align(src, tgt, _fake_embed)
     fr = al.fragments(src, tgt, res)
     assert [f["tgt_index"] for f in fr] == [1]
+
+
+def _axis_embed(texts):
+    """As `_fake_embed`, with room for a whole book: 'Sk' and 'Hk' point the same way."""
+    keys = np.array([int(t.split()[0][1:]) for t in texts])
+    book = np.random.default_rng(1).standard_normal((4000, 256)).astype("float32")[keys]
+    return book / np.linalg.norm(book, axis=1, keepdims=True)
+
+
+def test_align_memory_grows_with_the_window_not_with_the_whole_table():
+    src = [f"S{k} text." for k in range(4000)]
+    tgt = [f"H{k} text." for k in range(4000) if k not in (100, 2000)]
+    tracemalloc.start()
+    try:
+        res = al.align(src, tgt, _axis_embed)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert res["unaligned_src"] == [100, 2000]
+    assert peak < 100 * 2**20  # one full table of this book's sentence pairs alone is 122 MB
+
+
+def test_align_crosses_a_long_run_of_extra_translated_sentences():
+    src = [f"S{k} text." for k in range(200)]
+    tgt = [f"H{k} text." for k in range(100)] + [f"H{k} text." for k in range(3000, 3040)]
+    tgt += [f"H{k} text." for k in range(100, 200)]
+    res = al.align(src, tgt, _axis_embed)
+    assert res["unaligned_src"] == []
+    assert res["extra_tgt"] == list(range(100, 140))
+
+
+def test_a_sentence_is_not_matched_to_one_far_away_in_the_book():
+    src = [f"S{k} text." for k in range(400)]
+    tgt = [f"H{k} text." for k in list(range(1, 400)) + [0]]  # the first sentence moved to the very end
+    assert 0 in al.align(src, tgt, _axis_embed)["unaligned_src"]
