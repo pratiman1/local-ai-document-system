@@ -139,6 +139,16 @@ def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path):
     assert len(rest.asked) <= 2 * len(left) + 1  # and one request for the style guide
 
 
+def test_a_page_tried_twice_is_counted_once(batch):
+    def wrong_year(payload):
+        return _answer(payload).replace("1902", "1920")
+
+    counts = []
+    model = _Model(wrong_year, inr=0.1)
+    translate_all(batch, model, quiet, counts.append)
+    assert counts[-1] == max(counts) == 8  # 4 pages in 2 languages
+
+
 def test_a_page_that_the_model_gets_wrong_goes_to_the_stronger_cloud_model(batch):
     def wrong_year(payload):
         return _answer(payload).replace("1902", "1920")

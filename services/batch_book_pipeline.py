@@ -375,6 +375,7 @@ def translate_all(
     worked: Dict[Pair, int] = {}
     lock, started, inr_before = threading.Lock(), time.monotonic(), model.spent_inr
     words = [0]
+    done: set = set()  # a page tried again in the second round is still one page
 
     def work(pair: Pair) -> None:
         if model.stop_reason:
@@ -384,7 +385,8 @@ def translate_all(
             with lock:
                 worked[pair] = worked.get(pair, 0) + len(new_pages)
                 words[0] += sum(len(p["original_text"].split()) for p in new_pages)
-                total = sum(worked.values())
+                done.update((pair, page["page_number"]) for page in new_pages)
+                total = len(done)
             minutes = max(1e-6, (time.monotonic() - started) / 60)
             price = (model.spent_inr - inr_before) * 1000 / max(1, words[0])
             if cheaper_only and minutes >= _SPEED_CHECK_AFTER_MINUTES and price > CLOUD_INR_PER_1000_WORDS:
