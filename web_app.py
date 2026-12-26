@@ -117,7 +117,7 @@ from extractors.universal_parser import (
 )
 from ocr.hybrid_page_router import HybridPageRouter
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
-from services.access_control import md_escape
+from services.access_control import MODULE_KEYS, md_escape
 from services.account_ui import render_change_password_form, render_forced_password_change
 from services.admin_users_ui import render_user_management
 from services.auth_db import (
@@ -13276,7 +13276,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if not _focus_is_studio_on_word:
             def _job_dock() -> None:
                 # A fragment refresh skips the page's own checks.
-                if active_main_tab not in auth_db.modules_for_user(current_user.tenant_id, current_user.user_id):
+                # The admin tabs are not role modules and check the admin role when they draw.
+                if active_main_tab in MODULE_KEYS and active_main_tab not in auth_db.modules_for_user(
+                    current_user.tenant_id, current_user.user_id
+                ):
                     st.rerun()
                 _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
                 render_cross_tab_job_dock(
