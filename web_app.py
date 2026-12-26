@@ -150,6 +150,7 @@ from services.book_quality_state import (
     open_page_numbers,
     page_state,
     summarize_book_quality,
+    why_open,
 )
 from services.page_defect_map import build_defect_map, defect_map_csv
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
@@ -7316,7 +7317,10 @@ def _render_word_studio_tab(
             )
 
         # Guided 1-line smart recommendation strip
-        if _page_recs["severity"] == "attention":
+        _open_why = why_open(cur_page)
+        if _open_why:
+            st.warning(f"⚠️ Page {cur_p_num} needs review: {_open_why}")
+        elif _page_recs["severity"] == "attention":
             st.warning(_page_recs["headline"])
         elif _page_recs["severity"] == "info":
             st.info(_page_recs["headline"])
@@ -7462,7 +7466,10 @@ def _render_word_studio_tab(
                 except Exception:
                     pass
             _persist_manual_bundle()
-            if _new_app:
+            _still_open = why_open(cur_page) if _new_app else ""
+            if _still_open:
+                st.session_state["studio_action_notice"] = ("warning", f"Page {cur_p_num} still needs review: {_still_open}")
+            elif _new_app:
                 _dest_pn = _next_flagged_pn or _next_unapproved_pn
                 if _dest_pn is not None and _dest_pn != cur_p_num:
                     _jump_to_page(_dest_pn)
@@ -11824,11 +11831,8 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _do_cfg_sb = _rts_sb.get_do_inference_config()
             _spaces_ok_sb = _rts_sb.get_spaces_client() is not None
             _act_prov_sb = str(_ai_sub_sb.get("active_provider") or "human_only")
-            _ai_lbl_sb = (
-                f"☁️ DO Serverless (`{_do_cfg_sb.get('model') or 'ready'}`)"
-                if _act_prov_sb == "do_serverless"
-                else ("🦙 Local Ollama" if _act_prov_sb == "ollama" else "👤 Offline / Human-Only")
-            )
+            from services.runtime_secrets import engine_label as _engine_label
+            _ai_lbl_sb = _engine_label(_act_prov_sb, str(_do_cfg_sb.get("polish_model") or ""))
             _st_lbl_sb = "☁️ DO Spaces" if _spaces_ok_sb else "💾 Local Disk"
             _ram_mid_sb = _get_model_memory_manager().active_model_id
             _live_w_sb = []

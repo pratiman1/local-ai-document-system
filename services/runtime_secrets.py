@@ -53,6 +53,17 @@ from services.spaces_storage import DigitalOceanSpacesClient
 logger = logging.getLogger(__name__)
 
 
+def engine_label(active_provider: str, do_model: str = "") -> str:
+    """The sidebar's name for the engine that `get_active_ai_subsystem_summary` reports."""
+    if active_provider == "do_inference":
+        return f"☁️ DO Serverless (`{do_model or 'ready'}`)"
+    if active_provider == "ollama":
+        return "🦙 Local Ollama"
+    if active_provider in ("gemini", "openai"):
+        return f"☁️ External AI ({'Gemini' if active_provider == 'gemini' else 'OpenAI'})"
+    return "👤 Offline / Human-Only"
+
+
 class TruncatedReplyError(Exception):
     """The model stopped at its length limit, so the end of the text is missing."""
 

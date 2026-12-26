@@ -258,6 +258,31 @@ _REASON_TEXT = (
 )
 
 
+def why_open(page: Dict[str, Any]) -> str:
+    """Why a page still says Needs Review and what settles it, or "" for a page that does not."""
+    state = page_state(page)
+    if state == OK:
+        return ""
+    if page.get("pdf_problem"):
+        token, action = str(page["pdf_problem"]), "Approving does not clear this. Shorten the text or change its layout, then make the PDF again."
+    else:
+        action = "Check the page against the original, then approve it."
+        if page.get("ocr_problem"):
+            token = "ocr_"
+        elif is_untranslated(page):
+            token = "page_not_translated"
+        elif page.get("needs_manual_review"):
+            token = str(page.get("manual_review_reason") or "").lower()
+        elif page.get("table_problem"):
+            token = str(page["table_problem"])
+        elif state == NOT_POLISHED:
+            return f"The AI polish that was due did not run on this page. {action}"
+        else:
+            return f"The page was polished but not proofread. {action}"
+    text = next(t for key, t in _REASON_TEXT if key in token)
+    return f"{text[0].upper()}{text[1:]}. {action}"
+
+
 def page_list(numbers: Sequence[int], limit: int = 12) -> str:
     """`page 4`, or `pages 4, 5 and 198`, or the first few and how many more."""
     shown = [str(n) for n in numbers[:limit]]
