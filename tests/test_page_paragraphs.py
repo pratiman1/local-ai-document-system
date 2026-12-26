@@ -26,6 +26,16 @@ def test_paragraphs_of_a_page_are_separated_and_unwrapped():
     assert parts == ["12", "The Library", (BODY * 3).strip(), (BODY * 2).strip()]
 
 
+def test_header_and_footer_stand_at_the_ends_of_the_text_however_the_pdf_stores_them():
+    page = pymupdf.open().new_page(width=420, height=600)
+    page.insert_text((180, 560), "Printed in the town", fontsize=9)
+    page.insert_textbox(pymupdf.Rect(40, 110, 380, 200), BODY * 3, fontsize=11)
+    page.insert_textbox(pymupdf.Rect(40, 220, 380, 300), BODY * 2, fontsize=11)
+    page.insert_text((180, 50), "Town Books", fontsize=9)
+    parts = page_text_in_paragraphs(page, page.get_text()).split("\n\n")
+    assert parts == ["Town Books", (BODY * 3).strip(), (BODY * 2).strip(), "Printed in the town"]
+
+
 def test_rest_of_a_sentence_is_found_below_the_header():
     first = f"The Library\n\n{BODY * 2}and nobody knew who had"
     second = "Town Books\n\n13\n\nwritten the letter. The letter was old.\n\nAnother paragraph."

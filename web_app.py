@@ -2298,7 +2298,7 @@ def run_multilang_processing_stages(
                                         k: _rb_art.get(k)
                                         for k in (
                                             "truncated_pages", "missing_text_pages", "very_small_type_pages",
-                                            "truncation_warning",
+                                            "table_mismatch_pages", "truncation_warning",
                                         )
                                     },
                                 }
@@ -11404,9 +11404,9 @@ def _record_pdf_state_in_draft(draft_path: str | Path, pdf_result: Dict[str, Any
     try:
         draft = _json_state.loads(path.read_text(encoding="utf-8"))
         pages = draft.get("pages") or []
-        before = [p.get("pdf_problem") for p in pages]
+        before = [(p.get("pdf_problem"), p.get("table_problem")) for p in pages]
         has_problem = mark_pdf_problems(pages, pdf_result)
-        if before == [p.get("pdf_problem") for p in pages]:
+        if before == [(p.get("pdf_problem"), p.get("table_problem")) for p in pages]:
             return
         draft["step_human_polished"] = not has_problem and not open_page_numbers(pages)
         atomic_write_bytes(path, _json_state.dumps(draft, ensure_ascii=False, indent=2).encode("utf-8"))
