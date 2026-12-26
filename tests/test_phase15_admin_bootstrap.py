@@ -184,7 +184,7 @@ def test_04_streamlit_first_run_setup_then_signin_smoke(
     db.register_user(
         username="firstadmin",
         email="firstadmin@example.com",
-        password="FirstAdmin!2026",
+        password="Setup-Owner!2026",
     )
 
     at_signin = AppTest.from_file(web_app_path, default_timeout=20)
