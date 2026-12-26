@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import re
 import subprocess
 import sys
 import tempfile
@@ -141,27 +142,60 @@ def page_texts(pdf_path: str) -> List[str]:
     return [unicodedata.normalize("NFC", p.text) for p in read_pages(pdf_path)]
 
 
+# A running foot or folio is short, and is either a bare number or printed again on other pages. Anything else in the
+# bottom band is text of the book that ran long, and must be read.
+_FURNITURE_MOST_WORDS = 12
+_FURNITURE_PAGES = 3
+_ROMAN_FOLIO = re.compile(r"[ivxlc]+", re.I)
+
+
+def _furniture_key(text: str) -> str:
+    """The text without its numbers, so that a running foot reads the same on every page."""
+    return " ".join("".join(c for c in text if not c.isdigit()).split()).casefold()
+
+
+def body_blocks(
+    pdf_path: str,
+    header_frac: float = 0.08,
+    footer_frac: float = 0.08,
+    exclude_pages: set | None = None,
+) -> List[str]:
+    """Text of each block that belongs to the book: the top band is dropped, and from the bottom band only folios and
+    running feet."""
+    skip = set(exclude_pages or set())
+    kept: List[tuple] = []  # (text, in the bottom band)
+    pages_with: Dict[str, set] = {}
+    for pn, page in enumerate(read_pages(pdf_path), 1):
+        h = page.height
+        for b in page.blocks:
+            cy = (b[1] + b[3]) / 2.0
+            text = " ".join(str(b[4]).split())
+            if not text or cy < h * header_frac:
+                continue
+            low = cy > h * (1.0 - footer_frac)
+            if low:
+                pages_with.setdefault(_furniture_key(text), set()).add(pn)
+            if pn not in skip:
+                kept.append((text, low))
+
+    def furniture(text: str) -> bool:
+        if len(text.split()) > _FURNITURE_MOST_WORDS:
+            return False
+        if not any(c.isalpha() for c in text) or _ROMAN_FOLIO.fullmatch(_furniture_key(text)):
+            return True
+        return len(pages_with[_furniture_key(text)]) >= _FURNITURE_PAGES
+
+    return [text for text, low in kept if not (low and furniture(text))]
+
+
 def body_text(
     pdf_path: str,
     header_frac: float = 0.08,
     footer_frac: float = 0.08,
     exclude_pages: set | None = None,
 ) -> str:
-    """Body-zone text only (running heads/folios and optional TOC pages dropped), blocks joined with a space, NFC."""
-    parts: list = []
-    skip = set(exclude_pages or set())
-    for pn, page in enumerate(read_pages(pdf_path), 1):
-        if pn in skip:
-            continue
-        h = page.height
-        for b in page.blocks:
-            cy = (b[1] + b[3]) / 2.0
-            if cy < h * header_frac or cy > h * (1.0 - footer_frac):
-                continue
-            t = " ".join(str(b[4]).split())
-            if t:
-                parts.append(t)
-    return unicodedata.normalize("NFC", " ".join(parts))
+    """The book's own text (see body_blocks; optional TOC pages dropped), blocks joined with a space, NFC."""
+    return unicodedata.normalize("NFC", " ".join(body_blocks(pdf_path, header_frac, footer_frac, exclude_pages)))
 
 
 if __name__ == "__main__":
