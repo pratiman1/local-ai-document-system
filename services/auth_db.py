@@ -18,6 +18,20 @@ Security Guarantees:
 
 from __future__ import annotations
 
+from services.access_control import (
+    ADMIN_ROLE,
+    BUILTIN_ROLES,
+    JOB_MODULES,
+    MODULE_KEYS,
+    MODULE_LABELS,
+    ValidationError,
+    clean_modules,
+    validate_email,
+    validate_full_name,
+    validate_password_strength,
+    validate_role_name,
+    validate_username,
+)
 from services.legacy_paths import rebase_stored_paths  # noqa: E402
 
 import hashlib
@@ -46,7 +60,6 @@ from services.tenant_context import (
 # Private capability issuer for SQLite-verified sessions
 _SQLITE_AUTH_ISSUER = create_verified_context_issuer("sqlite_session_auth")
 
-_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,40}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 _SCRYPT_N = 2**14
@@ -69,6 +82,17 @@ class EmailNotVerifiedError(AuthError):
 
 class LastAdminProtectionError(AuthError):
     """Raised when attempting to demote, deactivate, or delete the last active admin."""
+
+
+class SelfProtectionError(AuthError):
+    """Raised when an admin tries to demote or deactivate their own account."""
+
+
+class ModuleAccessError(AuthError):
+    """Raised when a user's role does not include the module they are trying to use."""
+
+
+_DEACTIVATED_MESSAGE = "This account has been deactivated by an administrator."
 
 
 DEFAULT_SESSION_IDLE_SECONDS = 3600
@@ -139,6 +163,99 @@ def require_admin(actor: Optional[AuthenticatedUser]) -> AuthenticatedUser:
     if actor is None or (actor.role or "").strip().lower() != "admin":
         raise AuthError("Administrator privileges are required for this operation.")
     return actor
+
+
+class _CliActor(AuthenticatedUser):
+    """The operator running a maintenance script on the server itself; has no `users` row."""
+
+
+def cli_operator_actor() -> AuthenticatedUser:
+    return _CliActor(
+        user_id="cli_operator",
+        tenant_id="cli_system",
+        username="cli_operator",
+        email="cli@localhost",
+        full_name="CLI Operator",
+        role=ADMIN_ROLE,
+    )
+
+
+@contextmanager
+def _as_auth_error() -> Iterator[None]:
+    try:
+        yield
+    except ValidationError as exc:
+        raise AuthError(str(exc)) from exc
+
+
+def _audit_details(details: Optional[Dict[str, Any]]) -> str:
+    """JSON for an audit row, leaving out anything that could be a secret or document text."""
+    forbidden = ("key", "secret", "password", "token", "text", "prompt", "content")
+    return json.dumps(
+        {
+            str(k): v
+            for k, v in (details or {}).items()
+            if str(k) == "module_key" or not any(bad in str(k).lower() for bad in forbidden)
+        }
+    )
+
+
+def _insert_audit(
+    conn: sqlite3.Connection,
+    *,
+    tenant_id: str,
+    user_id: Optional[str],
+    event_type: str,
+    outcome: str,
+    details: Optional[Dict[str, Any]] = None,
+    job_id: Optional[str] = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO audit_logs (tenant_id, user_id, job_id, event_type, outcome, details_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (tenant_id, user_id, job_id, event_type, outcome, _audit_details(details), _iso_now()),
+    )
+
+
+def _role_modules(conn: sqlite3.Connection, role: str) -> tuple:
+    name = (role or "").strip().lower()
+    if name == ADMIN_ROLE:
+        return MODULE_KEYS
+    row = conn.execute("SELECT modules_json FROM roles WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        return MODULE_KEYS if name in BUILTIN_ROLES else ()
+    try:
+        stored = set(json.loads(row["modules_json"]))
+    except (TypeError, ValueError):
+        return ()
+    return tuple(key for key in MODULE_KEYS if key in stored)
+
+
+def _require_known_role(conn: sqlite3.Connection, role: str) -> str:
+    name = (role or "").strip().lower()
+    if name in BUILTIN_ROLES:
+        return name
+    if conn.execute("SELECT 1 FROM roles WHERE name = ?", (name,)).fetchone() is None:
+        raise AuthError(f"Unknown role '{name}'.")
+    return name
+
+
+def _other_active_admins(conn: sqlite3.Connection, user_id: str) -> int:
+    """Admins who could still sign in if `user_id` lost admin access."""
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM users WHERE LOWER(role) = 'admin' AND is_active = 1 "
+            "AND email_verified = 1 AND id != ?",
+            (user_id,),
+        ).fetchone()[0]
+    )
+
+
+def _require_free_identity(conn: sqlite3.Connection, username: str, email: str) -> None:
+    if conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
+        raise AuthError("An account with that username already exists.")
+    if conn.execute("SELECT 1 FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone():
+        raise AuthError("An account with that email already exists.")
 
 
 def _utc_now() -> datetime:
@@ -262,6 +379,13 @@ class AuthDatabase:
                     locked_until          REAL,
                     created_at            TEXT NOT NULL,
                     last_login_at         TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS roles (
+                    name                  TEXT PRIMARY KEY,
+                    modules_json          TEXT NOT NULL,
+                    updated_by            TEXT NOT NULL,
+                    updated_at            TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -431,6 +555,18 @@ class AuthDatabase:
                 conn.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'")
             if "google_sub" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+            if "deactivated_at" not in user_cols:
+                self._backup_before_migration()
+                conn.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
+                # A verified but inactive account can only have been switched off by an administrator.
+                conn.execute(
+                    "UPDATE users SET deactivated_at = ? WHERE is_active = 0 AND email_verified = 1",
+                    (_iso_now(),),
+                )
+            if "deleted_at" not in user_cols:
+                self._backup_before_migration()
+                conn.execute("ALTER TABLE users ADD COLUMN deleted_at TEXT")
+                conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL"
             )
@@ -457,14 +593,11 @@ class AuthDatabase:
         role: str = "member",
         tenant_id: Optional[str] = None,
     ) -> AuthenticatedUser:
-        clean_user = (username or "").strip()
-        clean_email = (email or "").strip().lower()
-        clean_name = (full_name or clean_user).strip()[:120]
-
-        if not _USERNAME_RE.fullmatch(clean_user):
-            raise AuthError("Username must be 3–40 characters (letters, digits, '_', '-', '.').")
-        if not _EMAIL_RE.fullmatch(clean_email):
-            raise AuthError("Please enter a valid email address.")
+        with _as_auth_error():
+            clean_user = validate_username(username)
+            clean_email = validate_email(email)
+            clean_name = validate_full_name(full_name, fallback=clean_user)
+            validate_password_strength(password, username=clean_user, email=clean_email)
 
         pw_hash = hash_password(password)
         user_id = validate_identifier(f"usr_{uuid.uuid4().hex[:16]}", "user_id")
@@ -547,8 +680,10 @@ class AuthDatabase:
         if not (username and email and password):
             return None
 
-        if not _USERNAME_RE.fullmatch(username):
-            raise AuthError("LOCALAI_ADMIN_USERNAME must be 3–40 characters (letters, digits, '_', '-', '.').")
+        try:
+            validate_username(username)
+        except ValidationError as exc:
+            raise AuthError(f"LOCALAI_ADMIN_USERNAME: {exc}") from exc
         if not _EMAIL_RE.fullmatch(email):
             raise AuthError("LOCALAI_ADMIN_EMAIL must be a valid email address.")
 
@@ -605,23 +740,15 @@ class AuthDatabase:
         force_verified: bool = True,
     ) -> AuthenticatedUser:
         """
-        Phase 15: RBAC-protected Admin user provisioning.
-        Strictly enforces `require_admin(actor)` and allows creating `member` or `admin`
-        accounts directly (optionally pre-verified) without requiring SMTP.
+        Admin-only user provisioning with any existing role, optionally pre-verified so no SMTP
+        is needed. Every account gets its own tenant unless `tenant_id` is passed.
         """
-        require_admin(actor)
-        clean_role = (role or "member").strip().lower()
-        if clean_role not in ("member", "admin", "clerk"):
-            raise AuthError("Role must be 'member', 'admin', or 'clerk'.")
-
-        clean_user = (username or "").strip()
-        clean_email = (email or "").strip().lower()
-        clean_name = (full_name or clean_user).strip()[:120]
-
-        if not _USERNAME_RE.fullmatch(clean_user):
-            raise AuthError("Username must be 3–40 characters (letters, digits, '_', '-', '.').")
-        if not _EMAIL_RE.fullmatch(clean_email):
-            raise AuthError("Please enter a valid email address.")
+        self._authorize_admin(actor, "create_user")
+        with _as_auth_error():
+            clean_user = validate_username(username)
+            clean_email = validate_email(email)
+            clean_name = validate_full_name(full_name, fallback=clean_user)
+            validate_password_strength(password, username=clean_user, email=clean_email)
 
         pw_hash = hash_password(password)
         user_id = validate_identifier(f"usr_{uuid.uuid4().hex[:16]}", "user_id")
@@ -630,10 +757,11 @@ class AuthDatabase:
             "tenant_id",
         )
         verified_flag = 1 if force_verified else 0
-        now_iso = _iso_now()
 
         try:
-            with self._connect() as conn:
+            with self._admin_tx(actor, "create_user") as conn:
+                clean_role = _require_known_role(conn, role or "member")
+                _require_free_identity(conn, clean_user, clean_email)
                 conn.execute(
                     """
                     INSERT INTO users (
@@ -650,25 +778,26 @@ class AuthDatabase:
                         pw_hash,
                         clean_role,
                         verified_flag,
-                        now_iso,
+                        _iso_now(),
                     ),
+                )
+                _insert_audit(
+                    conn,
+                    tenant_id=actor.tenant_id,
+                    user_id=actor.user_id,
+                    event_type="admin.create_user",
+                    outcome="success",
+                    details={
+                        "target_user_id": user_id,
+                        "target_username": clean_user,
+                        "target_tenant_id": resolved_tenant,
+                        "role": clean_role,
+                        "email_verified": bool(verified_flag),
+                    },
                 )
         except sqlite3.IntegrityError as exc:
             raise AuthError("An account with that username or email already exists.") from exc
 
-        self.log_event(
-            tenant_id=actor.tenant_id,
-            user_id=actor.user_id,
-            event_type="admin.create_user",
-            outcome="success",
-            details={
-                "target_user_id": user_id,
-                "target_username": clean_user,
-                "target_tenant_id": resolved_tenant,
-                "role": clean_role,
-                "email_verified": bool(verified_flag),
-            },
-        )
         return AuthenticatedUser(
             user_id=user_id,
             tenant_id=resolved_tenant,
@@ -693,7 +822,7 @@ class AuthDatabase:
             row = conn.execute(
                 """
                 SELECT id, tenant_id, username, email, full_name, password_hash,
-                       role, is_active, email_verified, failed_login_attempts, locked_until
+                       role, is_active, email_verified, failed_login_attempts, locked_until, deactivated_at
                 FROM users
                 WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE
                 LIMIT 1
@@ -723,10 +852,12 @@ class AuthDatabase:
                         (row["tenant_id"], row["id"], json.dumps({"attempts": attempts}), _iso_now()),
                     )
                     auth_error_msg = "Invalid username/email or password."
+                elif row["deactivated_at"]:
+                    auth_error_msg = _DEACTIVATED_MESSAGE
                 elif not int(row["email_verified"] or 0):
                     email_unverified = True
                 elif not int(row["is_active"] or 0):
-                    auth_error_msg = "This account has been deactivated by an administrator."
+                    auth_error_msg = _DEACTIVATED_MESSAGE
                 else:
                     conn.execute(
                         """
@@ -1063,21 +1194,6 @@ class AuthDatabase:
             ).fetchall()
             return [rebase_stored_paths(dict(r)) for r in rows]
 
-    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
-        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
-        admin = require_admin(actor)
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM audit_logs")
-            deleted = int(cur.rowcount or 0)
-        self.log_event(
-            tenant_id=admin.tenant_id,
-            user_id=admin.user_id,
-            event_type="governance.audit_log_cleared",
-            outcome="success",
-            details={"deleted_rows": deleted},
-        )
-        return deleted
-
     def mark_job_interrupted(
         self,
         *,
@@ -1228,21 +1344,6 @@ class AuthDatabase:
             ).fetchall()
             return [rebase_stored_paths(dict(r)) for r in rows]
 
-    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
-        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
-        admin = require_admin(actor)
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM audit_logs")
-            deleted = int(cur.rowcount or 0)
-        self.log_event(
-            tenant_id=admin.tenant_id,
-            user_id=admin.user_id,
-            event_type="governance.audit_log_cleared",
-            outcome="success",
-            details={"deleted_rows": deleted},
-        )
-        return deleted
-
     def get_job_for_tenant(self, *, job_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
         """Fetches a single job ONLY if it belongs to `tenant_id` (returns None otherwise)."""
         clean_tenant = validate_identifier(tenant_id, "tenant_id")
@@ -1272,19 +1373,15 @@ class AuthDatabase:
         details: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Records a metadata-only audit event (never stores secrets or document text)."""
-        safe_details: Dict[str, Any] = {}
-        forbidden = ("key", "secret", "password", "token", "text", "prompt", "content")
-        for k, v in (details or {}).items():
-            if any(bad in str(k).lower() for bad in forbidden):
-                continue
-            safe_details[str(k)] = v
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO audit_logs (tenant_id, user_id, job_id, event_type, outcome, details_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (tenant_id, user_id, job_id, event_type, outcome, json.dumps(safe_details), _iso_now()),
+            _insert_audit(
+                conn,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                job_id=job_id,
+                event_type=event_type,
+                outcome=outcome,
+                details=details,
             )
 
     def list_audit_events_for_tenant(self, tenant_id: str, *, limit: int = 50) -> List[Dict[str, Any]]:
@@ -1301,21 +1398,6 @@ class AuthDatabase:
                 (clean_tenant, max(1, min(200, int(limit)))),
             ).fetchall()
             return [dict(r) for r in rows]
-
-    def clear_audit_events(self, actor: AuthenticatedUser) -> int:
-        """Admin-only: clears old governance audit events and records a fresh accountability marker."""
-        admin = require_admin(actor)
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM audit_logs")
-            deleted = int(cur.rowcount or 0)
-        self.log_event(
-            tenant_id=admin.tenant_id,
-            user_id=admin.user_id,
-            event_type="governance.audit_log_cleared",
-            outcome="success",
-            details={"deleted_rows": deleted},
-        )
-        return deleted
 
     # ------------------------------------------------------------------
     # Phase 10: Admin-Gated Governance, System Settings & User Management
@@ -1381,7 +1463,7 @@ class AuthDatabase:
         is_enabled: bool,
     ) -> Dict[str, Any]:
         """Admin-only toggle for optional feature modules (zero data loss when OFF)."""
-        admin = require_admin(actor)
+        admin = self._authorize_admin(actor, "set_module_enabled")
         clean_key = str(module_key or "").strip().lower()
         if not clean_key:
             raise AuthError("module_key is required.")
@@ -1415,13 +1497,17 @@ class AuthDatabase:
         is_enabled: Optional[bool],
     ) -> None:
         """Admin-only per-workspace override for a module (`None` removes override)."""
-        admin = require_admin(actor)
+        admin = self._authorize_admin(actor, "tenant_override")
         clean_key = str(module_key or "").strip().lower()
         clean_tid = str(tenant_id or "").strip()
         if not clean_key or not clean_tid:
             raise AuthError("tenant_id and module_key are required.")
         now_s = _iso_now()
         with self._connect() as conn:
+            if is_enabled is not None and conn.execute(
+                "SELECT 1 FROM users WHERE tenant_id = ?", (clean_tid,)
+            ).fetchone() is None:
+                raise AuthError("No workspace has that Tenant ID.")
             if is_enabled is None:
                 conn.execute(
                     "DELETE FROM tenant_module_overrides WHERE tenant_id = ? AND module_key = ?",
@@ -1497,7 +1583,7 @@ class AuthDatabase:
         updates: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Admin-only update of runtime governance settings persisted to SQLite."""
-        admin = require_admin(actor)
+        admin = self._authorize_admin(actor, "update_settings")
         current = self.get_system_settings()
         if "allow_self_registration" in updates:
             allow_reg_val = bool(updates["allow_self_registration"])
@@ -1559,16 +1645,88 @@ class AuthDatabase:
         )
         return self.get_system_settings()
 
+    def _require_live_admin(self, conn: sqlite3.Connection, actor: AuthenticatedUser) -> None:
+        """The `actor` object may be minutes old, so the database decides whether they are still an admin."""
+        require_admin(actor)
+        if isinstance(actor, _CliActor):
+            return
+        row = conn.execute(
+            "SELECT role, is_active, must_change_password FROM users WHERE id = ?", (actor.user_id,)
+        ).fetchone()
+        if (
+            row is None
+            or not row["is_active"]
+            or row["must_change_password"]
+            or str(row["role"]).lower() != ADMIN_ROLE
+        ):
+            raise AuthError("Administrator privileges are required for this operation.")
+
+    def _log_refusal(self, actor: Optional[AuthenticatedUser], action: str, exc: Exception) -> None:
+        self.log_event(
+            tenant_id=getattr(actor, "tenant_id", "") or "unknown",
+            user_id=getattr(actor, "user_id", None),
+            event_type="governance.denied",
+            outcome="denied",
+            details={"action": action, "reason": str(exc)},
+        )
+
+    def _authorize_admin(self, actor: Optional[AuthenticatedUser], action: str) -> AuthenticatedUser:
+        try:
+            with self._connect() as conn:
+                self._require_live_admin(conn, actor)
+        except AuthError as exc:
+            self._log_refusal(actor, action, exc)
+            raise
+        return actor
+
+    @contextmanager
+    def _admin_tx(self, actor: Optional[AuthenticatedUser], action: str) -> Iterator[sqlite3.Connection]:
+        """
+        One write transaction for an admin action: the permission check, the safety checks, the change
+        and its audit row happen together, so two admins cannot race past the last-admin rule.
+        """
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_live_admin(conn, actor)
+                yield conn
+        except AuthError as exc:
+            self._log_refusal(actor, action, exc)
+            raise
+
+    @staticmethod
+    def _target_user(conn: sqlite3.Connection, user_id: str) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT id, tenant_id, username, email, role, is_active, email_verified, deactivated_at, auth_provider "
+            "FROM users WHERE id = ? AND deleted_at IS NULL",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            raise AuthError("Target user not found.")
+        return row
+
+    @staticmethod
+    def _protect_admin_access(
+        conn: sqlite3.Connection, actor: AuthenticatedUser, row: sqlite3.Row, verb: str
+    ) -> None:
+        """Refuses to take admin access away from the last admin or from the person asking."""
+        is_admin = str(row["role"]).lower() == ADMIN_ROLE and bool(row["is_active"])
+        if is_admin and _other_active_admins(conn, row["id"]) == 0:
+            raise LastAdminProtectionError(f"Cannot {verb} the last remaining active administrator.")
+        if row["id"] == actor.user_id:
+            raise SelfProtectionError(f"You cannot {verb} your own account. Ask another administrator.")
+
     def list_all_users(self, actor: AuthenticatedUser) -> List[Dict[str, Any]]:
         """Admin-only list of all users (never returns `password_hash`)."""
-        require_admin(actor)
+        self._authorize_admin(actor, "list_users")
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, tenant_id, username, email, full_name, role, is_active,
                        email_verified, auth_provider, failed_login_attempts,
-                       locked_until, created_at, last_login_at
+                       locked_until, created_at, last_login_at, deactivated_at
                 FROM users
+                WHERE deleted_at IS NULL
                 ORDER BY created_at ASC
                 """
             ).fetchall()
@@ -1588,41 +1746,38 @@ class AuthDatabase:
         target_user_id: str,
         new_role: str,
     ) -> Dict[str, Any]:
-        """Admin-only role assignment; strictly prevents demoting the last active admin."""
-        admin = require_admin(actor)
-        clean_role = (new_role or "").strip().lower()
-        if clean_role not in ("admin", "member", "clerk"):
-            raise AuthError("Role must be 'admin', 'member', or 'clerk'.")
-
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id, tenant_id, username, role, is_active FROM users WHERE id = ? LIMIT 1",
-                (target_user_id,),
-            ).fetchone()
-            if row is None:
-                raise AuthError("Target user not found.")
-            if row["role"] == "admin" and clean_role != "admin":
-                active_admins = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
-                    ).fetchone()[0]
-                )
-                if active_admins <= 1:
-                    raise LastAdminProtectionError("Cannot demote the last remaining active administrator.")
-            conn.execute(
-                "UPDATE users SET role = ? WHERE id = ?",
-                (clean_role, target_user_id),
-            )
+        """
+        Admin-only role assignment. Nobody can demote themselves or the last active admin.
+        Losing admin access signs the user out everywhere.
+        """
+        with self._admin_tx(actor, "set_user_role") as conn:
+            row = self._target_user(conn, target_user_id)
+            clean_role = _require_known_role(conn, new_role)
+            old_role = str(row["role"]).lower()
             updated = dict(row)
             updated["role"] = clean_role
-
-        self.log_event(
-            tenant_id=admin.tenant_id,
-            user_id=admin.user_id,
-            event_type="governance.user_role_changed",
-            outcome="success",
-            details={"target_user_id": target_user_id, "new_role": clean_role},
-        )
+            if clean_role == old_role:
+                return updated
+            if old_role == ADMIN_ROLE:
+                self._protect_admin_access(conn, actor, row, "demote")
+                conn.execute(
+                    "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                    (time.time(), target_user_id),
+                )
+            conn.execute("UPDATE users SET role = ? WHERE id = ?", (clean_role, target_user_id))
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_role_changed",
+                outcome="success",
+                details={
+                    "target_user_id": target_user_id,
+                    "target_tenant_id": row["tenant_id"],
+                    "old_role": old_role,
+                    "new_role": clean_role,
+                },
+            )
         return updated
 
     def set_user_active(
@@ -1632,46 +1787,45 @@ class AuthDatabase:
         is_active: bool,
     ) -> Dict[str, Any]:
         """
-        Admin-only user activation/deactivation.
-        Prevents deactivating the last active admin and revokes active sessions on deactivation.
+        Admin-only activation/deactivation. Deactivating ends every session and stays in force even if
+        the user still holds an email code. Activating also marks the email verified.
         """
-        admin = require_admin(actor)
-        active_flag = 1 if is_active else 0
-
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id, tenant_id, username, role, is_active FROM users WHERE id = ? LIMIT 1",
-                (target_user_id,),
-            ).fetchone()
-            if row is None:
-                raise AuthError("Target user not found.")
-            if not is_active and row["role"] == "admin" and int(row["is_active"]) == 1:
-                active_admins = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
-                    ).fetchone()[0]
+        with self._admin_tx(actor, "set_user_active") as conn:
+            row = self._target_user(conn, target_user_id)
+            if is_active:
+                conn.execute(
+                    "UPDATE users SET is_active = 1, email_verified = 1, deactivated_at = NULL, "
+                    "failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
+                    (target_user_id,),
                 )
-                if active_admins <= 1:
-                    raise LastAdminProtectionError("Cannot deactivate the last remaining active administrator.")
-            conn.execute(
-                "UPDATE users SET is_active = ? WHERE id = ?",
-                (active_flag, target_user_id),
-            )
-            if not is_active:
+            else:
+                self._protect_admin_access(conn, actor, row, "deactivate")
+                conn.execute(
+                    "UPDATE users SET is_active = 0, deactivated_at = ? WHERE id = ?",
+                    (_iso_now(), target_user_id),
+                )
                 conn.execute(
                     "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
                     (time.time(), target_user_id),
                 )
+                conn.execute(
+                    "UPDATE email_verifications SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+                    (_iso_now(), target_user_id),
+                )
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_status_changed",
+                outcome="success",
+                details={
+                    "target_user_id": target_user_id,
+                    "target_tenant_id": row["tenant_id"],
+                    "is_active": bool(is_active),
+                },
+            )
             updated = dict(row)
             updated["is_active"] = bool(is_active)
-
-        self.log_event(
-            tenant_id=admin.tenant_id,
-            user_id=admin.user_id,
-            event_type="governance.user_status_changed",
-            outcome="success",
-            details={"target_user_id": target_user_id, "is_active": bool(is_active)},
-        )
         return updated
 
     def unlock_user(
@@ -1680,28 +1834,284 @@ class AuthDatabase:
         target_user_id: str,
     ) -> Dict[str, Any]:
         """Admin-only account unlock (clears failed login lockout counters)."""
-        admin = require_admin(actor)
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id, tenant_id, username FROM users WHERE id = ? LIMIT 1",
-                (target_user_id,),
-            ).fetchone()
-            if row is None:
-                raise AuthError("Target user not found.")
+        with self._admin_tx(actor, "unlock_user") as conn:
+            row = self._target_user(conn, target_user_id)
             conn.execute(
                 "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
                 (target_user_id,),
             )
-            updated = dict(row)
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_unlocked",
+                outcome="success",
+                details={"target_user_id": target_user_id},
+            )
+        return dict(row)
 
+    # ------------------------------------------------------------------
+    # Roles & module access
+    # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Passwords and account deletion
+    # ------------------------------------------------------------------
+    def password_status(self, user_id: str) -> Dict[str, bool]:
+        """Whether this account has a password of its own, and whether it must be replaced now."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT auth_provider, must_change_password FROM users WHERE id = ?", (str(user_id),)
+            ).fetchone()
+        return {
+            "has_password": row is not None and row["auth_provider"] != "google",
+            "must_change": row is not None and bool(row["must_change_password"]),
+        }
+
+    def change_own_password(self, session_token: str, current_password: str, new_password: str) -> None:
+        """
+        Changes the signed-in user's password. The current one must be given; wrong guesses count
+        towards the login lockout. Every other session of the account is signed out.
+        """
+        user = self.verify_session(session_token)
+        if user is None:
+            raise AuthError("Session is invalid or expired. Please sign in again.")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT password_hash, auth_provider, failed_login_attempts, locked_until FROM users WHERE id = ?",
+                (user.user_id,),
+            ).fetchone()
+        if row["auth_provider"] == "google":
+            raise AuthError("This account signs in with Google and has no password here.")
+        now_ts = time.time()
+        if row["locked_until"] is not None and row["locked_until"] > now_ts:
+            raise AuthError("Account temporarily locked due to failed attempts. Try again later.")
+        if not verify_password(current_password, row["password_hash"]):
+            attempts = int(row["failed_login_attempts"] or 0) + 1
+            new_lock = (now_ts + LOCKOUT_SECONDS) if attempts >= MAX_FAILED_LOGINS else None
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?",
+                    (attempts, new_lock, user.user_id),
+                )
+            self.log_event(
+                tenant_id=user.tenant_id,
+                user_id=user.user_id,
+                event_type="auth.password_change",
+                outcome="denied",
+                details={"attempts": attempts},
+            )
+            raise AuthError("The current password is not correct.")
+        with _as_auth_error():
+            validate_password_strength(new_password, username=user.username, email=user.email)
+        if new_password == current_password:
+            raise AuthError("The new password must differ from the current one.")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = 0, "
+                "failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
+                (hash_password(new_password), user.user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL",
+                (time.time(), user.user_id, _hash_session_token(session_token)),
+            )
         self.log_event(
-            tenant_id=admin.tenant_id,
-            user_id=admin.user_id,
-            event_type="governance.user_unlocked",
+            tenant_id=user.tenant_id,
+            user_id=user.user_id,
+            event_type="auth.password_change",
             outcome="success",
-            details={"target_user_id": target_user_id},
+            details={},
         )
-        return updated
+
+    def reset_user_password(self, actor: AuthenticatedUser, target_user_id: str, temporary_password: str) -> None:
+        """
+        Admin-only: sets a temporary password, clears a lockout and signs the user out. The user
+        has to choose their own password at the next sign-in.
+        """
+        with self._admin_tx(actor, "reset_user_password") as conn:
+            row = self._target_user(conn, target_user_id)
+            if row["id"] == actor.user_id:
+                raise SelfProtectionError("Use 'Change password' for your own account.")
+            if row["auth_provider"] == "google":
+                raise AuthError("This account signs in with Google and has no password here.")
+            with _as_auth_error():
+                validate_password_strength(temporary_password, username=row["username"], email=row["email"])
+            conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = 1, "
+                "failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
+                (hash_password(temporary_password), target_user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (time.time(), target_user_id),
+            )
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_password_reset",
+                outcome="success",
+                details={"target_user_id": target_user_id, "target_tenant_id": row["tenant_id"]},
+            )
+
+    def delete_user(self, actor: AuthenticatedUser, target_user_id: str, confirm_username: str) -> Dict[str, Any]:
+        """
+        Admin-only, irreversible. Removes the person's sign-in and personal details and frees the
+        username and email. The row itself stays, because documents and job history hang off it.
+        """
+        with self._admin_tx(actor, "delete_user") as conn:
+            row = self._target_user(conn, target_user_id)
+            self._protect_admin_access(conn, actor, row, "delete")
+            if (confirm_username or "").strip().lower() != str(row["username"]).lower():
+                raise AuthError("Type the username exactly to confirm the deletion.")
+            now_iso = _iso_now()
+            conn.execute(
+                "UPDATE users SET username = ?, email = ?, full_name = 'Deleted user', password_hash = '!', "
+                "google_sub = NULL, role = 'member', is_active = 0, email_verified = 0, "
+                "must_change_password = 0, failed_login_attempts = 0, locked_until = NULL, "
+                "deactivated_at = ?, deleted_at = ? WHERE id = ?",
+                (f"deleted-{target_user_id}", f"deleted-{target_user_id}@deleted.invalid",
+                 now_iso, now_iso, target_user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (time.time(), target_user_id),
+            )
+            conn.execute("DELETE FROM email_verifications WHERE user_id = ?", (target_user_id,))
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.user_deleted",
+                outcome="success",
+                details={
+                    "target_user_id": target_user_id,
+                    "target_tenant_id": row["tenant_id"],
+                    "target_username": row["username"],
+                },
+            )
+        return dict(row)
+
+    def modules_for_role(self, role: str) -> tuple:
+        """Module keys a role may use. Unknown roles get none."""
+        with self._connect() as conn:
+            return _role_modules(conn, role)
+
+    def modules_for_user(self, tenant_id: str, user_id: str) -> tuple:
+        """Read fresh from the database: empty for a missing or deactivated user."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT role, is_active FROM users WHERE id = ? AND tenant_id = ?",
+                (str(user_id), str(tenant_id)),
+            ).fetchone()
+            if row is None or not row["is_active"]:
+                return ()
+            return _role_modules(conn, row["role"])
+
+    def require_module_access(self, tenant_id: str, user_id: str, module_key: str) -> None:
+        """Server-side gate for a module's pages and jobs."""
+        if module_key in self.modules_for_user(tenant_id, user_id):
+            return
+        self.log_event(
+            tenant_id=str(tenant_id) or "unknown",
+            user_id=str(user_id),
+            event_type="access.module_denied",
+            outcome="denied",
+            details={"module_key": module_key},
+        )
+        label = MODULE_LABELS.get(module_key, module_key)
+        raise ModuleAccessError(f"Your account does not have access to {label}. Ask an administrator.")
+
+    def require_job_access(self, tenant_id: str, user_id: str, job_module: str) -> None:
+        """Gate for starting or resuming a background job."""
+        module_key = JOB_MODULES.get(job_module)
+        if module_key is None:
+            raise ModuleAccessError(f"Unknown job module '{job_module}'.")
+        self.require_module_access(tenant_id, user_id, module_key)
+
+    def list_role_names(self) -> List[str]:
+        with self._connect() as conn:
+            custom = [r["name"] for r in conn.execute("SELECT name FROM roles ORDER BY name")]
+        return list(BUILTIN_ROLES) + [n for n in custom if n not in BUILTIN_ROLES]
+
+    def list_roles(self, actor: AuthenticatedUser) -> List[Dict[str, Any]]:
+        """Admin-only: every role with its modules and how many accounts hold it."""
+        self._authorize_admin(actor, "list_roles")
+        names = self.list_role_names()
+        with self._connect() as conn:
+            counts = {
+                r["role"]: int(r["n"])
+                for r in conn.execute("SELECT LOWER(role) AS role, COUNT(*) AS n FROM users WHERE deleted_at IS NULL GROUP BY LOWER(role)")
+            }
+            return [
+                {
+                    "name": name,
+                    "modules": _role_modules(conn, name),
+                    "builtin": name in BUILTIN_ROLES,
+                    "users": counts.get(name, 0),
+                }
+                for name in names
+            ]
+
+    def create_role(self, actor: AuthenticatedUser, name: str, modules: List[str]) -> str:
+        self._authorize_admin(actor, "create_role")
+        with _as_auth_error():
+            clean_name = validate_role_name(name)
+            chosen = clean_modules(modules)
+        with self._admin_tx(actor, "create_role") as conn:
+            if conn.execute("SELECT 1 FROM roles WHERE name = ?", (clean_name,)).fetchone():
+                raise AuthError(f"Role '{clean_name}' already exists.")
+            self._save_role(conn, actor, clean_name, chosen, "governance.role_created")
+        return clean_name
+
+    def set_role_modules(self, actor: AuthenticatedUser, name: str, modules: List[str]) -> None:
+        """Changes what a role may use; takes effect on each holder's next action."""
+        self._authorize_admin(actor, "set_role_modules")
+        with _as_auth_error():
+            chosen = clean_modules(modules)
+        with self._admin_tx(actor, "set_role_modules") as conn:
+            clean_name = _require_known_role(conn, name)
+            if clean_name == ADMIN_ROLE:
+                raise AuthError("The admin role always has every module.")
+            self._save_role(conn, actor, clean_name, chosen, "governance.role_modules_changed")
+
+    def delete_role(self, actor: AuthenticatedUser, name: str) -> None:
+        with self._admin_tx(actor, "delete_role") as conn:
+            clean_name = (name or "").strip().lower()
+            if clean_name in BUILTIN_ROLES:
+                raise AuthError("Built-in roles cannot be deleted.")
+            _require_known_role(conn, clean_name)
+            if conn.execute("SELECT 1 FROM users WHERE LOWER(role) = ?", (clean_name,)).fetchone():
+                raise AuthError("Give the users holding this role another role first.")
+            conn.execute("DELETE FROM roles WHERE name = ?", (clean_name,))
+            _insert_audit(
+                conn,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                event_type="governance.role_deleted",
+                outcome="success",
+                details={"role": clean_name},
+            )
+
+    @staticmethod
+    def _save_role(
+        conn: sqlite3.Connection, actor: AuthenticatedUser, name: str, modules: List[str], event_type: str
+    ) -> None:
+        conn.execute(
+            "INSERT INTO roles (name, modules_json, updated_by, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET modules_json = excluded.modules_json, "
+            "updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            (name, json.dumps(modules), actor.user_id, _iso_now()),
+        )
+        _insert_audit(
+            conn,
+            tenant_id=actor.tenant_id,
+            user_id=actor.user_id,
+            event_type=event_type,
+            outcome="success",
+            details={"role": name, "modules": modules},
+        )
 
     def list_all_audit_events(
         self,
@@ -1710,7 +2120,7 @@ class AuthDatabase:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """Admin-only metadata-only audit log viewer across all tenants."""
-        require_admin(actor)
+        self._authorize_admin(actor, "list_audit_log")
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1725,7 +2135,7 @@ class AuthDatabase:
 
     def clear_audit_events(self, actor: AuthenticatedUser) -> int:
         """Admin-only: clears old governance audit events and records a fresh accountability marker."""
-        admin = require_admin(actor)
+        admin = self._authorize_admin(actor, "clear_audit_log")
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM audit_logs")
             deleted = int(cur.rowcount or 0)
@@ -1760,14 +2170,11 @@ class AuthDatabase:
         if not sys_cfg.get("allow_self_registration", True):
             raise AuthError("Self-registration is disabled by the administrator.")
 
-        clean_user = (username or "").strip()
-        clean_email = (email or "").strip().lower()
-        clean_name = (full_name or clean_user).strip()[:120]
-
-        if not _USERNAME_RE.fullmatch(clean_user):
-            raise AuthError("Username must be 3–40 characters (letters, digits, '_', '-', '.').")
-        if not _EMAIL_RE.fullmatch(clean_email):
-            raise AuthError("Please enter a valid email address.")
+        with _as_auth_error():
+            clean_user = validate_username(username)
+            clean_email = validate_email(email)
+            clean_name = validate_full_name(full_name, fallback=clean_user)
+            validate_password_strength(password, username=clean_user, email=clean_email)
         if not is_email_domain_allowed(clean_email, db_domains=sys_cfg.get("allowed_signup_domains", "")):
             raise AuthError("Email domain is not allowed for registration on this server.")
 
@@ -1860,7 +2267,7 @@ class AuthDatabase:
         with self._connect() as conn:
             u_row = conn.execute(
                 """
-                SELECT id, tenant_id, full_name, email_verified
+                SELECT id, tenant_id, full_name, email_verified, deactivated_at
                 FROM users
                 WHERE email = ? COLLATE NOCASE
                 LIMIT 1
@@ -1869,6 +2276,8 @@ class AuthDatabase:
             ).fetchone()
             if u_row is None:
                 raise AuthError("No pending account found for that email address.")
+            if u_row["deactivated_at"]:
+                raise AuthError(_DEACTIVATED_MESSAGE)
             if int(u_row["email_verified"] or 0) == 1:
                 raise AuthError("This email address is already verified. You can sign in directly.")
 
@@ -1942,7 +2351,7 @@ class AuthDatabase:
             v_row = conn.execute(
                 """
                 SELECT ev.id AS verif_id, ev.user_id, ev.code_hash, ev.expires_at, ev.attempts,
-                       u.tenant_id, u.username, u.email, u.full_name, u.role
+                       u.tenant_id, u.username, u.email, u.full_name, u.role, u.deactivated_at
                 FROM email_verifications ev
                 JOIN users u ON u.id = ev.user_id
                 WHERE ev.email = ? COLLATE NOCASE AND ev.used_at IS NULL
@@ -1954,6 +2363,8 @@ class AuthDatabase:
 
             if v_row is None:
                 err_msg = "No active verification code found. Please request a new code."
+            elif v_row["deactivated_at"]:
+                err_msg = _DEACTIVATED_MESSAGE
             else:
                 try:
                     exp_dt = datetime.fromisoformat(v_row["expires_at"])
@@ -2136,7 +2547,10 @@ class AuthDatabase:
                     username = f"{base_uname[:24]}_{suffix}"
                 # Random unguessable password hash (Google users authenticate via OAuth)
                 pw_hash = hash_password(secrets.token_urlsafe(24))
-                clean_name = (full_name or username).strip()[:120]
+                try:
+                    clean_name = validate_full_name((full_name or "")[:120], fallback=username)
+                except ValidationError:
+                    clean_name = username
                 conn.execute(
                     """
                     INSERT INTO users (

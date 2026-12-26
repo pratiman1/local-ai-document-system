@@ -108,6 +108,7 @@ class BackgroundJobRunner:
         self._boot_healed: bool = False
         self._dispatching: set[Tuple[str, str]] = set()
         self._dispatch_lock = threading.Lock()
+        self._access_check: Optional[Callable[[str, str, str], None]] = None
         self._watchdog_thread: Optional[threading.Thread] = None
         self._watchdog_stop = threading.Event()
         self._last_busy_mono = time.monotonic()
@@ -260,6 +261,31 @@ class BackgroundJobRunner:
                 keep.append(key)
         self._order = keep
 
+    def set_access_check(self, check: Optional[Callable[[str, str, str], None]]) -> None:
+        """`check(tenant_id, user_id, module)` raises when that user may not start or resume such a job."""
+        self._access_check = check
+
+    def may_run(self, tenant_id: str, user_id: str, module: str) -> bool:
+        if self._access_check is None:
+            return True
+        try:
+            self._access_check(tenant_id, user_id, module)
+        except PermissionError:
+            return False
+        return True
+
+    def cancel_jobs_of_user(self, tenant_id: str, user_id: str) -> int:
+        """Stops every queued, running or paused job of one user; saved pages are kept."""
+        with self._lock:
+            job_ids = [
+                key[1]
+                for key, rec in self._jobs.items()
+                if key[0] == tenant_id
+                and rec.get("user_id") == user_id
+                and rec.get("status") in ("queued", "running", "pausing", "paused", "resuming")
+            ]
+        return sum(1 for job_id in job_ids if self.cancel_job(tenant_id, job_id, user_id=user_id))
+
     def start_job(
         self,
         *,
@@ -299,6 +325,9 @@ class BackgroundJobRunner:
         clean_user = str(user_id or "").strip()
         clean_job_id = str(job_id or f"bg_{uuid.uuid4().hex[:12]}").strip()
         targets = [str(t) for t in (target_langs or ("hin",))]
+        # Also covers a queued job whose owner lost access while it was waiting.
+        if self._access_check is not None:
+            self._access_check(clean_tenant, clean_user, module)
 
         # Auto-detect true page count from PDF input_bytes whenever total_units <= 0
         # so DurableJobStore never stores total_units=0 (which caused 'Page 1 of 1' on 11-page PDFs)
@@ -1460,6 +1489,11 @@ class BackgroundJobRunner:
     def resume_job(self, tenant_id: str, job_id: str, *, user_id: Optional[str] = None) -> bool:
         """Immediately transitions a PAUSING/PAUSED job to RESUMING and unblocks the worker."""
         key = (str(tenant_id or "").strip(), str(job_id or "").strip())
+        with self._lock:
+            known = self._jobs.get(key)
+            owner = (str(known.get("user_id") or ""), str(known.get("module") or "translator")) if known else None
+        if owner is not None and not self.may_run(key[0], *owner):
+            return False
         with self._lock:
             ctrl = self._controllers.get(key)
             rec = self._jobs.get(key)

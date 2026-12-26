@@ -86,6 +86,9 @@ def consume_pending_tab_navigation(
     pending = session_state.pop("_pending_main_tab", None)
     if isinstance(pending, str) and pending in valid:
         session_state["active_main_tab"] = pending
+    elif isinstance(pending, str):
+        # A button led to a tab this account does not have; say so instead of doing nothing.
+        session_state["_pending_nav_notice"] = ("warning", "That module is not available for your account.")
 
     current = session_state.get("active_main_tab")
     if current not in valid:

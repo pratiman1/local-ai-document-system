@@ -71,7 +71,7 @@ def test_01_hybrid_do_embeddings_and_402_fallback(tmp_path: Path) -> None:
 
 def test_02_nyayaflow_admin_toggle_isolation_preserves_data(tmp_path: Path) -> None:
     auth_db = AuthDatabase(tmp_path / "auth.db")
-    admin_user = SimpleNamespace(user_id="adm", tenant_id="t1", role="admin", username="admin")
+    admin_user = auth_db.register_user(username="root_admin", email="root@example.com", password="Str0ng-Secret-77")
 
     nf_db = NyayaFlowDB(tmp_path / "nyayaflow.db")
     m = nf_db.create_matter(

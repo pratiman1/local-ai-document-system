@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from services.auth_db import (
     AuthDatabase,
     AuthError,
-    AuthenticatedUser,
+    cli_operator_actor,
     get_default_auth_db_path,
 )
 
@@ -60,17 +60,8 @@ def main(argv: list[str] | None = None) -> int:
                 full_name=args.full_name,
             )
         else:
-            # Bootstrap a CLI system actor with admin role for audited admin provisioning
-            cli_actor = AuthenticatedUser(
-                user_id="cli_operator",
-                tenant_id="cli_system",
-                username="cli_operator",
-                email="cli@localhost",
-                full_name="CLI Operator",
-                role="admin",
-            )
             user = db.create_user_by_admin(
-                cli_actor,
+                cli_operator_actor(),
                 username=args.username,
                 email=args.email,
                 password=pw1,

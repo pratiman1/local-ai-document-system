@@ -115,6 +115,9 @@ from extractors.universal_parser import (
 )
 from ocr.hybrid_page_router import HybridPageRouter
 from ocr.ocr_pipeline import OCRJobError, run_ocr_job
+from services.access_control import md_escape
+from services.account_ui import render_change_password_form, render_forced_password_change
+from services.admin_users_ui import render_user_management
 from services.auth_db import (
     AuthDatabase,
     AuthError,
@@ -5905,6 +5908,9 @@ def _render_background_conversion_banner(
     if latest_status in ("queued", "running", "pausing", "resuming", "stopping") and hasattr(st, "fragment"):
         @st.fragment(run_every="2s")
         def _live_poll_fragment() -> None:
+            # A fragment refresh skips the page's own checks.
+            if not bg_runner.may_run(current_user.tenant_id, current_user.user_id, "translator"):
+                st.rerun(scope="app")
             _render_bg_tracker_body(
                 current_user=current_user,
                 bg_runner=bg_runner,
@@ -6480,6 +6486,10 @@ def _render_word_studio_tab(
 
             @st.fragment(run_every="2s")
             def _render_live_studio_bg_progress() -> None:
+                if auth_db is not None and "word" not in auth_db.modules_for_user(
+                    current_user.tenant_id, current_user.user_id
+                ):
+                    st.rerun(scope="app")
                 _cur_s = _studio_bg_runner.get_job(
                     current_user.tenant_id, _live_sjid, user_id=current_user.user_id
                 )
@@ -9649,9 +9659,13 @@ def _render_admin_governance_tab(
                 st.write("")
                 if st.button("Apply Override", key="admin_nf_ov_apply", width="stretch"):
                     val_opt = None if ov_val == "inherit" else (ov_val == "on")
-                    set_tenant_module_override(auth_db, current_user, ov_tid, NYAYAFLOW_MODULE_KEY, val_opt)
-                    st.success(f"Applied override `{ov_val}` for `{ov_tid}`.")
-                    st.rerun()
+                    try:
+                        set_tenant_module_override(auth_db, current_user, ov_tid, NYAYAFLOW_MODULE_KEY, val_opt)
+                    except AuthError as err:
+                        st.error(sanitize_error_message(err))
+                    else:
+                        st.success(f"Applied override `{ov_val}` for `{ov_tid}`.")
+                        st.rerun()
             cur_ovs = auth_db.list_tenant_module_overrides(NYAYAFLOW_MODULE_KEY)
             if cur_ovs:
                 st.dataframe(cur_ovs, width="stretch", hide_index=True)
@@ -9707,113 +9721,7 @@ def _render_admin_governance_tab(
     st.divider()
 
     # ---- 2. User Management ----
-    with st.container(border=True):
-        st.markdown("##### 👥 User Management (RBAC)")
-        with st.expander("➕ Create New User", expanded=False):
-            import secrets as _secrets
-
-            with st.form("admin_create_user_form", clear_on_submit=True):
-                cu_c1, cu_c2 = st.columns(2)
-                with cu_c1:
-                    new_username = st.text_input("Username", placeholder="e.g. jane.doe")
-                    new_full_name = st.text_input("Full Name", placeholder="e.g. Jane Doe")
-                    new_role = st.selectbox("Role", options=["member", "admin"], index=0)
-                with cu_c2:
-                    new_email = st.text_input("Email", placeholder="e.g. jane@company.com")
-                    gen_strong_pw = st.checkbox("Auto-generate strong temporary password", value=False)
-                    new_password = st.text_input(
-                        "Password (required unless auto-generating)",
-                        type="password",
-                    )
-                force_verified = st.checkbox("Pre-verify email (allow immediate sign-in without SMTP)", value=True)
-                create_submitted = st.form_submit_button("➕ Create User Account", type="primary")
-
-            if create_submitted:
-                chosen_pw = new_password
-                if gen_strong_pw:
-                    chosen_pw = f"Aa1!{_secrets.token_urlsafe(12)}"
-                try:
-                    created = auth_db.create_user_by_admin(
-                        current_user,
-                        username=new_username,
-                        email=new_email,
-                        password=chosen_pw,
-                        full_name=new_full_name,
-                        role=new_role,
-                        force_verified=bool(force_verified),
-                    )
-                    if gen_strong_pw:
-                        st.session_state["admin_last_created_pw_notice"] = (
-                            f"Created `{created.username}` ({created.role}). "
-                            f"One-time generated password (copy now): `{chosen_pw}`"
-                        )
-                    else:
-                        st.session_state["admin_last_created_pw_notice"] = (
-                            f"Created `{created.username}` ({created.role}) in isolated tenant `{created.tenant_id}`."
-                        )
-                    st.rerun()
-                except AuthError as err:
-                    st.error(sanitize_error_message(err))
-
-        if st.session_state.get("admin_last_created_pw_notice"):
-            st.success(st.session_state.pop("admin_last_created_pw_notice"))
-
-        try:
-            users = auth_db.list_all_users(current_user)
-        except AuthError as err:
-            st.error(sanitize_error_message(err))
-            users = []
-        for u in users:
-            with st.container(border=True):
-                uc1, uc2, uc3, uc4 = st.columns([2.4, 1.1, 1.1, 1.1])
-                status_lbl = "🟢 Active" if u["is_active"] else "🔴 Disabled"
-                verif_lbl = "✅ Verified" if u.get("email_verified") else "⏳ Unverified"
-                prov_lbl = str(u.get("auth_provider") or "local")
-                lock_lbl = " · 🔒 Locked" if u.get("is_locked") else ""
-                with uc1:
-                    st.markdown(f"**{u['full_name']}** (`{u['username']}`) · `{u['email']}`")
-                    st.caption(
-                        f"Role: **`{u['role']}`** · Provider: `{prov_lbl}` · {verif_lbl} · "
-                        f"{status_lbl}{lock_lbl} · Tenant: `{u['tenant_id']}`"
-                    )
-                with uc2:
-                    new_role = "member" if u["role"] == "admin" else "admin"
-                    if st.button(f"Make {new_role.title()}", key=f"gov_role_{u['id']}"):
-                        try:
-                            auth_db.set_user_role(current_user, u["id"], new_role)
-                            st.success(f"Updated `{u['username']}` to `{new_role}`.")
-                            st.rerun()
-                        except AuthError as err:
-                            st.error(sanitize_error_message(err))
-                with uc3:
-                    toggle_lbl = "Deactivate" if u["is_active"] else "Activate"
-                    if st.button(toggle_lbl, key=f"gov_act_{u['id']}"):
-                        try:
-                            auth_db.set_user_active(current_user, u["id"], not u["is_active"])
-                            st.success(f"Updated `{u['username']}` active status.")
-                            st.rerun()
-                        except AuthError as err:
-                            st.error(sanitize_error_message(err))
-                with uc4:
-                    if u.get("is_locked") or int(u.get("failed_login_attempts") or 0) > 0:
-                        if st.button("🔓 Unlock", key=f"gov_unl_{u['id']}"):
-                            try:
-                                auth_db.unlock_user(current_user, u["id"])
-                                st.success(f"Unlocked `{u['username']}`.")
-                                st.rerun()
-                            except AuthError as err:
-                                st.error(sanitize_error_message(err))
-                    elif not u.get("email_verified") and is_smtp_configured():
-                        if st.button("📧 Resend OTP", key=f"gov_otp_{u['id']}"):
-                            try:
-                                auth_db.resend_verification_code(
-                                    email=u["email"],
-                                    email_sender=build_email_sender(),
-                                    cooldown_seconds=0,
-                                )
-                                st.success(f"Verification code resent to `{u['email']}`.")
-                            except (AuthError, EmailConfigError) as err:
-                                st.error(sanitize_error_message(err))
+    render_user_management(current_user=current_user, auth_db=auth_db, bg_runner=get_default_background_job_runner())
 
     st.divider()
 
@@ -11774,7 +11682,15 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception:
             pass
 
+    password_status = auth_db.password_status(current_user.user_id)
+    if password_status["must_change"]:
+        # A password set by an administrator opens nothing until its owner has replaced it.
+        render_forced_password_change(auth_db=auth_db, session_token=session_token)
+        return
+
     is_admin = (current_user.role or "").strip().lower() == "admin"
+    bg_runner.set_access_check(auth_db.require_job_access)
+    role_modules = auth_db.modules_for_user(current_user.tenant_id, current_user.user_id)
 
     _klingua_primary = PROJECT_ROOT / "assets" / "klingua_primary_logo.png"
     _klingua_stacked = PROJECT_ROOT / "assets" / "klingua_stacked_logo.png"
@@ -11830,10 +11746,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
             with _ub1:
                 st.image(str(_klingua_badge), width=42)
             with _ub2:
-                st.markdown(f"**{current_user.full_name}**")
+                st.markdown(f"**{md_escape(current_user.full_name)}**")
                 st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         else:
-            st.subheader(f"👤 {current_user.full_name}")
+            st.subheader(f"👤 {md_escape(current_user.full_name)}")
             st.caption(f"`{current_user.email}` · role: `{current_user.role}`")
         if st.button("Sign Out", key="sidebar_sign_out_btn"):
             auth_db.revoke_session(session_token)
@@ -11859,6 +11775,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ):
                 st.session_state.pop(key, None)
             st.rerun()
+        if password_status["has_password"]:
+            with st.expander("🔑 Change password", expanded=False):
+                render_change_password_form(auth_db=auth_db, session_token=session_token)
 
         st.divider()
         st.header("Pipeline Settings")
@@ -12341,19 +12260,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
             mc3.metric("App Memory (RSS)", f"{m['process_rss_mb']} MB", m["os_name"])
             mc4.metric("Disk Free", f"{m['disk_free_gb']} GB", f"{m['disk_percent']}% used")
 
-    nyayaflow_enabled = is_module_enabled(
+    nyayaflow_enabled = "nyayaflow" in role_modules and is_module_enabled(
         auth_db,
         NYAYAFLOW_MODULE_KEY,
         tenant_id=current_user.tenant_id,
         default_enabled=True,
     )
-    invoiceflow_enabled = is_module_enabled(
+    invoiceflow_enabled = "invoiceflow" in role_modules and is_module_enabled(
         auth_db,
         INVOICEFLOW_MODULE_KEY,
         tenant_id=current_user.tenant_id,
         default_enabled=True,
     )
-    ai_corr_studio_enabled = is_module_enabled(
+    ai_corr_studio_enabled = "ai_corr" in role_modules and is_module_enabled(
         auth_db,
         AI_CORRECTION_STUDIO_MODULE_KEY,
         tenant_id=current_user.tenant_id,
@@ -12374,12 +12293,17 @@ def _render_app_core(settings: WebServerSettings) -> None:
         ("books", "📚 Book Library"),
         ("history", "🕘 My History"),
     ])
+    # A tab that is not listed here is never rendered, whatever the URL or session state asks for.
+    tab_defs = [(k, lbl) for k, lbl in tab_defs if k in role_modules]
     if is_admin:
         tab_defs.extend([
             ("threads", "🧵 Threads & System Monitor"),
             ("gov", "🛡️ Admin Governance"),
         ])
 
+    if not tab_defs:
+        st.info("Your role has no modules available right now. Ask an administrator.")
+        return
     valid_tab_keys = [k for k, _ in tab_defs]
     tab_label_map = {k: lbl for k, lbl in tab_defs}
     _url_nav = read_url_nav_filters(st.query_params, valid_tab_keys)
@@ -12502,6 +12426,13 @@ def _render_app_core(settings: WebServerSettings) -> None:
             tenant_id=current_user.tenant_id,
         )
         if row is None:
+            return False
+        try:
+            auth_db.require_job_access(
+                current_user.tenant_id, current_user.user_id, str(row.get("module") or "translator")
+            )
+        except AuthError as err:
+            st.warning(sanitize_error_message(err))
             return False
         if str(row.get("job_type") or "") == H100_BATCH_JOB_TYPE:
             ctx_batch = auth_db.mint_verified_context_for_session(session_token)
@@ -13250,14 +13181,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         _lbl,
                         key=f"guided_step_btn_{_s_item['tab_key']}",
                         width="stretch",
-                        disabled=_is_cur,
+                        disabled=_is_cur or _s_item["tab_key"] not in valid_tab_keys,
                         help=_s_item["hint"],
                     ):
                         request_tab_navigation(st.session_state, _s_item["tab_key"])
                         st.rerun()
             with _step_cols[4]:
                 _nxt = _wf_state["next_step"]
-                if _nxt and _nxt["tab_key"] != active_main_tab:
+                if _nxt and _nxt["tab_key"] != active_main_tab and _nxt["tab_key"] in valid_tab_keys:
                     if st.button(
                         f"Next: Step {_nxt['step']} →",
                         type="primary",

@@ -23,7 +23,7 @@ from services.module_registry import (
 
 def test_admin_can_toggle_ai_correction_studio_on_and_off(tmp_path: Path) -> None:
     adb = AuthDatabase(db_path=tmp_path / "auth.db")
-    admin = type("Admin", (), {"role": "admin", "user_id": "a1", "username": "admin", "tenant_id": "t1"})()
+    admin = adb.register_user(username="root_admin", email="root@example.com", password="Str0ng-Secret-77")
 
     assert is_module_enabled(adb, AI_CORRECTION_STUDIO_MODULE_KEY, tenant_id="t1") is True
     set_module_enabled(adb, admin, AI_CORRECTION_STUDIO_MODULE_KEY, False)
