@@ -155,7 +155,14 @@ from services.local_ai_formatter import (
     _resolve_language_name,
     check_local_llm_health,
 )
-from translation.script_guard import has_invented_table, is_target_script_clean, without_model_notes, words_in_foreign_letters
+from translation.script_guard import (
+    bracketed_source_terms,
+    has_invented_table,
+    is_target_script_clean,
+    source_symbols,
+    without_model_notes,
+    words_in_foreign_letters,
+)
 
 # Common English stopwords / sentence-starters excluded from Book Bible proper-noun extraction
 _STOP_CAPS = frozenset({
@@ -664,6 +671,21 @@ def _only_leftover_words(reason: str) -> bool:
     ) and reason.startswith(("G1 ", "G10 "))
 
 
+_QUOTED_PROMPT_PARTS = re.compile(
+    r"<(previous_page_ending|next_page_beginning|terms|rejected_attempt|source_text|script_purity_correction)>"
+    r"[\s\S]*?</\1>"
+)
+_PROMPT_TAGS = re.compile(r"</?(?:page_to_polish|draft_translation)>")
+
+
+def _without_prompt_parts(answer: str) -> str:
+    """
+    The answer of the model without parts of the prompt that it repeated. Only the tags of the prompt are known here:
+    in a book, "<" and ">" are signs such as "a < b", and everything between them is text.
+    """
+    return _PROMPT_TAGS.sub("", _QUOTED_PROMPT_PARTS.sub("", answer)).strip()
+
+
 def run_literary_copy_editor_pass(
     pages: Sequence[Dict[str, Any]],
     *,
@@ -679,6 +701,7 @@ def run_literary_copy_editor_pass(
     base_url: Optional[str] = None,
     transport_fn: Optional[Callable[[Dict[str, Any]], str]] = None,
     max_workers: Optional[int] = None,
+    service_answers: bool = False,
     proofreader_model: str = "",
     previous_endings: Optional[Dict[int, str]] = None,
     next_beginnings: Optional[Dict[int, str]] = None,
@@ -698,6 +721,7 @@ def run_literary_copy_editor_pass(
     `rejected_text`, so that the caller can still use it when no attempt succeeds.
     A page that was due for polish but never reached the model gets `polish_status = "not_polished"`.
     With `proofreader_model`, every fully polished page is then proofread by that model.
+    `service_answers` says that the AI is known to answer, so no single request is sent ahead to find out.
     `previous_endings` (page number -> text) replaces the end of the previous draft page as context.
     `next_beginnings` (page number -> text) shows how a page that stops in mid-sentence goes on.
     `style` and `guide_terms` come from the book's style guide (`book_style_guide`).
@@ -909,11 +933,7 @@ def run_literary_copy_editor_pass(
             logger.warning("Pass-2 chunk failed on page_idx=%d chunk=%d: %s", p_idx, c_idx, last_reason or "empty")
             return p_idx, c_idx, None, (last_reason or "llm_empty_response")
 
-        cleaned_cand = re.sub(
-            r"<(previous_page_ending|next_page_beginning|terms|rejected_attempt)>[\s\S]*?</\1>", "", cand
-        )
-        cleaned_cand = re.sub(r"<source_text>[\s\S]*?</source_text>", "", cleaned_cand)
-        cleaned_cand = re.sub(r"</?(?:page_to_polish|draft_translation)>", "", cleaned_cand).strip()
+        cleaned_cand = _without_prompt_parts(cand)
         cleaned_cand = without_model_notes(src_chunk, cleaned_cand).strip()
         pn_eff = int(page_copies[p_idx].get("page_number") or (p_idx + 1))
         cleaned_cand = postclean_front_matter_translation(
@@ -947,7 +967,7 @@ def run_literary_copy_editor_pass(
             )
             if not r_cand:
                 return ""
-            rc = re.sub(r"<[\s\S]*?>", "", r_cand).strip()
+            rc = without_model_notes(src_chunk, _without_prompt_parts(r_cand)).strip()
             return postclean_front_matter_translation(src_chunk, rc, target_lang=target_lang, page_number=pn_eff)
 
         if not is_pub_trans or is_target_script_clean(cleaned_cand, target_lang):
@@ -956,6 +976,8 @@ def run_literary_copy_editor_pass(
                 translated_text=cleaned_cand,
                 target_lang=target_lang,
                 retry_fn=_retry_purity_at_zero,
+                # Units, symbols and original terms in brackets are right, so they need no second attempt.
+                extra_latin_allow=source_symbols(src_chunk) | bracketed_source_terms(src_chunk, cleaned_cand),
             )
             cleaned_cand = str(purity_res["text"] or cleaned_cand).strip()
             purity_flagged_reason = str(purity_res["reason"] or "") if purity_res.get("needs_manual_review") else ""
@@ -1060,12 +1082,13 @@ def run_literary_copy_editor_pass(
         eff_max_w = int(max_workers) if (max_workers is not None and max_workers > 0) else default_w
         workers = min(len(scheduled_chunks), max(1, eff_max_w))
         chunk_outcomes: Dict[Tuple[int, int], Tuple[Optional[str], str]] = {}
-        # Probe with one chunk first: if nothing answers, do not queue the rest behind the same timeout.
-        first, scheduled_chunks = scheduled_chunks[0], scheduled_chunks[1:]
-        pi, ci, c_out, c_rsn = _polish_one_chunk(first)
-        chunk_outcomes[(pi, ci)] = (c_out, c_rsn)
-        if not breaker["answered"]:
-            breaker["failures"] = PROVIDER_FAILURE_LIMIT
+        if not service_answers:
+            # Probe with one chunk first: if nothing answers, do not queue the rest behind the same timeout.
+            first, scheduled_chunks = scheduled_chunks[0], scheduled_chunks[1:]
+            pi, ci, c_out, c_rsn = _polish_one_chunk(first)
+            chunk_outcomes[(pi, ci)] = (c_out, c_rsn)
+            if not breaker["answered"]:
+                breaker["failures"] = PROVIDER_FAILURE_LIMIT
 
         if workers <= 1:
             for tk in scheduled_chunks:
