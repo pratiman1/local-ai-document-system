@@ -109,7 +109,10 @@ def validate_password_strength(password: str, *, username: str = "", email: str 
     if not (any(c.islower() for c in password) and any(c.isupper() for c in password) and any(c.isdigit() for c in password)):
         raise ValidationError("Password needs an upper-case letter, a lower-case letter and a digit.")
     # "Jane2026!" for user jane, or "Password123", is guessed first.
-    core = re.sub(r"[\W\d_]+$", "", password).lower()
+    end = len(password)
+    while end and not password[end - 1].isalpha():
+        end -= 1
+    core = password[:end].lower()
     local = (email or "").partition("@")[0]
     if core in _COMMON_PASSWORD_WORDS:
         raise ValidationError("That password is too common. Choose another one.")
