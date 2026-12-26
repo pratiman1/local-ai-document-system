@@ -149,12 +149,15 @@ from services.book_quality_state import (
     mark_not_polished,
     mark_ocr_problems,
     mark_pdf_problems,
+    only_pdf_is_open,
     open_page_numbers,
     page_state,
     summarize_book_quality,
     why_open,
 )
 from services.page_defect_map import build_defect_map, defect_map_csv
+from services.runtime_incident_store import record_runtime_incident
+from services.studio_page_store import StudioPageStore
 from services.book_enhance_worker import BookEnhancementJobError, run_book_enhancement_job
 from services.translation_choice_ui import H100, render_last_batch_report, render_translation_choice
 from services.cloud_advisor import recommend_cloud_infra
@@ -6178,6 +6181,35 @@ def _render_word_studio_tab(
         _nlvl, _nmsg = _top_notice
         getattr(st, _nlvl if _nlvl in ("success", "warning", "error", "info") else "info")(_nmsg)
 
+    # Approvals and corrections of this book that are on disk come back after a reload or a restart.
+    _page_store = None
+    if current_user is not None:
+        _page_store = StudioPageStore(
+            auth_db.db_path,
+            tenant_id=current_user.tenant_id,
+            doc_key=f"{active_bundle.get('doc_stem', 'doc')}_{active_lang or active_bundle.get('target_lang', 'tgt')}",
+            session=st.session_state,
+        )
+        try:
+            _restored_n = _page_store.restore_pages(active_bundle)
+            if _restored_n:
+                st.info(f"💾 Your saved approvals and corrections were restored on {_restored_n} page(s).")
+        except Exception as _restore_exc:
+            record_runtime_incident("web_app", "restore_studio_pages", _restore_exc, context="page editor", severity="error")
+            st.error("Your saved approvals and corrections could not be loaded. Please reload the app before you go on.")
+
+    def _save_changed_pages() -> None:
+        if _page_store is None:
+            return
+        try:
+            _page_store.save_changed_pages(active_bundle)
+        except Exception as _save_exc:
+            record_runtime_incident("web_app", "save_studio_pages", _save_exc, context="page editor", severity="error")
+            st.session_state["studio_action_notice"] = (
+                "error",
+                "Your last change is only in this browser tab, because it could not be saved. Do not reload the page.",
+            )
+
     # ---- Guided 5-Step AI Book Enhancement Studio + Full-Book Document Viewer ----
     with st.container(border=True):
         from services.runtime_secrets import get_runtime_secrets_service as _get_rts_top
@@ -6308,6 +6340,7 @@ def _render_word_studio_tab(
         _chosen_ai_m = st.session_state.get("studio_local_llm_model") or _default_studio_ai_m
 
         def _sync_bundle_state() -> None:
+            _save_changed_pages()
             for _apg in active_bundle.get("pages", []):
                 _apn = int(_apg.get("page_number", 0))
                 if _apn > 0:
@@ -7119,6 +7152,7 @@ def _render_word_studio_tab(
     )
 
     def _persist_manual_bundle() -> None:
+        _save_changed_pages()
         if editing_local_file:
             st.session_state["studio_local_bundle"] = active_bundle
         elif multi_bundle and active_lang:
@@ -7146,6 +7180,8 @@ def _render_word_studio_tab(
             return f"Page {pn}"
         sc = pg.get("readability_score")
         sc_tag = f" · {int(sc)}/100" if sc is not None else ""
+        if only_pdf_is_open(pg):
+            return f"📄 Page {pn} (Text done, make the PDF again)"
         if page_state(pg) != "ok":
             return f"⚠️ Page {pn} (Needs Review)"
         if pg.get("approved"):
@@ -7178,7 +7214,8 @@ def _render_word_studio_tab(
     _flagged_pns = _page_recs["flagged_pages"]
     _next_flagged_pn = _page_recs["next_flagged_page"]
     _next_unapproved_pn = _page_recs["next_unapproved_page"]
-    approved_count = sum(1 for p in pages if p.get("approved"))
+    # The AI steps mark every page as approved, so an open page does not count.
+    approved_count = sum(1 for p in pages if p.get("approved") and (page_state(p) == "ok" or only_pdf_is_open(p)))
 
     # Read current page layout values (synced via Right Inspector 🎨 Style tab)
     alignment = str(cur_page.get("alignment", "left"))
@@ -7205,7 +7242,8 @@ def _render_word_studio_tab(
         st.progress(
             approved_count / max(1, len(pages)),
             text=f"📋 Book Review Progress: {approved_count} / {len(pages)} page(s) approved"
-            + (f" · ⚠️ {len(_flagged_pns)} flagged for quick review" if _flagged_pns else " · ✅ No flagged pages"),
+            + (f" · ⚠️ {len(_flagged_pns)} flagged for quick review" if _flagged_pns else " · ✅ No flagged pages")
+            + (f" · 📄 {len(_page_recs['pdf_pages'])} only need a new PDF" if _page_recs["pdf_pages"] else ""),
         )
         tb1, tb2, tb3, tb4, tb5 = st.columns([0.9, 1.8, 1.3, 1.5, 1.4])
         with tb1:
@@ -7303,7 +7341,7 @@ def _render_word_studio_tab(
                 label_visibility="collapsed",
             )
         with tb5:
-            cur_approved = bool(cur_page.get("approved", False)) and page_state(cur_page) == "ok"
+            cur_approved = bool(cur_page.get("approved", False)) and (page_state(cur_page) == "ok" or only_pdf_is_open(cur_page))
             _approve_btn_lbl = (
                 "✅ Approved (Undo)"
                 if cur_approved
@@ -7327,7 +7365,9 @@ def _render_word_studio_tab(
 
         # Guided 1-line smart recommendation strip
         _open_why = why_open(cur_page)
-        if _open_why:
+        if only_pdf_is_open(cur_page):
+            st.info(f"📄 The text of Page {cur_p_num} is done, but its PDF is not: {_open_why}")
+        elif _open_why:
             st.warning(f"⚠️ Page {cur_p_num} needs review: {_open_why}")
         elif _page_recs["severity"] == "attention":
             st.warning(_page_recs["headline"])
@@ -7475,7 +7515,7 @@ def _render_word_studio_tab(
                 except Exception:
                     pass
             _persist_manual_bundle()
-            _still_open = why_open(cur_page) if _new_app else ""
+            _still_open = why_open(cur_page) if _new_app and not only_pdf_is_open(cur_page) else ""
             if _still_open:
                 st.session_state["studio_action_notice"] = ("warning", f"Page {cur_p_num} still needs review: {_still_open}")
             elif _new_app:
