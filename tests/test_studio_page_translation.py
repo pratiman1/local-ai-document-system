@@ -9,7 +9,7 @@ from streamlit.testing.v1 import AppTest
 from services import studio_page_translation
 from services.background_job_runner import BackgroundJobRunner, _untranslated_notice
 from services.book_quality_state import holds_only_source_text, page_state
-from services.budget_book_translator import translate_empty_pages
+from services.budget_book_translator import draft_empty_pages, translate_empty_pages
 from services.studio_background_pipeline import apply_completed_studio_job_to_bundle, launch_studio_ai_background_job
 from services.studio_page_translation import translate_selection
 from services.thread_manager import INDICTRANS2_LOCK, ThreadMonitorRegistry
@@ -95,6 +95,22 @@ def test_page_that_stays_english_is_named(tmp_path, monkeypatch):
     page = snap["result_bundle"]["pages"][1]
     assert not page["approved"] and page_state(page) == "needs_review"
     assert "not translated: page 2." in _untranslated_notice(snap["result_bundle"])
+
+
+def test_addresses_and_isbn_stay_as_printed(monkeypatch):
+    lines = ["12 Lake Road, Jaipur - 302018", "Email: info@example.com", "Published in India, 2052", "ISBN 978-0-00-000000-0",
+             "No part of this book", "may be reproduced."]
+    asked = []
+
+    def translate_page(page, *_a):
+        asked.append(page["text"])
+        return {"translated_text": "अनुवाद"}
+
+    monkeypatch.setattr("translation.translation_pipeline.translate_page", translate_page)
+    pages = [{"page_number": 4, "original_text": "\n".join(lines), "translated_text": ""}]
+    assert draft_empty_pages(pages, source_lang="eng", target_lang="hin", job_id="j", tenant_id="t", translator=_Model()) == [4]
+    assert pages[0]["translated_text"].splitlines() == [lines[0], lines[1], "अनुवाद", lines[3], "अनुवाद"]
+    assert asked == [lines[2], "\n".join(lines[4:])]
 
 
 def _select(text, selected, start=None):

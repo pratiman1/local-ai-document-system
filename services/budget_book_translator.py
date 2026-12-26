@@ -15,7 +15,9 @@ Pages that could not be translated, checked or paid for stay open for a person t
 
 from __future__ import annotations
 
+from itertools import groupby
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
@@ -158,6 +160,26 @@ def translate_empty_pages(
     return done
 
 
+_IMPRINT_PAGE = re.compile(r"\bISBN\b|\S@\S", re.I)
+_CONTACT_LINE = re.compile(
+    r"@|www\.|https?:|\bISBN\b|\d{5,}|\b(?:Ph|Tel|Telefax|Fax|Road|Street|Floor|House|Nagar|Marg|Office|Off|Gate|Residency)\b",
+    re.I,
+)
+
+
+def _draft_imprint_page(source: str, draft: Callable[[str], str]) -> str:
+    """
+    The small model garbles addresses, e-mail addresses and the ISBN, and it joins all lines of such a page. So
+    those lines stay as they are, and only the text between them is translated.
+    """
+    out: List[str] = []
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    for is_contact, group in groupby(lines, key=lambda line: len(line) < 90 and bool(_CONTACT_LINE.search(line))):
+        part = "\n".join(group)
+        out.append(part if is_contact or not any(ch.isalpha() for ch in part) else draft(part) or part)
+    return "\n".join(out)
+
+
 def draft_empty_pages(
     pages: List[Dict[str, Any]],
     *,
@@ -192,9 +214,14 @@ def draft_empty_pages(
             if stop():
                 break
             page = pages[i]
-            draft = translate_page({**page, "text": page["original_text"]}, source_lang, target_lang, engine)
-            text = str(draft.get("translated_text") or "").strip()
-            if text and text != str(page["original_text"]).strip():
+            source = str(page["original_text"])
+
+            def draft(text: str) -> str:
+                result = translate_page({**page, "text": text}, source_lang, target_lang, engine)
+                return str(result.get("translated_text") or "").strip()
+
+            text = _draft_imprint_page(source, draft) if _IMPRINT_PAGE.search(source) else draft(source)
+            if text and " ".join(text.split()) != " ".join(source.split()):
                 page["translated_text"] = text
                 page["approved"] = page["review_approved"] = False
                 mark_local_draft(page)
