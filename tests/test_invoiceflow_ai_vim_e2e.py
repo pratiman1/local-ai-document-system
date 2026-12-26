@@ -66,7 +66,7 @@ def _make_angled_invoice_photo() -> bytes:
 
 def test_admin_module_on_off_isolation_and_data_preservation(tmp_path: Path) -> None:
     auth_db = AuthDatabase(db_path=tmp_path / "auth.db")
-    admin_actor = type("Admin", (), {"role": "admin", "user_id": "adm_1", "username": "admin", "tenant_id": "t1"})()
+    admin_actor = auth_db.register_user(username="root_admin", email="root@example.com", password="Str0ng-Secret-77")
 
     # Default ON -> passes guard
     require_invoiceflow_enabled(auth_db, tenant_id="t1")
