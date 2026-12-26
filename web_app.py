@@ -19,6 +19,7 @@ Architecture & Isolation Guarantees:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import html as html_lib
 import importlib.util
 import io
@@ -3760,7 +3761,7 @@ def run_h100_book_batch(
             ctx=ctx if number == 1 else ctx.with_job(f"{ctx.job_id[:44]}_b{number}"),
             storage_manager=storage_manager,
             controller=controller,
-            event_cb=lambda event: say(f"{book.filename}: {event.message}"),
+            event_cb=lambda event: say(event.message if len(batch.books) == 1 else f"{book.filename}: {event.message}"),
             finished_book=finished,
             **print_options,
         )
@@ -4923,34 +4924,50 @@ def build_workflow_stepper_html(
     )
 
 
-def _render_bg_tracker_body(
-    *,
-    current_user: AuthenticatedUser,
-    bg_runner: BackgroundJobRunner,
-    in_fragment: bool = False,
+_ACTIVE_JOB_STATES = ("running", "pausing", "resuming", "stopping", "paused", "queued")
+
+
+def _is_studio_job(job: Dict[str, Any]) -> bool:
+    """AI work on a book that is open in the Page Editing Studio, not a conversion."""
+    return str(job.get("module") or "") == "studio_proofread" or str(job.get("job_type") or "").startswith("studio_")
+
+
+def _conversion_to_show(jobs: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The conversion whose progress is shown: the one at work, else the next one, else the newest."""
+    conversions = [job for job in jobs if not _is_studio_job(job)]
+    active = [job for job in conversions if str(job.get("status") or "").lower() in _ACTIVE_JOB_STATES]
+    active.sort(key=lambda job: _ACTIVE_JOB_STATES.index(str(job.get("status") or "").lower()))
+    return next(iter(active or conversions), None)
+
+
+def _finished_work_label(job: Dict[str, Any]) -> str:
+    return "AI work in the Page Editing Studio" if _is_studio_job(job) else "Translation"
+
+
+def _upload_limit(max_mb: int) -> Dict[str, int]:
+    """The upload box names its own limit, which must be the one of the workspace. Older Streamlit cannot set it."""
+    can_set = "max_upload_size" in inspect.signature(st.file_uploader).parameters
+    return {"max_upload_size": int(max_mb)} if can_set else {}
+
+
+def _render_completed_while_away(
+    *, current_user: AuthenticatedUser, bg_runner: BackgroundJobRunner, durable_snap: Dict[str, Any]
 ) -> None:
-    """Renders the persistent live visual workflow, login-rehydrated durable tray & completed-while-away cards."""
-    # ---- Session-Independent Durable Rehydration: "Completed While You Were Away" & Checkpoints ----
-    durable_snap = bg_runner.get_active_and_recent_for_user(
-        user_id=current_user.user_id,
-        tenant_id=current_user.tenant_id,
-        limit=10,
-    )
     unviewed = durable_snap.get("completed_unviewed") or []
     if unviewed:
         for u_job in unviewed[:3]:
             ujid = str(u_job.get("id") or "")
             _u_lang = str(u_job.get("target_lang") or "").strip().lower()
             _u_lang_lbl = SUPPORTED_LANGUAGES[_u_lang].name if _u_lang in SUPPORTED_LANGUAGES else (_u_lang.upper() if _u_lang else "Target")
+            _u_lang_txt = f" · Language: **{_u_lang_lbl}**" if _u_lang else ""
             _u_out_name = Path(str(u_job.get("final_output_path") or "")).name
             with st.container(border=True):
                 uc1, uc2, uc3 = st.columns([3.8, 1.5, 1.0])
                 with uc1:
                     from services.book_library_spotlight import format_iso_timestamp_ist as _fmt_ist_away
                     st.markdown(
-                        f"#### 🎉 Completed While You Were Away — `{u_job.get('original_filename') or ujid}`\n"
-                        f"Language: **{_u_lang_lbl}** · Module: `{u_job.get('module', 'translator')}` · "
-                        f"`{int(u_job.get('completed_units') or 0)}` unit(s) finished · "
+                        f"##### 🎉 Completed While You Were Away — `{u_job.get('original_filename') or ujid}`\n"
+                        f"{_finished_work_label(u_job)}{_u_lang_txt} · {int(u_job.get('completed_units') or 0)} page(s) · "
                         f"Completed at `{_fmt_ist_away(u_job.get('completed_at'))}`"
                     )
                     if _u_out_name:
@@ -5002,6 +5019,15 @@ def _render_bg_tracker_body(
                         )
                         st.rerun()
 
+
+def _render_live_conversion(
+    *,
+    current_user: AuthenticatedUser,
+    bg_runner: BackgroundJobRunner,
+    durable_snap: Dict[str, Any],
+    in_fragment: bool = False,
+) -> None:
+    """Renders the live visual workflow of the running conversion, or the result of the newest one."""
     jobs = bg_runner.list_jobs(
         current_user.tenant_id,
         include_page_bodies=False,
@@ -5017,7 +5043,9 @@ def _render_bg_tracker_body(
                 "Your input file and progress checkpoint are safely persisted on the server."
             )
         return
-    latest = jobs[0]
+    latest = _conversion_to_show(jobs)
+    if latest is None:
+        return
     status = latest["status"]
     stage_num = int(latest.get("stage_num", 1))
     targets = latest.get("target_langs") or []
@@ -5081,11 +5109,9 @@ def _render_bg_tracker_body(
             if len(_t_langs_live) > 1 and _book_tot_live > 0:
                 _pbar_summary_tail = f"{_book_tot_live} book pages × {len(_t_langs_live)} langs ({done_pgs} translated)"
             else:
-                _pbar_summary_tail = f"{done_pgs} page(s) ready"
-            st.progress(
-                _disp_frac,
-                text=f"{_pbar_msg} · {_pbar_summary_tail} · {int(latest.get('worker_count', 2))} worker(s)",
-            )
+                # A book on the H100 reports its pages in the message only.
+                _pbar_summary_tail = f"{done_pgs} page(s) ready" if done_pgs else ""
+            st.progress(_disp_frac, text=" · ".join(t for t in (_pbar_msg, _pbar_summary_tail) if t))
             # Phase C: Accurate Per-Language Throughput Matrix (274/274 per lang, NEVER 1088/1088!)
             if len(_t_langs_live) > 1 and status in ("running", "pausing", "paused", "resuming"):
                 _tot_pgs_live = max(1, _book_tot_live)
@@ -5289,11 +5315,7 @@ def _render_bg_tracker_body(
             with ctrl_c4:
                 elapsed_live = float(latest.get("elapsed_seconds") or 0.0)
                 ppm = round((done_pgs / (elapsed_live / 60.0)), 1) if (done_pgs > 0 and elapsed_live > 1.0) else 0.0
-                st.caption(
-                    f"**State:** `{status.upper()}` · "
-                    f"Workers: `{int(latest.get('worker_count', 2))}` · "
-                    f"Speed: `{ppm} pg/min`"
-                )
+                st.caption(f"**State:** `{status.upper()}`" + (f" · Speed: `{ppm} pg/min`" if ppm else ""))
             st.caption(
                 "💡 **Control Guide:** **⏸️ Pause** freezes safely at 0% CPU (resume anytime) · "
                 "**⏹️ Stop & Keep Pages** stops early & saves all finished pages immediately · "
@@ -5307,7 +5329,7 @@ def _render_bg_tracker_body(
             ev_log = latest.get("recent_events") or []
 
             # ---- Phase 21+: Windowed Interactive Per-Page Queue with Live View Button & Lazy LRU Loader ----
-            if ready_page_nums or page_states or ev_log:
+            if ready_page_nums or page_states:
                 with st.expander(
                     f"📊 Live Per-Page Progress & Grammar Inspector ({done_pgs} page(s) ready · "
                     f"{int(gram_summary.get('total_corrections', 0))} grammar fix(es))",
@@ -5879,6 +5901,24 @@ def _render_bg_tracker_body(
                     st.rerun()
 
 
+def _render_bg_tracker_body(
+    *,
+    current_user: AuthenticatedUser,
+    bg_runner: BackgroundJobRunner,
+    in_fragment: bool = False,
+) -> None:
+    """The running conversion comes first, so that finished work never pushes it out of sight."""
+    durable_snap = bg_runner.get_active_and_recent_for_user(
+        user_id=current_user.user_id,
+        tenant_id=current_user.tenant_id,
+        limit=10,
+    )
+    _render_live_conversion(
+        current_user=current_user, bg_runner=bg_runner, durable_snap=durable_snap, in_fragment=in_fragment
+    )
+    _render_completed_while_away(current_user=current_user, bg_runner=bg_runner, durable_snap=durable_snap)
+
+
 def _render_background_conversion_banner(
     *,
     current_user: AuthenticatedUser,
@@ -5905,7 +5945,7 @@ def _render_background_conversion_banner(
     )
     if not jobs and not has_durable:
         return
-    latest_status = jobs[0].get("status") if jobs else None
+    latest_status = (_conversion_to_show(jobs) or {}).get("status")
     if latest_status in ("queued", "running", "pausing", "resuming", "stopping") and hasattr(st, "fragment"):
         @st.fragment(run_every="2s")
         def _live_poll_fragment() -> None:
@@ -5925,6 +5965,36 @@ def _render_background_conversion_banner(
             bg_runner=bg_runner,
             in_fragment=False,
         )
+
+
+def _render_other_conversion(*, current_user: AuthenticatedUser, bg_runner: BackgroundJobRunner, job_id: str) -> None:
+    """In the Studio: the book that is being converted meanwhile, with the same figures as everywhere else."""
+    job = bg_runner.get_job(current_user.tenant_id, job_id, user_id=current_user.user_id, include_page_bodies=False)
+    # A fragment refresh skips the page's own checks.
+    if job is None or not bg_runner.may_run(current_user.tenant_id, current_user.user_id, "studio_proofread"):
+        return
+    ready = int(job.get("completed_pages_count") or 0)
+    text_col, button_col = st.columns([3.0, 1.4])
+    with text_col:
+        if job.get("status") == "running":
+            st.info(
+                f"🔄 Another book is being converted: `{job['original_filename']}` · "
+                f"**{float(job.get('fraction') or 0.0) * 100:.0f}%** · {job.get('message') or ''}"
+            )
+        else:
+            st.info(f"`{job['original_filename']}` is no longer being converted. Open it from My History.")
+    with button_col:
+        if st.button(
+            "👀 Inspect Completed Pages",
+            disabled=not ready,
+            key="studio_load_partial_btn",
+            help="Opens the pages that are ready. A book on the H100 can be opened when it is finished.",
+        ):
+            partial = bg_runner.get_partial_editor_bundle(current_user.tenant_id, job_id, user_id=current_user.user_id)
+            if partial:
+                st.session_state["processed_bundle"] = partial
+                st.session_state.pop("studio_local_bundle", None)
+                st.rerun()
 
 
 def _render_word_studio_tab(
@@ -6042,24 +6112,15 @@ def _render_word_studio_tab(
                     all_bg = bg_runner.list_jobs(
                         current_user.tenant_id, active_only=False, include_page_bodies=False, user_id=current_user.user_id
                     )
-                    active_bg = [j for j in all_bg if j.get("status") == "running"]
+                    active_bg = [j for j in all_bg if j.get("status") == "running" and not _is_studio_job(j)]
                     completed_bg = [j for j in all_bg if j.get("status") == "completed" and j.get("result_bundle")]
                     if active_bg:
-                        bg_job = active_bg[0]
-                        done_cnt = int(bg_job.get("completed_pages_count") or 0)
-                        bc1, bc2 = st.columns([3.0, 1.4])
-                        with bc1:
-                            st.info(
-                                f"🔄 Live conversion running (`{bg_job['original_filename']}`): "
-                                f"**{done_cnt} page(s)** completed so far."
-                            )
-                        with bc2:
-                            if st.button("👀 Inspect Completed Pages", disabled=(done_cnt == 0), key="studio_load_partial_btn"):
-                                partial = bg_runner.get_partial_editor_bundle(current_user.tenant_id, bg_job["job_id"], user_id=current_user.user_id)
-                                if partial:
-                                    st.session_state["processed_bundle"] = partial
-                                    st.session_state.pop("studio_local_bundle", None)
-                                    st.rerun()
+                        _live_id = active_bg[0]["job_id"]
+
+                        def _other_conversion() -> None:
+                            _render_other_conversion(current_user=current_user, bg_runner=bg_runner, job_id=_live_id)
+
+                        st.fragment(_other_conversion, run_every="3s")()
                     elif completed_bg:
                         latest_done = completed_bg[0]
                         if processed_bundle is None and multi_bundle is None:
@@ -11797,8 +11858,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
     _active_live_bg = [
         _bj for _bj in bg_runner.list_jobs(current_user.tenant_id, include_page_bodies=False, user_id=current_user.user_id)
         if str(_bj.get("status") or "").lower() in ("running", "queued", "pausing", "resuming")
-        and str(_bj.get("module") or "") != "studio_proofread"
-        and not str(_bj.get("job_type") or "").startswith("studio_")
+        and not _is_studio_job(_bj)
     ]
     if _active_live_bg and _cur_nav_for_banner == "translate":
         _render_background_conversion_banner(current_user=current_user, bg_runner=bg_runner)
@@ -12876,6 +12936,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
     _top_live_card_already_showing_same_job = bool(
         active_main_tab == "translate"
         and _focus_job is not None
+        and not _is_studio_job(_focus_job)  # the live card is for conversions only
         and isinstance(_live_bg_snap_for_focus, dict)
         and str(_live_bg_snap_for_focus.get("status") or "").lower() in ("running", "pausing", "resuming", "stopping", "queued")
         and str(_focus_job.get("status") or "").upper() in ("RUNNING", "PAUSING", "RESUMING", "STOPPING", "QUEUED")
@@ -13213,19 +13274,27 @@ def _render_app_core(settings: WebServerSettings) -> None:
             and str(_focus_job.get("status") or "").upper() in ("RUNNING", "QUEUED", "PAUSING", "PAUSED", "RESUMING")
         )
         if not _focus_is_studio_on_word:
-            _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
-            render_cross_tab_job_dock(
-                st,
-                durable_store=_durable_store,
-                user_id=current_user.user_id,
-                tenant_id=current_user.tenant_id,
-                active_tab_key=active_main_tab,
-                on_resume_worker=_dock_resume_worker,
-                on_pause_job=_dock_pause_job,
-                on_stop_job=_dock_stop_job,
-                on_resume_paused_job=_dock_resume_paused,
-                live_job_ids=_dock_live_ids,
-            )
+            def _job_dock() -> None:
+                # A fragment refresh skips the page's own checks.
+                if active_main_tab not in auth_db.modules_for_user(current_user.tenant_id, current_user.user_id):
+                    st.rerun()
+                _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
+                render_cross_tab_job_dock(
+                    st,
+                    durable_store=_durable_store,
+                    user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                    active_tab_key=active_main_tab,
+                    on_resume_worker=_dock_resume_worker,
+                    on_pause_job=_dock_pause_job,
+                    on_stop_job=_dock_stop_job,
+                    on_resume_paused_job=_dock_resume_paused,
+                    live_job_ids=_dock_live_ids,
+                )
+
+            # The bar follows the job by itself, without touching what is being typed below it.
+            _dock_every = "3s" if bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id) else None
+            st.fragment(_job_dock, run_every=_dock_every)()
     else:
         if _journey_hidden and _focus_job is not None:
             _rh1, _rh2 = st.columns([3.2, 1.2])
@@ -13269,7 +13338,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         request_tab_navigation(st.session_state, _nxt["tab_key"])
                         st.rerun()
                 else:
-                    st.caption(f"Progress: {_wf_state['completed_count']}/{_wf_state['total_steps']} steps done")
+                    st.caption(f"Opened book: {_wf_state['completed_count']}/{_wf_state['total_steps']} steps done")
 
     if is_admin:
         if active_main_tab == "threads":
@@ -13520,6 +13589,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         f"Upload 1 or More Books — PDF, DOCX, PPTX, XLSX, HTML, EPUB, or Image (workspace policy: up to {settings.max_upload_mb} MB per file)",
                         type=list(UNIVERSAL_UPLOAD_TYPES),
                         accept_multiple_files=True,
+                        **_upload_limit(settings.max_upload_mb),
                     )
                     uploaded_files_batch = list(_up_multi or [])
                     uploaded_file = uploaded_files_batch[0] if uploaded_files_batch else None
