@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Select words to translate</title>
+<style>
+  body { margin: 0; font: 14px/1.55 "Source Sans Pro", "Noto Sans", "Noto Sans Devanagari", sans-serif; }
+  #text { height: 200px; overflow: auto; padding: 8px 10px; border: 1px solid #8a8f9c; border-radius: 8px;
+          white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; box-sizing: border-box; }
+  button { width: 100%; margin-top: 8px; padding: 9px; border: 1px solid #8a8f9c; border-radius: 8px;
+           background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<div id="text" tabindex="0" role="document" aria-label="Text of the page"></div>
+<button id="go" type="button" disabled>Select words above first</button>
+<script>
+  const box = document.getElementById("text"), go = document.getElementById("go");
+  let chosen = null, busy = "";
+  const send = (type, more) => window.parent.postMessage({ isStreamlitMessage: true, type, ...more }, "*");
+
+  function readSelection() {
+    const selection = window.getSelection();
+    if (busy) return;
+    chosen = null;
+    if (selection.rangeCount && box.contains(selection.anchorNode) && box.contains(selection.focusNode)) {
+      const range = selection.getRangeAt(0), before = document.createRange();
+      before.selectNodeContents(box);
+      before.setEnd(range.startContainer, range.startOffset);
+      const text = range.toString();
+      // Python counts characters, JavaScript counts UTF-16 units.
+      if (text.trim()) chosen = { text, start: [...before.toString()].length };
+    }
+    go.disabled = !chosen;
+    const words = chosen ? chosen.text.trim().replace(/\s+/g, " ") : "";
+    go.textContent = chosen ? `Translate “${words.length > 30 ? words.slice(0, 30) + "…" : words}”` : "Select words above first";
+  }
+
+  document.addEventListener("selectionchange", readSelection);
+  go.addEventListener("click", () => {
+    if (!chosen || busy) return;
+    busy = String(Date.now());
+    go.disabled = true;
+    go.textContent = "Translating…";
+    send("streamlit:setComponentValue", { dataType: "json", value: { ...chosen, id: busy } });
+  });
+  window.addEventListener("message", (event) => {
+    if (event.data.type !== "streamlit:render") return;
+    const { args, theme } = event.data;
+    if (theme) document.body.style.color = theme.textColor;
+    box.dir = args.rtl ? "rtl" : "auto";
+    if (box.textContent !== args.text) box.textContent = args.text;
+    if (args.answered === busy) busy = "";
+    readSelection();
+  });
+  // The box starts inside a closed section, where it has no size yet.
+  new ResizeObserver(() => {
+    const height = Math.ceil(go.getBoundingClientRect().bottom) + 4;
+    if (box.offsetWidth) send("streamlit:setFrameHeight", { height });
+  }).observe(document.body);
+  send("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

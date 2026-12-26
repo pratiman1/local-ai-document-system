@@ -10,6 +10,7 @@ score must also take the page's polish and review state into account.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
@@ -204,6 +205,25 @@ def is_untranslated(page: Dict[str, Any]) -> bool:
     return any(ch.isalpha() for ch in source) and not str(page.get("translated_text") or "").strip()
 
 
+def holds_only_source_text(page: Dict[str, Any], source_lang: str, target_lang: str) -> bool:
+    """The saved translation is the original once more, so the page looks finished, but nobody translated it."""
+    from translation.script_guard import verify_target_script
+
+    source, text = str(page.get("original_text") or ""), str(page.get("translated_text") or "")
+    if page.get("keep_original") or not text.strip():
+        return False
+    if verify_target_script(source, text, source_lang, target_lang, min_ratio=0.1)["ok"]:
+        return False
+    words, known = re.findall(r"[^\W\d_]{2,}", text.lower()), set(re.findall(r"[^\W\d_]{2,}", source.lower()))
+    return len(words) >= 3 and sum(w in known for w in words) >= 0.8 * len(words)
+
+
+def mark_not_translated(page: Dict[str, Any]) -> None:
+    page["needs_manual_review"] = True
+    page["manual_review_reason"] = "page_not_translated"
+    page["approved"] = False
+
+
 def mark_not_polished(page: Dict[str, Any]) -> None:
     page["polish_status"] = NOT_POLISHED
 
@@ -295,7 +315,8 @@ def summarize_book_quality(
         "untranslated_pages": [
             int(p.get("page_number") or i)
             for i, p in enumerate(pages, start=1)
-            if is_untranslated(p) and not (p.get("is_human_locked") or p.get("review_approved"))
+            if (is_untranslated(p) or (p.get("needs_manual_review") and p.get("manual_review_reason") == "page_not_translated"))
+            and not (p.get("is_human_locked") or p.get("review_approved"))
         ],
         "review_reasons": dict(
             Counter(
