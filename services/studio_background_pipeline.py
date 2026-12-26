@@ -19,6 +19,7 @@ Moves all 6 whole-book Studio AI buttons (`all4`, `translate`, `grammar`, `align
 from __future__ import annotations
 
 import copy
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
@@ -50,6 +51,20 @@ STUDIO_ACTION_LABELS: Dict[str, str] = {
     "suggestions": "💡 Better Word Suggestions (Entire Book)",
     "draft_page": "🌐 Translate one page with the server's own model",
 }
+
+
+def _no_answer_message(failed: int, reason: str) -> str:
+    """Why a run changed nothing, in words that say what to do about it."""
+    budget = re.search(r"(?:Organization monthly AI budget cap|Monthly AI budget limit) [^\]]*? reached[^.\]]*\.\d\d\)", reason or "")
+    if budget:
+        return (
+            f"Your text was not changed. {budget.group(0)}. An admin can raise it in "
+            "AI Cost Analytics & RBAC Per-User Monthly Budgets; then run this step again."
+        )
+    return (
+        f"The AI answered none of {failed} requests, so your text was not changed. "
+        f"Reason: {reason or 'unknown'}"
+    )
 
 
 def launch_studio_ai_background_job(
@@ -292,10 +307,7 @@ def launch_studio_ai_background_job(
             result = _studio_runner(tally=tally, **kwargs)
         # Drafts for empty pages are worth keeping. The notice of the job says that the AI did not answer.
         if tally.failed and not tally.answered and not result["studio_ai_job_result"]["notice"]:
-            error = RuntimeError(
-                f"The AI answered none of {tally.failed} requests, so your text was not changed. "
-                f"Reason: {tally.last_reason or 'unknown'}"
-            )
+            error = RuntimeError(_no_answer_message(tally.failed, tally.last_reason))
             record_runtime_incident(
                 "services.studio_background_pipeline", clean_action, error, context="no AI answer", severity="error"
             )
