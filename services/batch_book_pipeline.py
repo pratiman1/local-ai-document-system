@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from config.languages import SUPPORTED_LANGUAGES
 from services.book_cost_budget import BookBudget, limit_inr_for_pages
@@ -47,7 +47,7 @@ from services.book_quality_state import (
     summarize_book_quality,
 )
 from services.budget_book_translator import CloudTranslationUnavailable, translate_book_within_budget
-from services.hosted_translation_model import PARALLEL_REQUESTS
+from services.hosted_translation_model import PARALLEL_REQUESTS, REQUESTS_AT_A_TIME
 from services.page_defect_map import blocking_pages, build_defect_map, defect_map_csv
 from services.publishing_pipeline import (
     clean_ocr_and_deduplicate_pages,
@@ -60,6 +60,8 @@ BOOK_TYPES = (".pdf",)
 REQUESTS_PER_BOOK = 16
 # Some requests wait for the last page of a group, so more books are open than the server needs.
 _PARALLEL_BOOKS = PARALLEL_REQUESTS // REQUESTS_PER_BOOK * 3 // 2
+# Twice what the server works on at a time, so that it has work while a group waits for its last page.
+_SERVER_REQUESTS_FOR_FEW_BOOKS = 2 * REQUESTS_AT_A_TIME
 _CLOUD_PARALLEL_BOOKS = 4
 _ROUNDS = 2
 # What the low-cost cloud model costs for translating and proofreading (estimate, December 2026).
@@ -67,6 +69,8 @@ CLOUD_INR_PER_1000_WORDS = 0.33
 # The first pages of every book arrive late, so the speed is only judged after this time.
 _SPEED_CHECK_AFTER_MINUTES = 40
 _BATCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,60}$")
+
+_NUMBER_FAULTS = ("kept_with_wrong_number", "number_mismatch", "page_safety_or_number_mismatch")
 
 SayFn = Callable[[str], None]
 Pair = Tuple["Book", str]
@@ -295,6 +299,8 @@ def _translate_pair(
     spend_to_limit: bool = False,
     on_pages: Callable[[List[Dict[str, Any]]], None] = lambda _pages: None,
     check_cancelled: Optional[Callable[[], None]] = None,
+    parallel_groups: int = 1,
+    only_pages: Optional[Collection[int]] = None,
 ) -> None:
     book, lang = pair
     saved = batch.translation(book, lang)
@@ -336,6 +342,8 @@ def _translate_pair(
             glossary=batch.glossary(book, lang) or None,
             check_cancelled=check_cancelled,
             max_workers=REQUESTS_PER_BOOK,
+            parallel_groups=parallel_groups,
+            only_pages=only_pages,
             guide_path=batch.guide_path(book, lang),
             transport_fn=transport_fn,
         )
@@ -363,6 +371,15 @@ def _open_pairs(batch: BookBatch) -> List[Pair]:
     return [pair for pair in batch.pairs() if open_pages(batch.translation(*pair)["pages"])]
 
 
+def _worth_another_try(pages: Sequence[Dict[str, Any]]) -> List[int]:
+    """
+    Open pages without those that failed the number check. They had two attempts in the first round, and where the
+    equations of a page are read as loose digits, the next attempt reads the same digits.
+    """
+    failed = {p["page_number"] for p in pages if p.get("translated_text") and p.get("manual_review_reason") in _NUMBER_FAULTS}
+    return [n for n in open_pages(pages) if n not in failed]
+
+
 def translate_all(
     batch: BookBatch, model: Any, say: SayFn = print, on_total: Callable[[int], None] = lambda _pages: None,
     cheaper_only: bool = True,
@@ -375,6 +392,8 @@ def translate_all(
     worked: Dict[Pair, int] = {}
     lock, started, inr_before = threading.Lock(), time.monotonic(), model.spent_inr
     words = [0]
+    groups_per_book = 1
+    again: Dict[Pair, List[int]] = {}
     done: set = set()  # a page tried again in the second round is still one page
 
     def work(pair: Pair) -> None:
@@ -395,12 +414,20 @@ def translate_all(
             say(f"{total} pages done, {total / minutes:.0f} a minute, server cost Rs {model.spent_inr:.0f}.")
 
         # The server is paid by the hour, so its requests need no budget of their own.
-        _translate_pair(batch, pair, budget=BookBudget(0.0), transport_fn=model.ask, on_pages=on_pages)
+        _translate_pair(
+            batch, pair, budget=BookBudget(0.0), transport_fn=model.ask, on_pages=on_pages,
+            parallel_groups=groups_per_book, only_pages=again.get(pair),
+        )
 
     try:
-        for _ in range(_ROUNDS):
+        for round_number in range(_ROUNDS):
             pairs = _open_pairs(batch)
+            if round_number:
+                again = {pair: _worth_another_try(batch.translation(*pair)["pages"]) for pair in pairs}
+                pairs = [pair for pair in pairs if again[pair]]
             if pairs and not model.stop_reason:
+                # A few books alone do not fill the server, so each of them gets more requests.
+                groups_per_book = max(1, _SERVER_REQUESTS_FOR_FEW_BOOKS // REQUESTS_PER_BOOK // len(pairs))
                 _run_pairs(pairs, work, _PARALLEL_BOOKS, say)
     finally:
         total = sum(worked.values())

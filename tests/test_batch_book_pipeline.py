@@ -5,8 +5,10 @@ import io
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -114,7 +116,9 @@ def test_running_again_asks_nothing_and_a_new_language_only_adds_its_own_pages(b
     assert len(again.asked) == 2 * 3
 
 
-def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path):
+@pytest.mark.parametrize("requests, most_open", [(16, 40), (128, 70)], ids=["one group", "groups side by side"])
+def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path, monkeypatch, requests, most_open):
+    monkeypatch.setattr(pipeline, "_SERVER_REQUESTS_FOR_FEW_BOOKS", requests)
     years = list(range(1900, 1970))
     batch = BookBatch.open(
         tmp_path / "x", "long", files=[_pdf(tmp_path / "long.pdf", years)], source_lang="eng", languages=["hin"]
@@ -131,7 +135,9 @@ def test_a_server_that_stops_midway_loses_no_finished_page(tmp_path):
     model.answer = answer
     translate_all(batch, model, quiet)
     left = open_pages(batch.translation(batch.books[0], "hin")["pages"])
-    assert 0 < len(left) <= 40 and set(_statuses(batch).values()) == {"needs review"}
+    pages = batch.translation(batch.books[0], "hin")["pages"]
+    assert sum(bool(p.get("translated_text")) for p in pages) >= 40  # also what was not proofread yet is kept
+    assert 0 < len(left) <= most_open and set(_statuses(batch).values()) == {"needs review"}
 
     rest = _Model()
     translate_all(batch, rest, quiet)
@@ -321,15 +327,53 @@ def test_each_look_at_the_server_is_saved_with_the_time_of_each_step(endpoint, t
     model.lease.run_ledger.update_run = lambda _run, **fields: saved.update(fields)
     model.lease.storage_manager = SimpleNamespace(base_dir=tmp_path)
     model.lease.boot_ready_s, model.lease.setup_seconds = 90.0, 120.0
-    reply = "87, 70000, 81559\n---\n100 install\n160 download\n460 read\n520 load\n---\n36000000000\n---\nok\n---\n700\n"
-    monkeypatch.setattr(model, "_ssh", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=reply))
+    reply = "87, 70000, 81559\n---\n100 install\n160 download\n460 read\n520 load\n---\n36000000000\n---\nok\n---\n700\n---\n"
+    memory = "MemTotal: 240000000 kB\nMemAvailable: 200000000 kB\n"
+    looks = iter(["20\ncpu 100 0 0 900 0 0 0 0 0 0\n", "20\ncpu 150 0 0 1800 50 0 0 0 0 0\n"])
+    monkeypatch.setattr(
+        model, "_ssh", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=reply + next(looks) + memory)
+    )
     model.note_pages(12)
+    model.record()
     model.record()
     kept = json.loads(saved["stage_timings_json"])
     assert kept["step"] == "load" and kept["model_disk_gb"] == 36.0 and kept["code_copy_s"] == 30.0
     assert kept["step_seconds"] == {"install": 60, "download": 300, "read": 60, "load": 180}
     assert saved["completed_pages"] == 12 and saved["peak_gpu_mem_mb"] == 70000.0
-    assert (tmp_path / "gpu_telemetry" / "r.jsonl").read_text(encoding="utf-8").count("\n") == 1
+    assert (tmp_path / "gpu_telemetry" / "r.jsonl").read_text(encoding="utf-8").count("\n") == 2
+    # 50 of the 1,000 ticks between the two looks were work.
+    assert kept["cpu_cores"] == 20 and kept["cpu_util_pct"] == 5.0
+    assert kept["ram_used_gb"] == 40.0 and kept["ram_total_gb"] == 240.0
+
+
+def test_no_more_requests_run_at_once_than_the_server_has_room_for(endpoint, monkeypatch):
+    model = _hosted(endpoint)
+    lock, running, most = threading.Lock(), [0], [0]
+
+    def answer(_body):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.02)
+        with lock:
+            running[0] -= 1
+        return "ok"
+
+    monkeypatch.setattr(model, "_post", answer)
+    with ThreadPoolExecutor(max_workers=100) as pool:
+        assert list(pool.map(lambda _i: model.ask({"messages": []}), range(100))) == ["ok"] * 100
+    assert most[0] == pipeline.REQUESTS_AT_A_TIME
+
+
+def test_a_page_with_a_wrong_number_is_not_sent_again_in_the_second_round():
+    def page(n, text, reason):
+        return {"page_number": n, "original_text": "2", "translated_text": text, "manual_review_reason": reason}
+
+    pages = [
+        page(1, "text", "kept_with_wrong_number"), page(2, "", "page_safety_or_number_mismatch"),
+        page(3, "text", "sentence_parity_drop"),
+    ]
+    assert pipeline._worth_another_try(pages) == [2, 3]
 
 
 def test_a_look_that_fails_does_not_stop_the_run(endpoint, monkeypatch):
@@ -405,3 +449,30 @@ def test_the_server_is_released_before_the_cloud_and_the_pdfs(command, monkeypat
     with pymupdf.open(printed) as document:
         text = "".join(page.get_text() for page in document)
     assert len(text) > 40 and "old school" not in text
+
+
+@pytest.mark.parametrize("known, together", [(True, True), (False, False)])
+def test_no_single_request_goes_ahead_when_the_model_is_known_to_answer(known, together):
+    from services.publishing_pipeline import run_literary_copy_editor_pass
+
+    met, both = [], threading.Barrier(2)
+    lock, calls = threading.Lock(), [0]
+
+    def ask(_body):
+        with lock:
+            calls[0] += 1
+            first = calls[0] <= 2
+        if first:
+            try:
+                both.wait(timeout=0.5)
+                met.append(True)
+            except threading.BrokenBarrierError:
+                pass
+        return "यह एक साधारण वाक्य है।"
+
+    run_literary_copy_editor_pass(
+        [{"page_number": n, "original_text": "This is a plain sentence.", "translated_text": ""} for n in (1, 2)],
+        target_lang="hin", mode="publisher_transcreation", model_name="m", transport_fn=ask, max_workers=4,
+        service_answers=known,
+    )
+    assert bool(met) is together

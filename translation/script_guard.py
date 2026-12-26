@@ -408,7 +408,8 @@ def without_model_notes(source_text: str, translated_text: str) -> str:
     """
     The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)",
     and without the marks for bold text around words when the source has none.
-    A note is in brackets, has no letter of another script, and holds two such words that the source does not have.
+    A note is in brackets, has no letter of another script, and holds two such words that the source does not have, or
+    begins with "Note" and speaks of the source.
     """
     in_source = set(re.findall(r"[a-z]+", (source_text or "").lower()))
 
@@ -416,6 +417,8 @@ def without_model_notes(source_text: str, translated_text: str) -> str:
         note = match.group()
         words = re.findall(r"[a-z]+", note.lower())
         is_note = len(words) >= 3 and len(_NOTE_WORDS.intersection(words) - in_source) >= 2
+        # "(Note: Source says 0, but ...)" is about the source and not from it.
+        is_note = is_note or (words[:1] == ["note"] and "source" in words and "source" not in in_source)
         return "" if is_note and not any(c.isalpha() and ord(c) > 0x24F for c in note) else note
 
     text = _BRACKETED.sub(drop, translated_text or "")

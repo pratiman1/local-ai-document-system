@@ -37,6 +37,9 @@ _VLLM_PACKAGE = "vllm>=0.19.1"
 _REMOTE_PORT = 8000
 _REMOTE_DIR = "/opt/hosted-model"
 PARALLEL_REQUESTS = 256
+# 14 to 16 requests filled 32 to 38% of the memory for running requests (26 Dec 2026). What does not fit is started
+# again from the beginning, so the rest waits here instead.
+REQUESTS_AT_A_TIME = 40
 
 _START_TIMEOUT_S = 45 * 60  # installing vLLM and downloading 33 GB
 _STALL_TIMEOUT_S = 12 * 60
@@ -104,12 +107,14 @@ open({_REMOTE_DIR!r} + "/serve.pid", "w").write(str(proc.pid))
 """
 
 
-# One look at the server: graphics card, steps so far, size of the model on disk, end of the log, its clock.
+# One look at the server: graphics card, steps so far, size of the model on disk, end of the log, its clock, and its
+# processor and memory.
 PROBE_COMMAND = (
     "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits; echo ---; "
     f"cat {_REMOTE_DIR}/stages.log 2>/dev/null; echo ---; "
     f"du -sb {_REMOTE_DIR}/hf 2>/dev/null | cut -f1; echo ---; "
-    f"tail -n 3 {_REMOTE_DIR}/serve.log 2>/dev/null; echo ---; date +%s"
+    f"tail -n 3 {_REMOTE_DIR}/serve.log 2>/dev/null; echo ---; date +%s; echo ---; "
+    "nproc; head -n 1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo"
 )
 
 STEP_NAMES = {
@@ -121,12 +126,31 @@ STEP_NAMES = {
 }
 
 
+def _parse_machine(text: str) -> Dict[str, Any]:
+    """Cores, memory in use, and the time that the processor was idle and in all since the start, in ticks."""
+    found: Dict[str, Any] = {}
+    memory: Dict[str, int] = {}
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) == 1 and words[0].isdigit():
+            found["cpu_cores"] = int(words[0])
+        elif words[:1] == ["cpu"] and len(words) >= 9:
+            ticks = [int(w) for w in words[1:9]]
+            found["cpu_ticks"] = [ticks[3] + ticks[4], sum(ticks)]  # idle and waiting for the disk
+        elif len(words) == 3 and words[0].endswith(":"):
+            memory[words[0][:-1]] = int(words[1])
+    if len(memory) == 2:
+        found["ram_total_gb"] = round(memory["MemTotal"] / 1e6, 1)
+        found["ram_used_gb"] = round((memory["MemTotal"] - memory["MemAvailable"]) / 1e6, 1)
+    return found
+
+
 def parse_probe(text: str, *, ready: bool = False) -> Dict[str, Any]:
     """Turns the output of `PROBE_COMMAND` into the figures kept for a run."""
     parts = [part.strip() for part in text.split("---")]
-    if len(parts) != 5:
+    if len(parts) != 6:
         return {}
-    card, stages, size, log, now = parts
+    card, stages, size, log, now, machine = parts
     found: Dict[str, Any] = {}
     numbers = [n.strip() for n in card.split("\n")[0].split(",")]
     if len(numbers) == 3 and all(n.isdigit() for n in numbers):
@@ -140,6 +164,7 @@ def parse_probe(text: str, *, ready: bool = False) -> Dict[str, Any]:
         found["step"] = "ready" if ready else marks[-1][1]
     if size.isdigit():
         found["model_disk_gb"] = round(int(size) / 1e9, 1)
+    found.update(_parse_machine(machine))
     found["last_log_line"] = log.splitlines()[-1][-200:] if log else ""
     return found
 
@@ -177,6 +202,7 @@ class HostedModel:
         self._last_answer = time.monotonic()
         self._waiting = 0
         self._lock = threading.Lock()
+        self._places = threading.BoundedSemaphore(REQUESTS_AT_A_TIME)
         self._closed = threading.Event()
         self._tunnel: Optional[subprocess.Popen] = None
         self.telemetry: Dict[str, Any] = {}
@@ -202,6 +228,9 @@ class HostedModel:
                 loaded = self.telemetry.get("step_seconds", {}).get("load")
                 if self.telemetry.get("step") == "ready" and loaded is not None:
                     found["step_seconds"]["load"] = loaded
+            before, ticks = self.telemetry.get("cpu_ticks"), found.get("cpu_ticks")
+            if before and ticks and ticks[1] > before[1]:
+                found["cpu_util_pct"] = round(100 * (1 - (ticks[0] - before[0]) / (ticks[1] - before[1])), 1)
             self.telemetry.update(found)
             self.telemetry.update(
                 server_boot_and_ssh_s=getattr(lease, "boot_ready_s", 0.0),
@@ -209,6 +238,7 @@ class HostedModel:
                 seconds_since_order=round(time.monotonic() - lease.t_burst0),
                 pages_done=self._pages,
                 answers=self.answers,
+                requests_open=self._waiting,
                 output_tokens=self.output_tokens,
                 cost_usd=round(self.spent_usd, 2),
             )
@@ -381,7 +411,10 @@ class HostedModel:
                 if self.stop_reason:
                     raise HostedModelStopped(self.stop_reason)
                 try:
-                    return self._post(body)
+                    with self._places:
+                        if self.stop_reason:
+                            raise HostedModelStopped(self.stop_reason)
+                        return self._post(body)
                 except urllib.error.HTTPError as exc:
                     if exc.code < 500 and exc.code != 429:
                         raise

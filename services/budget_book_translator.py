@@ -15,6 +15,8 @@ Pages that could not be translated, checked or paid for stay open for a person t
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import contextvars
 from itertools import groupby
 from pathlib import Path
 import re
@@ -288,6 +290,7 @@ def translate_book_within_budget(
     on_pages_done: Optional[Callable[[List[Dict[str, Any]], int], None]] = None,
     check_cancelled: Optional[Callable[[], None]] = None,
     max_workers: int = 10,
+    parallel_groups: int = 1,
     spend_to_limit: bool = True,
     guide_path: Optional[Path] = None,
     only_pages: Optional[Collection[int]] = None,
@@ -296,6 +299,7 @@ def translate_book_within_budget(
     """
     Translates `pages` (`original_text`, and `translated_text` when there already is a draft).
     `finished_pages` were translated before the job was interrupted, so they are only proofread, once.
+    `parallel_groups` groups of 30 pages are translated at a time, each with `max_workers` requests.
     `spend_to_limit=False` gives the stronger model only open and weak pages, not every page it can pay for.
     `guide_path` keeps the style guide, so that a book which is continued keeps its names and is not charged twice.
     `only_pages` leaves every other page as it is. The others still give context and cost nothing by themselves.
@@ -310,6 +314,8 @@ def translate_book_within_budget(
         _number(p, i): unfinished_page_continuation(sources[i], sources[i + 1]) for i, p in enumerate(book[:-1])
     }
     guide = BookStyleGuide()
+    # A model of our own was checked when it was started. Cloud AI is known to answer after the first group.
+    service_answers = [transport_fn is not None and parallel_groups > 1]
 
     def run(batch: List[Dict[str, Any]], model: str) -> List[Dict[str, Any]]:
         if check_cancelled is not None:
@@ -324,6 +330,7 @@ def translate_book_within_budget(
             book_bible_block=book_bible_block,
             glossary=glossary,
             max_workers=max_workers,
+            service_answers=service_answers[0],
             proofreader_model=BUDGET_TRANSLATION_MODEL,
             previous_endings=previous_endings,
             next_beginnings=next_beginnings,
@@ -372,22 +379,34 @@ def translate_book_within_budget(
                 approved=glossary,
                 path=guide_path,
             )
-        for start in range(0, len(waiting), BATCH_PAGES):
-            chosen = waiting[start : start + BATCH_PAGES]
-            batch = [book[i] for i in chosen]
-            done = run(batch, BUDGET_TRANSLATION_MODEL)
-            for i, page in zip(chosen, done):
-                book[i] = page
-            if _service_failed(done):
-                if start == 0 and not any(str(book[i].get("translated_text") or "").strip() for i in finished + waiting):
-                    reason = next((str(p["manual_review_reason"]) for p in done if p.get("manual_review_reason")), "")
-                    raise CloudTranslationUnavailable(reason or "no usable answer")
-                # The balance or the limit ran out. More requests would fail in the same way.
-                for i in waiting[start + BATCH_PAGES :]:
-                    mark_not_polished(book[i])
-                break
-            if on_pages_done is not None:
-                on_pages_done(done, len(finished) + start + len(done))
+        groups = [waiting[at : at + BATCH_PAGES] for at in range(0, len(waiting), BATCH_PAGES)]
+        had_text = any(str(book[i].get("translated_text") or "").strip() for i in finished + waiting)
+        running: Dict[Future, List[int]] = {}
+        pages_done, out_of_service = len(finished), False
+        with ThreadPoolExecutor(max_workers=max(1, parallel_groups), thread_name_prefix="book-pages") as pool:
+            while running or (groups and not out_of_service):
+                # The next group starts only after a result was looked at, so that few requests follow a refusal.
+                while groups and not out_of_service and len(running) < max(1, parallel_groups):
+                    group = groups.pop(0)
+                    call = contextvars.copy_context().run
+                    running[pool.submit(call, run, [book[i] for i in group], BUDGET_TRANSLATION_MODEL)] = group
+                for future in wait(running, return_when=FIRST_COMPLETED).done:
+                    group, done = running.pop(future), future.result()
+                    for i, page in zip(group, done):
+                        book[i] = page
+                    if _service_failed(done):
+                        if not had_text and pages_done == len(finished) and not running:
+                            reason = next((str(p["manual_review_reason"]) for p in done if p.get("manual_review_reason")), "")
+                            raise CloudTranslationUnavailable(reason or "no usable answer")
+                        # The balance or the limit ran out. More requests would fail in the same way.
+                        out_of_service = True
+                        continue
+                    service_answers[0] = True
+                    pages_done += len(done)
+                    if on_pages_done is not None:
+                        on_pages_done(done, pages_done)
+        for i in (i for group in groups for i in group):
+            mark_not_polished(book[i])
 
         texts = {i: (sources[i], str(book[i]["translated_text"])) for i in unread}
         checked = proofread_pages(
