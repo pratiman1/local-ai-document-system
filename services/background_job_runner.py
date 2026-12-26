@@ -1967,6 +1967,7 @@ class BackgroundJobRunner:
             "suggestions": [],
             "is_partial_live": True,
             "background_status": snap["status"],
+            "started_at": snap.get("started_at") or "",
         }
 
     def record_released_language(
