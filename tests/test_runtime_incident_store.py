@@ -70,6 +70,31 @@ def test_incident_store_deduplicates_resolves_and_clears(tmp_path: Path):
     assert store.list_incidents(include_resolved=True) == []
 
 
+def test_a_debug_note_is_kept_but_is_not_an_open_incident(tmp_path: Path):
+    store = RuntimeIncidentStore(db_path=tmp_path / "incidents.db")
+    record_runtime_incident("gpu", "status_look", TimeoutError("slow"), severity="debug", store=store)
+    record_runtime_incident("exporter", "save", ValueError("lost page"), severity="error", store=store)
+    record_runtime_incident("exporter", "draw", ValueError("odd"), severity="unknown word", store=store)
+
+    summary = store.get_summary()
+    assert (summary["open_incidents"], summary["open_occurrences"], summary["minor_notes"]) == (2, 2, 1)
+    assert [r["severity"] for r in store.list_incidents()] == ["warning", "error"]
+    notes = store.list_minor_notes()
+    assert [(r["function_name"], r["severity"]) for r in notes] == [("status_look", "debug")]
+    assert len(store.list_incidents(include_resolved=True)) == 3
+
+    assert store.resolve_incident(notes[0]["id"]) is True
+    assert store.get_summary()["minor_notes"] == 0
+
+
+def test_a_note_stored_as_a_warning_earlier_becomes_a_note_when_it_happens_again(tmp_path: Path):
+    store = RuntimeIncidentStore(db_path=tmp_path / "incidents.db")
+    record_runtime_incident("gpu", "status_look", TimeoutError("slow"), severity="warning", store=store)
+    record_runtime_incident("gpu", "status_look", TimeoutError("slow"), severity="debug", store=store)
+    assert store.get_summary()["open_incidents"] == 0
+    assert store.list_minor_notes()[0]["occurrence_count"] == 2
+
+
 def test_suggested_fixes_cover_key_error_classes():
     assert "Access Keys" in suggest_fix_for_exception("HTTPError", "HTTP 403 unauthorized budget exceeded")
     assert "Ollama" in suggest_fix_for_exception("ConnectionError", "Connection refused 127.0.0.1:11434")

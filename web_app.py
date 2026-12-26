@@ -9410,7 +9410,7 @@ def _render_admin_governance_tab(
                 st.session_state["_admin_last_self_audit"] = _run_csa(PROJECT_ROOT)
                 st.rerun()
         with dc4:
-            if st.button("🧹 Clear All Incidents", width="stretch", key="admin_clear_incidents_btn", disabled=(_inc_sum["open_incidents"] + _inc_sum["resolved_incidents"] == 0)):
+            if st.button("🧹 Clear All Incidents", width="stretch", key="admin_clear_incidents_btn", disabled=(_inc_sum["open_incidents"] + _inc_sum["minor_notes"] + _inc_sum["resolved_incidents"] == 0)):
                 _inc_store.clear_incidents(resolved_only=False)
                 st.success("Cleared runtime incident history.")
                 st.rerun()
@@ -9447,6 +9447,25 @@ def _render_admin_governance_tab(
                     if st.button("✅ Resolve", key=f"admin_res_inc_{_inc['id']}", width="stretch"):
                         _inc_store.resolve_incident(_inc["id"])
                         st.rerun()
+
+        if _inc_sum["minor_notes"]:
+            st.caption(
+                f"🗒️ **{_inc_sum['minor_notes']} minor note(s), not counted as incidents** "
+                "(a step failed and the app used its fallback):"
+            )
+            st.dataframe(
+                [
+                    {
+                        "Where": f"{_note['module']}.{_note['function_name']}",
+                        "What": f"{_note['error_type']}: {_note['sanitized_message']}",
+                        "Times": _note["occurrence_count"],
+                        "Last": str(_note["last_seen"])[:19],
+                    }
+                    for _note in _inc_store.list_minor_notes(limit=30)
+                ],
+                hide_index=True,
+                width="stretch",
+            )
 
     # ---- Cloud & AI Access Keys Vault (Zero-SSH Runtime Config) ----
     with st.expander("🔑 Cloud & AI Access Keys Vault (DigitalOcean Inference, Spaces, Local Ollama & Failover)", expanded=True):
