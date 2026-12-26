@@ -5,6 +5,9 @@ The editor works on a copy of the book in the browser session, so a reload, a si
 lose the work of an editor. A page is stored under the text it had when the book was loaded. When the same text is
 loaded again, the editor's version replaces it. A page that was translated anew since then has another text, so an old
 approval never lands on it.
+
+One book can be opened as a job, as a saved text or as a file, each with a name of its own. So a page is also found
+under another name of the same language, when its text is long enough to tell it from the page of another book.
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ SAVED_KEYS = tuple(dict.fromkeys((
     "alignment", "font_family", "font_size", "line_spacing", "paragraph_spacing", "first_line_indent_em", "margin_preset",
     "show_header", "header_text", "show_footer", "footer_text", "show_page_numbers", *PAGE_STATE_KEYS,
 )))
+# Pages with less text, such as blank ones, are alike in many books and are only looked up under their own name.
+_TELLING_LENGTH = 80
 _SESSION, _LOADED, _STORED = "_page_store_session", "_page_store_loaded", "_page_store_stored"
 _TABLE = """
 CREATE TABLE IF NOT EXISTS studio_pages (
@@ -55,6 +60,8 @@ class StudioPageStore:
     def __init__(self, db_path: Any, *, tenant_id: str, doc_key: str, session: Dict[str, Any]) -> None:
         self._db = Path(db_path)
         self._place = (validate_identifier(tenant_id, "tenant_id"), str(doc_key)[:160])
+        # The name ends with the language: an untranslated page is the same in the Hindi and the Tamil book.
+        self._language = "_" + self._place[1].rsplit("_", 1)[-1]
         self._session_id = session.setdefault(_SESSION, uuid.uuid4().hex)
 
     def _connect(self) -> sqlite3.Connection:
@@ -70,13 +77,21 @@ class StudioPageStore:
         loaded = {int(p["page_number"]): _hash(p.get("original_text"), p.get("translated_text")) for p in pages}
         with closing(self._connect()) as conn, conn:
             rows = conn.execute(
-                "SELECT page_number, loaded_hash, page_json FROM studio_pages WHERE tenant_id = ? AND doc_key = ?", self._place
+                "SELECT page_number, loaded_hash, doc_key, page_json FROM studio_pages "
+                "WHERE tenant_id = ? AND substr(doc_key, -length(?)) = ? ORDER BY updated_at",
+                (self._place[0], self._language, self._language),
             ).fetchall()
-        saved = {(number, loaded_hash): page_json for number, loaded_hash, page_json in rows}
+        here: Dict[Any, str] = {}
+        anywhere: Dict[Any, str] = {}
+        for number, loaded_hash, doc_key, page_json in rows:
+            anywhere[number, loaded_hash] = page_json
+            if doc_key == self._place[1]:
+                here[number, loaded_hash] = page_json
         restored = 0
         for page in pages:
             number = int(page["page_number"])
-            page_json: Optional[str] = saved.get((number, loaded[number]))
+            text_length = len(f"{page.get('original_text') or ''}{page.get('translated_text') or ''}".strip())
+            page_json: Optional[str] = (anywhere if text_length >= _TELLING_LENGTH else here).get((number, loaded[number]))
             if page_json is None or page_json == _saved_part(page):
                 continue
             for key in SAVED_KEYS:

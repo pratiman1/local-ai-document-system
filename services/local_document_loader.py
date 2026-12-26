@@ -140,6 +140,39 @@ def _split_text_pages(raw_text: str, ext: str) -> List[Tuple[int, str]]:
     return [(1, text)]
 
 
+# The PDF of a book may be finished a while after its editable text was written.
+_SAVED_TEXT_AGE_SECONDS = 30 * 60
+
+
+def _saved_text_of_pdf(pdf: Path, page_count: int) -> Optional[Path]:
+    """
+    The `*_editable.json` with the original and the translation of a PDF that the app made. A PDF alone holds only
+    the translation, broken into lines. None when it is not certain that both belong together, or when the PDF was
+    saved again later, because it may then hold corrections that the saved text lacks.
+    """
+    from services.file_naming import build_standard_output_filename, parse_standard_filename
+
+    name = parse_standard_filename(pdf.name)
+    if not name["is_standard"]:
+        return None
+    found = []
+    for path in pdf.parent.glob("*_editable.json"):
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            pages = saved["pages"]
+            expected = build_standard_output_filename(
+                saved["doc_stem"], source_lang=saved.get("source_lang") or "eng", target_lang=saved["target_lang"],
+                stage=name["stage"], version=name["version"], date_str=name["date_iso"],
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if expected == pdf.name and isinstance(pages, list) and len(pages) == page_count:
+            found.append(path)
+    if len(found) != 1 or pdf.stat().st_mtime > found[0].stat().st_mtime + _SAVED_TEXT_AGE_SECONDS:
+        return None
+    return found[0]
+
+
 def load_local_file_into_editor_bundle(
     file_path: Union[str, Path],
     *,
@@ -167,9 +200,14 @@ def load_local_file_into_editor_bundle(
         pages_list: List[Dict[str, Any]] = []
         input_pdf_path: Optional[str] = None
         detected_src = DEFAULT_SOURCE_LANGUAGE
-
+        text_file = verified
         if ext == ".pdf":
             input_pdf_path = str(verified)
+            with pymupdf.open(input_pdf_path) as pdf_doc:
+                text_file = _saved_text_of_pdf(verified, len(pdf_doc)) or verified
+            ext = text_file.suffix.lower()
+
+        if ext == ".pdf":
             doc = pymupdf.open(str(verified))
             try:
                 for idx in range(len(doc)):
@@ -196,7 +234,7 @@ def load_local_file_into_editor_bundle(
                     "height_pt": 842.0,
                 })
         elif ext == ".json":
-            payload = json.loads(verified.read_text(encoding="utf-8"))
+            payload = json.loads(text_file.read_text(encoding="utf-8"))
             raw_pages = payload.get("pages") if isinstance(payload, dict) else None
             if isinstance(raw_pages, list):
                 for idx, item in enumerate(raw_pages, start=1):
