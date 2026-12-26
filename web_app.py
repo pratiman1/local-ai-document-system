@@ -31,6 +31,7 @@ import time
 import uuid
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
@@ -11266,6 +11267,15 @@ def _pages_list_has_truncation(pages: Optional[Sequence[Dict[str, Any]]]) -> boo
     return False
 
 
+def _iso_timestamp(value: Any) -> float:
+    """Seconds since 1970 for an ISO time (UTC when it names no zone), 0.0 when it is missing or unreadable."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return 0.0
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
 def resolve_preferred_job_bundle_or_pages(
     *,
     partial_bundle: Optional[Dict[str, Any]],
@@ -11283,7 +11293,8 @@ def resolve_preferred_job_bundle_or_pages(
     Whenever `partial_bundle` (or `session_bundle`) has `is_partial_live=True` or any page failing
     `looks_truncated`, prefers the full saved `*_editable.json` on disk when it exists and passes
     `not _pages_list_has_truncation(...)`. When no copy is complete, prefers the open book, then the saved
-    one, and logs a runtime incident warning if only the partial copy of the job is left.
+    one, then the pages of the job, and always logs a runtime incident warning. Saved books of another document
+    are never used, and copies of an earlier translation of this one only when nothing else is left.
     """
     import json as _json_pref
 
@@ -11324,6 +11335,10 @@ def resolve_preferred_job_bundle_or_pages(
         try:
             exact_lg_dir = resolve_within(broot, sanitize_stem(clean_ctx, default="my_book"), clean_lang)
             if exact_lg_dir.is_dir():
+                # The document's own draft first, so that many chapters in one book folder cannot crowd it out.
+                own = exact_lg_dir / f"{sanitize_stem(clean_stem, default='document')}_{clean_lang}_editable.json"
+                if own.is_file() and own not in disk_candidates:
+                    disk_candidates.append(own)
                 for p in sorted(exact_lg_dir.glob("*_editable.json"), key=lambda x: x.stat().st_mtime, reverse=True):
                     if p not in disk_candidates:
                         disk_candidates.append(p)
@@ -11341,7 +11356,10 @@ def resolve_preferred_job_bundle_or_pages(
         except Exception:
             pass
 
+    wanted_name = str(original_filename or "").strip().lower()
+    job_started = _iso_timestamp((partial_bundle or {}).get("started_at"))
     fallback_disk_bundle: Optional[Dict[str, Any]] = None
+    saved_is_older_run = False
     for cp in disk_candidates[:5]:
         try:
             loaded = _json_pref.loads(cp.read_text(encoding="utf-8"))
@@ -11349,41 +11367,68 @@ def resolve_preferred_job_bundle_or_pages(
                 loaded_lg = str(loaded.get("target_lang") or clean_lang).strip().lower()
                 if loaded_lg and loaded_lg != clean_lang and cp.name.endswith("_editable.json") and f"_{clean_lang}_editable.json" not in cp.name:
                     continue
+                is_own_draft = bool(draft_path) and cp == Path(str(draft_path))
+                loaded_name = str(loaded.get("original_filename") or "").strip().lower()
+                if not is_own_draft and wanted_name and loaded_name and loaded_name != wanted_name:
+                    continue
                 if fallback_disk_bundle is None:
                     fallback_disk_bundle = loaded
+                    saved_is_older_run = not is_own_draft and cp.stat().st_mtime < job_started
                 if not _pages_list_has_truncation(loaded["pages"]):
                     return loaded
         except Exception:
             continue
 
     # No copy is complete. The open book comes first and the saved book second: both hold corrections and approvals,
-    # which the pages of the job do not have. A copy that lacks over a tenth of the pages another one has is passed over.
+    # which the pages of the job do not have. A copy is passed over when it lacks a page that another one has, or when
+    # it has over a tenth fewer translated pages.
+    def _is_raw(bundle: Dict[str, Any]) -> bool:
+        return bool(bundle.get("is_partial_live") or bundle.get("from_job_pages"))
+
     def _translated_pages(bundle: Dict[str, Any]) -> int:
         return sum(1 for p in bundle["pages"] if isinstance(p, dict) and not _pages_list_has_truncation([p]))
 
+    def _page_numbers(bundle: Dict[str, Any]) -> set[str]:
+        return {str(p.get("page_number") or i) for i, p in enumerate(bundle["pages"], start=1) if isinstance(p, dict)}
+
+    opened = session_bundle if session_matches else None
+    opened_job = str((opened or {}).get("job_id") or "")
+    opened_is_other_run = bool(job_id and opened_job and opened_job != job_id)
     by_trust = [
-        session_bundle if session_matches and not session_bundle.get("is_partial_live") else None,
-        fallback_disk_bundle,
-        partial_bundle if has_partial_pages else None,
-        session_bundle if session_matches else None,
+        (opened if opened and not _is_raw(opened) else None, opened_is_other_run),
+        (fallback_disk_bundle, saved_is_older_run),
+        (opened if opened and _is_raw(opened) else None, opened_is_other_run),
+        (partial_bundle if has_partial_pages else None, False),
     ]
-    counted = [(_translated_pages(c), c) for c in by_trust if c is not None]
-    most = max((count for count, _ in counted), default=0)
-    chosen_fallback = next((c for count, c in counted if count >= 0.9 * most), None)
+    copies = [c for c, is_old in by_trust if c is not None and not is_old] or [c for c, _ in by_trust if c is not None]
+    if not copies:
+        return None
+    all_numbers = set().union(*(_page_numbers(c) for c in copies))
+    copies = [c for c in copies if _page_numbers(c) == all_numbers] or copies
+    most = max(_translated_pages(c) for c in copies)
+    chosen_fallback = next(c for c in copies if _translated_pages(c) >= 0.9 * most)
 
-    if chosen_fallback is not None and bool(chosen_fallback.get("is_partial_live")):
-        from services.runtime_incident_store import record_runtime_incident
+    from services.runtime_incident_store import record_runtime_incident
 
-        record_runtime_incident(
-            "web_app",
-            "partial_or_truncated_pages_fallback",
-            RuntimeError(
-                f"Falling back to partial/truncated bundle for job={job_id or clean_stem} ({clean_lang}); "
-                "no clean full *_editable.json found on disk."
-            ),
-            context=f"job_id={job_id},lang={clean_lang},file={original_filename}",
-            severity="warning",
+    if _is_raw(chosen_fallback):
+        operation = "partial_or_truncated_pages_fallback"
+        problem = (
+            f"Falling back to partial/truncated bundle for job={job_id or clean_stem} ({clean_lang}); "
+            "no clean full *_editable.json found on disk."
         )
+    else:
+        operation = "book_has_untranslated_pages"
+        problem = (
+            f"The best copy for job={job_id or clean_stem} ({clean_lang}) is the corrected book, "
+            f"but {len(chosen_fallback['pages']) - _translated_pages(chosen_fallback)} of its pages are blank or cut."
+        )
+    record_runtime_incident(
+        "web_app",
+        operation,
+        RuntimeError(problem),
+        context=f"job_id={job_id},lang={clean_lang},file={original_filename}",
+        severity="warning",
+    )
     return chosen_fallback
 
 
@@ -12858,7 +12903,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _focus_worker_live = bool(
             bg_runner.has_live_worker(current_user.tenant_id, str(_focus_job.get("id") or ""))
         )
-        def _resolve_pages_for_job(jrec: Dict[str, Any], preferred_lang: str = "") -> Tuple[List[Dict[str, Any]], str, str, str]:
+        def _resolve_pages_for_job(jrec: Dict[str, Any], preferred_lang: str = "") -> Tuple[List[Dict[str, Any]], str, str, str, bool]:
             """Resolves saved translated pages for a job (for a specific language) from memory, bg_runner, or disk `_editable.json`."""
             _rj_id = str(jrec.get("id") or "")
             _rj_fn = str(jrec.get("original_filename") or "document.pdf")
@@ -12910,8 +12955,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     str(_chosen_b.get("target_lang") or _rj_lang),
                     str(_chosen_b.get("book_context") or _rj_ctx),
                     str(_chosen_b.get("original_filename") or _rj_fn),
+                    bool(_chosen_b.get("is_partial_live") or _chosen_b.get("from_job_pages")),
                 )
-            return [], _rj_lang, _rj_ctx, _rj_fn
+            return [], _rj_lang, _rj_ctx, _rj_fn, False
 
         def _hydrate_job_into_studio(jrec: Dict[str, Any], focus_lang: str = "") -> None:
             _rj_ckpt = dict(jrec.get("checkpoint_data") or {})
@@ -12933,7 +12979,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             _langs_map: Dict[str, Dict[str, Any]] = {}
             _fn_common = str(jrec.get("original_filename") or "document.pdf")
             for _lg_iter in _cand_langs:
-                _pgs_i, _lg_i, _bctx_i, _fn_i = _resolve_pages_for_job(jrec, preferred_lang=_lg_iter)
+                _pgs_i, _lg_i, _bctx_i, _fn_i, _raw_i = _resolve_pages_for_job(jrec, preferred_lang=_lg_iter)
                 if _pgs_i:
                     _fn_common = _fn_i
                     _langs_map[_lg_i] = {
@@ -12944,6 +12990,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         "source_lang": str(jrec.get("source_lang") or "eng"),
                         "target_lang": _lg_i,
                         "pages": _pgs_i,
+                        "from_job_pages": _raw_i,
                         "input_pdf_path": str(jrec.get("input_payload_path") or ""),
                         "origin_route": "Guided Outcome Journey / My History",
                     }
@@ -13042,7 +13089,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 except Exception:
                     continue
 
-            _pgs, _lg, _bctx, _fn = _resolve_pages_for_job(jrec)
+            _pgs, _lg, _bctx, _fn, _ = _resolve_pages_for_job(jrec)
             if not _pgs or _ctx_hub is None:
                 return {}
             _rendered = render_job_final_pdf_from_pages(
@@ -16486,6 +16533,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                 _dur_bl = job.get("durable_row") if isinstance(job.get("durable_row"), dict) else {}
                                 _ck_bl = _dur_bl.get("checkpoint_data") if isinstance(_dur_bl.get("checkpoint_data"), dict) else {}
                                 _bctx_bl = str(_ck_bl.get("book_context") or job.get("book_slug") or _stem_bl)
+                                _rel_bl = (_ck_bl.get("released_languages") or {}).get(_t_lg_bl)
                                 _chosen_bl = resolve_preferred_job_bundle_or_pages(
                                     partial_bundle=_pb_bl if isinstance(_pb_bl, dict) else None,
                                     books_root=_broot_bl,
@@ -16494,6 +16542,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     target_lang=_t_lg_bl,
                                     original_filename=str(job.get("original_filename") or "document.pdf"),
                                     job_id=str(jid),
+                                    draft_path=str(_rel_bl.get("draft_path") or "") if isinstance(_rel_bl, dict) else "",
                                 )
                                 _pgs_bl = list((_chosen_bl or {}).get("pages") or [])
                                 if _pgs_bl:
