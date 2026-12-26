@@ -231,6 +231,8 @@ cmd_provision_spaces() {
 # ------------------------------------------------------------------------------
 # 6. backup-spaces — Consistent SQLite snapshot + tenant storage sync to Spaces
 # ------------------------------------------------------------------------------
+INCOMPLETE_BACKUP=20  # the main database is stored outside this server, but something else is not
+
 cmd_backup_spaces() {
   local ts
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -246,31 +248,59 @@ cmd_backup_spaces() {
     log_err "DO_SPACES_KEY and DO_SPACES_SECRET are required for backup-spaces."
     exit 13
   fi
-  mkdir -p "${snap_dir}"
-  if [[ -f "${APP_DIR}/storage/localai_app.db" ]]; then
-    sqlite3 "${APP_DIR}/storage/localai_app.db" ".backup '${snap_dir}/localai_app.db'"
+  # The snapshot holds customer data: only this user may read it, and it goes away however the backup ends.
+  snap_dir="$(mktemp -d /tmp/localai_backup_XXXXXXXX)"
+  trap "rm -rf '${snap_dir}'" EXIT
+  local storage="${APP_DIR}/storage" problems=0
+  if [[ -f "${storage}/localai_app.db" ]]; then
+    sqlite3 "${storage}/localai_app.db" ".backup '${snap_dir}/localai_app.db'"
   fi
   spaces_s3cmd put "${snap_dir}/localai_app.db" "s3://${BUCKET_NAME}/backups/${ts}/localai_app.db"
 
-  # Books, outputs and the other databases. Incremental, and nothing is ever deleted from the bucket.
-  # Keys and the credential vault stay on this server.
-  if [[ -d "${APP_DIR}/storage" ]]; then
-    spaces_s3cmd sync --no-progress --quiet \
+  # The other databases, then books and outputs. Incremental, and nothing is ever deleted from the bucket.
+  # Keys and the credential vault stay on this server. One bad file must not keep the rest from being copied.
+  if [[ -d "${storage}" ]]; then
+    local db rel file
+    while IFS= read -r -d '' db; do
+      rel="${db#"${storage}/"}"
+      mkdir -p "${snap_dir}/db/$(dirname "${rel}")"
+      if ! sqlite3 "${db}" ".backup '${snap_dir}/db/${rel}'"; then
+        log_err "Database not copied: ${rel}"
+        rm -f "${snap_dir}/db/${rel}"
+        problems=$((problems + 1))
+      fi
+    done < <(find -L "${storage}" -type f -name '*.db' ! -name '*admin_vault*' -print0)
+    if [[ -d "${snap_dir}/db" ]]; then
+      if ! spaces_s3cmd sync --no-progress --quiet "${snap_dir}/db/" "s3://${BUCKET_NAME}/data/databases/"; then
+        log_err "The copies of the databases could not be uploaded."
+        problems=$((problems + 1))
+      fi
+    fi
+
+    # s3cmd stops at the first file it may not read, so such files are named here and left out.
+    local skipped="${snap_dir}/unreadable"
+    : > "${skipped}"
+    while IFS= read -r -d '' file; do
+      rel="${file#"${storage}/"}"
+      log_err "This user may not read, so it was not copied: ${rel}"
+      printf '%s\n' "${rel}" | sed 's/[[*?]/[&]/g' >> "${skipped}"
+      problems=$((problems + 1))
+    done < <(find -L "${storage}" ! -readable \( -type f -o -type d -prune \) \
+      ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' \
+      ! -name '*.key' ! -name '*.pem' ! -name '*.env' ! -name '*admin_vault*' -print0 2>/dev/null)
+    if ! spaces_s3cmd sync --no-progress --quiet --exclude-from "${skipped}" \
       --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' \
       --exclude '*.key' --exclude '*.pem' --exclude '*.env' --exclude '*admin_vault*' \
-      "${APP_DIR}/storage/" "s3://${BUCKET_NAME}/data/storage/"
-    local db rel
-    while IFS= read -r -d '' db; do
-      rel="${db#"${APP_DIR}/storage/"}"
-      mkdir -p "${snap_dir}/db/$(dirname "${rel}")"
-      sqlite3 "${db}" ".backup '${snap_dir}/db/${rel}'"
-    done < <(find -L "${APP_DIR}/storage" -type f -name '*.db' ! -name '*admin_vault*' -print0)
-    if [[ -d "${snap_dir}/db" ]]; then
-      spaces_s3cmd sync --no-progress --quiet "${snap_dir}/db/" "s3://${BUCKET_NAME}/data/databases/"
+      "${storage}/" "s3://${BUCKET_NAME}/data/storage/"; then
+      log_err "Books and outputs could not all be uploaded."
+      problems=$((problems + 1))
     fi
   fi
-  rm -rf "${snap_dir}"
   log_info "Backup uploaded to s3://${BUCKET_NAME}/backups/${ts}/localai_app.db"
+  if [[ "${problems}" -gt 0 ]]; then
+    log_err "The backup is incomplete: ${problems} problem(s), named above."
+    exit "${INCOMPLETE_BACKUP}"
+  fi
 }
 
 # ------------------------------------------------------------------------------
