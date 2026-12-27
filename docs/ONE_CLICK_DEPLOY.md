@@ -34,6 +34,21 @@ checks `/_stcore/health` and **rolls back automatically** if it is not healthy.
 - Refuses to start while a translation or GPU run is active, because the restart would kill it. Deploy again when it has finished,
   or stop the job in the app. By hand on the server, `DEPLOY_OVER_RUNNING_JOBS=1` skips this check.
 
+## Book check before a release (release folders)
+The deploy exports saved book pages with the live release and with the new one, without calling any AI, and refuses the
+new one if a page is newly flagged (broken table, missing or cut-off text, very small type, unsorted index), if more
+table bars are printed or more pages reach into the bottom margin, if 1% of the saved translation no longer appears, or if it cannot export.
+It adds the time of two exports per case to the deploy, so keep a case to a few dozen difficult pages.
+
+Cases hold book text: keep them on the server, never in git. Add one as the user the deploy runs as:
+```bash
+cd /opt/local-ai-document-system/current
+venv/bin/python tools/release_book_check.py add --cases /opt/local-ai-document-system/shared/release_check \
+  --name hindi-tables --pdf <source.pdf> --editable <book_editable.json> --pages 13-23,281 --target hin
+```
+With no cases the deploy only warns. When a change is meant to differ, release it once with
+`touch /opt/local-ai-document-system/shared/release_check/SKIP_ONCE`, then add the case again if it is outdated.
+
 ## Server folder layouts
 The deploy handles both, chosen automatically:
 - **Git checkout** in the app directory: fast-forwarded to the exact commit, as described above.

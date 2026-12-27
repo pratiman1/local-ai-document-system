@@ -100,6 +100,28 @@ def test_deploy_switches_current_and_keeps_data_and_settings(server):
     assert (app / "releases" / old[:7]).is_dir()
 
 
+@pytest.mark.parametrize("verdict, skip, released", [(0, False, True), (1, False, False), (1, True, True)])
+def test_book_check_decides_whether_the_new_release_goes_live(server, verdict, skip, released):
+    repo, app, _, deploy = server
+    (repo / "tools").mkdir()
+    (repo / "tools" / "release_book_check.py").write_text("")
+    sha = _commit(repo, "v2")
+    python = app / "shared" / "venv" / "bin" / "python"  # stands in for the check's verdict
+    python.write_text(f"#!/bin/sh\nexit {verdict}\n")
+    python.chmod(0o755)
+    flag = app / "shared" / "release_check" / "SKIP_ONCE"
+    if skip:
+        flag.parent.mkdir()
+        flag.write_text("")
+    before = os.readlink(app / "current")
+
+    result = deploy(sha)
+
+    assert (result.returncode == 0) is released, result.stdout + result.stderr
+    assert (os.readlink(app / "current") != before) is released
+    assert not flag.exists()
+
+
 def test_an_older_version_does_not_replace_the_live_one(server):
     repo, app, old, deploy = server
     new = _commit(repo, "v2")

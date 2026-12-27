@@ -14,6 +14,7 @@
 #   * deploys an exact commit (fast-forward only), never "whatever is newest"
 #   * refuses to replace the live version with an older one (DEPLOY_OLDER_VERSION=1 overrides)
 #   * installs dependencies under a constraints file freezing the ML stack
+#   * (release folders) refuses a release that does worse than the live one on the saved book pages
 #   * FAILS (non-zero) if the systemd unit is missing -- never "success" without a restart
 #   * waits for the Streamlit health endpoint, and AUTO-ROLLS BACK to the previous
 #     commit if the new version does not become healthy
@@ -91,6 +92,21 @@ for name, label, fresh_minutes, query in CHECKS:
             print(f"[deploy] {label} {str(row_id)[:12]} is active (status {status}, last update {seen})")
 sys.exit(1 if busy else 0)
 PY
+}
+
+# Exports saved book pages with the live release and with the new one (tools/release_book_check.py) and fails if the new
+# one does worse. Cases hold book text, so they live on the server only. To release anyway once, create
+# <cases>/SKIP_ONCE (removed when used) or set DEPLOY_SKIP_BOOK_CHECK=1.
+book_check() { # <app dir> <live release> <new release>; run from the new release
+  local cases="$1/shared/release_check"
+  [ -f tools/release_book_check.py ] || return 0
+  if [ "${DEPLOY_SKIP_BOOK_CHECK:-0}" = "1" ] || [ -f "${cases}/SKIP_ONCE" ]; then
+    rm -f "${cases}/SKIP_ONCE" 2>/dev/null || true
+    log "WARNING: book check skipped"
+    return 0
+  fi
+  log "comparing saved book pages: live release against the new one"
+  nice ./venv/bin/python -B tools/release_book_check.py compare --cases "$cases" --live "$2" --new "$3"
 }
 
 install_deps() { # uses ./venv and ./requirements-server.txt of the current directory
@@ -239,6 +255,10 @@ release_deploy() {
   fi
   if ! install_deps; then
     log "ERROR: dependency install failed; live release left in place"
+    cd "$app" && rm -rf "$new"; return 1
+  fi
+  if ! book_check "$app" "$old_dir" "$new"; then
+    log "ERROR: the new release does worse on saved book pages (above); live release left in place"
     cd "$app" && rm -rf "$new"; return 1
   fi
   if [ -f scripts/sync_fleet_env.sh ]; then
