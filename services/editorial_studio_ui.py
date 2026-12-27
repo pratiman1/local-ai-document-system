@@ -1452,8 +1452,8 @@ def render_editorial_book_studio(
         if pkind == "pdf" and preview.get("png_bytes"):
             st.image(preview["png_bytes"], caption=f"{cart['filename']} — Page {preview.get('page_number', 1)}/{tot_pg}", width="stretch")
         elif pkind == "html":
-            import streamlit.components.v1 as _st_ed_html
-            _st_ed_html.html(preview.get("html", ""), height=540, scrolling=True)
+            from services.reconnect_manager import render_html_iframe
+            render_html_iframe(st, preview.get("html", ""), height=540)
         elif pkind == "xlsx":
             st.dataframe(preview.get("rows") or [], width="stretch")
         else:

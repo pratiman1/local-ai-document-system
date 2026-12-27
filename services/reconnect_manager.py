@@ -300,3 +300,22 @@ def build_session_cookie_sync_html(
 }})();
 </script>
 </body></html>"""
+
+
+def render_html_iframe(st_module: Any, html_content: str, *, height: int = 480) -> None:
+    """
+    Renders trusted inline HTML via `st.iframe` (Streamlit >= 1.5x/1.68) with automatic
+    fallback to `streamlit.components.v1.html` on older Streamlit versions.
+
+    Notes for Streamlit 1.68+:
+      - `st.iframe` rejects `height=0` with `StreamlitInvalidHeightError`, so heights are
+        clamped to `max(1, int(height))`.
+      - `st.iframe` does not accept a `scrolling` kwarg (it sets `scrolling=True` internally).
+    """
+    raw_html = str(html_content or "")
+    if hasattr(st_module, "iframe"):
+        st_module.iframe(raw_html, height=max(1, int(height)))
+        return
+    import streamlit.components.v1 as _st_components
+
+    _st_components.html(raw_html, height=int(height), scrolling=int(height) > 1)

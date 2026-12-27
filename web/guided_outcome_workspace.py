@@ -455,8 +455,14 @@ def _show_running_gate_check(st: Any, state_key: str, check_path: str) -> None:
         if verdict.get("pending"):
             st.info(str(verdict.get("banner_message")))
             return
+        prev = st.session_state.get(state_key)
+        if isinstance(prev, dict) and not prev.get("pending") and prev == verdict:
+            return
         st.session_state[state_key] = verdict
-        st.rerun()
+        try:
+            st.rerun(scope="app")
+        except TypeError:
+            st.rerun()
 
     if hasattr(st, "fragment"):
         st.fragment(run_every=10)(look)()
