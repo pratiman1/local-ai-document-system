@@ -3,7 +3,7 @@
 import pymupdf
 import pytest
 
-from exporters.universal_exact_exporter import export_exact_pdf_copy
+from exporters.universal_exact_exporter import _without_formula_lines, export_exact_pdf_copy
 from extractors.formulas import readable_signs, split_formulas, with_readable_signs
 from extractors.index_pages import read_index_page
 from ocr.hybrid_page_router import extract_digital_page_layout
@@ -149,3 +149,76 @@ def test_numerators_and_loose_signs_belong_to_the_formula():
     rows = [(100, 300, "y"), (110, 300, "\uf03d"), (122, 300, "3x"), (122, 288, "1"), (124, 311, "s"), (300, 420, "n"), (72, 500, "b.")]
     left, formulas = split_formulas([_block(rows)])
     assert _words(left) == ["b."] and len(formulas) == 2
+
+
+def test_signs_on_the_line_of_a_sentence_belong_to_the_sentence():
+    rows = [
+        (72, 100, "The values"), (136, 100, "y"), (145, 100, "\uf03d"), (154, 100, "u"), (163, 100, "and"), (184, 100, "x"),
+        (192, 100, "are given here."), (72, 115, "Both follow from the first equation."),
+        (200, 160, "y"), (210, 160, "\uf03d"), (222, 160, "x"),
+    ]  # fmt: skip
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["The values y \uf03d u and x are given here. Both follow from the first equation."]
+    assert [f["text"] for f in formulas] == ["y = x"]
+
+
+def test_a_fraction_in_a_sentence_stays_as_printed():
+    rows = [(72, 100, "The value"), (130, 100, "y"), (140, 100, "\uf03d"), (152, 93, "1"), (152, 106, "2"), (166, 100, "is given.")]
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["The value is given."] and len(formulas) == 1 and len(formulas[0]["pieces"]) == 4
+
+
+def test_short_names_of_variables_are_no_words():
+    rows = [(72, 100, "f"), (82, 100, "\uf03d"), (94, 100, "sin(at)"), (140, 100, "+ cos(an)"), (72, 200, "As"), (72, 300, "3.")]
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["As 3."] and "sin(at)" in formulas[0]["text"]
+
+
+def test_the_number_of_an_item_stays_text():
+    rows = [(72, 100, "3."), (92, 100, "y"), (102, 100, "\uf03d"), (114, 100, "x")]
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["3."] and len(formulas) == 1
+
+
+def test_a_paragraph_ends_where_a_formula_stands():
+    rows = [(72, 100, "The first part of the text stands here,"), (120, 130, "y"), (130, 130, "\uf03d"), (142, 130, "x"),
+            (72, 160, "and the second part follows below.")]  # fmt: skip
+    left, _ = split_formulas([_block(rows)])
+    assert _words(left) == ["The first part of the text stands here,", "and the second part follows below."]
+
+
+def _signs(page, box):
+    area = pymupdf.Rect(box)
+    chars = [c for b in page.get_text("rawdict")["blocks"] for ln in b.get("lines", []) for s in ln["spans"] for c in s["chars"]]
+    return sorted((c["c"], round(c["origin"][0]), round(c["origin"][1])) for c in chars if pymupdf.Point(c["origin"]) in area)
+
+
+def test_no_sign_is_erased_with_the_sentence_beside_it():
+    doc = pymupdf.open()
+    page = doc.new_page(width=420, height=300)
+    # Written in this order the PDF holds the signs as lines of their own.
+    page.insert_text((60, 100), "The value of the whole sum is", fontsize=11)
+    page.insert_text((60, 115), "and the next line of the paragraph runs below the fraction, close to it.", fontsize=11)
+    page.insert_text((250, 100), "for all readers of this book", fontsize=11)
+    page.insert_text((236, 107), "b", fontsize=11, fontname="tiit")
+    page.insert_text((215, 100), "y =", fontsize=11, fontname="tiit")
+    page.insert_text((236, 93), "a", fontsize=11, fontname="tiit")
+    data = doc.tobytes()
+    formulas = [g for g in extract_digital_page_layout(page, 1)["graphics"] if g["kind"] == "formula"]
+    assert formulas
+    text = "पूरे योग का मान सभी पाठकों के लिए दिया गया है और अनुच्छेद नीचे चलता है।"
+    result = export_exact_pdf_copy(
+        data, translated_pages=[{"page_number": 1, "original_text": "", "translated_text": text}], source_lang="eng", target_lang="hin"
+    )
+    finished = pymupdf.open(stream=result["bytes"], filetype="pdf")[0]
+    for formula in formulas:
+        for piece in formula["pieces"]:
+            assert set(_signs(page, piece)) <= set(_signs(finished, piece))
+    assert "paragraph" not in finished.get_text() and "sentence" not in finished.get_text()
+
+
+def test_figures_of_an_older_translation_go_and_table_figures_stay():
+    signs = {"y", "=", "x", "1", "2", "5"}
+    text = "7\nपहला अनुच्छेद\n1\n2\ny = x\n12.5\n21\nदूसरा अनुच्छेद"
+    kept = _without_formula_lines(text, signs | {"."}, [{"text": "12.5"}])
+    assert kept.split("\n") == ["7", "पहला अनुच्छेद", "12.5", "दूसरा अनुच्छेद"]

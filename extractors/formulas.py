@@ -7,6 +7,9 @@ A formula is a group of such pieces that stand close together, hold no word and 
 
 It has nothing to translate. Sent to a translation model it comes back as code or as other figures, and drawn again
 its pieces fall apart. So it is taken out of the text and stays on the page as it was printed.
+
+Signs on the line of a sentence, as in "where y₁(t) = 0 is given", belong to the sentence. They are put back into its
+line, unless they are built higher than a line, such as a fraction.
 """
 
 from __future__ import annotations
@@ -27,7 +30,11 @@ _FUNCTIONS = {
 # Not the symbols of elements, such as "He" and "No".
 _SHORT_WORDS = {
     "an", "as", "at", "be", "by", "do", "he", "is", "it", "no", "of", "on", "or", "so", "to", "us", "we", "If", "Is", "It", "So", "We",
+    "An", "As", "At", "By", "On", "Or", "To",
 }  # fmt: skip
+# "sin(at)" and "cos an" hold variables, no words.
+_ARGUMENT = re.compile(rf"\b(?:{'|'.join(sorted(_FUNCTIONS, key=len, reverse=True))})\s*\(?\s*\w{{1,2}}\b|\(\s*(?:at|an)\s*\)")
+_LIST_NUMBER = re.compile(r"\d{1,2}\.")
 _MOST_SIGNS_OF_A_PIECE = 60
 # Codes of the Symbol font in the private area of Unicode that stand for mathematical signs. Bullets are not listed.
 _SYMBOL_CODES = {
@@ -103,7 +110,7 @@ def words_of(text: str) -> List[str]:
 
 
 def _is_piece(text: str) -> bool:
-    if words_of(text) or any(w in _SHORT_WORDS for w in re.findall(r"[^\W\d_]{2,}", text)):
+    if words_of(text) or any(w in _SHORT_WORDS for w in re.findall(r"[^\W\d_]{2,}", _ARGUMENT.sub(" ", text))):
         return False
     return 0 < len("".join(text.split())) <= _MOST_SIGNS_OF_A_PIECE
 
@@ -113,7 +120,7 @@ def _is_loose_sign(text: str) -> bool:
     text = "".join(text.split())
     return (
         0 < len(text) <= 3 and text not in ("a", "A", "I") and any(c.isalpha() or _is_sign(c) or c in "()[]+" for c in text)
-        and not re.fullmatch(r"\(?\w{1,2}[.):]", text)
+        and not re.fullmatch(r"\(?\w{1,2}[.):]", text) and not text.endswith(":")
     )  # fmt: skip
 
 
@@ -130,6 +137,134 @@ def _size(line: Line) -> float:
 
 def _near(a: Box, b: Box, across: float, down: float) -> bool:
     return max(a[0], b[0]) - min(a[2], b[2]) <= across and max(a[1], b[1]) - min(a[3], b[3]) <= down
+
+
+def _baseline(line: Line) -> float:
+    size = _size(line)
+    on_it = [s["origin"][1] for s in line.get("spans", []) if s.get("origin") and s.get("size", 0.0) > 0.9 * size]
+    return on_it[0] if on_it else line["bbox"][3] - 0.2 * (line["bbox"][3] - line["bbox"][1])
+
+
+def _beside(a: Line, b: Line) -> bool:
+    """On one printed line, with no more than a wide space between."""
+    size = max(_size(a), _size(b), 6.0)
+    if max(a["bbox"][0], b["bbox"][0]) - min(a["bbox"][2], b["bbox"][2]) > 1.2 * size:
+        return False
+    if abs(_baseline(a) - _baseline(b)) <= 0.12 * size:
+        return True
+    # An exponent or an index.
+    small, big = sorted((a, b), key=_size)
+    return _size(small) <= 0.85 * _size(big) and abs(_baseline(small) - _baseline(big)) <= 0.5 * size
+
+
+def _inline_rows(blocks: Sequence[Dict[str, Any]], pieces: Sequence[Line]) -> List[List[Line]]:
+    """Lines with words, each with the signs of its sentence that the PDF holds as lines of their own."""
+    is_piece = set(map(id, pieces))
+    rows: List[List[Line]] = []
+    taken: set = set()
+    for block in blocks:
+        with_words = [
+            ln for ln in block.get("lines", [])
+            if id(ln) not in is_piece and re.search(r"[^\W\d_]{2}", _text(ln)) and tuple(ln.get("dir") or (1.0, 0.0)) == (1.0, 0.0)
+        ]  # fmt: skip
+        for line in with_words:
+            if id(line) in taken:
+                continue
+            row, at = [line], 0
+            while at < len(row):
+                here = row[at]
+                near = [ln for ln in pieces if id(ln) not in taken and not any(ln is r for r in row) and _beside(here, ln)]
+                if id(here) in is_piece:
+                    near += [ln for ln in with_words if id(ln) not in taken and not any(ln is r for r in row) and _beside(here, ln)]
+                row += near
+                at += 1
+            if len(row) > 1:
+                rows.append(row)
+                taken.update(map(id, row))
+    kept = []
+    for row in rows:
+        loose = [ln for ln in pieces if id(ln) not in taken]
+        size = max(_size(ln) for ln in row if id(ln) not in is_piece)
+        built = [
+            ln for ln in row
+            if id(ln) in is_piece and (
+                _size(ln) > 1.25 * size or any(ord(c) - 0xF000 in _BRACKET_CODES for c in _text(ln))
+                or any(_near(_box(ln), _box(other), 0.8 * size, 0.35 * size) for other in loose)
+            )
+        ]  # fmt: skip
+        at = 0
+        while at < len(built):
+            here = built[at]
+            built += [ln for ln in row if id(ln) in is_piece and not any(ln is b for b in built) and _beside(here, ln)]
+            at += 1
+        rest = [ln for ln in row if not any(ln is b for b in built)]
+        # Without the fraction the row may fall into parts that do not touch.
+        for line in [ln for ln in rest if id(ln) not in is_piece]:
+            if not any(line is r for r in rest):
+                continue
+            part, at = [line], 0
+            while at < len(part):
+                part += [
+                    ln for ln in rest
+                    if not any(ln is p for p in part) and (id(part[at]) in is_piece or id(ln) in is_piece) and _beside(part[at], ln)
+                ]  # fmt: skip
+                at += 1
+            rest = [ln for ln in rest if not any(ln is p for p in part)]
+            if len(part) > 1:
+                kept.append(part)
+    return kept
+
+
+def _one_line(row: Sequence[Line]) -> Line:
+    spans: List[Dict[str, Any]] = []
+    before = None
+    for line in sorted(row, key=lambda ln: ln["bbox"][0]):
+        own = [span for span in line.get("spans", []) if span.get("text")]
+        gap = line["bbox"][0] - before["bbox"][2] if before else 0.0
+        if spans and own and gap > 0.12 * _size(line) and not (spans[-1]["text"][-1:].isspace() or own[0]["text"][:1].isspace()):
+            spans.append({**spans[-1], "text": " "})
+        spans += own
+        before = line
+    edges = [line["bbox"] for line in row]
+    box = tuple(edge(b[i] for b in edges) for i, edge in enumerate((min, min, max, max)))
+    return {**next(ln for ln in row if words_of(_text(ln)) or ln is row[0]), "spans": spans, "bbox": box}
+
+
+def _with_inline_signs(blocks: Sequence[Dict[str, Any]], pieces: Sequence[Line]) -> Tuple[List[Dict[str, Any]], List[Line]]:
+    rows = _inline_rows(blocks, pieces)
+    if not rows:
+        return list(blocks), list(pieces)
+    joined = {id(row[0]): _one_line(row) for row in rows}
+    gone = {id(line) for row in rows for line in row}
+    out = []
+    for block in blocks:
+        old = block.get("lines", [])
+        lines = [joined.get(id(line), line) for line in old if id(line) in joined or id(line) not in gone]
+        if not old or all(a is b for a, b in zip(lines, old)) and len(lines) == len(old):
+            out.append(block)
+        elif lines:
+            out.append(_with_lines(block, lines))
+    return out, [line for line in pieces if id(line) not in gone]
+
+
+def _with_lines(block: Dict[str, Any], lines: Sequence[Line]) -> Dict[str, Any]:
+    edges = [line["bbox"] for line in lines if _text(line).strip()] or [block["bbox"]]
+    return {**block, "lines": list(lines), "bbox": tuple(edge(b[i] for b in edges) for i, edge in enumerate((min, min, max, max)))}
+
+
+def _apart(lines: Sequence[Line], formulas: Sequence[Box]) -> List[List[Line]]:
+    """The lines of a block, parted where a formula stands between two of them, so that no paragraph lies over it."""
+    parts: List[List[Line]] = [[]]
+    for line in lines:
+        if parts[-1]:
+            above, below = _box(parts[-1][-1]), _box(line)
+            if any(
+                above[3] <= (f[1] + f[3]) / 2.0 <= below[1] and min(f[2], max(above[2], below[2])) > max(f[0], min(above[0], below[0]))
+                for f in formulas
+            ):
+                parts.append([])
+        parts[-1].append(line)
+    return parts
 
 
 def _groups(pieces: Sequence[Line]) -> List[List[Line]]:
@@ -203,6 +338,13 @@ def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
     ]
     if not any(_is_sign(char) for line in pieces for char in _text(line)):
         return list(blocks), []
+    # The number of an item stands to the left of all signs on its line.
+    pieces = [
+        line for line in pieces
+        if not _LIST_NUMBER.fullmatch(_text(line).strip())
+        or any(other["bbox"][0] < line["bbox"][0] and _beside(line, other) for other in pieces if other is not line)
+    ]  # fmt: skip
+    blocks, pieces = _with_inline_signs(blocks, pieces)
     groups = _groups(pieces)
     found = [group for group in groups if _is_formula(group)]
     if not found:
@@ -236,6 +378,7 @@ def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
             "kind": "formula",
             "bbox": [round(edge, 2) for edge in _around(group)],
             "text": readable_signs(" ".join(_text(line).strip() for line in rows)),
+            "pieces": [[round(edge, 2) for edge in line["bbox"]] for line in rows],
         })  # fmt: skip
     if not formulas:
         return list(blocks), []
@@ -245,7 +388,5 @@ def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
         if block.get("type", 0) != 0 or len(lines) == len(block.get("lines", [])):
             left.append(block)
         elif any(_text(line).strip() for line in lines):
-            edges = [line["bbox"] for line in lines if _text(line).strip()]
-            box = tuple(edge(b[i] for b in edges) for i, edge in enumerate((min, min, max, max)))
-            left.append({**block, "lines": lines, "bbox": box})
+            left += [_with_lines(block, part) for part in _apart(lines, [f["bbox"] for f in formulas])]
     return left, formulas

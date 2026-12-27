@@ -67,7 +67,7 @@ from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
 from exporters.shared_glyphs import without_letter_shapes
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, table_differs
-from extractors.formulas import readable_signs
+from extractors.formulas import readable_signs, words_of
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -1688,6 +1688,22 @@ def _prepare_wp1_flow_paragraphs(raw_page_txt: str, *, is_toc_page: bool, has_ru
     return out_paras, folio_label
 
 
+def _without_formula_lines(text: str, signs_of_page: set, regions: Sequence[Dict[str, Any]]) -> str:
+    """A translation from before formulas were left out holds their signs as lines of their own, which stand there already."""
+    in_text = {" ".join(line.split()) for region in regions for line in str(region.get("text") or "").splitlines()}
+    letters = set("".join(signs_of_page)) | {" "}
+    lines = text.split("\n")
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    kept = []
+    for i, line in enumerate(lines):
+        plain = " ".join(readable_signs(line).split())
+        page_number = plain.isdigit() and i in (filled[0], filled[-1])
+        formula = plain and not page_number and plain not in in_text and not words_of(plain) and set(plain) <= letters
+        if not formula:
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
 def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_page: Dict[int, str]) -> None:
     """
     A formula set as loose numbers and signs has nothing to translate. Redrawn piece by piece it falls apart into a
@@ -1699,11 +1715,7 @@ def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_pa
             sign for g in layout.get("graphics", []) if g.get("kind") == "formula" for sign in str(g.get("text") or "").split()
         }
         if signs_of_page and number in text_by_page:
-            # A translation from before formulas were left out holds their signs as lines of their own.
-            text_by_page[number] = "\n".join(
-                line for line in text_by_page[number].split("\n")
-                if not line.split() or line.strip().isdigit() or not set(readable_signs(line).split()) <= signs_of_page
-            ).strip()  # fmt: skip
+            text_by_page[number] = _without_formula_lines(text_by_page[number], signs_of_page, layout.get("text_regions", []))
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for reg in layout.get("text_regions", []):
             part = re.match(r"(.+_t\d+)_\d+$", str(reg.get("region_id", "")))

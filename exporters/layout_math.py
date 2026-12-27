@@ -1888,6 +1888,41 @@ def _room_beside(
     return x0, right
 
 
+def _printed_words(page: pymupdf.Page, areas: Sequence[Sequence[float]], formulas: Sequence[Dict[str, Any]]) -> List[RectTuple]:
+    """
+    Thin strips through the letters in `areas`, for a page with formulas. Erasing a strip takes away every letter it
+    touches, and the boxes of letters are much higher than their ink. So each strip runs where no sign of a formula is.
+    """
+    pieces = [tuple(map(float, box)) for formula in formulas for box in formula.get("pieces") or [formula["bbox"]]]
+    signs, words = [], []
+    for block in page.get_text("rawdict").get("blocks", []):
+        for line in block.get("lines", []):
+            is_sign = any(all(abs(a - b) <= 0.6 for a, b in zip(line["bbox"], piece)) for piece in pieces)
+            chars = [c["bbox"] for span in line["spans"] for c in span["chars"] if c["c"].strip()]
+            (signs if is_sign else words).append(chars)
+    signs = [box for line in signs for box in line]
+    strips: List[RectTuple] = []
+    for line in words:
+        last = None
+        for x0, y0, x1, y1 in line:
+            x, y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            if not any(a[0] <= x <= a[2] and a[1] <= y <= a[3] for a in areas):
+                last = None
+                continue
+            close = [s for s in signs if s[0] < x1 and s[2] > x0 and s[1] < y1 and s[3] > y0]
+            heights = [y0 + part * (y1 - y0) for part in (0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2)]
+            at = next((h for h in heights if not any(s[1] - 0.3 <= h <= s[3] + 0.3 for s in close)), y)
+            inset = min(0.3, 0.2 * (x1 - x0))
+            if last is not None and last[2] <= x0 + inset and abs((last[1] + last[3]) / 2.0 - at) < 0.1 and x0 - last[2] < 20.0:
+                gap_is_free = not any(s[0] < x0 and s[2] > last[2] and s[1] - 0.3 <= at <= s[3] + 0.3 for s in signs)
+                if gap_is_free:
+                    last = strips[-1] = (last[0], last[1], x1 - inset, last[3])
+                    continue
+            last = (x0 + inset, at - 0.2, x1 - inset, at + 0.2)
+            strips.append(last)
+    return strips
+
+
 def _without_printed_text(bbox: RectTuple, printed_text: Sequence[Sequence[float]]) -> RectTuple:
     """
     The area to erase for a region. In closely set lines the boxes overlap by a point or two, and erasing one
@@ -2293,6 +2328,18 @@ def _reconstruct_pages_on_doc(
         for reg in ordered_regions:
             if str(translated_texts_by_region.get(str(reg.get("region_id", "")), "") or "").strip():
                 extra_redact_bboxes.extend(reg.get("erase") or [])
+        formulas = [obs for obs in obstacles if obs.get("kind") == "formula"]
+        if formulas:
+            areas = [_as_rect(eb) for eb in extra_redact_bboxes] + [
+                _as_rect(r["bbox"])
+                for r in ordered_regions
+                if not r.get("synthetic_scanned_fallback") and not r.get("is_ocr_region")
+                and (
+                    wp1_flow or r.get("is_index")
+                    or str(translated_texts_by_region.get(str(r.get("region_id", "")), r.get("text", "")) or "").strip()
+                )
+            ]  # fmt: skip
+            extra_redact_bboxes = _printed_words(page, areas, formulas)
         for eb in extra_redact_bboxes:
             try:
                 page.add_redact_annot(pymupdf.Rect(*_as_rect(eb)), fill=False)
@@ -2316,7 +2363,7 @@ def _reconstruct_pages_on_doc(
                         fill=bg_rgb,
                         width=0,
                     )
-            else:
+            elif not formulas:
                 try:
                     page.add_redact_annot(pymupdf.Rect(*_without_printed_text(bbox, printed_text)), fill=False)
                     has_vector_redactions = True
