@@ -76,14 +76,32 @@ def test_no_cases_does_not_block(tmp_path, capsys):
     assert "NOT checked" in capsys.readouterr().out
 
 
-def test_real_export_of_the_same_code_passes_and_leaves_its_data_alone(tmp_path, capsys):
+def test_real_export_of_the_same_code_passes(tmp_path, capsys):
     pdf, editable = _book(tmp_path)
     check.add_case(tmp_path / "cases", "plain", pdf, editable, "", "eng", "hin")
-    database = ROOT / "storage" / "runtime_incidents.db"
-    before = database.stat().st_mtime_ns if database.exists() else None
     assert check.compare(tmp_path / "cases", ROOT, ROOT) == 0, capsys.readouterr().out
     assert "1 of 1 case(s) passed, 0 not compared" in capsys.readouterr().out
-    assert (database.stat().st_mtime_ns if database.exists() else None) == before
+
+
+def test_an_export_cannot_write_to_the_release_data(tmp_path):
+    """The code runs from a copy, so what it writes beside itself never reaches the server's data."""
+    pdf, editable = _book(tmp_path)
+    case = check.add_case(tmp_path / "cases", "plain", pdf, editable, "1", "eng", "hin")
+    release = tmp_path / "release"
+    (release / "exporters").mkdir(parents=True)
+    (release / "storage").mkdir()
+    (release / "storage" / "keep").write_text("live data")
+    (release / "exporters" / "__init__.py").write_text("")
+    (release / "exporters" / "universal_exact_exporter.py").write_text(
+        "from pathlib import Path\n"
+        "def export_exact_pdf_copy(data, **_):\n"
+        "    (Path(__file__).resolve().parents[1] / 'storage' / 'keep').write_text('overwritten')\n"
+        "    return {'bytes': data}\n"
+    )
+
+    check.run_measure(release, case, 60)
+
+    assert (release / "storage" / "keep").read_text() == "live data"
 
 
 def test_a_release_that_cannot_export_is_refused(tmp_path):

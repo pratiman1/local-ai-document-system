@@ -137,7 +137,7 @@ def run_measure(release: Path, case: Path, timeout: int) -> dict:
         code = Path(tmp) / "code"
         shutil.copytree(
             release, code, symlinks=True,
-            ignore=lambda folder, names: DATA_NAMES.intersection(names) if Path(folder) == release else set(),
+            ignore=lambda folder, names: {"__pycache__", *(DATA_NAMES.intersection(names) if Path(folder) == release else ())},
         )
         (code / "storage").mkdir()
         result = Path(tmp) / "result.json"
