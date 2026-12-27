@@ -476,6 +476,170 @@ print(json.dumps({"streamlit_http": st_code, "health_http": hl_code}))
     }
 
 
+def sync_code_to_nyayaflow_node3(
+    *,
+    repo_root: Path,
+    storage_root: Path,
+    state_store: Optional[NyayaFlowFleetStateStore] = None,
+    ssh_key_path: str = DEFAULT_FLEET_SSH_KEY,
+    known_hosts_path: str = DEFAULT_NODE3_KNOWN_HOSTS,
+    force: bool = False,
+    timeout_seconds: float = 120.0,
+    deploy_fn: Optional[Any] = None,
+    ssh_runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Incrementally deploys the current Node 1 release (`nyayaflow_dedicated`) to an active
+    Dedicated NyayaFlow Node 3 over encrypted VPC SSH, preserves `shared/{storage,logs}`
+    symlinks, restarts `localai-streamlit` + `localai-health`, verifies HTTP 200 on `:8501`
+    and `:8502`, and automatically rolls back `current` if the health check fails.
+    """
+    store = state_store or NyayaFlowFleetStateStore(db_path=Path(storage_root) / "nyayaflow_fleet_state.db")
+    state = store.get_state()
+    host = _select_ssh_host(state)
+    power = str(state.get("power_status") or "").strip().lower()
+    if power != "active" or not host:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "node3_not_active",
+            "power_status": power,
+        }
+
+    git_sha = resolve_local_git_sha(repo_root)
+    cur_sha = str(state.get("deployed_sha") or "").strip()
+    if not force and git_sha != "0000000" and cur_sha == git_sha:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "already_at_sha",
+            "git_sha": git_sha,
+            "host": host,
+        }
+
+    kh_file = Path(known_hosts_path)
+    kh_file.parent.mkdir(parents=True, exist_ok=True)
+    ssh_base = build_ssh_base_argv(
+        host=host,
+        ssh_key_path=ssh_key_path,
+        known_hosts_file=kh_file,
+        connect_timeout=8,
+    )
+    runner = ssh_runner or subprocess.run
+
+    prev_proc = runner(
+        ssh_base + ["readlink /root/local-ai-document-system/current || true"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        shell=False,
+    )
+    prev_target = str(getattr(prev_proc, "stdout", "") or "").strip() if getattr(prev_proc, "returncode", 1) == 0 else ""
+
+    dep_callable = deploy_fn or deploy_worker_release_over_ssh
+    dep_res = dep_callable(
+        repo_root=repo_root,
+        host=host,
+        ssh_key_path=ssh_key_path,
+        known_hosts_file=kh_file,
+        role="nyayaflow_dedicated",
+        git_sha=git_sha,
+        remote_base="/root/local-ai-document-system",
+        snapshot_repo_root="/root/local-ai-document-system",
+        timeout_seconds=timeout_seconds,
+    )
+
+    restart_py = f"""
+import json, os, subprocess, time
+from pathlib import Path
+
+root = Path("/root/local-ai-document-system")
+cur = root / "current"
+prev_target = {prev_target!r}
+
+for link_name in ("storage", "logs"):
+    lp = cur / link_name
+    if not lp.exists() and not lp.is_symlink():
+        os.symlink(f"../../shared/{{link_name}}", str(lp))
+
+subprocess.run(["systemctl", "restart", "localai-streamlit", "localai-health"], check=False)
+
+st_code = "000"
+hl_code = "000"
+for _ in range(23):
+    time.sleep(2)
+    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8501/_stcore/health').strip()
+    hl_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8502/api/health').strip()
+    if st_code == "200" and hl_code == "200":
+        break
+
+if st_code == "200" and hl_code == "200":
+    print(json.dumps({{"ok": True, "rolled_back": False, "streamlit_http": st_code, "health_http": hl_code}}))
+elif prev_target:
+    cur_tmp = root / f".current.rb.{{os.getpid()}}"
+    if cur_tmp.exists() or cur_tmp.is_symlink():
+        cur_tmp.unlink()
+    os.symlink(prev_target, str(cur_tmp))
+    os.replace(cur_tmp, cur)
+    subprocess.run(["systemctl", "restart", "localai-streamlit", "localai-health"], check=False)
+    print(json.dumps({{
+        "ok": False,
+        "rolled_back": True,
+        "prev_target": prev_target,
+        "streamlit_http": st_code,
+        "health_http": hl_code,
+    }}))
+else:
+    print(json.dumps({{"ok": False, "rolled_back": False, "streamlit_http": st_code, "health_http": hl_code}}))
+"""
+    s_proc = runner(
+        ssh_base + [build_remote_python_exec_arg(restart_py)],
+        capture_output=True,
+        text=True,
+        timeout=max(60.0, float(timeout_seconds)),
+        shell=False,
+    )
+    out_raw = getattr(s_proc, "stdout", "") or ""
+    if isinstance(out_raw, bytes):
+        out_raw = out_raw.decode("utf-8", errors="replace")
+    err_raw = getattr(s_proc, "stderr", "") or ""
+    if isinstance(err_raw, bytes):
+        err_raw = err_raw.decode("utf-8", errors="replace")
+
+    svc_info: Dict[str, Any] = {}
+    if getattr(s_proc, "returncode", 1) == 0 and out_raw.strip():
+        with suppress(ValueError, TypeError):
+            svc_info = json.loads(out_raw.strip().splitlines()[-1])
+
+    if svc_info.get("ok"):
+        store.update_state(deployed_sha=git_sha, last_action="synced_release")
+        return {
+            "ok": True,
+            "skipped": False,
+            "git_sha": git_sha,
+            "host": host,
+            "deploy": dep_res,
+            "services": svc_info,
+        }
+
+    err_msg = (
+        f"Node 3 health check failed after sync to {git_sha} "
+        f"(st={svc_info.get('streamlit_http', 'err')}, hl={svc_info.get('health_http', 'err')}, "
+        f"rolled_back={bool(svc_info.get('rolled_back'))})"
+        + (f": {err_raw[-240:]}" if err_raw.strip() else "")
+    )
+    record_runtime_incident("nyayaflow_fleet_controller", "sync_code_to_nyayaflow_node3", err_msg, severity="warning")
+    return {
+        "ok": False,
+        "skipped": False,
+        "rolled_back": bool(svc_info.get("rolled_back")),
+        "git_sha": git_sha,
+        "host": host,
+        "services": svc_info,
+        "error": err_msg,
+    }
+
+
 def retire_nyayaflow_node3(
     *,
     current_user: Any,
