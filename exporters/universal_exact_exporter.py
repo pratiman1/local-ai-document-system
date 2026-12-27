@@ -2050,7 +2050,9 @@ def export_exact_pdf_copy(
             cleaned = without_model_notes(layout_text[number], text) if number in layout_text else text
             if cleaned != text:
                 text_by_page[number] = cleaned
-                with_notes.append(str(number))
+                # Marks for bold text are taken out as well, but no words go with them.
+                if re.findall(r"\w+", cleaned) != re.findall(r"\w+", text):
+                    with_notes.append(str(number))
         if with_notes:
             text_notes.append(
                 f"Page(s) {', '.join(with_notes)} held notes of the translation program in brackets. They were left "

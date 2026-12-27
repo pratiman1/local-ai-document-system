@@ -22,6 +22,7 @@ _ONLY_PAGES = re.compile(r"[\d\s,;.nf\-\u2010-\u2015·]+")
 _PAGE_HEADER = re.compile(r"\d{1,4}(?:\s+[^\d,;]+)?|[^\d,;]+\s\d{1,4}")
 _CROSS_REFERENCE = re.compile(r"\bsee(?:\s+also|\s+under)?\b", re.IGNORECASE)
 _CONTINUED = re.compile(r"\s*[\[(]\s*cont(?:inued|['’]?d)?\.?\s*[\])]\s*$", re.IGNORECASE)
+_FORMULA_SIGN = re.compile(r"[=+<>|^\u00b1\u00d7\u00f7\u2200-\u22ff\uf000-\uf0ff]|\s[-\u2212/]\s")
 _SMALL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "under", "with"}
 _MIN_LOCATED = 4
 
@@ -273,10 +274,15 @@ def read_index_page(page_dict: Dict[str, Any], *, follows_index: bool = False) -
     with_pages = [e for e in worded if number_run(e.text)]
     supported = [e for e in worded if number_run(e.text) or _CROSS_REFERENCE.search(e.text) or e.is_continuation]
     main = [e.heading for e in worded if e.level == 0 and not e.is_continuation]
+    # In a formula, "s + 8" and "x, 2" look like a word and its page. An index is made of words.
+    formulas = sum(1 for e in worded if _FORMULA_SIGN.search(e.text))
+    words = sum(1 for e in worded if re.search(r"[^\W\d_]{3}", e.text))
     years = sum(1 for e in with_pages if number_run(e.text)[-1] >= 1500)
     # A contents page is not alphabetical, prose does not end in page numbers, a bibliography ends in years.
     if (
         len(supported) < 0.6 * len(worded)
+        or formulas > 0.2 * len(worded)
+        or words < 0.6 * len(worded)
         or years > 0.3 * len(with_pages)
         or not in_order(main)
         or (len(main) < _MIN_LOCATED and not follows_index)

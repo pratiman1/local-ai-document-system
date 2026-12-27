@@ -484,6 +484,9 @@ def _request_chat_completion(
                 return res.strip(), ""
             return None, "empty_response"
         except Exception as exc:
+            if "cut off" in str(exc):
+                # The model answered, so this is no fault of the connection.
+                return None, "The reply was cut off at the length limit."
             return None, f"transport_error: {type(exc).__name__}"
 
     # Why the cloud provider was not used; reported with a local failure so it is not lost.
