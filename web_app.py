@@ -13267,7 +13267,6 @@ def _render_app_core(settings: WebServerSettings) -> None:
         render_guided_outcome_workspace(
             st,
             job_record=_focus_job,
-            on_send_to_nyayaflow=_send_job_to_nyayaflow,
             durable_store=_durable_store,
             user_id=current_user.user_id,
             tenant_id=current_user.tenant_id,
@@ -13282,6 +13281,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             on_generate_final_artifacts=_generate_and_save_final_outcome,
             on_open_in_studio=_hydrate_job_into_studio,
             on_start_new_translation=_reset_active_translation_workspace,
+            on_send_to_nyayaflow=_send_job_to_nyayaflow,
             on_resume_worker=_dock_resume_worker,
             on_resume_paused_job=_dock_resume_paused,
             on_pause_job=_dock_pause_job,
