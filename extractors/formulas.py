@@ -35,6 +35,7 @@ _SHORT_WORDS = {
 }  # fmt: skip
 # "sin(at)" and "cos an" hold variables, no words.
 _ARGUMENT = re.compile(rf"\b(?:{'|'.join(sorted(_FUNCTIONS, key=len, reverse=True))})\s*\(?\s*\w{{1,2}}\b|\(\s*(?:at|an)\s*\)")
+_VARIABLES = re.compile(r"a[tn](?:\s*d[a-z])?")
 _LIST_NUMBER = re.compile(r"\d{1,2}\.")
 _MOST_SIGNS_OF_A_PIECE = 60
 # Codes of the Symbol font in the private area of Unicode that stand for mathematical signs. Bullets are not listed.
@@ -125,6 +126,9 @@ def _is_piece(text: str) -> bool:
 def _is_loose_sign(text: str) -> bool:
     """A variable or a sign by itself. Numbers may be cells or page numbers, and "(a)" or "b." begins an item."""
     text = "".join(text.split())
+    if any(c.isalpha() for c in readable_signs(text)):
+        # The arrow of a vector stands over its letter.
+        text = text.replace("\uf072", "")
     return (
         0 < len(text) <= 3 and text not in ("a", "A", "I") and any(c.isalpha() or _is_sign(c) or c in "()[]+" for c in text)
         and not re.fullmatch(r"\(?\w{1,2}[.):]", text) and not text.endswith(":")
@@ -185,7 +189,9 @@ def _inline_rows(blocks: Sequence[Dict[str, Any]], pieces: Sequence[Line]) -> Li
                     near += [ln for ln in with_words if id(ln) not in taken and not any(ln is r for r in row) and _beside(here, ln)]
                 row += near
                 at += 1
-            if len(row) > 1:
+            # A lone "if" or "and" stands between the parts of a formula.
+            words = re.findall(r"[^\W\d_]{2,}", " ".join(_text(ln) for ln in row if id(ln) not in is_piece))
+            if len(row) > 1 and len(words) > 1:
                 rows.append(row)
                 taken.update(map(id, row))
     kept = []
@@ -346,8 +352,8 @@ def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
     ]
     if not any(_is_sign(char) for line in pieces for char in _text(line)):
         return list(blocks), []
-    # "at" beside "sin(" holds two variables.
-    words = [ln for block in blocks if block.get("type", 0) == 0 for ln in block.get("lines", []) if _text(ln).strip() in ("at", "an")]
+    # "at" beside "sin(" holds two variables, and so does "at dt".
+    words = [ln for block in blocks if block.get("type", 0) == 0 for ln in block.get("lines", []) if _VARIABLES.fullmatch(_text(ln).strip())]
     pieces += [
         line for line in words
         if any(

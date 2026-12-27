@@ -4,7 +4,7 @@ import pymupdf
 import pytest
 
 from exporters.universal_exact_exporter import _without_formula_lines, export_exact_pdf_copy
-from extractors.formulas import readable_signs, split_formulas, with_readable_signs
+from extractors.formulas import _is_loose_sign, readable_signs, split_formulas, with_readable_signs
 from extractors.index_pages import read_index_page
 from ocr.hybrid_page_router import extract_digital_page_layout
 from ocr.page_paragraphs import page_text_in_paragraphs
@@ -235,9 +235,19 @@ def test_an_equation_with_small_figures_stays():
 
 
 def test_a_variable_that_looks_like_a_word_stays_in_its_function():
-    rows = [(72, 100, "f"), (82, 100, "\uf03d"), (94, 100, "sin("), (119, 100, "at"), (133, 100, ")"), (72, 200, "at")]
+    rows = [(72, 100, "f"), (82, 100, "\uf03d"), (94, 100, "sin("), (119, 100, "at dt"), (150, 100, ")"), (72, 200, "at")]
     left, formulas = split_formulas([_block(rows)])
-    assert _words(left) == ["at"] and "at" in formulas[0]["text"]
+    assert _words(left) == ["at"] and "at dt" in formulas[0]["text"]
+
+
+def test_a_lone_word_does_not_draw_a_formula_into_a_sentence():
+    rows = [(72, 100, "y"), (82, 100, "\uf03d"), (94, 100, "x"), (105, 100, "and"), (126, 100, "0"), (136, 100, "\uf0a3"), (148, 100, "x")]
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["and"] and sum(len(f["pieces"]) for f in formulas) == 6
+
+
+def test_the_arrow_of_a_vector_does_not_make_a_sign_too_long():
+    assert _is_loose_sign("e\uf06c\uf068\uf072") and not _is_loose_sign("\uf0b7 a b c")
 
 
 def test_the_next_cell_of_a_table_is_no_part_of_a_sentence():

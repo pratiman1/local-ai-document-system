@@ -1898,7 +1898,13 @@ def _printed_words(page: pymupdf.Page, areas: Sequence[Sequence[float]], formula
     for block in page.get_text("rawdict").get("blocks", []):
         for line in block.get("lines", []):
             is_sign = any(all(abs(a - b) <= 0.6 for a, b in zip(line["bbox"], piece)) for piece in pieces)
-            chars = [c["bbox"] for span in line["spans"] for c in span["chars"] if c["c"].strip()]
+            letters = [c for span in line["spans"] for c in span["chars"] if c["c"].strip()]
+            chars = [c["bbox"] for c in letters]
+            if not is_sign and len(chars) > 1 and letters[-1]["c"] in "|([{":
+                # The first sign of a formula may hang on the word before it.
+                x1, y0, y1 = chars[-1][2], chars[-1][1], chars[-1][3]
+                if any(p[1] < y1 and p[3] > y0 and -1.0 <= p[0] - x1 <= 2.0 for p in pieces):
+                    signs.append([chars.pop()])
             (signs if is_sign else words).append(chars)
     signs = [box for line in signs for box in line]
     strips: List[RectTuple] = []
@@ -1910,7 +1916,7 @@ def _printed_words(page: pymupdf.Page, areas: Sequence[Sequence[float]], formula
                 last = None
                 continue
             close = [s for s in signs if s[0] < x1 and s[2] > x0 and s[1] < y1 and s[3] > y0]
-            heights = [y0 + part * (y1 - y0) for part in (0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2)]
+            heights = [y0 + part * (y1 - y0) for part in (0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2, 0.9, 0.1)]
             at = next((h for h in heights if not any(s[1] - 0.3 <= h <= s[3] + 0.3 for s in close)), y)
             inset = min(0.3, 0.2 * (x1 - x0))
             if last is not None and last[2] <= x0 + inset and abs((last[1] + last[3]) / 2.0 - at) < 0.1 and x0 - last[2] < 20.0:
