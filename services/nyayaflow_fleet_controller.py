@@ -515,6 +515,26 @@ def retire_nyayaflow_node3(
     return "destroyed"
 
 
+_SWITCH_ON_LOCK = threading.Lock()
+_BOOT_THREAD_NAME = "nyayaflow-node3-bootstrap"
+
+
+def _ensure_one_node3(current_user: Any, client: DigitalOceanAPIClient, store: NyayaFlowFleetStateStore) -> Dict[str, Any]:
+    """
+    Returns the server this controller already created, else finds or creates one. A new droplet can be
+    missing from DigitalOcean's list for a while, so the stored id is looked up directly first.
+    """
+    known_id = str(store.get_state().get("droplet_id") or "")
+    if known_id:
+        res = client._request("GET", f"/droplets/{known_id}")
+        droplet = (res.get("data") or {}).get("droplet")
+        if res.get("ok") and droplet:
+            return {"droplet": droplet, "created": False}
+        if res.get("status") != 404:
+            raise RuntimeError(f"Could not check NyayaFlow server {known_id} (HTTP {res.get('status')}); not creating another.")
+    return client.ensure_nyayaflow_droplet(current_user=current_user)
+
+
 def handle_admin_nyayaflow_module_toggle(
     *,
     current_user: Any,
@@ -583,12 +603,15 @@ def handle_admin_nyayaflow_module_toggle(
         return {"ok": bool(act_res.get("ok", True)), "action": "power_off", "droplet_id": did, "state": st_now}
 
     # enabled == True: Start existing droplet or create from NYAYAFLOW_NODE3_BLUEPRINT
-    ens = client.ensure_nyayaflow_droplet(current_user=current_user)
-    d_obj = ens["droplet"]
-    did = str(d_obj.get("id") or "")
+    with _SWITCH_ON_LOCK:  # two clicks must not both find nothing and create
+        prev_state = store.get_state()
+        ens = _ensure_one_node3(current_user, client, store)
+        d_obj = ens["droplet"]
+        did = str(d_obj.get("id") or "")
+        if ens.get("created"):
+            store.update_state(droplet_id=did, bootstrapped=0)
     was_created = bool(ens.get("created"))
     cur_status = str(d_obj.get("status") or "new")
-    prev_state = store.get_state()
     already_bootstrapped = bool(int(prev_state.get("bootstrapped") or 0)) and not was_created
 
     if not was_created and cur_status == "off":
@@ -624,7 +647,9 @@ def handle_admin_nyayaflow_module_toggle(
                 record_runtime_incident("nyayaflow_fleet_controller", "bg_bootstrap_node3", bg_exc, severity="error")
 
         if run_bootstrap_async:
-            threading.Thread(target=_bg_boot, name="nyayaflow-node3-bootstrap", daemon=True).start()
+            with _SWITCH_ON_LOCK:  # one setup at a time on the server
+                if not any(t.name == _BOOT_THREAD_NAME and t.is_alive() for t in threading.enumerate()):
+                    threading.Thread(target=_bg_boot, name=_BOOT_THREAD_NAME, daemon=True).start()
         else:
             _bg_boot()
             st_now = store.get_state()
