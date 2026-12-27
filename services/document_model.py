@@ -151,6 +151,8 @@ def _extract_page_images(
     found: List[Dict[str, Any]] = []
     seen_xrefs = set()
     try:
+        if hasattr(page, "get_images") and not page.get_images(full=False):
+            return []
         infos = page.get_image_info(xrefs=True)
     except Exception:
         infos = []

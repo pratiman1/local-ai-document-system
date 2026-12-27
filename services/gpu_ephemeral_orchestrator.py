@@ -42,7 +42,7 @@ import uuid
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from config.languages import SUPPORTED_LANGUAGES
 from services.do_api_client import (
@@ -62,11 +62,11 @@ from services.fleet_code_deployer import (
     resolve_local_git_sha,
 )
 from services.runtime_incident_store import record_runtime_incident
-from translation.book_glossary import load_term_variants
 from services.storage_manager import StorageManager, atomic_write_bytes, resolve_within, sanitize_stem
 from services.tenant_context import TenantJobContext
-from translation.batch_optimizer import TranslationMemoryCache
-from translation.quality_checker import looks_truncated
+
+if TYPE_CHECKING:
+    from translation.batch_optimizer import TranslationMemoryCache
 
 SMALL_JOB_CPU_BYPASS_MAX_PAGES = 2
 MAX_MANIFEST_BYTES = 5 * 1024 * 1024
@@ -488,6 +488,8 @@ def pull_and_verify_worker_handoff(
             staged_by_name[fname] = (sp, f_meta)
 
         # Validate every editable_json before promoting any file
+        from translation.quality_checker import looks_truncated
+
         parsed_editables: Dict[str, Dict[str, Any]] = {}
         truncation_by_lang: Dict[str, List[int]] = {}
         for fname, (sp, f_meta) in staged_by_name.items():
@@ -946,6 +948,9 @@ def run_ephemeral_gpu_translation_job(
         remote_job_dir = f"/tmp/klingua_job_{re.sub(r'[^A-Za-z0-9_-]', '_', ctx.job_id)[:48]}"
 
         # 4. Stage input document, job_spec.json, and human-locked TM seed into `/tmp/klingua_job_<id>/in/`
+        from translation.batch_optimizer import TranslationMemoryCache
+        from translation.book_glossary import load_term_variants
+
         tenant_root = storage_manager.get_tenant_root(ctx)
         tm_db_path = resolve_within(tenant_root, "cache", "translation_memory.db")
         master_tm = TranslationMemoryCache(db_path=tm_db_path)

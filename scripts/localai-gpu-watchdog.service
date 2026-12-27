@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Nice=15
+IOSchedulingClass=idle
 WorkingDirectory=/root/local-ai-document-system/current
 Environment="TZ=Asia/Kolkata"
 Environment="LOCALAI_NODE_ROLE=controller_studio_hub"
