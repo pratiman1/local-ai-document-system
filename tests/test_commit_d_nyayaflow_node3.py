@@ -250,3 +250,33 @@ def test_graceful_4s_offline_banner_when_node3_is_powered_off_or_unreachable(tmp
     assert p_off["ok"] is False
     assert p_off["offline"] is True
     assert "powered off" in p_off["error"]
+
+
+def _switch_off_screen():
+    import streamlit as st
+
+    from services.nyayaflow_toggle_ui import render_switch_off
+
+    st.session_state.setdefault("switched_off", 0)
+
+    def _off() -> None:
+        st.session_state["switched_off"] += 1
+
+    render_switch_off(_off)
+
+
+def test_switch_off_button_changes_nothing_until_confirmed() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_function(_switch_off_screen, default_timeout=60).run()
+    app.button(key="admin_nf_toggle_off").click().run()
+    assert app.session_state["switched_off"] == 0
+    assert "deleted" in app.warning[0].value
+
+    app.button(key="admin_nf_off_cancel").click().run()
+    assert app.session_state["switched_off"] == 0
+    assert not app.warning
+
+    app.button(key="admin_nf_toggle_off").click().run()
+    app.button(key="admin_nf_off_confirm").click().run()
+    assert app.session_state["switched_off"] == 1

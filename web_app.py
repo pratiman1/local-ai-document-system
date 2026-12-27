@@ -332,6 +332,7 @@ from services.reconnect_manager import (
     build_reconnect_watchdog_html,
     build_session_cookie_sync_html,
     extract_resumable_session_token,
+    render_html_iframe,
 )
 from services.system_monitor import (
     check_runtime_dependencies,
@@ -5946,7 +5947,11 @@ def _render_background_conversion_banner(
     if not jobs and not has_durable:
         return
     latest_status = (_conversion_to_show(jobs) or {}).get("status")
-    if latest_status in ("queued", "running", "pausing", "resuming", "stopping") and hasattr(st, "fragment"):
+    if (
+        latest_status in ("queued", "running", "pausing", "resuming", "stopping")
+        and hasattr(st, "fragment")
+        and bg_runner.may_run(current_user.tenant_id, current_user.user_id, "translator")
+    ):
         @st.fragment(run_every="2s")
         def _live_poll_fragment() -> None:
             # A fragment refresh skips the page's own checks.
@@ -7036,8 +7041,7 @@ def _render_word_studio_tab(
                             width="stretch",
                         )
                     elif _pkind == "html":
-                        import streamlit.components.v1 as _st_fv_components
-                        _st_fv_components.html(_preview.get("html", ""), height=560, scrolling=True)
+                        render_html_iframe(st, _preview.get("html", ""), height=560)
                     elif _pkind == "docx":
                         _docx_paras = _preview.get("page_paragraphs") or []
                         _vdir = "rtl" if _bk_lang_top in ("urd", "ara") else "ltr"
@@ -9620,6 +9624,7 @@ def _render_admin_governance_tab(
             handle_admin_nyayaflow_module_toggle as _handle_nf_toggle,
             is_remote_nyayaflow_bridge_active as _is_nf_remote,
         )
+        from services.nyayaflow_toggle_ui import forget_pending_switch_off, render_switch_off
         _nf_storage_root = (load_server_settings().storage_root or (PROJECT_ROOT / "storage"))
         _nf_node3_st = _NfFleetStore(db_path=_nf_storage_root / "nyayaflow_fleet_state.db").get_state()
 
@@ -9661,7 +9666,7 @@ def _render_admin_governance_tab(
                     return "", {}
 
             if nf_on_now:
-                if st.button("🔴 Switch NyayaFlow AI OFF", width="stretch", key="admin_nf_toggle_off"):
+                def _switch_nf_off() -> None:
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, False)
                     _pat_nf, _inf_nf = _resolve_do_pat_and_inf_for_nf()
                     if _pat_nf:
@@ -9680,7 +9685,10 @@ def _render_admin_governance_tab(
                             _rec_nf_off("web_app", "admin_nf_toggle_off", _nf_off_exc, severity="warning")
                     st.warning("NyayaFlow AI switched OFF. Node 3 will be snapshotted and then deleted.")
                     st.rerun()
+
+                render_switch_off(_switch_nf_off)
             else:
+                forget_pending_switch_off()
                 if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, True)
                     _pat_nf, _inf_nf = _resolve_do_pat_and_inf_for_nf()
@@ -11150,8 +11158,7 @@ def _render_predownload_viewer_and_hitl(
             st.info("Spreadsheet has no previewable rows.")
     elif kind == "html":
         try:
-            import streamlit.components.v1 as st_components
-            st_components.html(preview.get("html", ""), height=480, scrolling=True)
+            render_html_iframe(st, preview.get("html", ""), height=480)
         except Exception:
             st.code(preview.get("text_preview", "")[:4000], language="html")
     else:
@@ -11734,12 +11741,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     # Inject singleton browser-side auto-reconnect watchdog (polls /_stcore/health)
     try:
-        import streamlit.components.v1 as _st_rc_components
-        _st_rc_components.html(build_reconnect_watchdog_html(), height=0)
+        render_html_iframe(st, build_reconnect_watchdog_html(), height=1)
         if st.session_state.pop("_clear_session_cookie_once", False):
-            _st_rc_components.html(build_session_cookie_sync_html(action="clear"), height=0)
+            render_html_iframe(st, build_session_cookie_sync_html(action="clear"), height=1)
     except Exception:
-        _st_rc_components = None
+        pass
 
     _req_cookies: Dict[str, Any] = {}
     try:
@@ -11797,9 +11803,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
         if session_token:
             st.session_state.pop("auth_session_token", None)
             st.session_state.pop("_synced_cookie_token", None)
-            if _restored_from_cookie and _st_rc_components is not None:
+            if _restored_from_cookie:
                 try:
-                    _st_rc_components.html(build_session_cookie_sync_html(action="clear"), height=0)
+                    render_html_iframe(st, build_session_cookie_sync_html(action="clear"), height=1)
                 except Exception:
                     pass
         gate_settings = WebServerSettings(
@@ -11824,11 +11830,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 st.toast("✅ Reconnected to server — your session was restored automatically.")
             except Exception:
                 pass
-    if _st_rc_components is not None and st.session_state.get("_synced_cookie_token") != session_token:
+    if st.session_state.get("_synced_cookie_token") != session_token:
         try:
-            _st_rc_components.html(
+            render_html_iframe(
+                st,
                 build_session_cookie_sync_html(action="set", token=session_token),
-                height=0,
+                height=1,
             )
             st.session_state["_synced_cookie_token"] = session_token
         except Exception:
@@ -13303,7 +13310,10 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if active_main_tab in MODULE_KEYS and active_main_tab not in auth_db.modules_for_user(
                     current_user.tenant_id, current_user.user_id
                 ):
-                    st.rerun()
+                    try:
+                        st.rerun(scope="app")
+                    except TypeError:
+                        st.rerun()
                 _dock_live_ids = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
                 render_cross_tab_job_dock(
                     st,
@@ -15417,8 +15427,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     )
                     with st.expander("🎞️ Live Interactive Animated Book Preview", expanded=False):
                         try:
-                            import streamlit.components.v1 as st_components
-                            st_components.html(anim_book.get("html", ""), height=660, scrolling=True)
+                            render_html_iframe(st, anim_book.get("html", ""), height=660)
                         except Exception:
                             st.info("Download the .html file above and open it in any browser for the full 3D animated book.")
                 for lg, fmt_map in last_publish.get("per_language", {}).items():
