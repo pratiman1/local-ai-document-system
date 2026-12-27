@@ -9596,10 +9596,12 @@ def _render_admin_governance_tab(
     with st.container(border=True):
         st.markdown("##### ⚖️ Optional Module Controls — NyayaFlow AI [ON / OFF]")
         nf_cfg = auth_db.get_module_config(NYAYAFLOW_MODULE_KEY, default_enabled=True)
+        from services.fleet_code_deployer import resolve_local_git_sha as _resolve_nf_sha
         from services.nyayaflow_fleet_controller import (
             NyayaFlowFleetStateStore as _NfFleetStore,
             handle_admin_nyayaflow_module_toggle as _handle_nf_toggle,
             is_remote_nyayaflow_bridge_active as _is_nf_remote,
+            sync_code_to_nyayaflow_node3 as _sync_nf_node3,
         )
         from services.nyayaflow_toggle_ui import forget_pending_switch_off, render_switch_off
         _nf_storage_root = (load_server_settings().storage_root or (PROJECT_ROOT / "storage"))
@@ -9618,9 +9620,14 @@ def _render_admin_governance_tab(
                 _n3_pwr = _nf_node3_st.get("power_status") or "not_created"
                 _n3_pub = _nf_node3_st.get("public_ip") or "—"
                 _n3_priv = _nf_node3_st.get("private_ip") or "—"
+                _n1_sha = _resolve_nf_sha(PROJECT_ROOT)
+                _n3_sha = str(_nf_node3_st.get("deployed_sha") or "—").strip()
+                _n3_parity = ""
+                if _n3_pwr == "active":
+                    _n3_parity = f" · Release `{_n3_sha}` " + ("✅ in sync" if _n3_sha == _n1_sha else f"⚠️ Node 1 is `{_n1_sha}`")
                 st.caption(
                     f"🖥️ **Dedicated NyayaFlow Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1` · Tag `NAYAY`):** "
-                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · Public `{_n3_pub}:8501`"
+                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · Public `{_n3_pub}:8501`{_n3_parity}"
                 )
             st.caption(
                 "Switching NyayaFlow AI OFF powers down Node 3, snapshots it, then deletes it to stop billing (it is "
@@ -9664,6 +9671,22 @@ def _render_admin_governance_tab(
                     st.rerun()
 
                 render_switch_off(_switch_nf_off)
+                if str(_nf_node3_st.get("power_status") or "").strip().lower() == "active":
+                    if st.button("🔄 Sync Latest Code to Node 3", width="stretch", key="admin_nf_sync_code_btn"):
+                        with st.spinner("Syncing latest release to Dedicated NyayaFlow Node 3 over VPC..."):
+                            try:
+                                _sync_res = _sync_nf_node3(
+                                    repo_root=PROJECT_ROOT,
+                                    storage_root=_nf_storage_root,
+                                    force=True,
+                                )
+                            except Exception as _nf_sync_exc:
+                                _sync_res = {"ok": False, "error": sanitize_error_message(_nf_sync_exc)}
+                        if _sync_res.get("ok"):
+                            st.success(f"Synced Node 3 to `{_sync_res.get('git_sha', 'latest')}` and verified health.")
+                            st.rerun()
+                        else:
+                            st.error(str(_sync_res.get("error") or "Node 3 release sync failed."))
             else:
                 forget_pending_switch_off()
                 if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):
