@@ -218,7 +218,30 @@ def test_no_sign_is_erased_with_the_sentence_beside_it():
 
 
 def test_figures_of_an_older_translation_go_and_table_figures_stay():
-    signs = {"y", "=", "x", "1", "2", "5"}
-    text = "7\nपहला अनुच्छेद\n1\n2\ny = x\n12.5\n21\nदूसरा अनुच्छेद"
-    kept = _without_formula_lines(text, signs | {"."}, [{"text": "12.5"}])
+    text = "7\nपहला अनुच्छेद\n1\n2\n\uf03d\n\uf0e6\ny \uf03d x + 1\n12.5\n21\nदूसरा अनुच्छेद"
+    kept = _without_formula_lines(text, ["y = x + 1", "2 . 5"], [{"text": "12.5"}])
     assert kept.split("\n") == ["7", "पहला अनुच्छेद", "12.5", "दूसरा अनुच्छेद"]
+
+
+def test_an_equation_that_is_not_printed_as_a_formula_stays():
+    text = "पहला अनुच्छेद\nx = y + 11\n2x = 1 + y\nदूसरा अनुच्छेद"
+    kept = _without_formula_lines(text, ["y = x + 1", "2 x = 1 + y"], [{"text": "(3) 2x = 1 + y"}])
+    assert kept == text
+
+
+def test_an_equation_with_small_figures_stays():
+    text = "पहला अनुच्छेद\nH2O + H2O = H3O+ (aq)\nदूसरा अनुच्छेद"
+    assert _without_formula_lines(text, ["2 H 2 O + H 3 O + a q = O"], [{"text": "H₂O + H₂O = H₃O⁺ (aq)"}]) == text
+
+
+def test_a_variable_that_looks_like_a_word_stays_in_its_function():
+    rows = [(72, 100, "f"), (82, 100, "\uf03d"), (94, 100, "sin("), (119, 100, "at"), (133, 100, ")"), (72, 200, "at")]
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["at"] and "at" in formulas[0]["text"]
+
+
+def test_the_next_cell_of_a_table_is_no_part_of_a_sentence():
+    rows = [(72, 100, "Bond energy"), (147, 100, "x \uf03d 2"), (72, 130, "Unit cost"), (127, 130, "153"), (72, 200, "y"), (82, 200, "\uf03d"), (94, 200, "x")]
+    left, _ = split_formulas([_block(rows)])
+    texts = [t for b in left for t in ("".join(s["text"] for s in ln["spans"]) for ln in b["lines"])]
+    assert "Bond energy" in texts and "Unit cost" in texts

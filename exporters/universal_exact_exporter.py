@@ -67,7 +67,7 @@ from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
 from exporters.shared_glyphs import without_letter_shapes
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, table_differs
-from extractors.formulas import readable_signs, words_of
+from extractors.formulas import signs_only, words_of
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -1688,20 +1688,25 @@ def _prepare_wp1_flow_paragraphs(raw_page_txt: str, *, is_toc_page: bool, has_ru
     return out_paras, folio_label
 
 
-def _without_formula_lines(text: str, signs_of_page: set, regions: Sequence[Dict[str, Any]]) -> str:
+def _without_formula_lines(text: str, formulas: Sequence[str], regions: Sequence[Dict[str, Any]]) -> str:
     """A translation from before formulas were left out holds their signs as lines of their own, which stand there already."""
-    in_text = {" ".join(line.split()) for region in regions for line in str(region.get("text") or "").splitlines()}
-    letters = set("".join(signs_of_page)) | {" "}
+    in_text = {signs_only(line) for region in regions for line in str(region.get("text") or "").splitlines()}
+    all_text = [signs_only(str(region.get("text") or "")) for region in regions]
+    printed = [Counter(signs_only(formula)) for formula in formulas]
+    known = set().union(*printed)
     lines = text.split("\n")
     filled = [i for i, line in enumerate(lines) if line.strip()]
-    kept = []
-    for i, line in enumerate(lines):
-        plain = " ".join(readable_signs(line).split())
-        page_number = plain.isdigit() and i in (filled[0], filled[-1])
-        formula = plain and not page_number and plain not in in_text and not words_of(plain) and set(plain) <= letters
-        if not formula:
-            kept.append(line)
-    return "\n".join(kept).strip()
+
+    def is_printed(i: int, line: str) -> bool:
+        signs = signs_only(line)
+        if not line.strip() or words_of(line) or (line.strip().isdigit() and i in (filled[0], filled[-1])):
+            return False
+        if len(signs) <= 3:
+            return signs not in in_text and set(signs) <= known
+        # A whole equation goes only when it stands in one formula and in no text of the page.
+        return any(not Counter(signs) - formula for formula in printed) and not any(signs in part for part in all_text)
+
+    return "\n".join(line for i, line in enumerate(lines) if not is_printed(i, line)).strip()
 
 
 def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_page: Dict[int, str]) -> None:
@@ -1711,11 +1716,9 @@ def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_pa
     """
     for layout in page_layouts:
         number = int(layout.get("page_number", 1))
-        signs_of_page = {
-            sign for g in layout.get("graphics", []) if g.get("kind") == "formula" for sign in str(g.get("text") or "").split()
-        }
-        if signs_of_page and number in text_by_page:
-            text_by_page[number] = _without_formula_lines(text_by_page[number], signs_of_page, layout.get("text_regions", []))
+        formulas = [str(g["text"]) for g in layout.get("graphics", []) if g.get("kind") == "formula" and g.get("text")]
+        if formulas and number in text_by_page:
+            text_by_page[number] = _without_formula_lines(text_by_page[number], formulas, layout.get("text_regions", []))
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for reg in layout.get("text_regions", []):
             part = re.match(r"(.+_t\d+)_\d+$", str(reg.get("region_id", "")))

@@ -15,6 +15,7 @@ line, unless they are built higher than a line, such as a fraction.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Dict, List, Sequence, Tuple
 
 from extractors.table_cells import ROW_CELLS, TABLE_PLACE, split_table_rows
@@ -57,6 +58,12 @@ def readable_signs(text: str) -> str:
         # A bullet has the code of a letter.
         return text
     return _PRIVATE.sub(lambda m: _SYMBOL_CODES.get(ord(m.group()) - 0xF000, m.group()), text)
+
+
+def signs_only(text: str) -> str:
+    """The signs of a text for a comparison: "H₂O" as "H2O", codes of the Symbol font as signs, no spaces or brackets."""
+    text = _PRIVATE.sub(lambda m: _SYMBOL_CODES.get(ord(m.group()) - 0xF000, ""), text)
+    return re.sub(r"[\s()\[\]{}]", "", unicodedata.normalize("NFKC", text)).replace("-", "−").replace("–", "−")
 
 
 _RAISED = str.maketrans("0123456789+-−=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿ")
@@ -146,9 +153,9 @@ def _baseline(line: Line) -> float:
 
 
 def _beside(a: Line, b: Line) -> bool:
-    """On one printed line, with no more than a wide space between."""
+    """On one printed line, with no more than the space between two words."""
     size = max(_size(a), _size(b), 6.0)
-    if max(a["bbox"][0], b["bbox"][0]) - min(a["bbox"][2], b["bbox"][2]) > 1.2 * size:
+    if max(a["bbox"][0], b["bbox"][0]) - min(a["bbox"][2], b["bbox"][2]) > 0.7 * size:
         return False
     if abs(_baseline(a) - _baseline(b)) <= 0.12 * size:
         return True
@@ -210,7 +217,8 @@ def _inline_rows(blocks: Sequence[Dict[str, Any]], pieces: Sequence[Line]) -> Li
                 ]  # fmt: skip
                 at += 1
             rest = [ln for ln in rest if not any(ln is p for p in part)]
-            if len(part) > 1:
+            # A number by itself may be the next cell of a table.
+            if any(re.search(r"[^\W\d_]", _text(ln)) or any(map(_is_sign, _text(ln))) for ln in part if id(ln) in is_piece):
                 kept.append(part)
     return kept
 
@@ -338,6 +346,16 @@ def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
     ]
     if not any(_is_sign(char) for line in pieces for char in _text(line)):
         return list(blocks), []
+    # "at" beside "sin(" holds two variables.
+    words = [ln for block in blocks if block.get("type", 0) == 0 for ln in block.get("lines", []) if _text(ln).strip() in ("at", "an")]
+    pieces += [
+        line for line in words
+        if any(
+            _near(_box(line), _box(piece), 0.6 * _size(line), 0.0)
+            and re.search(rf"[()\[\]\uf0e6-\uf0fe]|(?:{'|'.join(_FUNCTIONS)})$", _text(piece).strip())
+            for piece in pieces
+        )
+    ]  # fmt: skip
     # The number of an item stands to the left of all signs on its line.
     pieces = [
         line for line in pieces
