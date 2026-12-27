@@ -194,6 +194,7 @@ def bootstrap_and_deploy_nyayaflow_node3(
     ssh_key_path: str = DEFAULT_FLEET_SSH_KEY,
     known_hosts_path: str = DEFAULT_NODE3_KNOWN_HOSTS,
     inference_secrets: Optional[Dict[str, str]] = None,
+    droplet: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Waits for Dedicated Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1`) to become active & SSH-reachable,
@@ -202,7 +203,9 @@ def bootstrap_and_deploy_nyayaflow_node3(
     verifies HTTP 200 on `:8501` and loopback `:8502/api/health`.
     """
     store = state_store or NyayaFlowFleetStateStore(db_path=Path(storage_root) / "nyayaflow_fleet_state.db")
-    ens = do_client.ensure_nyayaflow_droplet(current_user=current_user)
+    # A caller that just ensured the droplet passes it in: DigitalOcean may not list a new one yet,
+    # so looking it up again can create a second server.
+    ens = {"droplet": droplet} if droplet else do_client.ensure_nyayaflow_droplet(current_user=current_user)
     d_obj = ens["droplet"]
     droplet_id = str(d_obj.get("id") or "")
     if not droplet_id:
@@ -614,6 +617,7 @@ def handle_admin_nyayaflow_module_toggle(
                     do_client=client,
                     state_store=store,
                     inference_secrets=inference_secrets,
+                    droplet={**d_obj, "status": cur_status},
                 )
             except Exception as bg_exc:
                 record_runtime_incident("nyayaflow_fleet_controller", "bg_bootstrap_node3", bg_exc, severity="error")
