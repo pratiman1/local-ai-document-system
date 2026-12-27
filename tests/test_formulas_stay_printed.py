@@ -119,3 +119,33 @@ def test_an_older_translation_does_not_print_the_formula_twice():
     result = export_exact_pdf_copy(data, translated_pages=pages, source_lang="eng", target_lang="hin")
     drawn = "\n".join(result["translated_regions"].values())
     assert "अनुच्छेद" in drawn and "sin" not in drawn and "g ( x )" not in drawn
+
+
+def test_a_real_table_with_a_few_equations_stays_a_table():
+    rows = [
+        ("Bond", "Bonds broken", "Bond", "Bonds formed"), ("C-H (4)", "4 × 413", "C = O (4)", "4 × 799"),
+        ("O = O (2.5)", "2.5 × 494", "O-H (6)", "6 × 463"), ("Hydrogen", "1652 joules", "Oxygen", "3196 joules"),
+        ("Total energy", "2887 joules", "Total energy", "5974 joules"),
+    ]  # fmt: skip
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    for y, row in zip(range(100, 200, 16), rows):
+        for x, cell in zip((72, 190, 310, 430), row):
+            page.insert_text((x, y), cell, fontsize=10)
+    layout = extract_digital_page_layout(page, 1)
+    assert not [g for g in layout["graphics"] if g["kind"] == "formula"]
+    assert sum("table_row" in r for r in layout["text_regions"]) == 20
+
+
+def test_a_sentence_with_an_equation_goes_to_the_ai():
+    page = pymupdf.open().new_page(width=612, height=792)
+    page.insert_text((72, 100), "The roots of this are x = 4 + i. The general solution is", fontsize=11)
+    page.insert_text((72, 200), "Note that x = 1/2 ± 3", fontsize=11)
+    layout = extract_digital_page_layout(page, 1)
+    assert [r["text"][:8] for r in layout["text_regions"]] == ["The root", "Note tha"]
+
+
+def test_numerators_and_loose_signs_belong_to_the_formula():
+    rows = [(100, 300, "y"), (110, 300, "\uf03d"), (122, 300, "3x"), (122, 288, "1"), (124, 311, "s"), (300, 420, "n"), (72, 500, "b.")]
+    left, formulas = split_formulas([_block(rows)])
+    assert _words(left) == ["b."] and len(formulas) == 2

@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Sequence, Tuple
 
+from extractors.table_cells import ROW_CELLS, TABLE_PLACE, split_table_rows
+
 Line = Dict[str, Any]
 Box = Tuple[float, float, float, float]
 
@@ -22,7 +24,10 @@ _FUNCTIONS = {
     "sin", "cos", "tan", "cot", "sec", "csc", "cosec", "sinh", "cosh", "tanh", "coth", "sech", "csch", "arcsin", "arccos",
     "arctan", "log", "exp", "lim", "max", "min", "sup", "inf", "det", "dim", "ker", "arg", "mod", "gcd", "div", "curl", "grad",
 }  # fmt: skip
-_SHORT_WORDS = {"a", "an", "as", "at", "be", "by", "do", "he", "is", "it", "no", "of", "on", "or", "so", "to", "us", "we"}
+# Not the symbols of elements, such as "He" and "No".
+_SHORT_WORDS = {
+    "an", "as", "at", "be", "by", "do", "he", "is", "it", "no", "of", "on", "or", "so", "to", "us", "we", "If", "Is", "It", "So", "We",
+}  # fmt: skip
 _MOST_SIGNS_OF_A_PIECE = 60
 # Codes of the Symbol font in the private area of Unicode that stand for mathematical signs. Bullets are not listed.
 _SYMBOL_CODES = {
@@ -91,11 +96,25 @@ def _is_sign(char: str) -> bool:
     return char in _SIGNS or code in _BRACKET_CODES or _SYMBOL_CODES.get(code, " ") in _SIGNS | {"+", "−"}
 
 
+def words_of(text: str) -> List[str]:
+    """The words of three or more letters, without the names of functions."""
+    words = re.findall(r"[^\W\d_]{3,}", _PRIVATE.sub(" ", text))
+    return [w for w in words if w.lower() not in _FUNCTIONS]
+
+
 def _is_piece(text: str) -> bool:
-    words = re.findall(r"[^\W\d_]+", _PRIVATE.sub(" ", text))
-    if any(len(w) >= 3 and w.lower() not in _FUNCTIONS for w in words) or sum(w in _SHORT_WORDS - {"a"} for w in words):
+    if words_of(text) or any(w in _SHORT_WORDS for w in re.findall(r"[^\W\d_]{2,}", text)):
         return False
     return 0 < len("".join(text.split())) <= _MOST_SIGNS_OF_A_PIECE
+
+
+def _is_loose_sign(text: str) -> bool:
+    """A variable or a sign by itself. Numbers may be cells or page numbers, and "(a)" or "b." begins an item."""
+    text = "".join(text.split())
+    return (
+        0 < len(text) <= 3 and text not in ("a", "A", "I") and any(c.isalpha() or _is_sign(c) or c in "()[]+" for c in text)
+        and not re.fullmatch(r"\(?\w{1,2}[.):]", text)
+    )  # fmt: skip
 
 
 def _box(line: Line) -> Box:
@@ -139,8 +158,38 @@ def _is_formula(group: Sequence[Line]) -> bool:
         return "=" in joined and letters > 0 and len(re.findall(r"[-+−×÷/^=(]", joined)) >= 2
     if any(ord(c) - 0xF000 in _BRACKET_CODES for text in texts for c in text):
         return letters + figures >= 1
+    greek = sum(any(0x41 <= ord(c) - 0xF000 <= 0x7A for c in text) for text in texts)
+    if greek and len(group) >= 3 and letters >= 2:
+        signs += greek
     # In a table a few cells may hold a sign, in a formula many pieces do.
     return signs >= max(1, 0.12 * len(group)) and letters >= 1
+
+
+def _around(lines: Sequence[Line]) -> Box:
+    boxes = [_box(line) for line in lines]
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
+def _grown(box: Box, down: float) -> Box:
+    return box[0], box[1] - down, box[2], box[3] + down
+
+
+def _holds(box: Sequence[float], inner: Sequence[float]) -> bool:
+    x, y = (inner[0] + inner[2]) / 2.0, (inner[1] + inner[3]) / 2.0
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _tables_of_words(blocks: Sequence[Dict[str, Any]], formulas: Sequence[Box]) -> List[Box]:
+    """The tables of which most cells are no part of a formula, such as one of chemical bonds with a few equations."""
+    cells: Dict[Any, List[Box]] = {}
+    for block in split_table_rows(blocks):
+        if block.get(ROW_CELLS, 0) >= 2:
+            cells.setdefault(tuple(block[TABLE_PLACE]), []).append(_around(block["lines"]))
+    return [
+        (min(b[0] for b in table), min(b[1] for b in table), max(b[2] for b in table), max(b[3] for b in table))
+        for table in cells.values()
+        if sum(any(_holds(formula, cell) for formula in formulas) for cell in table) < 0.5 * len(table)
+    ]
 
 
 def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -156,19 +205,36 @@ def split_formulas(blocks: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
         return list(blocks), []
     groups = _groups(pieces)
     found = [group for group in groups if _is_formula(group)]
-    for group in groups:
+    if not found:
+        return list(blocks), []
+    rest = [group for group in groups if not any(group is f for f in found)]
+    for group in rest:
         # The left side of an equation may stand farther away, such as "y =".
-        if not any(group is f for f in found) and any(_is_sign(char) for line in group for char in _text(line)):
+        if any(_is_sign(char) for line in group for char in _text(line)):
             beside = (f for f in found if any(_near(_box(a), _box(b), 5.0 * _size(a), -3.0) for a in group for b in f))
-            next(beside, []).extend(group)
+            home = next(beside, None)
+            if home is not None:
+                home.extend(group)
+                group.clear()
+    tables = _tables_of_words(blocks, [_around(group) for group in found])
+    found = [group for group in found if not any(_holds(table, _around(group)) for table in tables)]
+    for line in [line for group in rest for line in group]:
+        # Numerators, exponents and limits stand a little apart, and a page with formulas has loose signs elsewhere.
+        box, size = _box(line), _size(line)
+        if any(_holds(table, box) for table in tables):
+            continue
+        home = next((f for f in found if _holds(_grown(_around(f), 0.8 * size), box)), None)
+        if home is not None:
+            home.append(line)
+        elif found and _is_loose_sign(_text(line)):
+            found.append([line])
     formulas, taken = [], set()
     for group in found:
         taken.update(map(id, group))
-        boxes = [_box(line) for line in group]
         rows = sorted(group, key=lambda ln: (round(ln["bbox"][1] / 6.0), ln["bbox"][0]))
         formulas.append({
             "kind": "formula",
-            "bbox": [round(edge(b[i] for b in boxes), 2) for i, edge in enumerate((min, min, max, max))],
+            "bbox": [round(edge, 2) for edge in _around(group)],
             "text": readable_signs(" ".join(_text(line).strip() for line in rows)),
         })  # fmt: skip
     if not formulas:

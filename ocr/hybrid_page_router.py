@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
-from extractors.formulas import split_formulas, with_readable_signs
+from extractors.formulas import split_formulas, with_readable_signs, words_of
 from extractors.hidden_text import visible_text
 from extractors.table_cells import CELL_ALIGNMENT, ERASE, ONE_TEXT, ROW_CELLS, TABLE_ROW, TURN, split_table_rows, turn_box, turn_lines
 from ocr.bold_type import mark_bold_spans
@@ -93,6 +93,10 @@ def is_formula_span_or_block(blk: Dict[str, Any]) -> bool:
 
     block_text = " ".join(all_text_parts).strip()
     if not block_text or total_non_space == 0:
+        return False
+
+    # A sentence with an equation in it has to be translated.
+    if len(words_of(block_text)) >= 2:
         return False
 
     # 1. Math font family dominance (>= 35% of non-space characters)
