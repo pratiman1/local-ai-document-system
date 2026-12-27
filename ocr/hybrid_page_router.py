@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import pymupdf
 
 from extractors.hidden_text import visible_text
-from extractors.table_cells import CELL_ALIGNMENT, ROW_CELLS, TABLE_ROW, split_table_rows
+from extractors.table_cells import CELL_ALIGNMENT, ERASE, ONE_TEXT, ROW_CELLS, TABLE_ROW, TURN, split_table_rows, turn_box, turn_lines
 from ocr.bold_type import mark_bold_spans
 from ocr.paragraph_structure import extract_paragraphs, is_mostly_bold
 
@@ -435,7 +435,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     rules = _table_rules(page)
     blocks: List[Tuple[str, Dict[str, Any]]] = []
     for b_no, raw_blk in enumerate(raw_dict.get("blocks", [])):
-        if TABLE_ROW in raw_blk or raw_blk.get("type", 0) != 0 or is_formula_span_or_block(raw_blk):
+        if TABLE_ROW in raw_blk or TURN in raw_blk or raw_blk.get("type", 0) != 0 or is_formula_span_or_block(raw_blk):
             blocks.append((str(b_no), raw_blk))
             continue
         parts = [part for cell in _split_at_table_rules(raw_blk, *rules) for part in _split_side_by_side_cells(cell)]
@@ -483,7 +483,16 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         avg_fs = round(sum(font_sizes) / max(1, len(font_sizes)), 2) if font_sizes else 11.0
         primary_color = colors[0] if colors else (0.0, 0.0, 0.0)
         line_boxes = [ln["bbox"] for ln in lines if any(sp.get("text", "").strip() for sp in ln.get("spans", []))]
-        align = _infer_alignment((bbox[0], bbox[1], bbox[2], bbox[3]), page_w, line_boxes)
+        turn = blk.get(TURN, 0)
+        reading_box, reading_w = bbox, page_w
+        if turn:
+            # Paragraphs and alignment are those of the page turned until this text reads from left to right.
+            lines = turn_lines(lines, turn)
+            line_boxes = [ln["bbox"] for ln in lines if any(sp.get("text", "").strip() for sp in ln.get("spans", []))]
+            reading_box = turn_box(bbox, turn)
+            reading_w = page_h if turn in (90, 270) else page_w
+            reading_box = [round(float(v), 2) for v in turn_box(bbox, turn, page_w, page_h)]
+        align = _infer_alignment(tuple(reading_box), reading_w, line_boxes)
 
         # Paragraph-aware structure: unwrap visual line wraps, keep first-line indents & spacing
         try:
@@ -491,6 +500,10 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
         except Exception:
             paragraphs = []
         region_text = block_text
+        if paragraphs and blk.get(ONE_TEXT):
+            joined = " ".join(str(p.get("text") or "") for p in paragraphs)
+            paragraphs = [{**paragraphs[0], "text": joined, "first_line_indent_pt": 0.0, "first_line_indent_em": 0.0,
+                           "line_count": len(line_boxes), "alignment": "left", "list_marker": "", "is_heading": False}]
         if paragraphs:
             for _p in paragraphs:
                 _p["text"] = re.sub(r"(^|\n)([•●▪◦■◆–—\-])\s*\n\s*", r"\1\2 ", str(_p.get("text") or ""))
@@ -526,9 +539,14 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
             "line_count": len(line_boxes),
             # Rows with one cell are handled like any other paragraph.
             **({TABLE_ROW: blk[TABLE_ROW], "alignment": blk[CELL_ALIGNMENT]} if blk.get(ROW_CELLS, 0) >= 2 else {}),
+            **({ERASE: [[round(float(v), 2) for v in b] for b in blk[ERASE]]} if blk.get(ERASE) else {}),
+            # `reading_box` places it among the other text of its direction.
+            **({TURN: turn, "reading_box": list(turn_box(bbox, turn))} if turn else {}),
         })
 
-    _align_single_lines_with_peers(text_regions)
+    _align_single_lines_with_peers([r for r in text_regions if TURN not in r])
+    for region in text_regions:
+        region.pop("line_count", None) if TURN in region else None
 
     # Step 4 (Bullet-Block Integrity): merge detached bullet-only glyphs (`•`, `●`, `▪`, `–`, `-`)
     # with the immediately adjacent text block on the same baseline so bullets NEVER detach!
@@ -588,7 +606,7 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
 
 def _page_cache_key(page: pymupdf.Page, page_number: int, ocr_quality: str) -> str:
     h = hashlib.sha256()
-    h.update(f"v=4|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
+    h.update(f"v=5|p={page_number}|q={ocr_quality}|w={page.rect.width:.2f}|h={page.rect.height:.2f}|".encode("utf-8"))
     h.update((page.get_text("text") or "").encode("utf-8", errors="ignore"))
     try:
         h.update(str(len(page.get_images(full=True))).encode("ascii"))

@@ -144,6 +144,11 @@ def split_text_by_region_size(paragraphs: Sequence[str], region_sources: Sequenc
     return align_text(paragraphs, region_sources)[0]
 
 
+def _box(region: Region) -> Sequence[float]:
+    """Where the region stands, read in the direction of its own text."""
+    return region.get("reading_box") or region["bbox"]
+
+
 def _reading_order(regions: Sequence[Region]) -> List[Region]:
     """The order in which the text of a page is put together for translation (see extractors.block_preparer)."""
     rows: Dict[int, List[Region]] = {}
@@ -151,14 +156,14 @@ def _reading_order(regions: Sequence[Region]) -> List[Region]:
         if TABLE_ROW in region:
             rows.setdefault(region[TABLE_ROW], []).append(region)
     place = {
-        row: (min(r["bbox"][1] for r in cells), min(r["bbox"][0] for r in cells)) for row, cells in rows.items()
+        row: (min(_box(r)[1] for r in cells), min(_box(r)[0] for r in cells)) for row, cells in rows.items()
     }
 
     def key(region: Region) -> Tuple[float, ...]:
         if TABLE_ROW in region:
             top, left = place[region[TABLE_ROW]]
-            return (round(top / 15.0), left, region[TABLE_ROW], region["bbox"][0])
-        return (round(region["bbox"][1] / 15.0), region["bbox"][0], 0, 0)
+            return (round(top / 15.0), left, region[TABLE_ROW], _box(region)[0])
+        return (round(_box(region)[1] / 15.0), _box(region)[0], 0, 0)
 
     return sorted(regions, key=key)
 
@@ -316,7 +321,7 @@ def table_differs(page_text: str, regions: Sequence[Region]) -> bool:
     be printed beside the wrong figures. `regions` are all text regions of the page.
     """
     rows: Dict[int, List[Region]] = {}
-    for cell in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], r["bbox"][0])):
+    for cell in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], _box(r)[0])):
         rows.setdefault(cell[TABLE_ROW], []).append(cell)
     text_rows = [_cells_of(ln) for ln in page_text.splitlines() if _is_row(ln) and not _is_table_rule(ln)]
     if not rows:

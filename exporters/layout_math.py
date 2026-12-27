@@ -32,6 +32,7 @@ import pymupdf
 
 from exporters.hyphenation import with_break_points
 from exporters.shared_glyphs import place_svg_with_shared_letters
+from extractors.table_cells import turn_box
 
 _SCRIPT_FONT_CACHE: Dict[str, Optional[str]] = {}
 
@@ -2144,6 +2145,52 @@ def _with_even_type(
     return regions, texts
 
 
+def _draw_turned_regions(
+    page: pymupdf.Page,
+    turn: int,
+    regions: Sequence[Dict[str, Any]],
+    obstacles: Sequence[Dict[str, Any]],
+    texts: Dict[str, str],
+    *,
+    page_number: int,
+    target_lang: str,
+    delta: float,
+    s_min: float,
+) -> Dict[str, Any]:
+    """
+    Draws the regions of one direction on an empty page that is turned so that they read from left to right, with
+    all the fitting of ordinary text, and lays that page over `page`.
+    """
+    width, height = page.cropbox.width, page.cropbox.height
+    sheet_w, sheet_h = (height, width) if turn in (90, 270) else (width, height)
+
+    def turned(item: Dict[str, Any]) -> Dict[str, Any]:
+        return {**item, "bbox": list(turn_box(item["bbox"], turn, width, height))}
+
+    layout = {
+        "text_regions": [{k: v for k, v in turned(r).items() if k not in ("turn", "reading_box", "erase")} for r in regions],
+        "graphics": [turned(g) for g in obstacles if g.get("bbox")],
+    }
+    with pymupdf.open() as sheet:
+        sheet.new_page(width=sheet_w, height=sheet_h)
+        result = _reconstruct_pages_on_doc(
+            sheet,
+            {page_number: layout},
+            texts,
+            page_number_offset=page_number - 1,
+            target_lang=target_lang,
+            delta=delta,
+            s_min=s_min,
+        )
+        if sheet[0].get_contents():
+            # `show_pdf_page` takes its place in the unturned page, as the text of the source does.
+            page.show_pdf_page(pymupdf.Rect(0, 0, width, height), sheet, 0, rotate=turn)
+    for warning in result["overflow_warnings"]:
+        if "bbox" in warning:
+            warning["bbox"] = [round(v, 2) for v in turn_box(warning["bbox"], 360 - turn, sheet_w, sheet_h)]
+    return result
+
+
 def _reconstruct_pages_on_doc(
     doc: Any,
     layout_by_page: Dict[int, Dict[str, Any]],
@@ -2216,6 +2263,9 @@ def _reconstruct_pages_on_doc(
             and not str(translated_texts_by_region.get(str(r.get("region_id", "")), r.get("text", "")) or "").strip()
         ] + [obs["bbox"] for obs in obstacles if obs.get("kind") == "formula"]
         extra_redact_bboxes = list(pl.get("wp1_redact_bboxes") or [])
+        for reg in ordered_regions:
+            if str(translated_texts_by_region.get(str(reg.get("region_id", "")), "") or "").strip():
+                extra_redact_bboxes.extend(reg.get("erase") or [])
         for eb in extra_redact_bboxes:
             try:
                 page.add_redact_annot(pymupdf.Rect(*_as_rect(eb)), fill=False)
@@ -2368,6 +2418,32 @@ def _reconstruct_pages_on_doc(
                     cont_bot = round(page_h * 0.91, 2)
                     cur_rect = pymupdf.Rect(col_x0, cont_top, col_x1, cont_bot)
             continue
+
+        # Sideways and upside-down text is set on a page turned until it reads from left to right.
+        turned = [r for r in ordered_regions if r.get("turn")]
+        if turned:
+            ordered_regions = [r for r in ordered_regions if not r.get("turn")]
+            for turn in sorted({r["turn"] for r in turned}):
+                part = _draw_turned_regions(
+                    page,
+                    turn,
+                    [r for r in turned if r["turn"] == turn],
+                    obstacles,
+                    translated_texts_by_region,
+                    page_number=p_num,
+                    target_lang=target_lang,
+                    delta=delta,
+                    s_min=s_min,
+                )
+                all_placed_lines.extend(part["placed_lines"])
+                overflow_warnings.extend(part["overflow_warnings"])
+                very_small_type_pages.update(part["very_small_type_pages"])
+                for tier, count in part["fit_tiers_used"].items():
+                    fit_tiers_used[tier] = fit_tiers_used.get(tier, 0) + count
+                total_overlap_area += part["total_overlap_area"]
+                total_collisions += part["total_collisions"]
+                paragraph_mode_regions += part["paragraph_mode_regions"]
+                printed_sizes.extend(part["printed_sizes"])
 
         # Pass 2: Deterministic obstacle-aware fitting & rendering
         _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))

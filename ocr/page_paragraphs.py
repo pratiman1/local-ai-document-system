@@ -35,7 +35,8 @@ def _header_first(regions: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     order = list(regions)
     for edge, sign in ((1, 1.0), (3, -1.0)):
         outermost = min(order, key=lambda r: sign * r["bbox"][edge], default=None)
-        if outermost is None or TABLE_ROW in outermost:
+        # Text printed sideways is no running header, although it may reach higher or lower than all other text.
+        if outermost is None or TABLE_ROW in outermost or outermost.get("turn") in (90, 270):
             continue
         top, bottom = outermost["bbox"][1], outermost["bbox"][3]
         # The page number may stand beside the header, as a region of its own.
