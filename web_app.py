@@ -9601,6 +9601,7 @@ def _render_admin_governance_tab(
             handle_admin_nyayaflow_module_toggle as _handle_nf_toggle,
             is_remote_nyayaflow_bridge_active as _is_nf_remote,
         )
+        from services.nyayaflow_toggle_ui import forget_pending_switch_off, render_switch_off
         _nf_storage_root = (load_server_settings().storage_root or (PROJECT_ROOT / "storage"))
         _nf_node3_st = _NfFleetStore(db_path=_nf_storage_root / "nyayaflow_fleet_state.db").get_state()
 
@@ -9642,7 +9643,7 @@ def _render_admin_governance_tab(
                     return "", {}
 
             if nf_on_now:
-                if st.button("🔴 Switch NyayaFlow AI OFF", width="stretch", key="admin_nf_toggle_off"):
+                def _switch_nf_off() -> None:
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, False)
                     _pat_nf, _inf_nf = _resolve_do_pat_and_inf_for_nf()
                     if _pat_nf:
@@ -9661,7 +9662,10 @@ def _render_admin_governance_tab(
                             _rec_nf_off("web_app", "admin_nf_toggle_off", _nf_off_exc, severity="warning")
                     st.warning("NyayaFlow AI switched OFF. Node 3 will be snapshotted and then deleted.")
                     st.rerun()
+
+                render_switch_off(_switch_nf_off)
             else:
+                forget_pending_switch_off()
                 if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):
                     set_module_enabled(auth_db, current_user, NYAYAFLOW_MODULE_KEY, True)
                     _pat_nf, _inf_nf = _resolve_do_pat_and_inf_for_nf()
