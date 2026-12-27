@@ -245,9 +245,10 @@ def launch_studio_ai_background_job(
                 transport_fn=transport_fn,
             )
             work_bundle["step_aligned_to_input"] = True
-            for pg in work_bundle.get("pages", []):
-                pg["approved"] = True
-            detail = f"Aligned ({fres['alignment_applied']}), formatted & approved all {fres['total_pages']} page(s)."
+            detail = (
+                f"Aligned ({fres['alignment_applied']}) and formatted all {fres['total_pages']} page(s). "
+                "Approvals were not changed."
+            )
         elif clean_action == "humanize":
             _emit(0.02, f"Human-grade literary polish across {total_pages} page(s)...", 1, 1, 0)
             hres = humanize_literary_entire_book(
