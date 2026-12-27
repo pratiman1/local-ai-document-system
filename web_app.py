@@ -13244,6 +13244,26 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ):
                 st.session_state.pop(_rk, None)
 
+        def _send_job_to_nyayaflow(job: Dict[str, Any]) -> bool:
+            _ck = job.get("checkpoint_data") or {}
+            _path = str(job.get("final_output_path") or _ck.get("final_output_path") or "")
+            if not _path:
+                st.warning("There is no saved final document for this job yet. Generate it first.")
+                return False
+            try:
+                from nyayaflow.pending_import import queue_saved_file
+
+                queue_saved_file(
+                    st.session_state,
+                    _path,
+                    ctx=auth_db.mint_verified_context_for_session(session_token),
+                    storage_manager=storage_manager,
+                )
+            except Exception as exc:
+                st.error(f"Could not send to NyayaFlow: {sanitize_error_message(exc)}")
+                return False
+            return True
+
         render_guided_outcome_workspace(
             st,
             job_record=_focus_job,
@@ -13261,6 +13281,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             on_generate_final_artifacts=_generate_and_save_final_outcome,
             on_open_in_studio=_hydrate_job_into_studio,
             on_start_new_translation=_reset_active_translation_workspace,
+            on_send_to_nyayaflow=_send_job_to_nyayaflow,
             on_resume_worker=_dock_resume_worker,
             on_resume_paused_job=_dock_resume_paused,
             on_pause_job=_dock_pause_job,
@@ -13371,6 +13392,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     if nyayaflow_enabled and "nyayaflow" in valid_tab_keys:
         if active_main_tab == "nyayaflow":
+            from nyayaflow.pending_import import render_pending_import
+
+            _render_with_error_boundary(
+                "nyayaflow_import",
+                lambda: render_pending_import(
+                    current_user=current_user,
+                    storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                    auth_db=auth_db,
+                ),
+            )
             from services.nyayaflow_fleet_controller import (
                 is_remote_nyayaflow_bridge_active as _is_nf_tab_rem,
                 probe_remote_nyayaflow_status as _probe_nf_tab,
@@ -14602,13 +14633,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 try:
                     from nyayaflow.ui import render_send_to_nyayaflow_widget
 
-                    render_send_to_nyayaflow_widget(
-                        multi_bundle=multi_bundle,
-                        storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
-                        tenant_id=current_user.tenant_id,
-                        user_id=current_user.user_id,
-                        active_lang=avail_langs[0],
-                    )
+                    if nyayaflow_enabled:
+                        render_send_to_nyayaflow_widget(
+                            multi_bundle=multi_bundle,
+                            storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.user_id,
+                            active_lang=avail_langs[0],
+                        )
                 except Exception:
                     pass
                 # Immediate 1-click download of Exact Same-Format Converted Copy (all pictures & layout preserved)
@@ -16102,13 +16134,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             "⚖️ Send to NyayaFlow Case",
                             key=f"nyaya_{_row_key_base}",
                         ):
-                            st.session_state["nyayaflow_pending_import_path"] = fpath_str
-                            request_tab_navigation(
-                                st.session_state,
-                                "nyayaflow",
-                                notice=f"⚖️ Selected `{fpath.name}` for NyayaFlow Case ingestion.",
-                            )
-                            st.rerun()
+                            try:
+                                from nyayaflow.pending_import import queue_saved_file
+
+                                queue_saved_file(
+                                    st.session_state, fpath_str, ctx=ctx_books, storage_manager=storage_manager
+                                )
+                            except Exception as _nf_send_exc:
+                                st.error(f"Could not send to NyayaFlow: {sanitize_error_message(_nf_send_exc)}")
+                            else:
+                                request_tab_navigation(
+                                    st.session_state,
+                                    "nyayaflow",
+                                    notice=f"⚖️ Choose the case for `{fpath.name}` below.",
+                                )
+                                st.rerun()
 
                     # Inline Pre-Download Viewer works deterministically in BOTH Shelf/Tree AND Flat views!
                     _render_inline_book_preview(fpath, _bname, rel_label, dl_fmt, _view_tag)
