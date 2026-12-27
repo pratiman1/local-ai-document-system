@@ -1,0 +1,1285 @@
+code,section,legacy_code,legacy_section,subject
+BNS,1(1),IPC,1,"Short title, commencement and application."
+BNS,1(2),IPC,,Commencement.
+BNS,1(3),IPC,2,Punishment of offences committed within India.
+BNS,1(4),IPC,3,"Punishment of offences committed beyond, which by law may be tried within, India."
+BNS,1(5),IPC,4,"Short title, commencement and application- Extension of Code to extra-territorial offences."
+BNS,1(6),IPC,5,"Short title, commencement and application-“Certain laws not to be affected by this Act”."
+BNS,2,IPC,,Definitions.
+BNS,2(1),IPC,33,“act”.
+BNS,2(2),IPC,47,"""animal""."
+BNS,2(3),IPC,,"""child""."
+BNS,2(4),IPC,28,"""Counterfeit""."
+BNS,2(5),IPC,20,"""Court""."
+BNS,2(6),IPC,46,"""Death""."
+BNS,2(7),IPC,24,"""Dishonestly""."
+BNS,2(8),IPC,29 and 29A,"""Document""."
+BNS,2(9),IPC,25,Fraudulently.
+BNS,2(10),IPC,8,Gender.
+BNS,2(11),IPC,52,Good faith.
+BNS,2(12),IPC,17,Government.
+BNS,2(13),IPC,52A,Harbour.
+BNS,2(14),IPC,44,Injury.
+BNS,2(15),IPC,43,Illegal and legally bound to do.
+BNS,2(16),IPC,19,Judge.
+BNS,2(17),IPC,45,Life.
+BNS,2(18),IPC,42,Local law.
+BNS,2(19),IPC,10,Man.
+BNS,2(20),IPC,49,Month and year.
+BNS,2(21),IPC,22,Movable property.
+BNS,2(22),IPC,9,Number.
+BNS,2(23),IPC,51,Oath.
+BNS,2(24),IPC,40,Offence.
+BNS,2(25),IPC,33,Omission.
+BNS,2(26),IPC,11,Person.
+BNS,2(27),IPC,12,Public.
+BNS,2(28),IPC,21,Public servant.
+BNS,2(29),IPC,26,Reason to believe.
+BNS,2(30),IPC,41,Special law.
+BNS,2(31),IPC,30,Valuable security.
+BNS,2(32),IPC,48,Vessel.
+BNS,2(33),IPC,39,Voluntarily.
+BNS,2(34),IPC,31,Will.
+BNS,2(35),IPC,10,Woman.
+BNS,2(36),IPC,23 Clause-1,Wrongful gain.
+BNS,2(37),IPC,23 Clause-2,Wrongful loss.
+BNS,2(38),IPC,23 Clause-3,"Gaining wrongfully, losing wrongfully."
+BNS,2(39),IPC,29A,Words and expressions used but not defined.
+BNS,3(1),IPC,6,General explanations.
+BNS,3(2),IPC,7,General explanations- Sense of expression once explained.
+BNS,3(3),IPC,27,"General explanations- Property in possession of wife, clerk or servant."
+BNS,3(4),IPC,32,"General explanations-""Words referring to acts include illegal omissions""."
+BNS,3(5),IPC,34,General explanations- Acts done by several persons in furtherance of common intention.
+BNS,3(6),IPC,35,General explanations- When such an act is criminal by reason of its being done with a criminal knowledge or intention.
+BNS,3(7),IPC,36,General explanations- Effect caused partly by act and partly by omission.
+BNS,3(8),IPC,37,General explanations- Co-operation by doing one of several acts constituting an offence.
+BNS,3(9),IPC,38,General explanations- Persons concerned in Criminal act may be guilty of different offences.
+BNS,4,IPC,53,Punishments.
+BNS,5,IPC,54 & 55,Commutation of sentence.
+BNS,Explanation to section 5,IPC,55A,Commutation of sentence.
+BNS,6,IPC,57,Fractions of terms of punishment.
+BNS,7,IPC,60,Sentence may be (in certain cases of imprisonment) wholly or partly rigorous or simple.
+BNS,8(1),IPC,63,"Amount of fine, liability in default of payment of fine, etc."
+BNS,8(2),IPC,64,Sentence of imprisonment for non- payment of fine.
+BNS,8(3),IPC,65,"Limit to imprisonment for non- payment of fine, when imprisonment and fine awardable."
+BNS,8(4),IPC,66,Description of imprisonment for non- payment of fine.
+BNS,8(5),IPC,67,"Imprisonment for non-payment of fine, when offence punishable with fine only."
+BNS,8(6),IPC,68 & 69,Imprisonment to terminate on payment of fine. Termination of imprisonment on payment of proportional part of fine.
+BNS,8(7),IPC,70,"Fine leviable within six years, or during imprisonment. Death not to discharge property from liability."
+BNS,9,IPC,71,Limit of punishment of offence made up of several offences.
+BNS,10,IPC,72,"Punishment of person guilty of one of several offences, the judgment stating that it is doubtful of which."
+BNS,11,IPC,73,Solitary confinement.
+BNS,12,IPC,74,Limit of solitary confinement.
+BNS,13,IPC,75,Enhanced punishment for certain offences after previous conviction.
+BNS,14,IPC,76,"Act done by a person bound, or by mistake of fact believing himself bound, by law."
+BNS,15,IPC,77,Act of Judge when acting judicially.
+BNS,16,IPC,78,Act done pursuant to the judgment or order of Court.
+BNS,17,IPC,79,"Act done by a person justified, or by mistake of fact believing himself justified, by law."
+BNS,18,IPC,80,Accident in doing a lawful act.
+BNS,19,IPC,81,"Act likely to cause harm, but done without criminal intent, and to prevent other harm."
+BNS,20,IPC,82,Act of a child under seven years of age.
+BNS,21,IPC,83,Act of a child above seven and under twelve of immature understanding.
+BNS,22,IPC,84,Act of a person of unsound mind.
+BNS,23,IPC,85,Act of a person incapable of judgment by reason of intoxication caused against his will.
+BNS,24,IPC,86,Offence requiring a particular intent or knowledge committed by one who is intoxicated.
+BNS,25,IPC,87,"Act not intended and not known to be likely to cause death or grievous hurt, done by consent."
+BNS,26,IPC,88,"Act not intended to cause death, done by consent in good faith for person's benefit."
+BNS,27,IPC,89,"Act done in good faith for benefit of child or person, by or by consent of guardian."
+BNS,28,IPC,90,Consent known to be given under fear or misconception.
+BNS,29,IPC,91,Exclusion of acts which are offences independently of harm caused.
+BNS,30,IPC,92,Act done in good faith for benefit of a person without consent.
+BNS,31,IPC,93,Communication made in good faith.
+BNS,32,IPC,94,Act to which a person is compelled by threats.
+BNS,33,IPC,95,Act causing slight harm.
+BNS,34,IPC,96,Things done in private defence.
+BNS,35,IPC,97,Right of private defence of body and of property.
+BNS,36,IPC,98,"Right of private defence against the act of a person of unsound mind, etc."
+BNS,37,IPC,99,Act against which there is no right to private defence Extent to which the right may be exercised.
+BNS,38,IPC,100,When the right of private defence of property extends to causing death.
+BNS,39,IPC,101,When such right extends to causing any harm other than death.
+BNS,40,IPC,102,Commencement and continuance of the right of private defence of the body.
+BNS,41,IPC,103,When the right of private defence of property extends to causing death.
+BNS,42,IPC,104,When such right extends to causing any harm other than death.
+BNS,43,IPC,105,Commencement and continuance of the right of private defence of property.
+BNS,44,IPC,106,Right of private defence against deadly assault when there is risk of harm to innocent person.
+BNS,45,IPC,107,Abetment of a thing.
+BNS,46,IPC,108,Abettor.
+BNS,47,IPC,108A,Abetment in India of offences outside India.
+BNS,48,IPC,,Abetment outside India for offence in India.
+BNS,49,IPC,109,Punishment of abetment if act abetted is committed in consequence and where no express provision is made for its punishment.
+BNS,50,IPC,110,Punishment of abetment if person abetted does act with different intention from that of abettor.
+BNS,51,IPC,111,Liability of abettor when one act abetted and different act done.
+BNS,52,IPC,112,Abettor when liable to cumulative punishment for act abetted and for act done.
+BNS,53,IPC,113,Liability of abettor for an effect caused by the act abetted different from that intended by the abettor.
+BNS,54,IPC,114,Abettor present when offence committed.
+BNS,55,IPC,115,Abetment of offence punishable with death or imprisonment for life.
+BNS,56,IPC,116,Abetment of offence punishable with imprisonment.
+BNS,57,IPC,117,Abetting commission of offence by the public or by more than ten persons.
+BNS,58,IPC,118,Concealing design to commit offence punishable with death or imprisonment for life.
+BNS,59,IPC,119,Public servant concealing design to commit offence which it is his duty to prevent.
+BNS,60,IPC,120,Concealing design to commit offence punishable with imprisonment.
+BNS,61(1),IPC,120A,Criminal conspiracy definition.
+BNS,61(2),IPC,120B,Criminal conspiracy punishment.
+BNS,62,IPC,511,Punishment for attempting to commit offences punishable with imprisonment for life or other imprisonment.
+BNS,63,IPC,375,Rape definition.
+BNS,64,IPC,376(1) & 376(2),Punishment for rape.
+BNS,65(1),IPC,376(3),Punishment for rape in certain cases- rape on a woman under sixteen years.
+BNS,65(2),IPC,376AB,Punishment for rape in certain cases- rape on a woman under twelve years.
+BNS,66,IPC,376A,Punishment for causing death or resulting in persistent vegetative state of victim.
+BNS,67,IPC,376B,Sexual intercourse by husband upon his wife during separation.
+BNS,68,IPC,376C,Sexual intercourse by a person in authority.
+BNS,69,IPC,,Sexual intercourse by employing deceitful means etc.
+BNS,70(1),IPC,376D,Gang rape.
+BNS,70(2),IPC,376DB,Gang rape on women under the age of eighteen.
+BNS,71,IPC,376E,Punishment for repeat offenders.
+BNS,72,IPC,228A(1)/(2),Disclosure of identity of victim of certain offences etc.
+BNS,73,IPC,228A(3),Printing or publishing any matter relating to court proceedings without permission.
+BNS,74,IPC,354,Assault or use of criminal force to woman with intent to outrage her modesty.
+BNS,75,IPC,354A,Sexual harassment.
+BNS,76,IPC,354B,Assault or use of criminal force to woman with intent disrobe.
+BNS,77,IPC,354C,Voyeurism.
+BNS,78,IPC,354D,Stalking.
+BNS,79,IPC,509,"Word, gesture or act intended to insult the modesty of a woman."
+BNS,80,IPC,304B,Dowry death.
+BNS,81,IPC,493,Cohabitation caused by man deceitfully inducing belief of lawful marriage.
+BNS,82(1),IPC,494,Marrying again during lifetime of husband or wife.
+BNS,82(2),IPC,495,Marrying again during lifetime of husband or wife with concealment of former marriage from person with whom subsequent marriage is contracted.
+BNS,83,IPC,496,Marriage ceremony fraudulently gone through without lawful marriage.
+BNS,84,IPC,498,Enticing or taking away or detaining with criminal intent a married Woman.
+BNS,85,IPC,498A,Husband or relative of husband of a woman subjecting her to cruelty.
+BNS,86,IPC,498A Explanation,Cruelty defined.
+BNS,87,IPC,366,"Kidnapping or abducting in order to murder or for ransom, etc."
+BNS,88,IPC,312,Causing miscarriage.
+BNS,89,IPC,313,Causing miscarriage without woman’s consent.
+BNS,90,IPC,314,Death caused by act done with intent to cause miscarriage.
+BNS,91,IPC,315,Act done with intent to prevent child being born alive or to cause it to die after birth.
+BNS,92,IPC,316,Causing death of quick unborn child by act amounting to culpable homicide.
+BNS,93,IPC,317,"Exposure and abandonment of child under twelve years, by parent or person having care of it."
+BNS,94,IPC,318,Concealment of birth by secret disposal of dead body.
+BNS,95,IPC,,"Hiring, employing or engaging a child to commit an offence."
+BNS,96,IPC,366A,Procuration of child.
+BNS,97,IPC,369,Kidnapping or abducting child under ten years with intent to steal from its person.
+BNS,98,IPC,372,"Selling minor for purposes of prostitution, etc."
+BNS,99,IPC,373,"Buying minor for purposes of prostitution, etc."
+BNS,100,IPC,299,Culpable homicide.
+BNS,101,IPC,300,Murder.
+BNS,102,IPC,301,Culpable homicide by causing death of person other than person whose death was intended.
+BNS,103(1),IPC,302,Punishment for murder.
+BNS,103(2),IPC,,Punishment for murder.
+BNS,104,IPC,303,Punishment for murder by life- convict.
+BNS,105,IPC,304,Punishment for culpable homicide not amounting to murder.
+BNS,106(1),IPC,304A,Causing death by negligence.
+BNS,106(2),IPC,,Causing death by negligence.
+BNS,107,IPC,305,Abetment of suicide of child or person of unsound mind.
+BNS,108,IPC,306,Abetment of suicide.
+BNS,109,IPC,307,Attempt to murder.
+BNS,110,IPC,308,Attempt to commit culpable homicide.
+BNS,111,IPC,,Organized crime.
+BNS,112,IPC,,Petty organized crime.
+BNS,113,IPC,,Terrorist act.
+BNS,114,IPC,319,Hurt.
+BNS,115(1),IPC,321,Voluntarily causing hurt.
+BNS,115(2),IPC,323,Punishment for voluntarily causing hurt.
+BNS,116,IPC,320,Grievous hurt definition.
+BNS,117(1),IPC,322,Voluntarily causing grievous hurt punishment.
+BNS,117(2),IPC,325,Punishment for voluntarily causing grievous hurt.
+BNS,117(3),IPC,,Voluntarily causing grievous hurt.
+BNS,117(4),IPC,,Voluntarily causing grievous hurt.
+BNS,118(1),IPC,324,Voluntarily causing hurt or grievous hurt by dangerous weapons or means.
+BNS,118(2),IPC,326,Voluntarily causing hurt or grievous hurt by dangerous weapons or means.
+BNS,119(1),IPC,327,"Voluntarily causing hurt or grievous hurt to extort property, or to constrain to an illegal act."
+BNS,119(2),IPC,329,"Voluntarily causing hurt or grievous hurt to extort property, or to constrain to an illegal act."
+BNS,120(1),IPC,330,Voluntarily causing hurt or grievous hurt to extort confession or to compel restoration of property.
+BNS,120(2),IPC,331,"Voluntarily causing grievous hurt to extort confession, or to compel restoration of property."
+BNS,121(1),IPC,332,Voluntarily causing hurt to deter public servant from his duty.
+BNS,121(2),IPC,333,Voluntarily causing grievous hurt to deter public servant from his duty.
+BNS,122(1),IPC,334,Voluntarily causing provocation hurt on.
+BNS,122(2),IPC,335,Voluntarily causing grievous hurt on provocation.
+BNS,123,IPC,328,Causing harm by means of poison etc with intent to commit an offence.
+BNS,124(1),IPC,326A,Voluntarily causing grievous hurt by use of acid etc.
+BNS,124(2),IPC,326B,Voluntarily causing grievous hurt by throwing or attempting to throw acid.
+BNS,125,IPC,336,Act endangering life or personal safety of others.
+BNS,125(a),IPC,337,Where hurt is caused.
+BNS,125(b),IPC,338,Where grievous hurt is caused.
+BNS,126(1),IPC,339,Wrongful restraint.
+BNS,126(2),IPC,341,Punishment for Wrongful restraint.
+BNS,127(1),IPC,340,Wrongful confinement.
+BNS,127(2),IPC,342,Punishment for Wrongful confinement.
+BNS,127(3),IPC,343,Wrongful confinement for three or more days.
+BNS,127(4),IPC,344,Wrongful confinement for ten or more days.
+BNS,127(5),IPC,345,Wrongful confinement of person for whose liberation writ has been issued.
+BNS,127(6),IPC,346,Wrongful confinement in secret.
+BNS,127(7),IPC,347,"Wrongful confinement to extort property, or constrain to illegal act."
+BNS,127(8),IPC,348,"Wrongful confinement to extort confession, or compel restoration of property."
+BNS,128,IPC,349,Force.
+BNS,129,IPC,350,Criminal force.
+BNS,130,IPC,351,Assault.
+BNS,131,IPC,352,Punishment for assault or criminal force otherwise than on grave provocation.
+BNS,132,IPC,353,Assault or criminal force to deter public servant from discharge of his duty.
+BNS,133,IPC,355,"Assault or criminal force with intent to dishonour person, otherwise than on grave provocation."
+BNS,134,IPC,356,Assault or criminal force in attempt to commit theft of property carried by a person.
+BNS,135,IPC,357,Assault or criminal force in attempt to wrongfully confine a person.
+BNS,136,IPC,358,Assault or criminal force on grave provocation.
+BNS,137(1),IPC,359,Kidnapping.
+BNS,137(1)(a),IPC,360,Kidnapping from India.
+BNS,137(1)(b),IPC,361,Kidnapping from lawful guardianship.
+BNS,137(2),IPC,363,Punishment for kidnapping.
+BNS,138,IPC,362,Abduction.
+BNS,139,IPC,363A,Kidnapping or maiming a child for purposes of begging.
+BNS,140(1),IPC,364,"Kidnapping or abducting in order to murder, etc."
+BNS,140(2),IPC,364A,"Kidnapping for ransom, etc."
+BNS,140(3),IPC,365,Kidnapping or abducting with intent secretly and wrongfully to confine person.
+BNS,140(4),IPC,367,"Kidnapping or abducting in order to subject person to grievous hurt, slavery, etc."
+BNS,141,IPC,366B,Importation of girl or boy from foreign country.
+BNS,142,IPC,368,"Wrongfully concealing or keeping in confinement, kidnapped or abducted person."
+BNS,143,IPC,370,Trafficking of person.
+BNS,144,IPC,370A,Exploitation of a trafficked person.
+BNS,145,IPC,371,Habitual dealing in slaves.
+BNS,146,IPC,374,Unlawful compulsory labour.
+BNS,147,IPC,121,"Waging, or attempting to wage war. or abetting waging of war, against the Government of India."
+BNS,148,IPC,121A,Conspiracy to commit offences punishable by Section 147.
+BNS,149,IPC,122,"Collecting arms, etc., with intention of waging war against the Government of India."
+BNS,150,IPC,123,Concealing with intent to facilitate design to wage war.
+BNS,151,IPC,124,"Assaulting President, Governor, etc., with intent to compel or restrain the exercise of any lawful power."
+BNS,152,IPC,,"Act endangering sovereignty, unity and integrity of India."
+BNS,153,IPC,125,Waging war against Government of any Foreign State at peace with Government of India.
+BNS,154,IPC,126,Committing depredation on territories of Foreign State at peace with Government of India.
+BNS,155,IPC,127,Receiving property taken by war or depredation mentioned in Sections 153 and 154.
+BNS,156,IPC,128,Public servant voluntarily allowing prisoner of State or war to escape.
+BNS,157,IPC,129,Public servant negligently suffering such prisoner to escape.
+BNS,158,IPC,130,"Aiding escape of, rescuing or harbouring such prisoner."
+BNS,159,IPC,131,"Abetting mutiny, attempting to seduce a soldier, sailor or airman from his duty."
+BNS,160,IPC,132,"Abetment of mutiny, if mutiny is committed in consequence thereof."
+BNS,161,IPC,133,"Abetment of assault by soldier, sailor or airman on his superior officer, when in execution of his office."
+BNS,162,IPC,134,"Abetment of such assault, if the assault is committed."
+BNS,163,IPC,135,"Abetment of desertion of soldier, sailor or airman."
+BNS,164,IPC,136,Harbouring deserter.
+BNS,165,IPC,137,"Deserter concealed on board, of master merchant vessel through negligence."
+BNS,166,IPC,138,"Abetment of act of insubordination by soldier, sailor or airman."
+BNS,167,IPC,139,Persons subject to certain Acts.
+BNS,168,IPC,140,"Wearing garb or carrying token used by soldier, sailor or airman."
+BNS,169,IPC,171A,"Candidate, electoral right defined."
+BNS,170,IPC,171B,Bribery.
+BNS,171,IPC,171C,Undue influence at elections.
+BNS,172,IPC,171D,Personation at elections.
+BNS,173,IPC,171E,Punishment for bribery.
+BNS,174,IPC,171F,Punishment for undue influence or personation at an election.
+BNS,175,IPC,171G,False statement in connection with an election.
+BNS,176,IPC,171H,Illegal payment in connection with an election.
+BNS,177,IPC,171-I,Failure to keep election accounts.
+BNS,178,IPC,"230 to 232, 246 to 249, 255, 489A","Counterfeiting coin, Government stamps, currency- notes or bank- notes."
+BNS,179,IPC,"237 to 241, 250, 251, 254, 258, 260, 489B","Using as genuine, forged or counterfeit coin, Government stamp, currency-notes or bank-notes."
+BNS,180,IPC,"242, 243, 252, 253, 259, 489C","Possession of forged or counterfeit coin, Government stamp, currency- notes or bank-notes."
+BNS,181,IPC,233 / 234 / 235 / 256 / 257 / 489D,"Making or possessing instruments or materials for forging or counterfeiting coin, govt stamps, currency notes or bank notes."
+BNS,182,IPC,489E,Making or using documents resembling currency-notes or bank- notes.
+BNS,183,IPC,261,"Effacing, writing from substance bearing Government stamp, removing from document a stamp used for it, with intent to cause loss to Government."
+BNS,184,IPC,262,Using Government stamp known to have been before used.
+BNS,185,IPC,263,Erasure of mark denoting that stamp has been used.
+BNS,186,IPC,263A,Prohibition of fictitious stamps.
+BNS,187,IPC,244,Person employed in mint causing coin to be of different weight or composition from that fixed by law.
+BNS,188,IPC,245,Unlawfully taking coining instrument from mint.
+BNS,189(1),IPC,141,Unlawful assembly.
+BNS,189(2),IPC,142,Unlawful assembly- Being member of unlawful assembly.
+BNS,189(3),IPC,145,"Unlawful assembly- Joining or continuing in unlawful assembly, knowing it has been commanded to disperse."
+BNS,189(4),IPC,144,Unlawful assembly- Joining unlawful assembly armed with deadly weapon.—
+BNS,189(5),IPC,151,Unlawful assembly- Knowingly joining or continuing in assembly of five or more persons after it has been commanded to disperse.—
+BNS,189(6),IPC,150,"Unlawful assembly- Hiring, or conniving at hiring, of persons to join unlawful assembly."
+BNS,189(7),IPC,157,Unlawful assembly- Harbouring persons hired for an unlawful assembly.
+BNS,189(8)/(9),IPC,158,Unlawful assembly- Being hired to take part in an unlawful assembly or riot. Or to go armed.
+BNS,190,IPC,149,Every member of unlawful assembly guilty of offence committed in prosecution of common object.
+BNS,191(1),IPC,146,Rioting-Offence defined.
+BNS,191(2),IPC,147,Rioting- Punishment for rioting.
+BNS,191(3),IPC,148,Rioting- Being armed with deadly weapon.—
+BNS,192,IPC,153,Wantonly giving provocation with intent to cause riot if rioting be committed if not committed.
+BNS,193(1),IPC,154,"Liability of owner, occupier, etc., of land on which an unlawful assembly or riot takes place."
+BNS,193(2),IPC,155,Liability of person for whose benefit riot is committed.
+BNS,193(3),IPC,156,Liability of agent of owner or occupier for whose benefit riot is committed.
+BNS,194(1),IPC,159,Affray- defined.
+BNS,194(2),IPC,160,Punishment for Affray.
+BNS,195(1),IPC,152,"Assaulting or obstructing public servant when suppressing riot, etc."
+BNS,195(2),IPC,152,"Assaulting or obstructing public servant when suppressing riot, etc."
+BNS,196,IPC,153A,"Promoting enmity between different groups on grounds of religion, race, place of birth, residence, language, etc., and doing acts prejudicial to maintenance of harmony."
+BNS,197,IPC,153B,"Imputations, assertions prejudicial to national integration."
+BNS,197(1)d,IPC,,"Makes or publishes false or misleading information, jeopardising the sovereignty, unity and integrity or security of India."
+BNS,198,IPC,166,"Public servant disobeying law, with intent to cause injury to any person."
+BNS,199,IPC,166A,Public servant disobeying direction under law.
+BNS,200,IPC,166B,Punishment for non-treatment of victim.
+BNS,201,IPC,167,Public servant framing an incorrect document with intent to cause injury.
+BNS,202,IPC,168,Public servant unlawfully engaging in trade.
+BNS,203,IPC,169,Public servant unlawfully buying or bidding for property.
+BNS,204,IPC,170,Personating a public servant.
+BNS,205,IPC,171,Wearing garb or carrying token used by public servant with fraudulent intent.
+BNS,206,IPC,172,Absconding to avoid service of summons or other proceeding.
+BNS,207,IPC,173,"Preventing service of summons or other proceeding, or preventing publication thereof."
+BNS,208,IPC,174,Non-attendance in obedience to an order from public servant.
+BNS,209,IPC,174A,"Non-appearance in response to a proclamation under section 84 of Bharatiya Nagarik Suraksha Sanhita,2023."
+BNS,210,IPC,175,"Omission to produce document or electronic record to public servant by person, legally bound to produce it."
+BNS,211,IPC,176,Omission to give notice or information to public servant by person legally bound to give it.
+BNS,212,IPC,177,Furnishing false information.
+BNS,213,IPC,178,Refusing oath or affirmation when duly required by public servant to make it.
+BNS,214,IPC,179,Refusing to answer public servant authorised to question.
+BNS,215,IPC,180,Refusing to sign statement.
+BNS,216,IPC,181,False statement on oath or affirmation to public servant or person authorised to administer an oath or affirmation.
+BNS,217,IPC,182,"False information, with intent to cause public servant to use his lawful power to the injury of another person."
+BNS,218,IPC,183,Resistance to the taking of property by the lawful authority of a public servant.
+BNS,219,IPC,184,Obstructing sale of property offered by authority of public servant for sale.
+BNS,220,IPC,185,Illegal purchase or bid for property offered for sale by authority of public servant.
+BNS,221,IPC,186,Obstructing public servant in discharge of public functions.
+BNS,222,IPC,187,Omission to assist public servant when bound by law to give assistance.
+BNS,223,IPC,188,Disobedience to order duly promulgated by public servant.
+BNS,224,IPC,189,Threat of injury to public servant.
+BNS,225,IPC,190,Threat of injury to induce person to refrain from applying for protection.
+BNS,226,IPC,,Attempt to commit suicide to compel or restrain from applying or restrain of lawful power.
+BNS,227,IPC,191,Giving false evidence.
+BNS,228,IPC,192,Fabricating false evidence.
+BNS,229,IPC,193,Punishment for false evidence.
+BNS,230,IPC,194,Giving or fabricating false evidence with intent to procure conviction of capital offence.
+BNS,231,IPC,195,Giving or fabricating false evidence with intent to procure conviction of offence punishable with imprisonment for life or imprisonment.
+BNS,232,IPC,195A,Threatening any person to give false evidence.
+BNS,233,IPC,196,Using evidence known to be false.
+BNS,234,IPC,197,Issuing or signing false certificate.
+BNS,235,IPC,198,Using as true a certificate known to be false.
+BNS,236,IPC,199,False statement made in declaration which is by law receivable as evidence.
+BNS,237,IPC,200,Using as true such declaration knowing it to be false.
+BNS,238,IPC,201,"Causing disappearance of evidence ,or giving false information to screen offender."
+BNS,239,IPC,202,Intentional omission to give information of offence by person bound to inform.
+BNS,240,IPC,203,Giving false information respecting an offence committed.
+BNS,241,IPC,204,Destruction of document or electronic record to prevent its production as evidence.
+BNS,242,IPC,205,False personation for purpose of act or proceeding in suit or prosecution.
+BNS,243,IPC,206,Fraudulent removal or concealment of property to prevent its seizure as forfeited or in execution.
+BNS,244,IPC,207,Fraudulent claim to property to prevent its seizure as forfeited or in execution.
+BNS,245,IPC,208,Fraudulently suffering decree for sum not due.
+BNS,246,IPC,209,Dishonestly making false claim in Court.
+BNS,247,IPC,210,Fraudulently obtaining decree for sum not due.
+BNS,248,IPC,211,False charge of offence made with intent to injure.
+BNS,249,IPC,212,Harbouring offender.
+BNS,250,IPC,213,"Taking gift, etc., to screen an offender from punishment."
+BNS,251,IPC,214,Offering gift or restoration of property in consideration of screening offender.
+BNS,252,IPC,215,"Taking gift to help to recover stolen property, etc."
+BNS,253,IPC,216,Harbouring offender who has escaped from custody or whose apprehension has been ordered.
+BNS,254,IPC,216A,Penalty for harbouring robbers or dacoits.
+BNS,255,IPC,217,Public servant disobeying direction of law with intent to save person from punishment or property from forfeiture.
+BNS,256,IPC,218,Public servant framing incorrect record or writing with intent to save person from punishment or property from forfeiture.
+BNS,257,IPC,219,"Public servant in judicial proceeding corruptly making report, etc. contrary to law."
+BNS,258,IPC,220,Commitment for trial or confinement by person having authority who knows that he is acting contrary to law.
+BNS,259,IPC,221,Intentional omission to apprehend on part of public servant bound to apprehend.
+BNS,260,IPC,222,Intentional omission to apprehend on part of public servant bound to apprehend person under sentence or lawfully committed.
+BNS,261,IPC,223,Escape from confinement or custody negligently suffered by public servant.
+BNS,262,IPC,224,Resistance or obstruction by a person to his lawful apprehension.
+BNS,263,IPC,225,Resistance or obstruction to lawful apprehension of another person.
+BNS,264,IPC,225A,"Omission to apprehend, or sufferance of escape, on part of public servant, in cases not otherwise provided for."
+BNS,265,IPC,225B,Resistance or obstruction to lawful apprehension or escape or rescue in cases not otherwise provided for.
+BNS,266,IPC,227,Violation of condition of remission of punishment.
+BNS,267,IPC,228,Intentional insult or interruption to public servant sitting in judicial proceeding.
+BNS,268,IPC,229,Personation of assessor.
+BNS,269,IPC,229A,Failure by person released on bail or bond to appear in Court.
+BNS,270,IPC,268,Public nuisance.
+BNS,271,IPC,269,Negligent act likely to spread infection of disease dangerous to life.
+BNS,272,IPC,270,Malignant act likely to spread infection of disease dangerous to life.
+BNS,273,IPC,271,Disobedience to quarantine rule.
+BNS,274,IPC,272,Adulteration of food or drink intended for sale.
+BNS,275,IPC,273,Sale of noxious food or drink.
+BNS,276,IPC,274,Adulteration of drugs.
+BNS,277,IPC,275,Sale of adulterated drugs.
+BNS,278,IPC,276,Sale of drug as a different drug or preparation.
+BNS,279,IPC,277,Fouling water of public spring or reservoir.
+BNS,280,IPC,278,Making atmosphere noxious to health.
+BNS,281,IPC,279,Rash driving or riding on a public way.
+BNS,282,IPC,280,Rash navigation of vessel.
+BNS,283,IPC,281,"Exhibition of false light, mark or buoy."
+BNS,284,IPC,282,Conveying person by water for hire in unsafe or overloaded vessel.
+BNS,285,IPC,283,Danger or obstruction in public way or line of navigation.
+BNS,286,IPC,284,Negligent conduct with respect to poisonous substance.
+BNS,287,IPC,285,Negligent conduct with respect to fire or combustible matter.
+BNS,288,IPC,286,Negligent conduct with respect to explosive substance.
+BNS,289,IPC,287,Negligent conduct with respect to machinery.
+BNS,290,IPC,288,"Negligent conduct with respect to pulling down, repairing or constructing buildings, etc."
+BNS,291,IPC,289,Negligent conduct with respect to animal.
+BNS,292,IPC,290,Punishment for public nuisance in cases not otherwise provided for.
+BNS,293,IPC,291,Continuance of nuisance after injunction to discontinue.
+BNS,294,IPC,292,"Sale, etc., of obscene books, etc."
+BNS,295,IPC,293,"Sale, etc., of obscene objects to young person."
+BNS,296,IPC,294,Obscene acts and songs.
+BNS,297,IPC,294A,Keeping lottery office.
+BNS,298,IPC,295,Injuring or defiling place of worship with intent to insult the religion of any class.
+BNS,299,IPC,295A,"Deliberate and malicious acts intended to outrage religious feelings of any class, by insulting its religion or religious beliefs."
+BNS,300,IPC,296,Disturbing religious assembly.
+BNS,301,IPC,297,"Trespassing on burial places, etc."
+BNS,302,IPC,298,"Uttering words, etc., with deliberate intent to wound the religious feelings of any person."
+BNS,303(1),IPC,378,Theft.
+BNS,303(2),IPC,379,Punishment for theft.
+BNS,304,IPC,,Snatching.
+BNS,305,IPC,380,"Theft in a dwelling house, or means of transportation or place of worship, etc."
+BNS,306,IPC,381,Theft by clerk or servant of property in possession of master.
+BNS,307,IPC,382,"Theft after preparation made for causing death, hurt or restraint in order to committing of theft."
+BNS,308(1),IPC,383,Extortion.
+BNS,308(2),IPC,384,Extortion punishment.
+BNS,308(3),IPC,385,Putting person in fear of injury in order to commit extortion.
+BNS,308(4),IPC,387,"Putting person in fear of death or of grievous hurt, in order to commit extortion."
+BNS,308(5),IPC,386,Extortion by putting a person in fear of death or grievous hurt.
+BNS,308(6),IPC,388,"Extortion by threat of accusation of an offence punishable with death or imprisonment for life, etc."
+BNS,308(7),IPC,389,"Putting person in fear or accusation of offence, in order to commit extortion."
+BNS,"309(1),(2),(3)",IPC,390,Robbery- When theft is robbery When extortion is robbery.
+BNS,309(4),IPC,392,Robbery- Punishment for robbery.
+BNS,309(5),IPC,393,Robbery- Attempt to commit robbery.
+BNS,309(6),IPC,394,Robbery- Voluntarily causing hurt in committing robbery.
+BNS,310(1),IPC,391,Dacoity definition.
+BNS,310(2),IPC,395,Dacoity punishment .
+BNS,310(3),IPC,396,Dacoity with murder.
+BNS,310(4),IPC,399,Making preparation to commit dacoity.
+BNS,310(5),IPC,402,Assembling for purpose of committing dacoity.
+BNS,310(6),IPC,400,Punishment for belonging to gang of dacoits.
+BNS,311,IPC,397,"Robbery or dacoity, with attempt to cause death or grievous hurt."
+BNS,312,IPC,398,Attempt to commit robbery or dacoity when armed with deadly weapon.
+BNS,313,IPC,401,"Punishment for belonging to gang of robbers, etc."
+BNS,314,IPC,403,Dishonest misappropriation of property.
+BNS,315,IPC,404,Dishonest misappropriation of property possessed by deceased person at the time of his death.
+BNS,316(1),IPC,405,Criminal breach of trust.
+BNS,316(2),IPC,406,Punishment for criminal breach of trust.
+BNS,316(3),IPC,407,"Criminal breach of trust by carrier, etc."
+BNS,316(4),IPC,408,Criminal breach of trust by clerk or servant.
+BNS,316(5),IPC,409,"Criminal breach of trust by public servant, or by banker, merchant or agent."
+BNS,317(1),IPC,410,Stolen property.
+BNS,317(2),IPC,411,Dishonestly receiving stolen property.
+BNS,317(3),IPC,412,Dishonestly receiving property stolen in the commission of a dacoity.
+BNS,317(4),IPC,413,Habitually dealing in stolen property.
+BNS,317(5),IPC,414,Assisting in concealment of stolen property.
+BNS,318(1),IPC,415,Cheating.
+BNS,318(2),IPC,417,Cheating punishment.
+BNS,318(3),IPC,418,Cheating with knowledge that wrongful loss may ensue to person whose interest offender is bound to protect.
+BNS,318(4),IPC,420,Cheating and dishonestly inducing delivery of property.
+BNS,319(1),IPC,416,Cheating by personation.
+BNS,319(2),IPC,419,Cheating by personation punishment.
+BNS,320,IPC,421,Dishonest or fraudulent removal or concealment of property to prevent distribution among creditors.
+BNS,321,IPC,422,Dishonestly or fraudulently preventing debt being available for creditors.
+BNS,322,IPC,423,Dishonest or fraudulent execution of deed of transfer containing false statement of consideration.
+BNS,323,IPC,424,Dishonest or fraudulent removal or concealment of property.
+BNS,324(1),IPC,425,Mischief.
+BNS,324(2),IPC,426,Mischief punishment.
+BNS,324(3),IPC,,Mischief - causes loss or damage to any property including the property of Government or Local Authority.
+BNS,324(4),IPC,427,Mischief causing damage to the amount of twenty thousand rupees and more but less than one lakh rupees.
+BNS,324(5),IPC,,Mischief- cause loss or damage to amount of one lakh rupees onwards.
+BNS,324(6),IPC,440,Mischief committed after preparation made for causing death or hurt.
+BNS,325,IPC,428/ 429,Mischief by killing or maiming animal.
+BNS,326(a),IPC,430,"Mischief by injury, inundation, fire or explosive substance, etc."
+BNS,326(b),IPC,431,"Mischief by injury to public road, bridge, river or channel."
+BNS,326(c),IPC,432,Mischief by causing inundation or obstruction to public drainage attended with damage.
+BNS,326(d),IPC,433,"Mischief by injury, inundation, fire or explosive substance, etc."
+BNS,326(e),IPC,434,"Mischief by destroying or moving, etc., a land-mark fixed by public authority."
+BNS,326(f),IPC,435,"Mischief by injury, inundation, fire or explosive substance, etc."
+BNS,326(g),IPC,436,"Mischief by fire or explosive substance with intent to destroy house, etc."
+BNS,327(1),IPC,437,"Mischief with intent to destroy or make unsafe a rail, aircraft, decked vessel or one of twenty tons burden."
+BNS,327(2),IPC,438,Punishment for above offence.
+BNS,328,IPC,439,"Punishment for intentionally running vessel aground or ashore with intent to commit theft, etc."
+BNS,329(1),IPC,441,Criminal trespass and house- trespass.
+BNS,329(2),IPC,442,Criminal trespass and house- trespass.
+BNS,329(3),IPC,447,Criminal trespass punishment.
+BNS,329(4),IPC,448,Punishment for house- trespass.
+BNS,330(1),IPC,443,Lurking house trespass.
+BNS,330(2),IPC,445,House breaking.
+BNS,331(1),IPC,453,Punishment for house- trespass or house-breaking.
+BNS,331(2),IPC,456,Punishment for lurking house-trespass or house-breaking by night.
+BNS,331(3),IPC,454,Lurking house-trespass or house- breaking in order to commit offence punishable with imprisonment.
+BNS,331(4),IPC,457,Lurking house-trespass or house- breaking by night in order to commit offence punishable with imprisonment.
+BNS,331(5),IPC,455,"Lurking house-trespass or house- breaking after preparation for hurt, assault or wrongful restraint."
+BNS,331(6),IPC,458,"Lurking house-trespass or house- breaking by night after preparation for hurt, assault, or wrongful restraint."
+BNS,331(7),IPC,459,Grievous hurt caused whilst committing lurking house-trespass or house-breaking.
+BNS,331(8),IPC,460,All persons jointly concerned in lurking house-trespass or house- breaking by night punishable where death or grievous hurt caused by one of them.
+BNS,332(a),IPC,449,House-trespass in order to commit offence punishable with death.
+BNS,332(b),IPC,450,House-trespass in order to commit offence punishable with imprisonment for life.
+BNS,332(c),IPC,451,House-trespass in order to commit offence punishable with imprisonment.
+BNS,333,IPC,452,"House-trespass after preparation for hurt, assault or wrongful restraint."
+BNS,334(1),IPC,461,Dishonestly breaking open receptacle containing property.
+BNS,334(2),IPC,462,Punishment for same offence when committed by person entrusted with custody.
+BNS,335,IPC,464,Making a false document.
+BNS,336(1),IPC,463,Forgery.
+BNS,336(2),IPC,465,Forgery punishment.
+BNS,336(3),IPC,468,Forgery for purpose of cheating.
+BNS,336(4),IPC,469,Forgery for purpose of harming reputation.
+BNS,337,IPC,466,"Forgery of record of Court or of public register, etc."
+BNS,338,IPC,467,"Forgery of valuable security, will, etc."
+BNS,339,IPC,474,"Having possession of document described in Section 337 or Section 338, knowing it to be forged and intending to use it as genuine."
+BNS,340(1),IPC,470,Forged document or electronic record. and using it as genuine.
+BNS,340(2),IPC,471,Using as genuine a forged document or electronic record.
+BNS,341(1),IPC,472,"Making or possessing counterfeit seal, etc., with intent to commit forgery, punishable under section 338."
+BNS,341(2),IPC,473,"Making or possessing counterfeit seal, etc., with intent to commit forgery punishable otherwise."
+BNS,341(3),IPC,,"Possesses any seal, plate or other instrument knowing the same to be counterfeit."
+BNS,341(4),IPC,,"Fraudulently or dishonestly uses as genuine any seal, plate or other instrument knowing or having reason to believe the same to be counterfeit."
+BNS,342(1),IPC,475,"Counterfeiting device or mark used for authenticating documents described in section 338, or possessing counterfeit marked material."
+BNS,342(2),IPC,476,"Counterfeiting device or mark used for authenticating documents described in section 338, or possessing counterfeit marked material."
+BNS,343,IPC,477,"Fraudulent cancellation, destruction, etc. of will, authority to adopt, or valuable security."
+BNS,344,IPC,477A,Falsification of accounts.
+BNS,345(1),IPC,479,Property mark.
+BNS,345(2),IPC,481,Using a false property mark.
+BNS,345(3),IPC,482,Punishment for using a false property mark.
+BNS,346,IPC,489,Tampering with property mark with intent to cause injury.
+BNS,347(1),IPC,483,Counterfeiting a property mark.
+BNS,347(2),IPC,484,Counterfeiting a mark used by a public servant.
+BNS,348,IPC,485,Making or possession of any instrument for counterfeiting a property mark.
+BNS,349,IPC,486,Selling goods marked with counterfeit property mark.
+BNS,350(1),IPC,487,Making a false mark upon any receptacle containing goods.
+BNS,350(2),IPC,488,Punishment for making use of any such false mark.
+BNS,351(1),IPC,503,Criminal intimidation.
+BNS,351(2)/(3),IPC,506,Criminal intimidation punishment.
+BNS,351(4),IPC,507,Criminal intimidation by an anonymous communication.
+BNS,352,IPC,504,Intentional insult with intent to provoke breach of the peace.
+BNS,353,IPC,505,Statements conducing to public mischief.
+BNS,354,IPC,508,Act caused by inducing person to believe that he will be rendered an object of the Divine displeasure.
+BNS,355,IPC,510,Misconduct in public by a drunken person.
+BNS,356(1),IPC,499,Defamation.
+BNS,356(2),IPC,500,Defamation punishment.
+BNS,356(3),IPC,501,Printing or engraving matter known to be defamatory.
+BNS,356(4),IPC,502,Sale of printed or engraved substance containing defamatory matter.
+BNS,357,IPC,491,Breach of contract to attend on and supply wants of helpless person.
+BNS,358,IPC,,Repeal and Savings.
+BNSS,1,CrPC,1,"Short title, extent and commencement."
+BNSS,2,CrPC,2,Definitions.
+BNSS,2(1)(a),CrPC,,"""audio-video electronic means"" ."
+BNSS,2(1)(b),CrPC,,"""bail"""
+BNSS,2(1)(c),CrPC,2(a),"""bailable offence""."
+BNSS,2(1)(d),CrPC,,"""bail bond""."
+BNSS,2(1)(e),CrPC,,"""bond""."
+BNSS,2(1)(f),CrPC,2(b),"""charge""."
+BNSS,2(1)(g),CrPC,2(c),"""cognizable offence""."
+BNSS,2(1)(h),CrPC,2(d),"""complaint""."
+BNSS,2(1)(i),CrPC,,"""electronic communication""."
+BNSS,2(1)(j),CrPC,2(e),"""High Court""."
+BNSS,2(1)(k),CrPC,2(g),"""inquiry""."
+BNSS,2(1)(l),CrPC,2(h),"""investigation""."
+BNSS,2(1)(m),CrPC,2(i),"""judicial proceeding""."
+BNSS,2(1)(n),CrPC,2(j),"""local jurisdiction""."
+BNSS,2(1)(o),CrPC,2(l),"""non-cognizable offence""."
+BNSS,2(1)(p),CrPC,2(m),"""notification""."
+BNSS,2(1)(q),CrPC,2(n),"""offence""."
+BNSS,2(1)(r),CrPC,2(o),"""officer in charge of a police station""."
+BNSS,2(1)(s),CrPC,2(p),"""place""."
+BNSS,2(1)(t),CrPC,2(r),"""police report""."
+BNSS,2(1)(u),CrPC,2(s),"""police station""."
+BNSS,2(1)(v),CrPC,2(u),"""Public Prosecutor""."
+BNSS,2(1)(w),CrPC,2(v),"""sub-division""."
+BNSS,2(1)(x),CrPC,2(w),"""summons-case""."
+BNSS,2(1)(y),CrPC,2(wa),"""victim""."
+BNSS,2(1)(z),CrPC,2(x),"""warrant-case""."
+BNSS,2(2),CrPC,2(y),Words and expressions used.
+BNSS,3,CrPC,3,Construction of references.
+BNSS,4,CrPC,4,Trial of offences under Bharatiya Nyaya Sanhita and other laws.
+BNSS,5,CrPC,5,Saving.
+BNSS,6,CrPC,6,Classes of Criminal Courts.
+BNSS,7,CrPC,7,Territorial divisions.
+BNSS,8,CrPC,9,Court of Session.
+BNSS,9,CrPC,11,Courts of Judicial Magistrates.
+BNSS,10,CrPC,12,"Chief Judicial Magistrate and Additional Chief Judicial Magistrate, etc."
+BNSS,11,CrPC,13,Special Judicial Magistrates.
+BNSS,12,CrPC,14,Local jurisdiction of Judicial Magistrates.
+BNSS,13,CrPC,15,Subordination of Judicial Magistrates.
+BNSS,14,CrPC,20,Executive Magistrates.
+BNSS,15,CrPC,21,Special Executive Magistrates.
+BNSS,16,CrPC,22,Local Jurisdiction of Executive Magistrates.
+BNSS,17,CrPC,23,Subordination of Executive Magistrates.
+BNSS,18,CrPC,24,Public Prosecutors.
+BNSS,19,CrPC,25,Assistant Public Prosecutors.
+BNSS,20,CrPC,25A,Directorate of Prosecution.
+BNSS,21,CrPC,26,Courts by which offences are triable.
+BNSS,22,CrPC,28,Sentences which High Courts and Sessions Judges may pass.
+BNSS,23,CrPC,29,Sentences which Magistrates may pass.
+BNSS,24,CrPC,30,Sentence of imprisonment in default of fine.
+BNSS,25,CrPC,31,Sentence in cases of conviction of several offences at one trial.
+BNSS,26,CrPC,32,Mode of conferring powers.
+BNSS,27,CrPC,33,Powers of officers appointed.
+BNSS,28,CrPC,34,Withdrawal of powers.
+BNSS,29,CrPC,35,Powers of Judges and Magistrates exercisable by their successors-in-office.
+BNSS,30,CrPC,36,Powers of superior officers of police.
+BNSS,31,CrPC,37,Public when to assist Magistrates and police.
+BNSS,32,CrPC,38,"Aid to person, other than police officer, executing warrant."
+BNSS,33,CrPC,39,Public to give information of certain offences.
+BNSS,34,CrPC,40,Duty of officers employed in connection with the affairs of a village to make certain report.
+BNSS,35,CrPC,41 & 41A,When police may arrest without warrant.
+BNSS,36,CrPC,41B,Procedure of arrest and duties of officer making arrest.
+BNSS,37,CrPC,41C,Designated Police Officer.
+BNSS,38,CrPC,41D,Right of arrested person to meet an advocate of his choice during interrogation.
+BNSS,39,CrPC,42,Arrest on refusal to give name and residence.
+BNSS,40,CrPC,43,Arrest by private person and procedure on such arrest.
+BNSS,41,CrPC,44,Arrest by Magistrate.
+BNSS,42,CrPC,45,Protection of members of the Armed Forces from arrest.
+BNSS,43,CrPC,46,Arrest how made.
+BNSS,44,CrPC,47,Search of place entered by person sought to be arrested.
+BNSS,45,CrPC,48,Pursuit of offenders into other jurisdictions.
+BNSS,46,CrPC,49,No unnecessary restraint.
+BNSS,47,CrPC,50,Person arrested to be informed of grounds of arrest and of right to bail.
+BNSS,48,CrPC,50A,"Obligation of person making arrest to inform about the arrest, etc , to relative or friend."
+BNSS,49,CrPC,51,Search of arrested person.
+BNSS,50,CrPC,52,Power to seize offensive weapons.
+BNSS,51,CrPC,53,Examination of accused by medical practitioner at the request of police officer.
+BNSS,52,CrPC,53A,Examination of person accused of rape by medical practitioner.
+BNSS,53,CrPC,54,Examination of arrested person by medical officer.
+BNSS,54,CrPC,54A,Identification of person arrested.
+BNSS,55,CrPC,55,Procedure when police officer deputes subordinate to arrest without warrant.
+BNSS,56,CrPC,55A,Health and safety of arrested person.
+BNSS,57,CrPC,56,Person arrested to be taken before Magistrate or officer in charge of police station.
+BNSS,58,CrPC,57,Person arrested not to be detained more than twenty- four hours.
+BNSS,59,CrPC,58,Police to report apprehensions.
+BNSS,60,CrPC,59,Discharge of person apprehended.
+BNSS,61,CrPC,60,"Power, on escape, to pursue and retake."
+BNSS,62,CrPC,60A,Arrest to be made strictly according to the Sanhita.
+BNSS,63,CrPC,61,Form of summons.
+BNSS,64,CrPC,62,Summons how served.
+BNSS,65,CrPC,63,"Service of summons on corporate bodies, firms, and societies."
+BNSS,66,CrPC,64,Service when persons summoned cannot be found.
+BNSS,67,CrPC,65,Procedure when service cannot be effected as before provided.
+BNSS,68,CrPC,66,Service on Government servant.
+BNSS,69,CrPC,67,Service of summons outside local limits.
+BNSS,70,CrPC,68,Proof of service in such cases and when serving officer not present.
+BNSS,71,CrPC,69,Service of summons on witness by post.
+BNSS,72,CrPC,70,Form of warrant of arrest and duration.
+BNSS,73,CrPC,71,Power to direct security to be taken.
+BNSS,74,CrPC,72,Warrants to whom directed.
+BNSS,75,CrPC,73,Warrant may be directed to any person.
+BNSS,76,CrPC,74,Warrant directed to police officer.
+BNSS,77,CrPC,75,Notification of substance of warrant.
+BNSS,78,CrPC,76,Person arrested to be brought before court without delay.
+BNSS,79,CrPC,77,Where warrant may be executed.
+BNSS,80,CrPC,78,Warrant forwarded for execution outside jurisdiction.
+BNSS,81,CrPC,79,Warrant directed to police officer for execution outside jurisdiction.
+BNSS,82,CrPC,80,Procedure on arrest of person against whom warrant issued.
+BNSS,83,CrPC,81,Procedure by Magistrate before whom such person arrested is brought.
+BNSS,84,CrPC,82,Proclamation for person absconding.
+BNSS,85,CrPC,83,Attachment of property of person absconding.
+BNSS,86,CrPC,,Identification and attachment of property of proclaimed person.
+BNSS,87,CrPC,84,Claims and objections to attachment.
+BNSS,88,CrPC,85,"Release, sale and restoration of attached property."
+BNSS,89,CrPC,86,Appeal from order rejecting application for restoration of attached property.
+BNSS,90,CrPC,87,"Issue of warrant in lieu of, or in addition to, summons."
+BNSS,91,CrPC,88,Power to take bond or bail bond for appearance.
+BNSS,92,CrPC,89,Arrest on breach of bond or bail bond for appearance.
+BNSS,93,CrPC,90,Provisions of this Chapter generally applicable to summonses and warrants of arrest.
+BNSS,94,CrPC,91,Summons to produce document or other thing.
+BNSS,95,CrPC,92,Procedure as to letters.
+BNSS,96,CrPC,93,When search-warrant may be issued.
+BNSS,97,CrPC,94,"Search of place suspected to contain stolen property, forged documents, etc."
+BNSS,98,CrPC,95,Power to declare certain publications forfeited and to issue search-warrants for the same.
+BNSS,99,CrPC,96,Application to High Court to set aside declaration of forfeiture.
+BNSS,100,CrPC,97,Search for persons wrongfully confined.
+BNSS,101,CrPC,98,Power to compel restoration of abducted females.
+BNSS,102,CrPC,99,"Direction, etc, of search- warrants."
+BNSS,103,CrPC,100,Persons in charge of closed place to allow search.
+BNSS,104,CrPC,101,Disposal of things found in search beyond jurisdiction.
+BNSS,105,CrPC,,Recording of search and seizure through audio-video electronic means.
+BNSS,106,CrPC,102,Power of police officer to seize certain property.
+BNSS,107,CrPC,,"Attachment, forfeiture or restoration of property."
+BNSS,108,CrPC,103,Magistrate may direct search in his presence.
+BNSS,109,CrPC,104,"Power to impound document, etc , produced."
+BNSS,110,CrPC,105,Reciprocal arrangements regarding processes.
+BNSS,111,CrPC,105A,Definitions.
+BNSS,112,CrPC,166A,Letter of request to competent authority for investigation in a country or place outside India.
+BNSS,113,CrPC,166B,Letter of request from a country or place outside India to a Court or an authority for investigation in India.
+BNSS,114,CrPC,105B,Assistance in securing transfer of persons.
+BNSS,115,CrPC,105C,Assistance in relation to orders of attachment or forfeiture of property.
+BNSS,116,CrPC,105D,Identifying unlawfully acquired property.
+BNSS,117,CrPC,105E,Seizure or attachment of property.
+BNSS,118,CrPC,105F,Management of properties seized or forfeited under this Chapter.
+BNSS,119,CrPC,105G,Notice of forfeiture of property.
+BNSS,120,CrPC,105H,Forfeiture of property in certain cases.
+BNSS,121,CrPC,105I,Fine in lieu of forfeiture.
+BNSS,122,CrPC,105J,Certain transfers to be null and void.
+BNSS,123,CrPC,105K,Procedure in respect of letter of request.
+BNSS,124,CrPC,105L,Application of this Chapter.
+BNSS,125,CrPC,106,Security for keeping the peace on conviction.
+BNSS,126,CrPC,107,Security for keeping the peace in other cases.
+BNSS,127,CrPC,108,Security for good behaviour from persons disseminating seditious matters.
+BNSS,128,CrPC,109,Security for good behaviour from suspected persons.
+BNSS,129,CrPC,110,Security for good behaviour from habitual offenders.
+BNSS,130,CrPC,111,Order to be made.
+BNSS,131,CrPC,112,Procedure in respect of person present in Court.
+BNSS,132,CrPC,113,Summons or warrant in case of person not so present.
+BNSS,133,CrPC,114,Copy of order to accompany summons or warrant.
+BNSS,134,CrPC,115,Power to dispense with personal attendance.
+BNSS,135,CrPC,116,Inquiry as to truth of information.
+BNSS,136,CrPC,117,Order to give security.
+BNSS,137,CrPC,118,Discharge of person informed against.
+BNSS,138,CrPC,119,Commencement of period for which security is required.
+BNSS,139,CrPC,120,Contents of bond.
+BNSS,140,CrPC,121,Power to reject sureties.
+BNSS,141,CrPC,122,Imprisonment in default of security.
+BNSS,142,CrPC,123,Power to release persons imprisoned for failing to give security.
+BNSS,143,CrPC,124,Security for unexpired period of bond.
+BNSS,144,CrPC,125,"Order for maintenance of wives, children and parents."
+BNSS,145,CrPC,126,Procedure.
+BNSS,146,CrPC,127,Alteration in allowance.
+BNSS,147,CrPC,128,Enforcement of order of maintenance.
+BNSS,148,CrPC,129,Dispersal of assembly by use of civil force.
+BNSS,149,CrPC,130,Use of armed forces to disperse assembly.
+BNSS,150,CrPC,131,Power of certain armed force officers to disperse assembly.
+BNSS,151,CrPC,132,"Protection against prosecution for acts done under sections 148, 149 and 150."
+BNSS,152,CrPC,133,Conditional order for removal of nuisance.
+BNSS,153,CrPC,134,Service or notification of order.
+BNSS,154,CrPC,135,Person to whom order is addressed to obey or show cause.
+BNSS,155,CrPC,136,Penalty for failure to comply with section 154.
+BNSS,156,CrPC,137,Procedure where existence of public right is denied.
+BNSS,157,CrPC,138,Procedure where person against whom order is made under section 152 appears to show cause.
+BNSS,158,CrPC,139,Power of Magistrate to direct local investigation and examination of an expert.
+BNSS,159,CrPC,140,"Power of Magistrate to furnish written instructions, etc."
+BNSS,160,CrPC,141,Procedure on order being made absolute and consequences of disobedience.
+BNSS,161,CrPC,142,Injunction pending inquiry.
+BNSS,162,CrPC,143,Magistrate may prohibit repetition or continuance of public nuisance.
+BNSS,163,CrPC,144,Power to issue order in urgent cases of nuisance or apprehended danger.
+BNSS,164,CrPC,145,Procedure where dispute concerning land or water is likely to cause breach of peace.
+BNSS,165,CrPC,146,Power to attach subject of dispute and to appoint receiver.
+BNSS,166,CrPC,147,Dispute concerning right of use of land or water.
+BNSS,167,CrPC,148,Local inquiry.
+BNSS,168,CrPC,149,Police to prevent cognizable offences.
+BNSS,169,CrPC,150,Information of design to commit cognizable offences.
+BNSS,170,CrPC,151,Arrest to prevent the commission of cognizable offences.
+BNSS,171,CrPC,152,Prevention of injury to public property.
+BNSS,172,CrPC,,Persons bound to conform to lawful directions of police.
+BNSS,173,CrPC,154,Information in cognizable cases.
+BNSS,174,CrPC,155,Information as to non- cognizable cases and investigation of such cases.
+BNSS,175,CrPC,156,Police officer's power to investigate cognizable case.
+BNSS,176,CrPC,157,Procedure for investigation.
+BNSS,177,CrPC,158,Report how submitted.
+BNSS,178,CrPC,159,Power to hold investigation or preliminary inquiry.
+BNSS,179,CrPC,160,Police officer's power to require attendance of witnesses.
+BNSS,180,CrPC,161,Examination of witnesses by police.
+BNSS,181,CrPC,162,Statements to police and use thereof.
+BNSS,182,CrPC,163,No inducement to be offered.
+BNSS,183,CrPC,164,Recording of confessions and statements.
+BNSS,184,CrPC,164A,Medical examination of the victim of rape.
+BNSS,185,CrPC,165,Search by police officer.
+BNSS,186,CrPC,166,When officer in charge of police station may require another to issue search- warrant.
+BNSS,187,CrPC,167,Procedure when investigation cannot be completed in twenty-four hours.
+BNSS,188,CrPC,168,Report of investigation by subordinate police officer.
+BNSS,189,CrPC,169,Release of accused when evidence deficient.
+BNSS,190,CrPC,170,"Cases to be sent to Magistrate, when evidence is sufficient."
+BNSS,191,CrPC,171,Complainant and witnesses not to be required to accompany police officer and not to be subjected to restraint.
+BNSS,192,CrPC,172,Diary of proceedings in investigation.
+BNSS,193,CrPC,173,Report of police officer on completion of investigation.
+BNSS,194,CrPC,174,"Police to enquire and report on suicide, etc."
+BNSS,195,CrPC,175,Power to summon persons.
+BNSS,196,CrPC,176,Inquiry by Magistrate into cause of death
+BNSS,197,CrPC,177,Ordinary place of inquiry and trial.
+BNSS,198,CrPC,178,Place of inquiry or trial.
+BNSS,199,CrPC,179,Offence triable where act is done or consequence ensues.
+BNSS,200,CrPC,180,Place of trial where act is an offence by reason of relation to other offence
+BNSS,201,CrPC,181,Place of trial in case of certain offences.
+BNSS,202,CrPC,182,"Offences committed by means of electronic communications, letters, etc."
+BNSS,203,CrPC,183,Offence committed on journey or voyage.
+BNSS,204,CrPC,184,Place of trial for offences triable together.
+BNSS,205,CrPC,185,Power to order cases to be tried in different sessions divisions.
+BNSS,206,CrPC,186,"High Court to decide, in case of doubt, district where inquiry or trial shall take place."
+BNSS,207,CrPC,187,Power to issue summons or warrant for offence committed beyond local jurisdiction.
+BNSS,208,CrPC,188,Offence committed outside India.
+BNSS,209,CrPC,189,Receipt of evidence relating to offences committed outside India.
+BNSS,210,CrPC,190,Cognizance of offences by Magistrates.
+BNSS,211,CrPC,191,Transfer on application of the accused.
+BNSS,212,CrPC,192,Making over of cases to Magistrates.
+BNSS,213,CrPC,193,Cognizance of offences by Courts of Session.
+BNSS,214,CrPC,194,Additional Sessions Judges to try cases made over to them.
+BNSS,215,CrPC,195,"Prosecution for contempt of lawful authority of public servants, for offences against public justice and for offences relating to documents given in evidence."
+BNSS,216,CrPC,195A,"Procedure for witnesses in case of threatening, etc."
+BNSS,217,CrPC,196,Prosecution for offences against the State and for criminal conspiracy to commit such offence.
+BNSS,218,CrPC,197,Prosecution of Judges and public servants.
+BNSS,219,CrPC,198,Prosecution for offences against marriage.
+BNSS,220,CrPC,198A,"Prosecution of offences under section 498A of the Bharatiya Nyaya Sanhita, 2023."
+BNSS,221,CrPC,198B,Cognizance of offence
+BNSS,222,CrPC,199,Prosecution for defamation.
+BNSS,223,CrPC,200,Examination of complainant.
+BNSS,224,CrPC,201,Procedure by Magistrate not competent to take cognizance of the case.
+BNSS,225,CrPC,202,Postponement of issue of process.
+BNSS,226,CrPC,203,Dismissal of complaint.
+BNSS,227,CrPC,204,Issue of process.
+BNSS,228,CrPC,205,Magistrate may dispense with personal attendance of accused.
+BNSS,229,CrPC,206,Special summons in cases of petty offence.
+BNSS,230,CrPC,207,Supply to the accused of copy of police report and other documents.
+BNSS,231,CrPC,208,Supply of copies of statements and documents to accused in other cases triable by Court of Session.
+BNSS,232,CrPC,209,Commitment of case to Court of Session when offence is triable exclusively by it.
+BNSS,233,CrPC,210,Procedure to be followed when there is a complaint case and police investigation in respect of the same offence.
+BNSS,234,CrPC,211,Contents of charge.
+BNSS,235,CrPC,212,"Particulars as to time, place and person."
+BNSS,236,CrPC,213,When manner of committing offence must be stated.
+BNSS,237,CrPC,214,Words in charge taken in sense of law under which offence is punishable.
+BNSS,238,CrPC,215,Effect of errors.
+BNSS,239,CrPC,216,Court may alter charge.
+BNSS,240,CrPC,217,Recall of witnesses when charge altered.
+BNSS,241,CrPC,218,Separate charges for distinct offences.
+BNSS,242,CrPC,219,Offences of same kind within year may be charged together.
+BNSS,243,CrPC,220,Trial for more than one offence.
+BNSS,244,CrPC,221,Where it is doubtful what offence has been committed.
+BNSS,245,CrPC,222,When offence proved included in offence charged.
+BNSS,246,CrPC,223,What persons may be charged jointly.
+BNSS,247,CrPC,224,Withdrawal of remaining charges on conviction on one of several charges.
+BNSS,248,CrPC,225,Trial to be conducted by Public Prosecutor.
+BNSS,249,CrPC,226,Opening case for prosecution.
+BNSS,250,CrPC,227,Discharge.
+BNSS,251,CrPC,228,Framing of charge.
+BNSS,252,CrPC,229,Conviction on plea of guilty.
+BNSS,253,CrPC,230,Date for prosecution evidence.
+BNSS,254,CrPC,231,Evidence for prosecution.
+BNSS,255,CrPC,232,Acquittal.
+BNSS,256,CrPC,233,Entering upon defence.
+BNSS,257,CrPC,234,Arguments.
+BNSS,258,CrPC,235,Judgment of acquittal or conviction.
+BNSS,259,CrPC,236,Previous conviction.
+BNSS,260,CrPC,237,Procedure in cases instituted under sib-section 2 of section 222.
+BNSS,261,CrPC,238,Compliance with section 230
+BNSS,262,CrPC,239,When accused shall be discharged.
+BNSS,263,CrPC,240,Framing of charge.
+BNSS,264,CrPC,241,Conviction on plea of guilty.
+BNSS,265,CrPC,242,Evidence for prosecution.
+BNSS,266,CrPC,243,Evidence for defence.
+BNSS,267,CrPC,244,Evidence for prosecution.
+BNSS,268,CrPC,245,When accused shall be discharged.
+BNSS,269,CrPC,246,Procedure where accused is not discharged.
+BNSS,270,CrPC,247,Evidence for defence.
+BNSS,271,CrPC,248,Acquittal or conviction.
+BNSS,272,CrPC,249,Absence of complainant.
+BNSS,273,CrPC,250,Compensation for accusation without reasonable cause.
+BNSS,274,CrPC,251,Substance of accusation to be stated.
+BNSS,275,CrPC,252,Conviction on plea of guilty.
+BNSS,276,CrPC,253,Conviction on plea of guilty in absence of accused in petty cases.
+BNSS,277,CrPC,254,Procedure when not convicted.
+BNSS,278,CrPC,255,Acquittal or conviction.
+BNSS,279,CrPC,256,Non-appearance or death of complainant.
+BNSS,280,CrPC,257,Withdrawal of complaint.
+BNSS,281,CrPC,258,Power to stop proceedings in certain cases.
+BNSS,282,CrPC,259,Power of Court to convert summons-cases into warrant- cases.
+BNSS,283,CrPC,260,Power to try summarily.
+BNSS,284,CrPC,261,Summary trial by Magistrate of the second class.
+BNSS,285,CrPC,262,Procedure for summary trials.
+BNSS,286,CrPC,263,Record in summary trials.
+BNSS,287,CrPC,264,Judgment in cases tried summarily.
+BNSS,288,CrPC,265,Language of record and judgment.
+BNSS,289,CrPC,265A,Application of the Chapter.
+BNSS,290,CrPC,265B,Application for plea bargaining.
+BNSS,291,CrPC,265C,Guidelines for mutually satisfactory disposition.
+BNSS,292,CrPC,265D,Report of the mutually satisfactory disposition to be submitted before the Court.
+BNSS,293,CrPC,265E,Disposal of the case.
+BNSS,294,CrPC,265F,Judgment of the Court.
+BNSS,295,CrPC,265G,Finality of the judgment.
+BNSS,296,CrPC,265H,Power of the Court in plea bargaining.
+BNSS,297,CrPC,265-I,Period of detention undergone by the accused to be set off against the sentence of imprisonment.
+BNSS,298,CrPC,265J,Savings.
+BNSS,299,CrPC,265K,Statements of accused not to be used.
+BNSS,300,CrPC,265L,Non-application of the Chapter.
+BNSS,301,CrPC,266,Definitions.
+BNSS,302,CrPC,267,Power to require attendance of prisoners.
+BNSS,303,CrPC,268,Power of State Government or Central Government to exclude certain persons from operation of section 302.
+BNSS,304,CrPC,269,Officer in charge of prison to abstain from carrying out order in certain contingencies.
+BNSS,305,CrPC,270,Prisoner to be brought to Court in custody.
+BNSS,306,CrPC,271,Power to issue commission for examination of witness in prison.
+BNSS,307,CrPC,272,Language of Courts.
+BNSS,308,CrPC,273,Evidence to be taken in presence of accused.
+BNSS,309,CrPC,274,Record in summons-cases and inquiries.
+BNSS,310,CrPC,275,Record in warrant-cases.
+BNSS,311,CrPC,276,Record in trial before Court of Session.
+BNSS,312,CrPC,277,Language of record of evidence.
+BNSS,313,CrPC,278,Procedure in regard to such evidence when completed.
+BNSS,314,CrPC,279,Interpretation of evidence to accused or his pleader.
+BNSS,315,CrPC,280,Remarks respecting demeanour of witness.
+BNSS,316,CrPC,281,Record of examination of accused.
+BNSS,317,CrPC,282,Interpreter to be bound to interpret truthfully.
+BNSS,318,CrPC,283,Record in High Court.
+BNSS,319,CrPC,284,When attendance of witness may be dispensed with and commission issued.
+BNSS,320,CrPC,285,Commission to whom to be issued.
+BNSS,321,CrPC,286,Execution of commissions.
+BNSS,322,CrPC,287,Parties may examine witnesses.
+BNSS,323,CrPC,288,Return of commission.
+BNSS,324,CrPC,289,Adjournment of proceeding.
+BNSS,325,CrPC,290,Execution of foreign commissions.
+BNSS,326,CrPC,291,Deposition of medical witness.
+BNSS,327,CrPC,291A,Identification report of Magistrate.
+BNSS,328,CrPC,292,Evidence of officers of the Mint.
+BNSS,329,CrPC,293,Reports of certain Government scientific experts.
+BNSS,330,CrPC,294,No formal proof of certain documents.
+BNSS,331,CrPC,295,Affidavit in proof of conduct of public servants.
+BNSS,332,CrPC,296,Evidence of formal character on affidavit.
+BNSS,333,CrPC,297,Authorities before whom affidavits may be sworn.
+BNSS,334,CrPC,298,Previous conviction or acquittal how proved.
+BNSS,335,CrPC,299,Record of evidence in absence of accused.
+BNSS,336,CrPC,,"Evidence of public servants, experts, police officers in certain cases."
+BNSS,337,CrPC,300,Person once convicted or acquitted not to be tried for same offence.
+BNSS,338,CrPC,301,Appearance by Public Prosecutors.
+BNSS,339,CrPC,302,Permission to conduct prosecution.
+BNSS,340,CrPC,303,Right of person against whom proceedings are instituted to be defended.
+BNSS,341,CrPC,304,Legal aid to accused at State expense in certain cases.
+BNSS,342,CrPC,305,Procedure when corporation or registered society is an accused.
+BNSS,343,CrPC,306,Tender of pardon to accomplice.
+BNSS,344,CrPC,307,Power to direct tender of pardon.
+BNSS,345,CrPC,308,Trial of person not complying with conditions of pardon.
+BNSS,346,CrPC,309,Power to postpone or adjourn proceedings.
+BNSS,347,CrPC,310,Local inspection.
+BNSS,348,CrPC,311,"Power to summon material witness, or examine person present."
+BNSS,349,CrPC,311A,Power of Magistrate to order person to give specimen signatures or handwriting.
+BNSS,350,CrPC,312,Expenses of complainants and witnesses.
+BNSS,351,CrPC,313,Power to examine the accused.
+BNSS,352,CrPC,314,Oral arguments and memorandum of arguments.
+BNSS,353,CrPC,315,Accused person to be competent witness.
+BNSS,354,CrPC,316,No influence to be used to induce disclosure.
+BNSS,355,CrPC,317,Provision for inquiries and trial being held in the absence of accused in certain cases.
+BNSS,356,CrPC,,"Inquiry, trial or judgment in absentia of proclaimed offender."
+BNSS,357,CrPC,318,Procedure where accused does not understand proceedings.
+BNSS,358,CrPC,319,Power to proceed against other persons appearing to be guilty of offence.
+BNSS,359,CrPC,320,Compounding of offences.
+BNSS,360,CrPC,321,Withdrawal from prosecution.
+BNSS,361,CrPC,322,Procedure in cases which Magistrate cannot dispose of.
+BNSS,362,CrPC,323,"Procedure when, after commencement of inquiry or trial, Magistrate finds case should be committed."
+BNSS,363,CrPC,324,"Trial of persons previously convicted of offences against coinage, stamp-law or property."
+BNSS,364,CrPC,325,Procedure when Magistrate cannot pass sentence sufficiently severe.
+BNSS,365,CrPC,326,Conviction or commitment on evidence partly recorded by one Magistrate and partly by another.
+BNSS,366,CrPC,327,Court to be open.
+BNSS,367,CrPC,328,Procedure in case of accused being person of unsound mind.
+BNSS,368,CrPC,329,Procedure in case of person of unsound mind tried before Court.
+BNSS,369,CrPC,330,Release of person with mental illness pending investigation or trial.
+BNSS,370,CrPC,331,Resumption of inquiry or trial.
+BNSS,371,CrPC,332,Procedure on accused appearing before Magistrate or Court.
+BNSS,372,CrPC,333,When accused appears to have been of sound mind.
+BNSS,373,CrPC,334,Judgment of acquittal on ground of unsoundness of mind.
+BNSS,374,CrPC,335,Person acquitted on ground of unsoundness of mind to be detained in safe custody.
+BNSS,375,CrPC,336,Power of State Government to empower officer-in-charge to discharge.
+BNSS,376,CrPC,337,Procedure where prisoner of unsound mind is reported capable of making his defence.
+BNSS,377,CrPC,338,Procedure where person of unsound mind detained is declared fit to be released.
+BNSS,378,CrPC,339,Delivery of person of unsound mind to care of relative or friend.
+BNSS,379,CrPC,340,Procedure in cases mentioned in section 215.
+BNSS,380,CrPC,341,Appeal.
+BNSS,381,CrPC,342,Power to order costs.
+BNSS,382,CrPC,343,Procedure of Magistrate taking cognizance.
+BNSS,383,CrPC,344,Summary procedure for trial for giving false evidence.
+BNSS,384,CrPC,345,Procedure in certain cases of contempt.
+BNSS,385,CrPC,346,Procedure where Court considers that case should not be dealt with under section 384.
+BNSS,386,CrPC,347,When Registrar or Sub- Registrar to be deemed a Civil Court.
+BNSS,387,CrPC,348,Discharge of offender on submission of apology.
+BNSS,388,CrPC,349,Imprisonment or committal of person refusing to answer or produce document.
+BNSS,389,CrPC,350,Summary procedure for punishment for non- attendance by a witness in obedience to summons.
+BNSS,390,CrPC,351,"Appeals from convictions under sections 383, 384, 388 and 389."
+BNSS,391,CrPC,352,Certain Judges and Magistrates not to try certain offences when committed before themselves.
+BNSS,392,CrPC,353,Judgment.
+BNSS,393,CrPC,354,Language and contents of judgment.
+BNSS,394,CrPC,356,Order for notifying address of previously convicted offender.
+BNSS,395,CrPC,357,Order to pay compensation.
+BNSS,396,CrPC,357A & 357B,"Victim compensation scheme. Compensation to be in addition to fine under section 65, section 70 and sub- section (1) of section 124 of the Bharatiya Nyaya Sanhita, 2023 [under section 326A or section 376D of Indian Penal Code]."
+BNSS,397,CrPC,357C,Treatment of victims.
+BNSS,398,CrPC,,Witness protection scheme.
+BNSS,399,CrPC,358,Compensation to persons groundlessly arrested.
+BNSS,400,CrPC,359,Order to pay costs in non- cognizable cases.
+BNSS,401,CrPC,360,Order to release on probation of good conduct or after admonition.
+BNSS,402,CrPC,361,Special reasons to be recorded in certain cases.
+BNSS,403,CrPC,362,Court not to alter judgment.
+BNSS,404,CrPC,363,Copy of judgment to be given to the accused and other persons.
+BNSS,405,CrPC,364,Judgment when to be translated
+BNSS,406,CrPC,365,Court of Session to send copy of finding and sentence to District Magistrate.
+BNSS,407,CrPC,366,Sentence of death to be submitted by Court of Session for confirmation.
+BNSS,408,CrPC,367,Power to direct further inquiry to be made or additional evidence to be taken.
+BNSS,409,CrPC,368,Power of High Court to confirm sentence or annul conviction.
+BNSS,410,CrPC,369,Confirmation or new sentence to be signed by two Judges.
+BNSS,411,CrPC,370,Procedure in case of difference of opinion.
+BNSS,412,CrPC,371,Procedure in cases submitted to High Court for confirmation.
+BNSS,413,CrPC,372,No appeal to lie unless otherwise provided.
+BNSS,414,CrPC,373,Appeal from orders requiring security or refusal to accept or rejecting surety for keeping peace or good behaviour.
+BNSS,415,CrPC,374,Appeals from convictions.
+BNSS,416,CrPC,375,No appeal in certain cases when accused pleads guilty.
+BNSS,417,CrPC,376,No appeal in petty cases.
+BNSS,418,CrPC,377,Appeal by the State Government against sentence.
+BNSS,419,CrPC,378,Appeal in case of acquittal.
+BNSS,420,CrPC,379,Appeal against conviction by High Court in certain cases.
+BNSS,421,CrPC,380,Special right of appeal in certain cases.
+BNSS,422,CrPC,381,Appeal to Court of Session how heard.
+BNSS,423,CrPC,382,Petition of appeal.
+BNSS,424,CrPC,383,Procedure when appellant in jail.
+BNSS,425,CrPC,384,Summary dismissal of appeal.
+BNSS,426,CrPC,385,Procedure for hearing appeals not dismissed summarily.
+BNSS,427,CrPC,386,Powers of the Appellate Court.
+BNSS,428,CrPC,387,Judgments of Subordinate Appellate Court.
+BNSS,429,CrPC,388,Order of High Court on appeal to be certified to lower Court.
+BNSS,430,CrPC,389,Suspension of sentence pending the appeal; release of appellant on bail.
+BNSS,431,CrPC,390,Arrest of accused in appeal from acquittal
+BNSS,432,CrPC,391,Appellate Court may take further evidence or direct it to be taken.
+BNSS,433,CrPC,392,Procedure where Judges of Court of Appeal are equally divided.
+BNSS,434,CrPC,393,Finality of judgments and orders on appeal.
+BNSS,435,CrPC,394,Abatement of appeals.
+BNSS,436,CrPC,395,Reference to High Court.
+BNSS,437,CrPC,396,Disposal of case according to decision of High Court.
+BNSS,438,CrPC,397,Calling for records to exercise powers of revision.
+BNSS,439,CrPC,398,Power to order inquiry.
+BNSS,440,CrPC,399,Sessions Judge's powers of revision.
+BNSS,441,CrPC,400,Power of Additional Sessions Judge.
+BNSS,442,CrPC,401,High Court's powers of revision.
+BNSS,443,CrPC,402,Power of High Court to withdraw or transfer revision cases.
+BNSS,444,CrPC,403,Option of Court to hear parties.
+BNSS,445,CrPC,405,High Court's order to be certified to lower Court.
+BNSS,446,CrPC,406,Power of Supreme Court to transfer cases and appeals.
+BNSS,447,CrPC,407,Power of High Court to transfer cases and appeals.
+BNSS,448,CrPC,408,Power of Sessions Judge to transfer cases and appeals.
+BNSS,449,CrPC,409,Withdrawal of cases and appeals by Session Judge.
+BNSS,450,CrPC,410,Withdrawal of cases by Judicial Magistrate.
+BNSS,451,CrPC,411,Making over or withdrawal of cases by Executive Magistrates.
+BNSS,452,CrPC,412,Reasons to be recorded.
+BNSS,453,CrPC,413,Execution of order passed under section 409.
+BNSS,454,CrPC,414,Execution of sentence of death passed by High Court.
+BNSS,455,CrPC,415,Commutation of sentence of death in case of appeal to Supreme Court.
+BNSS,456,CrPC,416,Postponement of capital sentence on pregnant woman.
+BNSS,457,CrPC,417,Power to appoint place of imprisonment.
+BNSS,458,CrPC,418,Execution of sentence of imprisonment.
+BNSS,459,CrPC,419,Direction of warrant for execution.
+BNSS,460,CrPC,420,Warrant with whom to be lodged.
+BNSS,461,CrPC,421,Warrant for levy of fine.
+BNSS,462,CrPC,422,Effect of such warrant.
+BNSS,463,CrPC,423,Warrant for levy of fine issued by a Court in any territory to which this Sanhita does not extend.
+BNSS,464,CrPC,424,Suspension of execution of sentence of imprisonment.
+BNSS,465,CrPC,425,Who may issue warrant.
+BNSS,466,CrPC,426,Sentence on escaped convict when to take effect.
+BNSS,467,CrPC,427,Sentence on offender already sentenced for another offence.
+BNSS,468,CrPC,428,Period of detention undergone by the accused to be set off against the sentence of imprisonment.
+BNSS,469,CrPC,429,Saving.
+BNSS,470,CrPC,430,Return of warrant on execution of sentence.
+BNSS,471,CrPC,431,Money ordered to be paid recoverable as a fine.
+BNSS,472,CrPC,,Mercy Petition in death sentence cases.
+BNSS,473,CrPC,432,Power to suspend or remit sentences.
+BNSS,474,CrPC,433,Power to commute sentence.
+BNSS,475,CrPC,433A,Restriction on powers of remission or commutation in certain cases.
+BNSS,476,CrPC,434,Concurrent power of Central Government in case of death sentences.
+BNSS,477,CrPC,435,State Government to act after concurrence with Central Government in certain cases.
+BNSS,478,CrPC,436,In what cases bail to be taken.
+BNSS,479,CrPC,436A,Maximum period for which an undertrial prisoner can be detained.
+BNSS,480,CrPC,437,When bail may be taken in case of non-bailable offence.
+BNSS,481,CrPC,437A,Bail to require accused to appear before next appellate Court.
+BNSS,482,CrPC,438,Direction for grant of bail to person apprehending arrest.
+BNSS,483,CrPC,439,Special powers of High Court or Court of Session regarding bail.
+BNSS,484,CrPC,440,Amount of bond and reduction thereof.
+BNSS,485,CrPC,441,Bond of accused and sureties.
+BNSS,486,CrPC,441A,Declaration by sureties.
+BNSS,487,CrPC,442,Discharge from custody.
+BNSS,488,CrPC,443,Power to order sufficient bail when that first taken is insufficient.
+BNSS,489,CrPC,444,Discharge of sureties.
+BNSS,490,CrPC,445,Deposit instead of recognizance.
+BNSS,491,CrPC,446,Procedure when bond has been forfeited.
+BNSS,492,CrPC,446A,Cancellation of bond and bail bond.
+BNSS,493,CrPC,447,Procedure in case of insolvency of death of surety or when a bond is forfeited.
+BNSS,494,CrPC,448,Bond required from child.
+BNSS,495,CrPC,449,Appeal from orders under section 491.
+BNSS,496,CrPC,450,Power to direct levy of amount due on certain recognizances.
+BNSS,497,CrPC,451,Order for custody and disposal of property pending trial in certain cases.
+BNSS,498,CrPC,452,Order for disposal of property at conclusion of trial.
+BNSS,499,CrPC,453,Payment to innocent purchaser of money found on accused.
+BNSS,500,CrPC,454,Appeal against orders under section 498 or section 499.
+BNSS,501,CrPC,455,Destruction of libellous and other matter.
+BNSS,502,CrPC,456,Power to restore possession of immovable property.
+BNSS,503,CrPC,457,Procedure by police upon seizure of property.
+BNSS,504,CrPC,458,Procedure where no claimant appears within six months.
+BNSS,505,CrPC,459,Power to sell perishable property.
+BNSS,506,CrPC,460,Irregularities which do not vitiate proceedings.
+BNSS,507,CrPC,461,Irregularities which vitiate proceedings.
+BNSS,508,CrPC,462,Proceedings in wrong place.
+BNSS,509,CrPC,463,Non-compliance with provisions of section 183 or section 316.
+BNSS,510,CrPC,464,"Effect of omission to frame, or absence of, or error in, charge."
+BNSS,511,CrPC,465,"Finding or sentence when reversible by reason of error, omission or irregularity."
+BNSS,512,CrPC,466,Defect or error not to make attachment unlawful.
+BNSS,513,CrPC,467,Definitions.
+BNSS,514,CrPC,468,Bar to taking cognizance after lapse of the period of limitation.
+BNSS,515,CrPC,469,Commencement of the period of limitation.
+BNSS,516,CrPC,470,Exclusion of time in certain cases.
+BNSS,517,CrPC,471,Exclusion of date on which Court is closed.
+BNSS,518,CrPC,472,Continuing offence.
+BNSS,519,CrPC,473,Extension of period of limitation in certain cases.
+BNSS,520,CrPC,474,Trials before High Courts.
+BNSS,521,CrPC,475,Delivery to commanding officers of persons liable to be tried by Court-martial.
+BNSS,522,CrPC,476,Forms.
+BNSS,523,CrPC,477,Power of High Court to make rules.
+BNSS,524,CrPC,478,Power to alter functions allocated to Executive Magistrate in certain cases.
+BNSS,525,CrPC,479,Case in which Judge or Magistrate is personally interested.
+BNSS,526,CrPC,480,Practicing advocate not to sit as Magistrate in certain Courts.
+BNSS,527,CrPC,481,Public servant concerned in sale not to purchase or bid for property.
+BNSS,528,CrPC,482,Saving of inherent powers of High Court.
+BNSS,529,CrPC,483,Duty of High Court to exercise continuous superintendence over Courts.
+BNSS,530,CrPC,,Trial and proceedings to be held in electronic mode.
+BNSS,531,CrPC,484,Repeal and savings.
+BSA,1,IEA,1,"Short title, application and commencement."
+BSA,2,IEA,3,Definitions.
+BSA,2(1)(a),IEA,"3, para 1","""Court""."
+BSA,2(1)(b),IEA,"4, para 3","""conclusive proof""."
+BSA,2(1)(c),IEA,"3, para 8","""disproved""."
+BSA,2(1)(d),IEA,"3, para 5","""document""."
+BSA,2(1)(e),IEA,"3, para 6","""evidence""."
+BSA,2(1)(f),IEA,"3, para 2","""fact""."
+BSA,2(1)(g),IEA,"3, para 4","""facts in issue""."
+BSA,2(1)(h),IEA,"4, para 1","""may presume""."
+BSA,2(1)(i),IEA,"3, para 9","""not proved""."
+BSA,2(1)(j),IEA,"3, para 7","""proved""."
+BSA,2(1)(k),IEA,"3, para 3","""relevant""."
+BSA,2(1)(l),IEA,"4, para 2","""shall presume""."
+BSA,2(2),IEA,,Words and expressions.
+BSA,3,IEA,5,Evidence maybe given of facts in issue and relevant facts.
+BSA,4,IEA,6,Relevancy of facts forming part of same transaction.
+BSA,5,IEA,7,"Facts which are occasion, cause or effect of facts in issue or relevant facts."
+BSA,6,IEA,8,"Motive, preparation and previous or subsequent conduct."
+BSA,7,IEA,9,Facts necessary to explain or introduce fact in issue or relevant facts.
+BSA,8,IEA,10,Things said or done by conspirator in reference to common design.
+BSA,9,IEA,11,When facts not otherwise relevant become relevant.
+BSA,10,IEA,12,Facts tending to enable Court to determine amount are relevant in suits for damages.
+BSA,11,IEA,13,Facts relevant when right or custom is in question.
+BSA,12,IEA,14,"Facts showing existence of state of mind, or of body or bodily feeling."
+BSA,13,IEA,15,Facts bearing on question whether act was accidental or intentional.
+BSA,14,IEA,16,Existence of course of business when relevant.
+BSA,15,IEA,17,Admission defined.
+BSA,16,IEA,18,Admission by party to proceeding or his agent.
+BSA,17,IEA,19,Admissions by persons whose position must be proved as against party to suit.
+BSA,18,IEA,20,Admissions by persons expressly referred to by party to suit.
+BSA,19,IEA,21,"Proof of admissions against persons making them, and by or on their behalf."
+BSA,20,IEA,22,When oral admissions as to contents of documents are relevant.
+BSA,21,IEA,23,Admissions in civil cases when relevant.
+BSA,22(1),IEA,24,"Confession caused by inducement, threat, coercion or promise, when irrelevant in criminal proceeding."
+BSA,First proviso to section 22,IEA,28,"Confession made after removal of impression caused by inducement, threat or promise, relevant."
+BSA,Second proviso to section 22,IEA,29,"Confession otherwise relevant not to become irrelevant because of promise of secrecy, etc."
+BSA,23(1),IEA,25,Confession to police officer.
+BSA,23(2),IEA,26,Confession by accused while in custody of police not to be proved against him.
+BSA,Proviso to section 23,IEA,27,How much of information received from accused may be proved.
+BSA,24,IEA,30,Consideration of proved confession affecting person making it and others jointly under trial for same offence.
+BSA,25,IEA,31,"Admissions not conclusive proof, but may estop."
+BSA,26,IEA,32,"Cases in which statement of relevant fact by person who is dead or cannot be found, etc., is relevant."
+BSA,27,IEA,33,"Relevancy of certain evidence for proving, in subsequent proceeding, truth of facts therein stated."
+BSA,28,IEA,34,Entries in books of account when relevant.
+BSA,29,IEA,35,Relevancy of entry in public record or an electronic record made in performance of duty.
+BSA,30,IEA,36,"Relevancy of statements in maps, charts and plans."
+BSA,31,IEA,37,Relevancy of statement as to fact of public nature contained in certain Acts or notifications.
+BSA,32,IEA,38,Relevancy of statements as to any law contained in law books including electronic or digital form.
+BSA,33,IEA,39,"What evidence to be given when statement forms part of a conversation, document, electronic record, book or series of letters or papers."
+BSA,34,IEA,40,Previous judgments relevant to bar a second suit or trial.
+BSA,35,IEA,41,"Relevancy of certain judgments in probate, etc., jurisdiction."
+BSA,36,IEA,42,"Relevancy and effect of judgments, orders or decrees, other than those mentioned in section35[41 IEA]."
+BSA,37,IEA,43,"Judgments, etc., other than those mentioned in sections 34, 35 and 36 [40to 42 IEA] when relevant."
+BSA,38,IEA,44,"Fraud or collusion in obtaining judgment, or incompetency of Court, may be proved."
+BSA,39(1),IEA,45,Opinions of experts.
+BSA,39(2),IEA,45A,Opinion of Examiner of Electronic Evidence.
+BSA,40,IEA,46,Facts bearing upon opinions of experts.
+BSA,41(1),IEA,47,"Opinion as to handwriting and signature, when relevant."
+BSA,41(2),IEA,47A,"Opinion as to electronic signature, when relevant."
+BSA,42,IEA,48,"Opinion as to existence of general custom or right, when relevant."
+BSA,43,IEA,49,"Opinion as to usages, tenets, etc., when relevant."
+BSA,44,IEA,50,"Opinion on relationship, when relevant."
+BSA,45,IEA,51,"Grounds of opinion, when relevant."
+BSA,46,IEA,52,"In civil cases character to prove conduct imputed, irrelevant."
+BSA,47,IEA,53,In criminal cases previous good character relevant.
+BSA,48,IEA,53A,Evidence of character or previous sexual experience not relevant in certain cases.
+BSA,49,IEA,54,"Previous bad character not relevant, except in reply."
+BSA,50,IEA,55,Character as affecting damages.
+BSA,51,IEA,56,Fact judicially noticeable need not be proved.
+BSA,52,IEA,57,Facts of which Court shall take judicial notice.
+BSA,53,IEA,58,Facts admitted need not be proved.
+BSA,54,IEA,59,Proof of facts by oral evidence.
+BSA,55,IEA,60,Oral evidence to be direct.
+BSA,56,IEA,61,Proof of contents of documents.
+BSA,57,IEA,62,Primary evidence.
+BSA,58,IEA,63,Secondary evidence.
+BSA,59,IEA,64,Proof of documents by primary evidence.
+BSA,60,IEA,65,Cases in which secondary evidence relating to documents may be given.
+BSA,61,IEA,,Electronic or digital record.
+BSA,62,IEA,65A,Special provisions as to evidence relating to electronic record.
+BSA,63,IEA,65B,Admissibility of electronic records.
+BSA,64,IEA,66,Rules as to notice to produce.
+BSA,65,IEA,67,Proof of signature and handwriting of person alleged to have signed or written document produced.
+BSA,66,IEA,67A,Proof as to electronic signature.
+BSA,67,IEA,68,Proof of execution of document required by law to be attested.
+BSA,68,IEA,69,Proof where no attesting witness found.
+BSA,69,IEA,70,Admission of execution by party to attested document.
+BSA,70,IEA,71,Proof when attesting witness denies execution.
+BSA,71,IEA,72,Proof of document not required by law to be attested.
+BSA,72,IEA,73,"Comparison of signature, writing or seal with others admitted or proved."
+BSA,73,IEA,73A,Proof as to verification of digital signature.
+BSA,74(1),IEA,74,Public and private documents.
+BSA,74(2),IEA,75,Public and private documents.
+BSA,75,IEA,76,Certified copies of public documents.
+BSA,76,IEA,77,Proof of documents by production of certified copies.
+BSA,77,IEA,78,Proof of other official documents.
+BSA,78,IEA,79,Presumption as to genuineness of certified copies.
+BSA,79,IEA,80,"Presumption as to documents produced as record of evidence, etc."
+BSA,80,IEA,81,"Presumption as to Gazettes, newspapers, [private Acts of parliament] and other documents."
+BSA,81,IEA,81A,Presumption as to Gazettes in electronic or digital record.
+BSA,82,IEA,83,Presumption as to maps or plans made by authority of Government.
+BSA,83,IEA,84,Presumption as to collections of laws and reports of decisions.
+BSA,84,IEA,85,Presumption as to powers-of- attorney.
+BSA,85,IEA,85A,Presumption as to electronic agreements.
+BSA,86,IEA,85B,Presumption as to electronic records and electronic signatures.
+BSA,87,IEA,85C,Presumption as to Electronic Signature Certificates.
+BSA,88,IEA,86,Presumption as to certified copies of foreign judicial records.
+BSA,89,IEA,87,"Presumption as to books, maps and charts."
+BSA,90,IEA,88A,Presumption as to electronic messages.
+BSA,91,IEA,89,"Presumption as to due execution, etc., of documents not produced."
+BSA,92,IEA,90,Presumption as to documents thirty years old.
+BSA,93,IEA,90A,Presumption as to electronic records five years old.
+BSA,94,IEA,91,"Evidence of terms of contracts, grants and other dispositions of property reduced to form of document."
+BSA,95,IEA,92,Exclusion of evidence of oral agreement.
+BSA,96,IEA,93,Exclusion of evidence to explain or amend ambiguous document.
+BSA,97,IEA,94,Exclusion of evidence against application of document to existing facts.
+BSA,98,IEA,95,Evidence as to document unmeaning in reference to existing facts.
+BSA,99,IEA,96,Evidence as to application of language which can apply to one only of several persons.
+BSA,100,IEA,97,"Evidence as to application of language to one of two sets of facts, to neither of which the whole correctly applies."
+BSA,101,IEA,98,"Evidence as to meaning of illegible characters, etc."
+BSA,102,IEA,99,Who may give evidence of agreement varying terms of document.
+BSA,103,IEA,100,Saving of provisions of Indian Succession Act relating to wills.
+BSA,104,IEA,101,Burden of proof.
+BSA,105,IEA,102,On whom burden of proof lies.
+BSA,106,IEA,103,Burden of proof as to particular fact.
+BSA,107,IEA,104,Burden of proving fact to be proved to make evidence admissible.
+BSA,108,IEA,105,Burden of proving that case of accused comes within exceptions.
+BSA,109,IEA,106,Burden of proving fact especially within knowledge.
+BSA,110,IEA,107,Burden of proving death of person known to have been alive within thirty years.
+BSA,111,IEA,108,Burden of proving that person is alive who has not been heard of for seven years.
+BSA,112,IEA,109,"Burden of proof as to relationship in the cases of partners, landlord and tenant, principal and agent."
+BSA,113,IEA,110,Burden of proof as to ownership.
+BSA,114,IEA,111,Proof of good faith in transactions where one party is in relation of active confidence.
+BSA,115,IEA,111A,Presumption as to certain offences.
+BSA,116,IEA,112,"Birth during marriage, conclusive proof of legitimacy."
+BSA,117,IEA,113A,Presumption as to abetment of suicide by a married woman.
+BSA,118,IEA,113B,Presumption as to dowry death.
+BSA,119,IEA,114,Court may presume existence of certain facts.
+BSA,120,IEA,114A,Presumption as to absence of consent in certain prosecution for rape.
+BSA,121,IEA,115,Estoppel.
+BSA,122,IEA,116,Estoppel of tenant and of licensee of person in possession.
+BSA,123,IEA,117,"Estoppel of acceptor of bill of exchange, bailee or licensee."
+BSA,124,IEA,118,Who may testify.
+BSA,125,IEA,119,Witness unable to communicate verbally.
+BSA,126,IEA,120,Competency of husband and wife as witnesses in certain cases.
+BSA,127,IEA,121,Judges and Magistrates.
+BSA,128,IEA,122,Communications during marriage.
+BSA,129,IEA,123,Evidence as to affairs of State.
+BSA,130,IEA,124,Official communications.
+BSA,131,IEA,125,Information as to commission of offences.
+BSA,132(1) &(2),IEA,126,Professional communications.
+BSA,132(3),IEA,127,"Professional communications to apply interpreters, etc""."
+BSA,133,IEA,128,Privilege not waived by volunteering evidence.
+BSA,134,IEA,129,Confidential communication with legal advisers.
+BSA,135,IEA,130,Production of title-deeds of witness not a party.
+BSA,136,IEA,131,"Production of documents or electronic records which another person, having possession, could refuse to produce."
+BSA,137,IEA,132,Witness not excused from answering on ground that answer will criminate.
+BSA,138,IEA,133,Accomplice.
+BSA,139,IEA,134,Number of witnesses.
+BSA,140,IEA,135,Order of production and examination of witnesses.
+BSA,141,IEA,136,Judge to decide as to admissibility of evidence.
+BSA,142,IEA,137,Examination of witnesses.
+BSA,143,IEA,138,Order of examinations.
+BSA,144,IEA,139,Cross- examination of person called to produce a document.
+BSA,145,IEA,140,Witnesses to character.
+BSA,146(1),IEA,141,Leading questions.
+BSA,146(2) &(3),IEA,142,When they (leading) must not be asked.
+BSA,146(4),IEA,143,When they (leading) may be asked.
+BSA,147,IEA,144,Evidence as to matters in writing.
+BSA,148,IEA,145,Cross- examination as to previous statements in writing.
+BSA,149,IEA,146,Questions lawful in cross- examination.
+BSA,150,IEA,147,When witness to be compelled to answer.
+BSA,151,IEA,148,Court to decide when question shall be asked and when witness compelled to answer.
+BSA,152,IEA,149,Question not to be asked without reasonable grounds.
+BSA,153,IEA,150,Procedure of Court in case of question being asked without reasonable grounds.
+BSA,154,IEA,151,Indecent and scandalous questions.
+BSA,155,IEA,152,Questions intended to insult or annoy.
+BSA,156,IEA,153,Exclusion of evidence to contradict answers to questions testing veracity.
+BSA,157,IEA,154,Question by party to his own witness.
+BSA,158,IEA,155,Impeaching credit of witness.
+BSA,159,IEA,156,"Questions tending to corroborate evidence of relevant fact, admissible."
+BSA,160,IEA,157,Former statements of witness may be proved to corroborate later testimony as to same fact.
+BSA,161,IEA,158,What matters may be proved in connection with proved statement relevant under section 26 or 27. [ section 32 or 33].
+BSA,162,IEA,159,Refreshing memory.
+BSA,163,IEA,160,Testimony to facts stated in document mentioned in section 162[159].
+BSA,164,IEA,161,Right of adverse party as to writing used to refresh memory.
+BSA,165,IEA,162,Production of documents.
+BSA,166,IEA,163,"Giving, as evidence, of document called for and produced on notice."
+BSA,167,IEA,164,"Using, as evidence, of document production of which was refused on notice."
+BSA,168,IEA,165,Judge's power to put questions or order production.
+BSA,169,IEA,167,No new trial for improper admission or rejection of evidence.
+BSA,170,IEA,,Repeal and savings.

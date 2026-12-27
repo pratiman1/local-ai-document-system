@@ -470,6 +470,11 @@ def render_nyayaflow_workspace(
                         f"**Primary:** `{cm['primary_citation']}`"
                         + (f" · **Cross-Mapped Equivalent:** `{cm['cross_citation']}`" if cm["cross_citation"] else "")
                     )
+                    if cm.get("also"):
+                        st.warning(
+                            "This number also appears in: " + "; ".join(cm["also"][:8])
+                            + ". Check which Act you mean."
+                        )
 
             lib_hits = search_statutes(lib_q, code_filter=lib_code, limit=40)
             st.dataframe(
