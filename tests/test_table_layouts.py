@@ -198,3 +198,59 @@ def test_sideways_table_keeps_its_rows_and_direction(tmp_path, rotate, page_rota
         assert len(turned) >= len(SIDEWAYS) * 3
         # Every cell stays in the column of its row: the rows stand side by side across the page.
         assert all(79 <= ln["bbox"][0] and ln["bbox"][2] <= 241 for ln in turned)
+
+
+# Number and name, year, what was done, second line of the name. The name of the fourth row runs so close to its year
+# that both are read as one cell, so that the rows of one year cannot be told apart by their numbers of cells.
+RUNNING_ON = [
+    ["1. Asha Verma and", "1801", ["Built a water wheel", "beside the old river."], "her whole family of nine"],
+    ["2. Bimal Kumar and", "1807", ["Drew the first map", "of the eastern hills."], "Chandra Lal of the hills"],
+    ["3. Dev Anand Rao", "1815", ["Counted every well", "in the district."], ""],
+    ["4. Esha Nair with Gopal Iyer 1822", "", ["Planted a long row", "of shade trees."], ""],
+    ["5. Farid Khan", "1822", ["Opened a school for", "the weavers in town."], ""],
+    ["6. Hema Joshi and", "1822", ["Dug a pond near", "the market road."], "many other people"],
+]
+
+
+def _saved_row_by_row(row: List[Any]) -> str:
+    """The text of one row as older releases read it: the second line of a name is a paragraph below its row."""
+    name, year, what, rest = row
+    if not year:
+        name, year = name.rsplit(" ", 1)
+    line = " | ".join((name, year, " ".join(what)))
+    return "\n".join(filter(None, (line, rest)))
+
+
+def test_text_saved_with_name_lines_below_their_rows_stays_in_the_table(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page(width=460, height=640)
+    y = 80
+    for name, year, what, rest in RUNNING_ON:
+        page.insert_text((60, y), name, fontsize=9)
+        page.insert_text((76, y + 11), rest, fontsize=9)
+        page.insert_text((230, y), year, fontsize=9)
+        for i, line in enumerate(what):
+            page.insert_text((280, y + i * 11), line, fontsize=9)
+        y += 24
+    path = tmp_path / "running_on.pdf"
+    doc.save(path)
+    assert [len(row) for row in _rows(path)] == [3, 3, 3, 2, 3, 3]
+
+    source = "\n\n".join(map(_saved_row_by_row, RUNNING_ON))
+    result = export_exact_pdf_copy(
+        path.read_bytes(),
+        translated_pages=[{"page_number": 1, "original_text": source, "translated_text": _translated(source)}],
+        target_lang="hin",
+    )
+    assert result["very_small_type_pages"] == []
+    with pymupdf.open(stream=result["bytes"], filetype="pdf") as out:
+        page = out[0]
+        assert "|" not in page.get_text()
+        for at, (name, year, what, rest) in enumerate(RUNNING_ON):
+            row = pymupdf.Rect(0, 80 + at * 24 - 10, 460, 80 + at * 24 + 22)
+            left = page.get_text(clip=pymupdf.Rect(row.x0, row.y0, 228, row.y1))
+            right = page.get_text(clip=pymupdf.Rect(278, row.y0, row.x1, row.y1))
+            for word in _translated(f"{name} {rest}").split():
+                assert word in left + page.get_text(clip=pymupdf.Rect(228, row.y0, 278, row.y1)), (at, word)
+            for word in _translated(" ".join(what)).split():
+                assert word in right, (at, word)

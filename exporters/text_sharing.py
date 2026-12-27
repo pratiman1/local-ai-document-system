@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from itertools import combinations
 from statistics import median
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -341,11 +342,12 @@ def table_differs(page_text: str, regions: Sequence[Region]) -> bool:
 
 
 def share_table_rows(
-    blocks: List[List[str]], rows: List[List[Region]]
+    blocks: List[List[str]], rows: List[List[Region]], others: Sequence[Region] = ()
 ) -> Tuple[Dict[str, str], List[List[str]]]:
     """
     Puts each cell of the page text into its own cell of the page, and returns the text that is left. If too few
-    rows match, for example after an edit, the cells go back into the text as ordinary pieces.
+    rows match, for example after an edit, the cells go back into the text as ordinary pieces. `others` are the
+    regions of the page outside the table.
     """
     blocks = [block for block in ([ln for ln in lines if not _is_table_rule(ln)] for lines in blocks) if block]
     if not rows:
@@ -357,6 +359,9 @@ def share_table_rows(
     shares: Dict[str, str] = {}
     for a, b in pairs:
         cells, row = text_rows[a], rows[b]
+        if len(cells) > len(row):
+            # A heading or row that was read with more cells than those of the page.
+            cells = _join_cells(cells, row)
         if len(cells) != len(row):
             # A heading that was read with other cells than those of the page.
             worded = [r for r in row if any(map(str.isalpha, _source(r)))]
@@ -367,23 +372,81 @@ def share_table_rows(
         for region, cell in zip(row, cells):
             # Numbers stay as printed.
             shares[str(region["region_id"])] = cell if any(map(str.isalpha, _source(region))) else ""
-    placed, at, left = {a for a, _ in pairs}, -1, []
+    row_of, at, left = dict(pairs), -1, []
     for block in blocks:
-        lines = []
+        lines, row_in_block = [], False
         for line in block:
             if _is_row(line):
                 at += 1
-                if at in placed:
+                row_in_block = True
+                if at in row_of:
                     continue
                 line = " ".join(_cells_of(line))
+            # Below the last row, only a line without an empty line before it is still part of the table.
+            elif at in row_of and (at + 1 < len(text_rows) or row_in_block) and _runs_on(at, row_of, len(text_rows), rows, others):
+                _add_to_shortest_cell(line.strip(), rows[row_of[at]], shares)
+                continue
             lines.append(line)
         left.append(lines)
     return shares, [block for block in left if block]
 
 
+def _join_cells(cells: Sequence[str], row: Sequence[Region]) -> List[str]:
+    """
+    Neighbouring cells of the text joined until there is one for each region of the row, each with the figures of
+    its region and about as much of the text as the region has of the source.
+    """
+    sources = [_source(r) for r in row]
+    lengths = [len(source) / max(1, sum(map(len, sources))) for source in sources]
+    total = max(1, sum(map(len, cells)))
+
+    def cost(cuts: Sequence[int]) -> Tuple[int, float]:
+        parts = [" ".join(cells[a:b]) for a, b in zip((0, *cuts), (*cuts, len(cells)))]
+        figures = [(Counter(_numbers(p)), Counter(_numbers(s))) for p, s in zip(parts, sources)]
+        unshared = sum(sum(((a - b) + (b - a)).values()) for a, b in figures)
+        return unshared, sum((len(p) / total - share) ** 2 for p, share in zip(parts, lengths))
+
+    best = min(combinations(range(1, len(cells)), len(row) - 1), key=cost)
+    return [" ".join(cells[a:b]) for a, b in zip((0, *best), (*best, len(cells)))]
+
+
+def _runs_on(
+    at: int, row_of: Dict[int, int], count: int, rows: Sequence[Sequence[Region]], others: Sequence[Region]
+) -> bool:
+    """
+    Whether a line of text below row `at` can only belong to that row: the next row of the text is the next row of
+    the page, and nothing else stands between the two. Older releases read the second line of a cell as a line
+    below its row, so saved translations hold it there.
+    """
+    b = row_of[at]
+    if at + 1 < count:
+        if row_of.get(at + 1) != b + 1:
+            return False
+        end = min(_box(r)[1] for r in rows[b + 1])
+    elif b + 1 < len(rows):
+        return False
+    else:
+        end = float("inf")
+    start = min(_box(r)[1] for r in rows[b])
+    turn = rows[b][0].get("turn")
+    return not any(r.get("turn") == turn and start < (_box(r)[1] + _box(r)[3]) / 2.0 < end for r in others)
+
+
+def _add_to_shortest_cell(line: str, row: Sequence[Region], shares: Dict[str, str]) -> None:
+    """The cell that has the least text for its source is the one that misses a line."""
+    worded = [r for r in row if any(map(str.isalpha, _source(r)))] or list(row)
+    cell = min(worded, key=lambda r: len(shares.get(str(r["region_id"]), "")) / max(1, len(_source(r))))
+    rid = str(cell["region_id"])
+    shares[rid] = f"{shares.get(rid, '')}\n{line}".strip()
+
+
 def _pair_rows(text_rows: Sequence[Sequence[str]], rows: Sequence[Sequence[Region]]) -> List[Tuple[int, int]]:
     """The rows of the page text with those of the page, in order: by their numbers of cells and their figures."""
-    if [len(row) for row in text_rows] == [len(row) for row in rows]:
+    if [len(row) for row in text_rows] == [len(row) for row in rows] or len(text_rows) == len(rows) and all(
+        Counter(_numbers(" ".join(cells))) == Counter(_numbers(" ".join(map(_source, row))))
+        for cells, row in zip(text_rows, rows)
+    ):
+        # Rows with the same figures are the same rows, though a row may have been read with other cells.
         return [(i, i) for i in range(len(rows))]
 
     def key(cells: Sequence[str]) -> Tuple[int, Tuple[str, ...]]:
