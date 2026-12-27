@@ -12401,6 +12401,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
         tenant_id=current_user.tenant_id,
         default_enabled=True,
     )
+    from services.nyayaflow_fleet_controller import is_remote_nyayaflow_bridge_active as _nf_is_separate_server
+
+    nyayaflow_sends = nyayaflow_enabled and not _nf_is_separate_server()
     invoiceflow_enabled = "invoiceflow" in role_modules and is_module_enabled(
         auth_db,
         INVOICEFLOW_MODULE_KEY,
@@ -13270,7 +13273,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             durable_store=_durable_store,
             user_id=current_user.user_id,
             tenant_id=current_user.tenant_id,
-            nyayaflow_enabled=nyayaflow_enabled,
+            nyayaflow_enabled=nyayaflow_sends,
             pdf_bytes=_fresh_hub.get("pdf_bytes"),
             docx_bytes=_fresh_hub.get("docx_bytes"),
             exact_bytes=_fresh_hub.get("exact_bytes"),
@@ -13342,7 +13345,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _wf_state = compute_guided_workflow_state(
             st.session_state,
             active_tab_key=active_main_tab,
-            nyayaflow_enabled=nyayaflow_enabled,
+            nyayaflow_enabled=nyayaflow_sends,
         )
         with st.container(border=True):
             _step_cols = st.columns([1.15, 1.15, 1.2, 1.15, 1.35])
@@ -13636,6 +13639,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         **_upload_limit(settings.max_upload_mb),
                     )
                     uploaded_files_batch = list(_up_multi or [])
+                    from services.page_limit import split_by_page_limit, upload_page_limit
+
+                    _pg_limit = upload_page_limit()
+                    if _pg_limit:
+                        uploaded_files_batch, _pg_refused = split_by_page_limit(
+                            uploaded_files_batch, _pg_limit, _scan_book_meta
+                        )
+                        st.caption(f"This server accepts documents of up to {_pg_limit} pages.")
+                        for _pg_name, _pg_count in _pg_refused:
+                            st.error(
+                                f"`{_pg_name}` was not accepted: "
+                                + (f"it has {_pg_count} pages and the limit is {_pg_limit}." if _pg_count else "its pages could not be counted.")
+                            )
                     uploaded_file = uploaded_files_batch[0] if uploaded_files_batch else None
                 if uploaded_file is not None:
                     _scan_key = (uploaded_file.name, int(uploaded_file.size))
@@ -14633,7 +14649,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 try:
                     from nyayaflow.ui import render_send_to_nyayaflow_widget
 
-                    if nyayaflow_enabled:
+                    if nyayaflow_sends:
                         render_send_to_nyayaflow_widget(
                             multi_bundle=multi_bundle,
                             storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
@@ -14979,7 +14995,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             )
                         else:
                             st.warning(_s3_err or "Preview file unavailable.")
-                    if nyayaflow_enabled:
+                    if nyayaflow_sends:
                         with st.expander("📤 Send to NyayaFlow Case (Auto-Route to Legal Stage)", expanded=False):
                             try:
                                 from nyayaflow.ingestion_contract import (
@@ -15775,7 +15791,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     durable_jobs=_lib_dur_jobs,
                     bg_jobs=_lib_bg_jobs,
                     history_jobs=_lib_hist_jobs,
-                    nyayaflow_enabled=nyayaflow_enabled,
+                    nyayaflow_enabled=nyayaflow_sends,
                     spaces_available=_sp_lib is not None,
                     search_query=_lib_q,
                     status_filter=_lib_status_f,
@@ -16294,7 +16310,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             durable_jobs=_h_dur_jobs,
             bg_jobs=_h_bg_jobs,
             models_root=PROJECT_ROOT / "models",
-            nyayaflow_enabled=nyayaflow_enabled,
+            nyayaflow_enabled=nyayaflow_sends,
         )
 
         if not enriched_jobs:

@@ -379,6 +379,7 @@ WorkingDirectory=/root/local-ai-document-system/current
 Environment="TZ=Asia/Kolkata"
 Environment="APP_EXECUTION_MODE=server"
 Environment="LOCALAI_NODE_ROLE=nyayaflow_dedicated"
+Environment="LOCALAI_MAX_PAGES=10"
 Environment="TOKENIZERS_PARALLELISM=false"
 LimitNOFILE=65535
 ExecStart=/root/local-ai-document-system/shared/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none
