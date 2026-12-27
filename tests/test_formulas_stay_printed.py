@@ -1,0 +1,121 @@
+"""A formula has nothing to translate. It stays on the page as printed, and only the words go to the AI."""
+
+import pymupdf
+import pytest
+
+from exporters.universal_exact_exporter import export_exact_pdf_copy
+from extractors.formulas import readable_signs, split_formulas, with_readable_signs
+from extractors.index_pages import read_index_page
+from ocr.hybrid_page_router import extract_digital_page_layout
+from ocr.page_paragraphs import page_text_in_paragraphs
+from tests.formula_page import FOURIER, JOINED, MATRIX, TRANSFORM, blocks_of, pdf_of
+
+
+def _words(blocks):
+    return [" ".join("".join(s["text"] for s in ln["spans"]) for ln in b["lines"]) for b in blocks]
+
+
+@pytest.mark.parametrize("page, prose", [(FOURIER, 2), (MATRIX, 2), (JOINED, 1), (TRANSFORM, 1)])
+def test_only_the_paragraphs_are_left(page, prose):
+    left, formulas = split_formulas(blocks_of(page))
+    assert len(left) == prose and all(len(text) > 60 for text in _words(left)), _words(left)
+    assert formulas and all(f["bbox"][3] - f["bbox"][1] < 80 for f in formulas)
+
+
+def test_a_paragraph_loses_the_signs_that_share_its_block():
+    left, _ = split_formulas(blocks_of(JOINED))
+    assert _words(left)[0].startswith("Substituting") and left[0]["bbox"][1] == 441.2
+
+
+def _block(rows):
+    lines = [
+        {"bbox": (x, y, x + 6.0 * len(t), y + 12.0), "dir": (1.0, 0.0), "spans": [{"text": t, "size": 10.0, "font": "F"}]}
+        for x, y, t in rows
+    ]
+    return {"type": 0, "bbox": (0, 0, 500, 500), "lines": lines}
+
+
+@pytest.mark.parametrize("rows", [
+    # a table of figures, with a sign in one heading
+    [(72, 100, "Year"), (150, 100, "n = 20"), (230, 100, "n"), *[(x, y, "12.5") for y in (114, 128, 142, 156) for x in (72, 150, 230)]],
+    # a list with bullets of the Symbol font
+    [(72, y, "\uf0b7") for y in (100, 114, 128)] + [(90, y, "The first thing to remember") for y in (100, 114, 128)],
+    # numbers of a list, a page number, the letter of an index
+    [(72, 100, "1."), (72, 114, "2."), (72, 128, "3."), (300, 700, "142"), (72, 300, "B")],
+    [(72, 100, "p < 0.05"), (72, 300, "E = mass")],
+])  # fmt: skip
+def test_tables_and_lists_are_no_formulas(rows):
+    blocks = [_block(rows)]
+    assert split_formulas(blocks) == (blocks, [])
+
+
+def test_a_formula_on_one_line_stays_too():
+    left, formulas = split_formulas([_block([(72, 100, "y = 2x + 1"), (72, 160, "is the line that we are looking for")])])
+    assert [f["text"] for f in formulas] == ["y = 2x + 1"] and len(left) == 1
+
+
+def test_a_page_of_formulas_is_no_index():
+    page = pymupdf.open(stream=pdf_of(TRANSFORM), filetype="pdf")[0]
+    assert read_index_page(page.get_text("dict")) is None
+
+
+def test_signs_of_the_symbol_font_become_letters_that_every_font_has():
+    assert readable_signs("0 \uf0a3 x \uf0a3 L") == "0 ≤ x ≤ L" and readable_signs("\uf0b7") == "\uf0b7"
+
+
+def test_the_ai_gets_only_the_words():
+    page = pymupdf.open(stream=pdf_of(FOURIER), filetype="pdf")[0]
+    parts = page_text_in_paragraphs(page, page.get_text()).split("\n\n")
+    assert len(parts) == 2 and parts[0].startswith("Note that") and parts[1].startswith("Finally")
+
+
+def _ink(page, box):
+    return page.get_pixmap(clip=pymupdf.Rect(box), dpi=100, alpha=False).samples
+
+
+@pytest.mark.parametrize("source", [FOURIER, MATRIX])
+def test_the_formula_looks_the_same_in_the_finished_pdf(source):
+    data = pdf_of(source)
+    printed = pymupdf.open(stream=data, filetype="pdf")
+    formula = next(g for g in extract_digital_page_layout(printed[0], 1)["graphics"] if g["kind"] == "formula")
+    text = "यह पहला अनुच्छेद है जो समीकरण के ऊपर छपा हुआ है और कई शब्दों का है।\n\nयह दूसरा अनुच्छेद है जो समीकरण के नीचे छपा हुआ है।"
+    pages = [{"page_number": 1, "original_text": "", "translated_text": text}]
+    result = export_exact_pdf_copy(data, translated_pages=pages, source_lang="eng", target_lang="hin")
+    finished = pymupdf.open(stream=result["bytes"], filetype="pdf")
+    assert _ink(finished[0], formula["bbox"]) == _ink(printed[0], formula["bbox"])
+    # Above and below the formula stand the two paragraphs, in a size that can be read.
+    assert not result["very_small_type_pages"] and not result["missing_text_pages"]
+    assert not result["table_mismatch_pages"] and not result["unsorted_index_pages"]
+
+
+def test_small_figures_keep_their_place():
+    def span(text, size=11.0, y=100.0):
+        return {"text": text, "size": size, "origin": (0, y), "font": "F"}
+
+    spans = [span("where 1+x"), span("2", 7.0, 95.0), span(" and y"), span("1", 7.0, 103.0), span("(t) for 10"), span("5", 7.0, 95.0),
+             span(" readers"), span("12", 7.0, 95.0)]  # fmt: skip
+    line = with_readable_signs([{"type": 0, "lines": [{"spans": spans}]}])[0]["lines"][0]
+    assert "".join(s["text"] for s in line["spans"]) == "where 1+x² and y₁(t) for 10⁵ readers12"
+
+
+def test_signs_and_small_figures_reach_the_finished_pdf():
+    doc = pymupdf.open()
+    doc.new_page(width=420, height=300).insert_textbox(
+        pymupdf.Rect(40, 60, 380, 200), "The solution is found for all values of the variable between zero and the end. " * 2, fontsize=11
+    )
+    text = "हल सभी मानों 0 ≤ x ≤ L के लिए मिलता है, जहाँ y₁(t) और x² + 10⁵ → ∞ दिए हुए हैं, और यही हल अंत तक सही रहता है।"
+    result = export_exact_pdf_copy(
+        doc.tobytes(), translated_pages=[{"page_number": 1, "original_text": "", "translated_text": text}],
+        source_lang="eng", target_lang="hin",
+    )  # fmt: skip
+    page = pymupdf.open(stream=result["bytes"], filetype="pdf")[0]
+    assert all(sign in page.get_text() for sign in "≤₁²⁵→∞")
+
+
+def test_an_older_translation_does_not_print_the_formula_twice():
+    data = pdf_of(FOURIER)
+    text = "यह पहला अनुच्छेद है जो समीकरण के ऊपर है।\n\ng ( x ) =\n\nB sin\nn=1\n\nयह दूसरा अनुच्छेद है जो समीकरण के नीचे है।"
+    pages = [{"page_number": 1, "original_text": "", "translated_text": text}]
+    result = export_exact_pdf_copy(data, translated_pages=pages, source_lang="eng", target_lang="hin")
+    drawn = "\n".join(result["translated_regions"].values())
+    assert "अनुच्छेद" in drawn and "sin" not in drawn and "g ( x )" not in drawn

@@ -58,12 +58,9 @@ def page_text_in_paragraphs(page: pymupdf.Page, printed_lines: str) -> str:
     except Exception:
         return printed_lines
     parts: List[str] = []
-    formulas = sorted(_formulas(layout), key=lambda f: f["bbox"][1])
+    formulas = _formulas(layout)
     row = None
     for region in _header_first(layout["text_regions"]):
-        while formulas and formulas[0]["bbox"][1] < region["bbox"][1]:
-            parts.append(str(formulas.pop(0)["text"]).strip())
-            row = None
         text = "\n".join(line.strip() for line in str(region["text"]).splitlines() if line.strip())
         previous, row = row, region.get(TABLE_ROW)
         if row is not None:
@@ -72,6 +69,9 @@ def page_text_in_paragraphs(page: pymupdf.Page, printed_lines: str) -> str:
             parts[-1] += CELL_SEPARATOR + text
         elif text:
             parts.append(text)
-    parts.extend(str(formula["text"]).strip() for formula in formulas)
     text = "\n\n".join(parts)
-    return text if _letters(text) >= 0.98 * _letters(visible) else printed_lines
+    if not text and formulas:
+        return printed_lines
+    # Formulas stay on the page as printed, so they are left out here: a model would write them as code.
+    known = _letters(text) + sum(_letters(str(formula["text"])) for formula in formulas)
+    return text if known >= 0.98 * _letters(visible) else printed_lines

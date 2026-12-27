@@ -67,6 +67,7 @@ from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
 from exporters.shared_glyphs import without_letter_shapes
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, table_differs
+from extractors.formulas import readable_signs
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -1693,6 +1694,16 @@ def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_pa
     column over the text below, so its pieces are left as printed and other text is kept off them.
     """
     for layout in page_layouts:
+        number = int(layout.get("page_number", 1))
+        signs_of_page = {
+            sign for g in layout.get("graphics", []) if g.get("kind") == "formula" for sign in str(g.get("text") or "").split()
+        }
+        if signs_of_page and number in text_by_page:
+            # A translation from before formulas were left out holds their signs as lines of their own.
+            text_by_page[number] = "\n".join(
+                line for line in text_by_page[number].split("\n")
+                if not line.split() or line.strip().isdigit() or not set(readable_signs(line).split()) <= signs_of_page
+            ).strip()  # fmt: skip
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for reg in layout.get("text_regions", []):
             part = re.match(r"(.+_t\d+)_\d+$", str(reg.get("region_id", "")))
@@ -1711,7 +1722,6 @@ def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_pa
                 "bbox": [min(b[0] for b in boxes), min(b[1] for b in boxes),
                          max(b[2] for b in boxes), max(b[3] for b in boxes)],
             })  # fmt: skip
-            number = int(layout.get("page_number", 1))
             if number in text_by_page:
                 printed = set(joined.split())
                 text_by_page[number] = "\n".join(
