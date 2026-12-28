@@ -7836,21 +7836,39 @@ def _render_word_studio_tab(
                                 model_name=_chosen_ai_m,
                             )
                         _el = round(time.monotonic() - _t0, 2)
+                        _used_fb_g = bool(res_g.get("used_fallback"))
+                        _fb_rsn_g = str(res_g.get("fallback_reason") or "").strip()
                         cur_page["translated_text"] = res_g["text"]
-                        cur_page["ai_enhanced"] = True
+                        if not _used_fb_g:
+                            cur_page["ai_enhanced"] = True
                         _queue_editor_sync(res_g["text"], page_num=cur_p_num)
                         _persist_manual_bundle()
                         _changed_g = res_g["text"].strip() != (edited_text or "").strip()
+                        if _used_fb_g and _fb_rsn_g:
+                            _sum_g = (
+                                f"AI unavailable ({_fb_rsn_g}) — applied basic offline punctuation rules only."
+                                if _changed_g
+                                else f"AI did not run ({_fb_rsn_g}) — offline rules found no punctuation changes."
+                            )
+                            st.session_state["studio_action_notice"] = (
+                                "warning",
+                                f"⚠️ Fix Grammar ran offline fallback only: {_fb_rsn_g}",
+                            )
+                        else:
+                            _sum_g = (
+                                f"Polished grammar on Page {cur_p_num}."
+                                if _changed_g
+                                else f"Page {cur_p_num} grammar is already clean."
+                            )
                         st.session_state["studio_local_ai_last_result"] = {
                             "action": "🪄 Fix Grammar",
                             "page": cur_p_num,
                             "elapsed": _el,
                             "changed": _changed_g,
-                            "summary": (
-                                f"Polished grammar on Page {cur_p_num}."
-                                if _changed_g
-                                else f"Page {cur_p_num} grammar is already clean."
-                            ),
+                            "used_fallback": _used_fb_g,
+                            "fallback_reason": _fb_rsn_g,
+                            "engine": str(res_g.get("engine") or ""),
+                            "summary": _sum_g,
                             "before": edited_text or "",
                             "after": res_g["text"] or "",
                         }
@@ -7868,20 +7886,37 @@ def _render_word_studio_tab(
                                 model_name=_chosen_ai_m,
                             )
                         _el = round(time.monotonic() - _t0, 2)
+                        _used_fb_f = bool(res_f.get("used_fallback"))
+                        _fb_rsn_f = str(res_f.get("fallback_reason") or "").strip()
                         cur_page["translated_text"] = res_f["text"]
                         _queue_editor_sync(res_f["text"], page_num=cur_p_num)
                         _persist_manual_bundle()
                         _changed_f = res_f["text"].strip() != (edited_text or "").strip()
+                        if _used_fb_f and _fb_rsn_f:
+                            _sum_f = (
+                                f"AI unavailable ({_fb_rsn_f}) — applied basic offline formatting rules only."
+                                if _changed_f
+                                else f"AI did not run ({_fb_rsn_f}) — offline rules found no formatting changes."
+                            )
+                            st.session_state["studio_action_notice"] = (
+                                "warning",
+                                f"⚠️ Auto-Format ran offline fallback only: {_fb_rsn_f}",
+                            )
+                        else:
+                            _sum_f = (
+                                f"Cleaned paragraphs on Page {cur_p_num}."
+                                if _changed_f
+                                else f"Page {cur_p_num} formatting is already clean."
+                            )
                         st.session_state["studio_local_ai_last_result"] = {
                             "action": "📐 Auto-Format",
                             "page": cur_p_num,
                             "elapsed": _el,
                             "changed": _changed_f,
-                            "summary": (
-                                f"Cleaned paragraphs on Page {cur_p_num}."
-                                if _changed_f
-                                else f"Page {cur_p_num} formatting is already clean."
-                            ),
+                            "used_fallback": _used_fb_f,
+                            "fallback_reason": _fb_rsn_f,
+                            "engine": str(res_f.get("engine") or ""),
+                            "summary": _sum_f,
                             "before": edited_text or "",
                             "after": res_f["text"] or "",
                         }
@@ -7899,21 +7934,34 @@ def _render_word_studio_tab(
                                 page_number=cur_p_num,
                             )
                         new_sugs = res_s.get("suggestions", [])
+                        _used_fb_s = bool(res_s.get("used_fallback"))
+                        _fb_rsn_s = str(res_s.get("fallback_reason") or "").strip()
                         if new_sugs:
                             active_bundle.setdefault("suggestions", []).extend(new_sugs)
                             _persist_manual_bundle()
-                        st.session_state["studio_action_notice"] = (
-                            "success" if new_sugs else "info",
-                            f"Added {len(new_sugs)} word suggestion(s) for Page {cur_p_num}."
-                            if new_sugs
-                            else f"No additional word suggestions needed on Page {cur_p_num}.",
-                        )
+                        if _used_fb_s and _fb_rsn_s:
+                            st.session_state["studio_action_notice"] = (
+                                "warning",
+                                f"AI unavailable ({_fb_rsn_s}) — added {len(new_sugs)} offline rule suggestion(s) for Page {cur_p_num}."
+                                if new_sugs
+                                else f"⚠️ Suggest Better Words could not reach AI: {_fb_rsn_s}. Raise the monthly cap in Admin Governance → AI Budget or configure an AI provider.",
+                            )
+                        else:
+                            st.session_state["studio_action_notice"] = (
+                                "success" if new_sugs else "info",
+                                f"Added {len(new_sugs)} word suggestion(s) for Page {cur_p_num}."
+                                if new_sugs
+                                else f"No additional word suggestions needed on Page {cur_p_num}.",
+                            )
                         st.rerun()
 
                 # Compact inline Before/After diff card (only when a single-page fix just ran)
                 _last_ai_res = st.session_state.get("studio_local_ai_last_result")
                 if isinstance(_last_ai_res, dict) and int(_last_ai_res.get("page", -1)) == cur_p_num:
-                    st.caption(f"**{_last_ai_res['action']}** ({_last_ai_res.get('elapsed', 0)}s): {_last_ai_res['summary']}")
+                    if _last_ai_res.get("used_fallback") and _last_ai_res.get("fallback_reason"):
+                        st.warning(f"**{_last_ai_res['action']}** ({_last_ai_res.get('elapsed', 0)}s): {_last_ai_res['summary']}")
+                    else:
+                        st.caption(f"**{_last_ai_res['action']}** ({_last_ai_res.get('elapsed', 0)}s): {_last_ai_res['summary']}")
                     if _last_ai_res.get("changed") and _last_ai_res.get("before") and _last_ai_res.get("after"):
                         with st.expander("🔍 View Before / After Diff", expanded=False):
                             st.markdown(
@@ -8322,7 +8370,7 @@ def _render_word_studio_tab(
                     st.session_state["library_status_filter"] = "all"
                     request_tab_navigation(
                         st.session_state,
-                        "library",
+                        "books",
                         notice=f"📚 Opened Book Library for `{_last_pub['filename']}`.",
                     )
                     st.rerun()
