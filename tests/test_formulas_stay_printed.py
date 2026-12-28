@@ -246,6 +246,12 @@ def test_a_lone_word_does_not_draw_a_formula_into_a_sentence():
     assert _words(left) == ["and"] and sum(len(f["pieces"]) for f in formulas) == 6
 
 
+def test_variables_that_look_like_a_word_do_not_part_an_equation():
+    rows = [(72, 100, "ay"), (87, 100, "+"), (96, 100, "by"), (111, 100, "+ cy = 0"), (72, 200, "y"), (82, 200, "\uf03d"), (94, 200, "x")]
+    left, _ = split_formulas([_block(rows)])
+    assert _words(left) == ["ay + by + cy = 0"]
+
+
 def test_the_arrow_of_a_vector_does_not_make_a_sign_too_long():
     assert _is_loose_sign("e\uf06c\uf068\uf072") and not _is_loose_sign("\uf0b7 a b c")
 

@@ -191,7 +191,7 @@ def _inline_rows(blocks: Sequence[Dict[str, Any]], pieces: Sequence[Line]) -> Li
                 at += 1
             # A lone "if" or "and" stands between the parts of a formula.
             words = re.findall(r"[^\W\d_]{2,}", " ".join(_text(ln) for ln in row if id(ln) not in is_piece))
-            if len(row) > 1 and len(words) > 1:
+            if len(row) > 1 and (len(words) > 1 or not {w.lower() for w in words} <= {"if", "and", "or", "for"}):
                 rows.append(row)
                 taken.update(map(id, row))
     kept = []
