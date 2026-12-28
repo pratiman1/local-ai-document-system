@@ -332,7 +332,10 @@ from services.reconnect_manager import (
     build_reconnect_watchdog_html,
     build_session_cookie_sync_html,
     extract_resumable_session_token,
+    is_nyayaflow_dedicated_node,
+    issue_nyayaflow_sso_token,
     render_html_iframe,
+    verify_nyayaflow_sso_token,
 )
 from services.system_monitor import (
     check_runtime_dependencies,
@@ -9618,7 +9621,6 @@ def _render_admin_governance_tab(
             if _is_nf_remote() or _nf_node3_st.get("droplet_id"):
                 _n3_id = _nf_node3_st.get("droplet_id") or "pending"
                 _n3_pwr = _nf_node3_st.get("power_status") or "not_created"
-                _n3_pub = _nf_node3_st.get("public_ip") or "—"
                 _n3_priv = _nf_node3_st.get("private_ip") or "—"
                 _n1_sha = _resolve_nf_sha(PROJECT_ROOT)
                 _n3_sha = str(_nf_node3_st.get("deployed_sha") or "—").strip()
@@ -9627,7 +9629,7 @@ def _render_admin_governance_tab(
                     _n3_parity = f" · Release `{_n3_sha}` " + ("✅ in sync" if _n3_sha == _n1_sha else f"⚠️ Node 1 is `{_n1_sha}`")
                 st.caption(
                     f"🖥️ **Dedicated NyayaFlow Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1` · Tag `NAYAY`):** "
-                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · Public `{_n3_pub}:8501`{_n3_parity}"
+                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · HTTPS Proxy `/nyayaflow/`{_n3_parity}"
                 )
             st.caption(
                 "Switching NyayaFlow AI OFF powers down Node 3, snapshots it, then deletes it to stop billing (it is "
@@ -11780,6 +11782,44 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception:
             pass
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
+    if is_nyayaflow_dedicated_node():
+        try:
+            _qp_nf_sso = st.query_params.get("nf_sso")
+        except Exception:
+            _qp_nf_sso = None
+        if _qp_nf_sso:
+            try:
+                del st.query_params["nf_sso"]
+            except Exception:
+                pass
+            _sso_str = _qp_nf_sso[0] if isinstance(_qp_nf_sso, list) else str(_qp_nf_sso)
+            _sso_claims = verify_nyayaflow_sso_token(
+                _sso_str,
+                settings.storage_root or (PROJECT_ROOT / "storage"),
+            )
+            if _sso_claims is not None:
+                try:
+                    _sso_user = auth_db.upsert_sso_user(
+                        username=str(_sso_claims.get("username") or ""),
+                        email=str(_sso_claims.get("email") or ""),
+                        full_name=str(_sso_claims.get("full_name") or ""),
+                        role=str(_sso_claims.get("role") or "member"),
+                        tenant_id=str(_sso_claims.get("tenant_id") or ""),
+                    )
+                    session_token = auth_db.create_session(_sso_user)
+                    current_user = _sso_user
+                    st.session_state["auth_session_token"] = session_token
+                    st.session_state["active_main_tab"] = "nyayaflow"
+                    st.session_state.pop("_nf_sso_error", None)
+                    _restored_from_cookie = False
+                except AuthError as _sso_exc:
+                    if current_user is None:
+                        st.session_state["_nf_sso_error"] = str(_sso_exc)
+            elif current_user is None:
+                st.session_state["_nf_sso_error"] = (
+                    "Your NyayaFlow single sign-on link expired or is invalid. "
+                    "Please reopen from Klingua Studio or sign in below."
+                )
     from services.ai_usage_ledger import (
         register_actor_resolver as _register_ai_actor_resolver,
         set_current_ai_actor as _set_ai_actor,
@@ -11819,6 +11859,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             default_source_lang=settings.default_source_lang,
             default_target_lang=settings.default_target_lang,
         )
+        _nf_sso_err = st.session_state.pop("_nf_sso_error", None)
+        if _nf_sso_err:
+            st.warning(str(_nf_sso_err))
         _render_auth_gate(auth_db, gate_settings)
         return
 
@@ -13440,9 +13483,20 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if not _nf_st_tab["online"]:
                     st.warning(_nf_st_tab["offline_banner"])
                 else:
+                    _nf_sso_tok = issue_nyayaflow_sso_token(
+                        current_user,
+                        settings.storage_root or (PROJECT_ROOT / "storage"),
+                        ttl_seconds=120,
+                    )
+                    _nf_launch_url = f"/nyayaflow/?nf_sso={_nf_sso_tok}"
                     st.success(
                         f"🟢 **Dedicated NyayaFlow AI Legal Server (`{_nf_st_tab['droplet_name']}` · VPC `{_nf_st_tab['private_ip']}`) is Online!** "
-                        + (f"Open Dedicated Legal Workspace: {_nf_st_tab['studio_url']}" if _nf_st_tab.get("studio_url") else "")
+                        "Secured over HTTPS with automatic Single Sign-On."
+                    )
+                    st.link_button(
+                        "⚖️ Open Dedicated NyayaFlow Workspace",
+                        _nf_launch_url,
+                        type="primary",
                     )
             else:
                 from nyayaflow.ui import render_nyayaflow_workspace
