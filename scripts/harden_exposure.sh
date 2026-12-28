@@ -142,6 +142,8 @@ $(ipv6_listen 443 ssl http2)
 
     client_max_body_size ${MAX_UPLOAD_MB}m;
 
+    include /etc/nginx/localai-extra/*.conf;
+
     location / {
         proxy_pass http://127.0.0.1:${APP_PORT};
         proxy_http_version 1.1;
@@ -171,6 +173,7 @@ install_nginx_conf() {
     backup="$(mktemp)"
     cp "$target" "$backup"
   fi
+  mkdir -p /etc/nginx/localai-extra
   render_nginx_conf "$stage" > "$target"
   ln -sf "$target" "${NGINX_SITES_ENABLED}/${NGINX_SITE_NAME}.conf"
   if ! nginx -t; then

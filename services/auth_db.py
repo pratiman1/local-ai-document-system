@@ -2579,6 +2579,108 @@ class AuthDatabase:
             )
             return user
 
+    def upsert_sso_user(
+        self,
+        *,
+        username: str,
+        email: str,
+        full_name: str,
+        role: str,
+        tenant_id: str,
+    ) -> AuthenticatedUser:
+        """
+        Idempotently creates or updates a verified user authenticated by a cryptographically
+        signed Node 1 -> Dedicated NyayaFlow Node 3 HMAC-SHA256 SSO handoff token.
+        Keeps `tenant_id` and `role` aligned with Node 1 so remote-ingested legal files match.
+        """
+        clean_email = (email or "").strip().lower()
+        if not clean_email or not _EMAIL_RE.fullmatch(clean_email):
+            raise AuthError("Invalid SSO email claim.")
+
+        clean_username = re.sub(r"[^A-Za-z0-9_.-]", "_", (username or "").strip())[:40]
+        if len(clean_username) < 3:
+            base_local = re.sub(r"[^A-Za-z0-9_.-]", "_", clean_email.split("@", 1)[0])[:28] or "sso_user"
+            clean_username = base_local if len(base_local) >= 3 else f"usr_{base_local}"
+
+        clean_tenant_id = validate_identifier(tenant_id, "tenant_id")
+        try:
+            clean_name = validate_full_name((full_name or "")[:120], fallback=clean_username)
+        except ValidationError:
+            clean_name = clean_username
+
+        now_iso = _iso_now()
+        with self._connect() as conn:
+            req_role = (role or "member").strip().lower()
+            try:
+                clean_role = _require_known_role(conn, req_role)
+            except AuthError:
+                clean_role = "member"
+
+            row = conn.execute(
+                """
+                SELECT id, tenant_id, username, email, full_name, role, is_active
+                FROM users
+                WHERE email = ? COLLATE NOCASE OR username = ? COLLATE NOCASE
+                LIMIT 1
+                """,
+                (clean_email, clean_username),
+            ).fetchone()
+
+            if row is not None:
+                if not int(row["is_active"] or 0):
+                    raise AuthError("This account has been deactivated by an administrator.")
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET tenant_id = ?,
+                        full_name = ?,
+                        role = ?,
+                        email_verified = 1,
+                        must_change_password = 0,
+                        last_login_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_tenant_id, clean_name, clean_role, now_iso, row["id"]),
+                )
+                user = AuthenticatedUser(
+                    user_id=row["id"],
+                    tenant_id=clean_tenant_id,
+                    username=row["username"],
+                    email=row["email"],
+                    full_name=clean_name,
+                    role=clean_role,
+                )
+            else:
+                user_id = validate_identifier(f"usr_{uuid.uuid4().hex[:16]}", "user_id")
+                pw_hash = hash_password(secrets.token_urlsafe(24))
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, tenant_id, username, email, full_name, password_hash,
+                        role, is_active, email_verified, must_change_password,
+                        auth_provider, failed_login_attempts, created_at, last_login_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 'sso', 0, ?, ?)
+                    """,
+                    (user_id, clean_tenant_id, clean_username, clean_email, clean_name, pw_hash, clean_role, now_iso, now_iso),
+                )
+                user = AuthenticatedUser(
+                    user_id=user_id,
+                    tenant_id=clean_tenant_id,
+                    username=clean_username,
+                    email=clean_email,
+                    full_name=clean_name,
+                    role=clean_role,
+                )
+
+            conn.execute(
+                """
+                INSERT INTO audit_logs (tenant_id, user_id, event_type, outcome, details_json, created_at)
+                VALUES (?, ?, 'nyayaflow_sso_login', 'success', '{}', ?)
+                """,
+                (user.tenant_id, user.user_id, now_iso),
+            )
+            return user
+
     def delete_job_for_tenant(self, tenant_id: str, job_id: str) -> bool:
         """Deletes a single job history record strictly scoped to `tenant_id`."""
         with self._connect() as conn:

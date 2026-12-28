@@ -26,6 +26,7 @@ Architectural & Security Guarantees:
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -57,6 +58,10 @@ from services.fleet_code_deployer import (
     deploy_worker_release_over_ssh,
     resolve_local_git_sha,
 )
+from services.reconnect_manager import (
+    NYAYAFLOW_SSO_KEY_FILENAME,
+    get_or_create_nyayaflow_sso_key,
+)
 from services.runtime_incident_store import record_runtime_incident
 
 MAX_LEGAL_TRANSFER_BYTES = 150 * 1024 * 1024
@@ -70,6 +75,11 @@ OFFLINE_NYAYAFLOW_BANNER = (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _read_sso_key_b64(storage_root: Path) -> str:
+    key = get_or_create_nyayaflow_sso_key(Path(storage_root), allow_create=True)
+    return base64.urlsafe_b64encode(key).decode("ascii") if key else ""
 
 
 def is_remote_nyayaflow_bridge_active(node_role: Optional[str] = None) -> bool:
@@ -359,17 +369,32 @@ print("HOST_BOOTSTRAP_OK")
 
     # 5. Configure systemd services + optional DO Serverless Inference secret sync
     svc_and_vault_py = """
-import json, os, subprocess, sys, time
+import base64, json, os, subprocess, sys, time
 from pathlib import Path
 
 raw_in = sys.stdin.read().strip()
 secrets_payload = json.loads(raw_in) if raw_in else {}
+sso_key_b64 = str(secrets_payload.pop("__nyayaflow_sso_key_b64", "") or "").strip()
 
 root = Path("/root/local-ai-document-system")
 cur = root / "current"
 for p in ("storage", "logs"):
     if not (cur / p).exists():
         os.symlink(f"../../shared/{p}", str(cur / p))
+
+if sso_key_b64:
+    sso_dir = root / "shared" / "storage"
+    sso_dir.mkdir(parents=True, exist_ok=True)
+    sso_target = sso_dir / ".nyayaflow_sso.key"
+    sso_tmp = sso_dir / f".nyayaflow_sso.key.{os.getpid()}.tmp"
+    fd = os.open(str(sso_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, sso_key_b64.encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(str(sso_tmp), 0o600)
+    os.replace(str(sso_tmp), str(sso_target))
 
 st_unit = '''[Unit]
 Description=NyayaFlow AI Dedicated Legal Server (Streamlit :8501)
@@ -385,7 +410,7 @@ Environment="LOCALAI_NODE_ROLE=nyayaflow_dedicated"
 Environment="LOCALAI_MAX_PAGES=10"
 Environment="TOKENIZERS_PARALLELISM=false"
 LimitNOFILE=65535
-ExecStart=/root/local-ai-document-system/shared/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none
+ExecStart=/root/local-ai-document-system/shared/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.baseUrlPath nyayaflow --server.headless true --server.fileWatcherType none
 Restart=always
 RestartSec=3
 StandardOutput=append:/root/local-ai-document-system/shared/logs/streamlit.log
@@ -436,14 +461,20 @@ st_code = "000"
 hl_code = "000"
 for _ in range(15):
     time.sleep(2)
-    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/_stcore/health').strip()
+    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/nyayaflow/_stcore/health').strip()
+    if st_code != "200":
+        st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/_stcore/health').strip()
     hl_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8502/api/health').strip()
     if st_code == "200" and hl_code == "200":
         break
 
 print(json.dumps({"streamlit_http": st_code, "health_http": hl_code}))
 """
-    sec_in = json.dumps(inference_secrets or {}).encode("utf-8")
+    _sec_payload = dict(inference_secrets or {})
+    _sso_b64 = _read_sso_key_b64(Path(storage_root))
+    if _sso_b64:
+        _sec_payload["__nyayaflow_sso_key_b64"] = _sso_b64
+    sec_in = json.dumps(_sec_payload).encode("utf-8")
     s_proc = subprocess.run(
         ssh_base + [build_remote_python_exec_arg(svc_and_vault_py, python_bin="/root/local-ai-document-system/shared/venv/bin/python")],
         input=sec_in,
@@ -550,17 +581,53 @@ def sync_code_to_nyayaflow_node3(
     )
 
     restart_py = f"""
-import json, os, subprocess, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 root = Path("/root/local-ai-document-system")
 cur = root / "current"
 prev_target = {prev_target!r}
 
+raw_stdin = sys.stdin.read().strip()
+payload = json.loads(raw_stdin) if raw_stdin else {{}}
+sso_key_b64 = str(payload.get("sso_key_b64") or "").strip()
+if sso_key_b64:
+    sso_dir = root / "shared" / "storage"
+    sso_dir.mkdir(parents=True, exist_ok=True)
+    sso_target = sso_dir / "{NYAYAFLOW_SSO_KEY_FILENAME}"
+    sso_tmp = sso_dir / f"{NYAYAFLOW_SSO_KEY_FILENAME}.{{os.getpid()}}.tmp"
+    fd = os.open(str(sso_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, sso_key_b64.encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(str(sso_tmp), 0o600)
+    os.replace(str(sso_tmp), str(sso_target))
+
 for link_name in ("storage", "logs"):
     lp = cur / link_name
     if not lp.exists() and not lp.is_symlink():
         os.symlink(f"../../shared/{{link_name}}", str(lp))
+
+unit_path = Path("/etc/systemd/system/localai-streamlit.service")
+if unit_path.is_file():
+    unit_text = unit_path.read_text(encoding="utf-8")
+    if "--server.baseUrlPath nyayaflow" not in unit_text:
+        updated_lines = []
+        changed = False
+        for line in unit_text.splitlines():
+            if line.startswith("ExecStart=") and "--server.headless true" in line:
+                line = line.replace(
+                    "--server.headless true",
+                    "--server.baseUrlPath nyayaflow --server.headless true",
+                    1,
+                )
+                changed = True
+            updated_lines.append(line)
+        if changed:
+            unit_path.write_text("\\n".join(updated_lines) + "\\n", encoding="utf-8")
+            subprocess.run(["systemctl", "daemon-reload"], check=False)
 
 subprocess.run(["systemctl", "restart", "localai-streamlit", "localai-health"], check=False)
 
@@ -568,7 +635,9 @@ st_code = "000"
 hl_code = "000"
 for _ in range(23):
     time.sleep(2)
-    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8501/_stcore/health').strip()
+    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8501/nyayaflow/_stcore/health').strip()
+    if st_code != "200":
+        st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8501/_stcore/health').strip()
     hl_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8502/api/health').strip()
     if st_code == "200" and hl_code == "200":
         break
@@ -592,8 +661,10 @@ elif prev_target:
 else:
     print(json.dumps({{"ok": False, "rolled_back": False, "streamlit_http": st_code, "health_http": hl_code}}))
 """
+    sso_stdin = json.dumps({"sso_key_b64": _read_sso_key_b64(Path(storage_root))})
     s_proc = runner(
         ssh_base + [build_remote_python_exec_arg(restart_py)],
+        input=sso_stdin,
         capture_output=True,
         text=True,
         timeout=max(60.0, float(timeout_seconds)),
@@ -842,7 +913,7 @@ def probe_remote_nyayaflow_status(
     st = store.get_state()
     host = _select_ssh_host(st)
     pub_ip = str(st.get("public_ip") or "").strip()
-    studio_url = f"http://{pub_ip}:8501/?tab=nyayaflow" if pub_ip else ""
+    studio_url = "/nyayaflow/" if (host or pub_ip) else ""
 
     if not host or str(st.get("power_status") or "") in ("off", "not_created"):
         return {
