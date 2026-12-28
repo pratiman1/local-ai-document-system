@@ -26,6 +26,7 @@ Architectural & Security Guarantees:
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -57,6 +58,10 @@ from services.fleet_code_deployer import (
     deploy_worker_release_over_ssh,
     resolve_local_git_sha,
 )
+from services.reconnect_manager import (
+    NYAYAFLOW_SSO_KEY_FILENAME,
+    get_or_create_nyayaflow_sso_key,
+)
 from services.runtime_incident_store import record_runtime_incident
 
 MAX_LEGAL_TRANSFER_BYTES = 150 * 1024 * 1024
@@ -70,6 +75,11 @@ OFFLINE_NYAYAFLOW_BANNER = (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _read_sso_key_b64(storage_root: Path) -> str:
+    key = get_or_create_nyayaflow_sso_key(Path(storage_root), allow_create=True)
+    return base64.urlsafe_b64encode(key).decode("ascii") if key else ""
 
 
 def is_remote_nyayaflow_bridge_active(node_role: Optional[str] = None) -> bool:
@@ -194,6 +204,7 @@ def bootstrap_and_deploy_nyayaflow_node3(
     ssh_key_path: str = DEFAULT_FLEET_SSH_KEY,
     known_hosts_path: str = DEFAULT_NODE3_KNOWN_HOSTS,
     inference_secrets: Optional[Dict[str, str]] = None,
+    droplet: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Waits for Dedicated Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1`) to become active & SSH-reachable,
@@ -202,7 +213,9 @@ def bootstrap_and_deploy_nyayaflow_node3(
     verifies HTTP 200 on `:8501` and loopback `:8502/api/health`.
     """
     store = state_store or NyayaFlowFleetStateStore(db_path=Path(storage_root) / "nyayaflow_fleet_state.db")
-    ens = do_client.ensure_nyayaflow_droplet(current_user=current_user)
+    # A caller that just ensured the droplet passes it in: DigitalOcean may not list a new one yet,
+    # so looking it up again can create a second server.
+    ens = {"droplet": droplet} if droplet else do_client.ensure_nyayaflow_droplet(current_user=current_user)
     d_obj = ens["droplet"]
     droplet_id = str(d_obj.get("id") or "")
     if not droplet_id:
@@ -356,17 +369,32 @@ print("HOST_BOOTSTRAP_OK")
 
     # 5. Configure systemd services + optional DO Serverless Inference secret sync
     svc_and_vault_py = """
-import json, os, subprocess, sys, time
+import base64, json, os, subprocess, sys, time
 from pathlib import Path
 
 raw_in = sys.stdin.read().strip()
 secrets_payload = json.loads(raw_in) if raw_in else {}
+sso_key_b64 = str(secrets_payload.pop("__nyayaflow_sso_key_b64", "") or "").strip()
 
 root = Path("/root/local-ai-document-system")
 cur = root / "current"
 for p in ("storage", "logs"):
     if not (cur / p).exists():
         os.symlink(f"../../shared/{p}", str(cur / p))
+
+if sso_key_b64:
+    sso_dir = root / "shared" / "storage"
+    sso_dir.mkdir(parents=True, exist_ok=True)
+    sso_target = sso_dir / ".nyayaflow_sso.key"
+    sso_tmp = sso_dir / f".nyayaflow_sso.key.{os.getpid()}.tmp"
+    fd = os.open(str(sso_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, sso_key_b64.encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(str(sso_tmp), 0o600)
+    os.replace(str(sso_tmp), str(sso_target))
 
 st_unit = '''[Unit]
 Description=NyayaFlow AI Dedicated Legal Server (Streamlit :8501)
@@ -379,9 +407,10 @@ WorkingDirectory=/root/local-ai-document-system/current
 Environment="TZ=Asia/Kolkata"
 Environment="APP_EXECUTION_MODE=server"
 Environment="LOCALAI_NODE_ROLE=nyayaflow_dedicated"
+Environment="LOCALAI_MAX_PAGES=10"
 Environment="TOKENIZERS_PARALLELISM=false"
 LimitNOFILE=65535
-ExecStart=/root/local-ai-document-system/shared/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --server.fileWatcherType none
+ExecStart=/root/local-ai-document-system/shared/venv/bin/streamlit run web_app.py --server.port 8501 --server.address 0.0.0.0 --server.baseUrlPath nyayaflow --server.headless true --server.fileWatcherType none
 Restart=always
 RestartSec=3
 StandardOutput=append:/root/local-ai-document-system/shared/logs/streamlit.log
@@ -432,14 +461,20 @@ st_code = "000"
 hl_code = "000"
 for _ in range(15):
     time.sleep(2)
-    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/_stcore/health').strip()
+    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/nyayaflow/_stcore/health').strip()
+    if st_code != "200":
+        st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8501/_stcore/health').strip()
     hl_code = subprocess.getoutput('curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8502/api/health').strip()
     if st_code == "200" and hl_code == "200":
         break
 
 print(json.dumps({"streamlit_http": st_code, "health_http": hl_code}))
 """
-    sec_in = json.dumps(inference_secrets or {}).encode("utf-8")
+    _sec_payload = dict(inference_secrets or {})
+    _sso_b64 = _read_sso_key_b64(Path(storage_root))
+    if _sso_b64:
+        _sec_payload["__nyayaflow_sso_key_b64"] = _sso_b64
+    sec_in = json.dumps(_sec_payload).encode("utf-8")
     s_proc = subprocess.run(
         ssh_base + [build_remote_python_exec_arg(svc_and_vault_py, python_bin="/root/local-ai-document-system/shared/venv/bin/python")],
         input=sec_in,
@@ -469,6 +504,210 @@ print(json.dumps({"streamlit_http": st_code, "health_http": hl_code}))
         "deploy": dep_res,
         "services": svc_info,
         "state": updated,
+    }
+
+
+def sync_code_to_nyayaflow_node3(
+    *,
+    repo_root: Path,
+    storage_root: Path,
+    state_store: Optional[NyayaFlowFleetStateStore] = None,
+    ssh_key_path: str = DEFAULT_FLEET_SSH_KEY,
+    known_hosts_path: str = DEFAULT_NODE3_KNOWN_HOSTS,
+    force: bool = False,
+    timeout_seconds: float = 120.0,
+    deploy_fn: Optional[Any] = None,
+    ssh_runner: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Incrementally deploys the current Node 1 release (`nyayaflow_dedicated`) to an active
+    Dedicated NyayaFlow Node 3 over encrypted VPC SSH, preserves `shared/{storage,logs}`
+    symlinks, restarts `localai-streamlit` + `localai-health`, verifies HTTP 200 on `:8501`
+    and `:8502`, and automatically rolls back `current` if the health check fails.
+    """
+    store = state_store or NyayaFlowFleetStateStore(db_path=Path(storage_root) / "nyayaflow_fleet_state.db")
+    state = store.get_state()
+    host = _select_ssh_host(state)
+    power = str(state.get("power_status") or "").strip().lower()
+    if power != "active" or not host:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "node3_not_active",
+            "power_status": power,
+        }
+
+    git_sha = resolve_local_git_sha(repo_root)
+    cur_sha = str(state.get("deployed_sha") or "").strip()
+    if not force and git_sha != "0000000" and cur_sha == git_sha:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "already_at_sha",
+            "git_sha": git_sha,
+            "host": host,
+        }
+
+    kh_file = Path(known_hosts_path)
+    kh_file.parent.mkdir(parents=True, exist_ok=True)
+    ssh_base = build_ssh_base_argv(
+        host=host,
+        ssh_key_path=ssh_key_path,
+        known_hosts_file=kh_file,
+        connect_timeout=8,
+    )
+    runner = ssh_runner or subprocess.run
+
+    prev_proc = runner(
+        ssh_base + ["readlink /root/local-ai-document-system/current || true"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        shell=False,
+    )
+    prev_target = str(getattr(prev_proc, "stdout", "") or "").strip() if getattr(prev_proc, "returncode", 1) == 0 else ""
+
+    dep_callable = deploy_fn or deploy_worker_release_over_ssh
+    dep_res = dep_callable(
+        repo_root=repo_root,
+        host=host,
+        ssh_key_path=ssh_key_path,
+        known_hosts_file=kh_file,
+        role="nyayaflow_dedicated",
+        git_sha=git_sha,
+        remote_base="/root/local-ai-document-system",
+        snapshot_repo_root="/root/local-ai-document-system",
+        timeout_seconds=timeout_seconds,
+    )
+
+    restart_py = f"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+root = Path("/root/local-ai-document-system")
+cur = root / "current"
+prev_target = {prev_target!r}
+
+raw_stdin = sys.stdin.read().strip()
+payload = json.loads(raw_stdin) if raw_stdin else {{}}
+sso_key_b64 = str(payload.get("sso_key_b64") or "").strip()
+if sso_key_b64:
+    sso_dir = root / "shared" / "storage"
+    sso_dir.mkdir(parents=True, exist_ok=True)
+    sso_target = sso_dir / "{NYAYAFLOW_SSO_KEY_FILENAME}"
+    sso_tmp = sso_dir / f"{NYAYAFLOW_SSO_KEY_FILENAME}.{{os.getpid()}}.tmp"
+    fd = os.open(str(sso_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, sso_key_b64.encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(str(sso_tmp), 0o600)
+    os.replace(str(sso_tmp), str(sso_target))
+
+for link_name in ("storage", "logs"):
+    lp = cur / link_name
+    if not lp.exists() and not lp.is_symlink():
+        os.symlink(f"../../shared/{{link_name}}", str(lp))
+
+unit_path = Path("/etc/systemd/system/localai-streamlit.service")
+if unit_path.is_file():
+    unit_text = unit_path.read_text(encoding="utf-8")
+    if "--server.baseUrlPath nyayaflow" not in unit_text:
+        updated_lines = []
+        changed = False
+        for line in unit_text.splitlines():
+            if line.startswith("ExecStart=") and "--server.headless true" in line:
+                line = line.replace(
+                    "--server.headless true",
+                    "--server.baseUrlPath nyayaflow --server.headless true",
+                    1,
+                )
+                changed = True
+            updated_lines.append(line)
+        if changed:
+            unit_path.write_text("\\n".join(updated_lines) + "\\n", encoding="utf-8")
+            subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+subprocess.run(["systemctl", "restart", "localai-streamlit", "localai-health"], check=False)
+
+st_code = "000"
+hl_code = "000"
+for _ in range(23):
+    time.sleep(2)
+    st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8501/nyayaflow/_stcore/health').strip()
+    if st_code != "200":
+        st_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8501/_stcore/health').strip()
+    hl_code = subprocess.getoutput('curl -s -o /dev/null -w "%{{http_code}}" http://127.0.0.1:8502/api/health').strip()
+    if st_code == "200" and hl_code == "200":
+        break
+
+if st_code == "200" and hl_code == "200":
+    print(json.dumps({{"ok": True, "rolled_back": False, "streamlit_http": st_code, "health_http": hl_code}}))
+elif prev_target:
+    cur_tmp = root / f".current.rb.{{os.getpid()}}"
+    if cur_tmp.exists() or cur_tmp.is_symlink():
+        cur_tmp.unlink()
+    os.symlink(prev_target, str(cur_tmp))
+    os.replace(cur_tmp, cur)
+    subprocess.run(["systemctl", "restart", "localai-streamlit", "localai-health"], check=False)
+    print(json.dumps({{
+        "ok": False,
+        "rolled_back": True,
+        "prev_target": prev_target,
+        "streamlit_http": st_code,
+        "health_http": hl_code,
+    }}))
+else:
+    print(json.dumps({{"ok": False, "rolled_back": False, "streamlit_http": st_code, "health_http": hl_code}}))
+"""
+    sso_stdin = json.dumps({"sso_key_b64": _read_sso_key_b64(Path(storage_root))})
+    s_proc = runner(
+        ssh_base + [build_remote_python_exec_arg(restart_py)],
+        input=sso_stdin,
+        capture_output=True,
+        text=True,
+        timeout=max(60.0, float(timeout_seconds)),
+        shell=False,
+    )
+    out_raw = getattr(s_proc, "stdout", "") or ""
+    if isinstance(out_raw, bytes):
+        out_raw = out_raw.decode("utf-8", errors="replace")
+    err_raw = getattr(s_proc, "stderr", "") or ""
+    if isinstance(err_raw, bytes):
+        err_raw = err_raw.decode("utf-8", errors="replace")
+
+    svc_info: Dict[str, Any] = {}
+    if getattr(s_proc, "returncode", 1) == 0 and out_raw.strip():
+        with suppress(ValueError, TypeError):
+            svc_info = json.loads(out_raw.strip().splitlines()[-1])
+
+    if svc_info.get("ok"):
+        store.update_state(deployed_sha=git_sha, last_action="synced_release")
+        return {
+            "ok": True,
+            "skipped": False,
+            "git_sha": git_sha,
+            "host": host,
+            "deploy": dep_res,
+            "services": svc_info,
+        }
+
+    err_msg = (
+        f"Node 3 health check failed after sync to {git_sha} "
+        f"(st={svc_info.get('streamlit_http', 'err')}, hl={svc_info.get('health_http', 'err')}, "
+        f"rolled_back={bool(svc_info.get('rolled_back'))})"
+        + (f": {err_raw[-240:]}" if err_raw.strip() else "")
+    )
+    record_runtime_incident("nyayaflow_fleet_controller", "sync_code_to_nyayaflow_node3", err_msg, severity="warning")
+    return {
+        "ok": False,
+        "skipped": False,
+        "rolled_back": bool(svc_info.get("rolled_back")),
+        "git_sha": git_sha,
+        "host": host,
+        "services": svc_info,
+        "error": err_msg,
     }
 
 
@@ -509,6 +748,26 @@ def retire_nyayaflow_node3(
         power_status="not_created", last_action="destroyed_after_snapshot",
     )
     return "destroyed"
+
+
+_SWITCH_ON_LOCK = threading.Lock()
+_BOOT_THREAD_NAME = "nyayaflow-node3-bootstrap"
+
+
+def _ensure_one_node3(current_user: Any, client: DigitalOceanAPIClient, store: NyayaFlowFleetStateStore) -> Dict[str, Any]:
+    """
+    Returns the server this controller already created, else finds or creates one. A new droplet can be
+    missing from DigitalOcean's list for a while, so the stored id is looked up directly first.
+    """
+    known_id = str(store.get_state().get("droplet_id") or "")
+    if known_id:
+        res = client._request("GET", f"/droplets/{known_id}")
+        droplet = (res.get("data") or {}).get("droplet")
+        if res.get("ok") and droplet:
+            return {"droplet": droplet, "created": False}
+        if res.get("status") != 404:
+            raise RuntimeError(f"Could not check NyayaFlow server {known_id} (HTTP {res.get('status')}); not creating another.")
+    return client.ensure_nyayaflow_droplet(current_user=current_user)
 
 
 def handle_admin_nyayaflow_module_toggle(
@@ -579,12 +838,15 @@ def handle_admin_nyayaflow_module_toggle(
         return {"ok": bool(act_res.get("ok", True)), "action": "power_off", "droplet_id": did, "state": st_now}
 
     # enabled == True: Start existing droplet or create from NYAYAFLOW_NODE3_BLUEPRINT
-    ens = client.ensure_nyayaflow_droplet(current_user=current_user)
-    d_obj = ens["droplet"]
-    did = str(d_obj.get("id") or "")
+    with _SWITCH_ON_LOCK:  # two clicks must not both find nothing and create
+        prev_state = store.get_state()
+        ens = _ensure_one_node3(current_user, client, store)
+        d_obj = ens["droplet"]
+        did = str(d_obj.get("id") or "")
+        if ens.get("created"):
+            store.update_state(droplet_id=did, bootstrapped=0)
     was_created = bool(ens.get("created"))
     cur_status = str(d_obj.get("status") or "new")
-    prev_state = store.get_state()
     already_bootstrapped = bool(int(prev_state.get("bootstrapped") or 0)) and not was_created
 
     if not was_created and cur_status == "off":
@@ -614,12 +876,15 @@ def handle_admin_nyayaflow_module_toggle(
                     do_client=client,
                     state_store=store,
                     inference_secrets=inference_secrets,
+                    droplet={**d_obj, "status": cur_status},
                 )
             except Exception as bg_exc:
                 record_runtime_incident("nyayaflow_fleet_controller", "bg_bootstrap_node3", bg_exc, severity="error")
 
         if run_bootstrap_async:
-            threading.Thread(target=_bg_boot, name="nyayaflow-node3-bootstrap", daemon=True).start()
+            with _SWITCH_ON_LOCK:  # one setup at a time on the server
+                if not any(t.name == _BOOT_THREAD_NAME and t.is_alive() for t in threading.enumerate()):
+                    threading.Thread(target=_bg_boot, name=_BOOT_THREAD_NAME, daemon=True).start()
         else:
             _bg_boot()
             st_now = store.get_state()
@@ -648,7 +913,7 @@ def probe_remote_nyayaflow_status(
     st = store.get_state()
     host = _select_ssh_host(st)
     pub_ip = str(st.get("public_ip") or "").strip()
-    studio_url = f"http://{pub_ip}:8501/?tab=nyayaflow" if pub_ip else ""
+    studio_url = "/nyayaflow/" if (host or pub_ip) else ""
 
     if not host or str(st.get("power_status") or "") in ("off", "not_created"):
         return {

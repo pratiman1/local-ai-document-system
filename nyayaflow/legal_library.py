@@ -15,9 +15,11 @@ nyayaflow/legal_library.py
 
 from __future__ import annotations
 
+import csv
 import re
 from dataclasses import asdict
 from datetime import date
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from nyayaflow.models import StatuteEntry
@@ -392,6 +394,35 @@ INDIAN_STATUTES_LIBRARY: Tuple[StatuteEntry, ...] = (
 )
 
 
+# Every other BNS/BNSS/BSA section, from the Bureau of Police Research and Development correspondence
+# tables (Ministry of Home Affairs). Only section numbers and headings; the hand-written entries above win.
+OFFICIAL_TABLE_CHAPTER = "Official correspondence table (BPR&D)"
+_CORRESPONDENCE_CSV = Path(__file__).parent / "data" / "criminal_code_correspondence.csv"
+
+
+def _official_entries() -> Tuple[StatuteEntry, ...]:
+    curated = {(e.code, e.section.replace(" ", "")) for e in INDIAN_STATUTES_LIBRARY}
+    with _CORRESPONDENCE_CSV.open(encoding="utf-8", newline="") as fh:
+        return tuple(
+            _s(
+                row["code"], row["section"], row["subject"], OFFICIAL_TABLE_CHAPTER,
+                "" if row["legacy_section"] else "The official table gives no earlier section.",
+                legacy_code=row["legacy_code"] if row["legacy_section"] else "",
+                legacy_section=row["legacy_section"],
+            )
+            for row in csv.DictReader(fh)
+            if (row["code"], row["section"]) not in curated
+        )
+
+
+INDIAN_STATUTES_LIBRARY += _official_entries()
+
+
+def _section_numbers(text: str) -> List[str]:
+    """`376(1) & 376(2)` -> `["376", "376"]`, without sub-section numbers."""
+    return re.findall(r"\d+[a-z]*", re.sub(r"\([^)]*\)", " ", text.lower()))
+
+
 def search_statutes(
     query: str = "",
     *,
@@ -426,6 +457,8 @@ def search_statutes(
 
         if q in (sec_low, leg_low, code_sec, leg_code_sec):
             score += 100
+        elif q in _section_numbers(leg_low) or q in _section_numbers(sec_low):
+            score += 90  # "376" names "376(1) & 376(2)", which outranks "376AB"
         elif q in sec_low or (leg_low and q in leg_low):
             score += 60
         if q in entry.title.lower():
@@ -449,7 +482,9 @@ def search_statutes(
         if score > 0:
             scored.append((score, asdict(entry)))
 
-    scored.sort(key=lambda pair: (-pair[0], pair[1]["code"], pair[1]["section"]))
+    scored.sort(key=lambda pair: (
+        -pair[0], pair[1]["chapter"] == OFFICIAL_TABLE_CHAPTER, pair[1]["code"], pair[1]["section"]
+    ))
     return [row for _, row in scored[: max(1, int(limit))]]
 
 
@@ -463,7 +498,7 @@ def cross_map_criminal_section(
     governing criminal code based on July 1, 2024 cutoff.
     """
     use_new_codes = True if incident_or_fir_date is None else (incident_or_fir_date >= BNS_EFFECTIVE_DATE)
-    matches = search_statutes(section_query, limit=5)
+    matches = search_statutes(section_query, limit=40)
     crim_matches = [m for m in matches if m["code"] in ("BNS", "BNSS", "BSA")]
     top = crim_matches[0] if crim_matches else (matches[0] if matches else None)
     if not top:
@@ -487,7 +522,23 @@ def cross_map_criminal_section(
         "primary_citation": primary,
         "cross_citation": secondary,
         "entry": top,
+        "also": _other_readings(section_query, matches, top),
     }
+
+
+def _other_readings(query: str, matches: List[Dict[str, Any]], top: Dict[str, Any]) -> List[str]:
+    """A bare number such as `302` can name an old section of one code and a new section of another."""
+    number = query.strip().lower()
+    if not re.fullmatch(r"\d+[a-z]*", number):
+        return []
+    out: List[str] = []
+    for m in matches:
+        if m["code"] not in ("BNS", "BNSS", "BSA") or (m["code"], m["section"]) == (top["code"], top["section"]):
+            continue
+        if number in _section_numbers(m["section"]) or number in _section_numbers(m["legacy_section"]):
+            old = f"{m['legacy_code']} {m['legacy_section']}".strip() or "no earlier section"
+            out.append(f"{m['code']} {m['section']} (was {old})")
+    return out
 
 
 def get_library_stats() -> Dict[str, Any]:

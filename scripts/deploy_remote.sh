@@ -148,6 +148,23 @@ restart_release() {
   $SUDO systemctl try-restart localai-health 2>/dev/null || true
 }
 
+# Non-fatal cascade: if an active Dedicated NyayaFlow Node 3 is registered, push the exact release over VPC SSH.
+sync_nyayaflow_node3() { # <app_dir> <storage_dir>
+  local n_app="$1" n_stor="$2"
+  [ "${DEPLOY_SKIP_NODE3:-0}" = "1" ] && return 0
+  [ -f "${n_stor}/nyayaflow_fleet_state.db" ] || return 0
+  [ -x "${n_app}/venv/bin/python" ] || return 0
+  log "checking Dedicated NyayaFlow Node 3 for release cascade..."
+  PYTHONPATH="$n_app" "${n_app}/venv/bin/python" - "$n_app" "$n_stor" <<'PY' || log "WARNING: Node 3 release sync did not succeed (Node 1 remains live)"
+import json, sys
+from pathlib import Path
+from services.nyayaflow_fleet_controller import sync_code_to_nyayaflow_node3
+res = sync_code_to_nyayaflow_node3(repo_root=Path(sys.argv[1]), storage_root=Path(sys.argv[2]))
+print("[deploy] node3-sync:", json.dumps(res, default=str))
+sys.exit(0 if res.get("ok") else 1)
+PY
+}
+
 release_deploy() {
   local app cur old_target old_dir old_sha cache new tmp name link f found workdir index edited sync_out
   app="$(pwd -P)"
@@ -284,6 +301,7 @@ release_deploy() {
   log "switched current: ${old_target} -> releases/${new##*/}"
   if restart_release && wait_healthy; then
     log "deployment healthy: service=${SERVICE} commit=${TARGET_SHA}"
+    sync_nyayaflow_node3 "$cur" "${cur}/storage"
     return 0
   fi
   log "ERROR: ${SERVICE} did not become healthy within ${HEALTH_TIMEOUT}s; ROLLBACK to ${old_target}"
@@ -382,6 +400,7 @@ fi
 $SUDO systemctl restart "$SERVICE"
 if wait_healthy; then
   log "deployment healthy: service=${SERVICE} commit=${NEW_SHA}"
+  sync_nyayaflow_node3 "$APP_DIR" "${APP_DIR}/storage"
 else
   log "ERROR: ${SERVICE} did not become healthy within ${HEALTH_TIMEOUT}s on ${NEW_SHA}"
   $SUDO journalctl -u "$SERVICE" -n 40 --no-pager || true

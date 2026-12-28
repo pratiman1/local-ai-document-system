@@ -18,6 +18,9 @@ Commit D Regression & Security Tests for Dedicated NyayaFlow AI Server (Node 3):
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import json
 import subprocess
 import sys
@@ -280,3 +283,64 @@ def test_switch_off_button_changes_nothing_until_confirmed() -> None:
     app.button(key="admin_nf_toggle_off").click().run()
     app.button(key="admin_nf_off_confirm").click().run()
     assert app.session_state["switched_off"] == 1
+
+
+def test_switch_on_creates_one_server_when_do_has_not_listed_it_yet(tmp_path: Path, monkeypatch) -> None:
+    """Regression: the bootstrap looked the new droplet up again, did not find it and created a second one."""
+    monkeypatch.setenv("LOCALAI_NODE1_DROPLET_ID", "100000001")
+    monkeypatch.setenv("LOCALAI_FLEET_SSH_KEY_IDS", "100000011,100000012")
+    monkeypatch.setenv("LOCALAI_NYAYAFLOW_VPC_UUID", "00000000-0000-4000-8000-000000000001")
+    stopped: List[str] = []
+    monkeypatch.setattr(
+        "services.nyayaflow_fleet_controller.record_runtime_incident",
+        lambda _module, _function, exc, **_kw: stopped.append(str(exc)),
+    )
+    creates: List[str] = []
+    polled: List[str] = []
+
+    def mock_http(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], timeout: float) -> Dict[str, Any]:
+        if method == "GET" and "/droplets?per_page=" in url:
+            return {"ok": True, "status": 200, "data": {"droplets": []}}
+        if method == "GET" and "/droplets/" in url:
+            polled.append(url.rsplit("/", 1)[-1])
+            raise RuntimeError("stop before SSH")
+        if method == "POST" and url.endswith("/droplets"):
+            creates.append(url)
+            droplet = {"id": 888999000 + len(creates), "status": "new", "networks": {"v4": []}}
+            return {"ok": True, "status": 202, "data": {"droplet": droplet}}
+        return {"ok": True, "status": 200, "data": {}}
+
+    client = DigitalOceanAPIClient(api_token="dop_v1_unit_test_nayay_12345678", http_fn=mock_http)
+    store = NyayaFlowFleetStateStore(db_path=tmp_path / "nyayaflow_fleet_state.db")
+
+    assert _toggle(True, client, store, tmp_path)["droplet_id"] == "888999001"
+    assert len(creates) == 1
+    assert polled == ["888999001"] and stopped == ["stop before SSH"]
+    assert store.get_state()["droplet_id"] == "888999001"
+
+
+def test_two_switch_on_clicks_create_one_server_while_do_does_not_list_it(tmp_path: Path, monkeypatch) -> None:
+    """Regression: a second click found nothing in DigitalOcean's list yet and created a second server."""
+    _node3_env(monkeypatch)
+    creates: List[str] = []
+
+    def mock_http(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], timeout: float) -> Dict[str, Any]:
+        if method == "GET" and "/droplets?per_page=" in url:
+            time.sleep(0.2)
+            return {"ok": True, "status": 200, "data": {"droplets": []}}
+        if method == "GET" and "/droplets/" in url:
+            return {"ok": True, "status": 200, "data": {"droplet": {"id": 888999001, "status": "new"}}}
+        if method == "POST" and url.endswith("/droplets"):
+            creates.append(url)
+            return {"ok": True, "status": 202, "data": {"droplet": {"id": 888999000 + len(creates), "status": "new"}}}
+        return {"ok": True, "status": 200, "data": {}}
+
+    client = DigitalOceanAPIClient(api_token="dop_v1_unit_test_nayay_12345678", http_fn=mock_http)
+    store = NyayaFlowFleetStateStore(db_path=tmp_path / "nyayaflow_fleet_state.db")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _n: _toggle(True, client, store, tmp_path), range(2)))
+
+    assert len(creates) == 1
+    assert {r["droplet_id"] for r in results} == {"888999001"}
+

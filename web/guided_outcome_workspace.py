@@ -491,7 +491,7 @@ def render_guided_outcome_workspace(
     on_resume_paused_job: Optional[Callable[[str], None]] = None,
     on_pause_job: Optional[Callable[[str], None]] = None,
     on_stop_job: Optional[Callable[[str], None]] = None,
-    on_send_to_nyayaflow: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_send_to_nyayaflow: Optional[Callable[[Dict[str, Any]], bool]] = None,
     on_start_new_translation: Optional[Callable[[], None]] = None,
     on_open_in_studio: Optional[Callable[[Dict[str, Any]], None]] = None,
     attention_jobs: Optional[List[Dict[str, Any]]] = None,
@@ -927,15 +927,13 @@ def render_guided_outcome_workspace(
                         width="stretch",
                         key=f"{key_prefix}_send_nf_{jid}",
                     ):
-                        if callable(on_send_to_nyayaflow):
-                            on_send_to_nyayaflow(job_record)
-                        request_tab_navigation(
-                            st.session_state,
-                            "nyayaflow",
-                            notice=f"Sent `{fname}` to NyayaFlow AI Case Intake.",
-                            notice_level="success",
-                        )
-                        st.rerun()
+                        if callable(on_send_to_nyayaflow) and on_send_to_nyayaflow(job_record):
+                            request_tab_navigation(
+                                st.session_state,
+                                "nyayaflow",
+                                notice=f"Choose the case for `{fname}` below.",
+                            )
+                            st.rerun()
             with b3:
                 if st.button(
                     "✏️ Back to Step 3 Edits",

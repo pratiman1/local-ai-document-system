@@ -588,6 +588,13 @@ def convert_saved_book_file(
             source_pdf_path = str(verified)
             loaded_from_sibling = False
             sibling_candidates: List[Path] = []
+            try:
+                with pymupdf.open(str(verified)) as _pdf_cnt_doc:
+                    _std_sib = _saved_text_of_pdf(verified, len(_pdf_cnt_doc))
+                if _std_sib is not None and _std_sib not in sibling_candidates:
+                    sibling_candidates.insert(0, _std_sib)
+            except Exception:
+                pass
             if verified.stem.endswith("_seamless"):
                 sibling_candidates.append(
                     verified.parent / f"{verified.stem[:-len('_seamless')]}_editable.json"

@@ -332,7 +332,10 @@ from services.reconnect_manager import (
     build_reconnect_watchdog_html,
     build_session_cookie_sync_html,
     extract_resumable_session_token,
+    is_nyayaflow_dedicated_node,
+    issue_nyayaflow_sso_token,
     render_html_iframe,
+    verify_nyayaflow_sso_token,
 )
 from services.system_monitor import (
     check_runtime_dependencies,
@@ -9619,10 +9622,12 @@ def _render_admin_governance_tab(
     with st.container(border=True):
         st.markdown("##### ⚖️ Optional Module Controls — NyayaFlow AI [ON / OFF]")
         nf_cfg = auth_db.get_module_config(NYAYAFLOW_MODULE_KEY, default_enabled=True)
+        from services.fleet_code_deployer import resolve_local_git_sha as _resolve_nf_sha
         from services.nyayaflow_fleet_controller import (
             NyayaFlowFleetStateStore as _NfFleetStore,
             handle_admin_nyayaflow_module_toggle as _handle_nf_toggle,
             is_remote_nyayaflow_bridge_active as _is_nf_remote,
+            sync_code_to_nyayaflow_node3 as _sync_nf_node3,
         )
         from services.nyayaflow_toggle_ui import forget_pending_switch_off, render_switch_off
         _nf_storage_root = (load_server_settings().storage_root or (PROJECT_ROOT / "storage"))
@@ -9639,11 +9644,15 @@ def _render_admin_governance_tab(
             if _is_nf_remote() or _nf_node3_st.get("droplet_id"):
                 _n3_id = _nf_node3_st.get("droplet_id") or "pending"
                 _n3_pwr = _nf_node3_st.get("power_status") or "not_created"
-                _n3_pub = _nf_node3_st.get("public_ip") or "—"
                 _n3_priv = _nf_node3_st.get("private_ip") or "—"
+                _n1_sha = _resolve_nf_sha(PROJECT_ROOT)
+                _n3_sha = str(_nf_node3_st.get("deployed_sha") or "—").strip()
+                _n3_parity = ""
+                if _n3_pwr == "active":
+                    _n3_parity = f" · Release `{_n3_sha}` " + ("✅ in sync" if _n3_sha == _n1_sha else f"⚠️ Node 1 is `{_n1_sha}`")
                 st.caption(
                     f"🖥️ **Dedicated NyayaFlow Node 3 (`ubuntu-s-2vcpu-2gb-amd-blr1` · Tag `NAYAY`):** "
-                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · Public `{_n3_pub}:8501`"
+                    f"Droplet `{_n3_id}` · Power `{_n3_pwr}` · VPC `{_n3_priv}` · HTTPS Proxy `/nyayaflow/`{_n3_parity}"
                 )
             st.caption(
                 "Switching NyayaFlow AI OFF powers down Node 3, snapshots it, then deletes it to stop billing (it is "
@@ -9687,6 +9696,22 @@ def _render_admin_governance_tab(
                     st.rerun()
 
                 render_switch_off(_switch_nf_off)
+                if str(_nf_node3_st.get("power_status") or "").strip().lower() == "active":
+                    if st.button("🔄 Sync Latest Code to Node 3", width="stretch", key="admin_nf_sync_code_btn"):
+                        with st.spinner("Syncing latest release to Dedicated NyayaFlow Node 3 over VPC..."):
+                            try:
+                                _sync_res = _sync_nf_node3(
+                                    repo_root=PROJECT_ROOT,
+                                    storage_root=_nf_storage_root,
+                                    force=True,
+                                )
+                            except Exception as _nf_sync_exc:
+                                _sync_res = {"ok": False, "error": sanitize_error_message(_nf_sync_exc)}
+                        if _sync_res.get("ok"):
+                            st.success(f"Synced Node 3 to `{_sync_res.get('git_sha', 'latest')}` and verified health.")
+                            st.rerun()
+                        else:
+                            st.error(str(_sync_res.get("error") or "Node 3 release sync failed."))
             else:
                 forget_pending_switch_off()
                 if st.button("🟢 Switch NyayaFlow AI ON", type="primary", width="stretch", key="admin_nf_toggle_on"):
@@ -11780,6 +11805,43 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception:
             pass
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
+    if is_nyayaflow_dedicated_node():
+        try:
+            _qp_nf_sso = st.query_params.get("nf_sso")
+        except (AttributeError, KeyError, TypeError):
+            _qp_nf_sso = None
+        if _qp_nf_sso:
+            from contextlib import suppress as _suppress_qp
+            with _suppress_qp(AttributeError, KeyError, TypeError):
+                del st.query_params["nf_sso"]
+            _sso_str = _qp_nf_sso[0] if isinstance(_qp_nf_sso, list) else str(_qp_nf_sso)
+            _sso_claims = verify_nyayaflow_sso_token(
+                _sso_str,
+                settings.storage_root or (PROJECT_ROOT / "storage"),
+            )
+            if _sso_claims is not None:
+                try:
+                    _sso_user = auth_db.upsert_sso_user(
+                        username=str(_sso_claims.get("username") or ""),
+                        email=str(_sso_claims.get("email") or ""),
+                        full_name=str(_sso_claims.get("full_name") or ""),
+                        role=str(_sso_claims.get("role") or "member"),
+                        tenant_id=str(_sso_claims.get("tenant_id") or ""),
+                    )
+                    session_token = auth_db.create_session(_sso_user)
+                    current_user = _sso_user
+                    st.session_state["auth_session_token"] = session_token
+                    st.session_state["active_main_tab"] = "nyayaflow"
+                    st.session_state.pop("_nf_sso_error", None)
+                    _restored_from_cookie = False
+                except AuthError as _sso_exc:
+                    if current_user is None:
+                        st.session_state["_nf_sso_error"] = str(_sso_exc)
+            elif current_user is None:
+                st.session_state["_nf_sso_error"] = (
+                    "Your NyayaFlow single sign-on link expired or is invalid. "
+                    "Please reopen from Klingua Studio or sign in below."
+                )
     from services.ai_usage_ledger import (
         register_actor_resolver as _register_ai_actor_resolver,
         set_current_ai_actor as _set_ai_actor,
@@ -11819,6 +11881,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             default_source_lang=settings.default_source_lang,
             default_target_lang=settings.default_target_lang,
         )
+        _nf_sso_err = st.session_state.pop("_nf_sso_error", None)
+        if _nf_sso_err:
+            st.warning(str(_nf_sso_err))
         _render_auth_gate(auth_db, gate_settings)
         return
 
@@ -12424,6 +12489,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
         tenant_id=current_user.tenant_id,
         default_enabled=True,
     )
+    from services.nyayaflow_fleet_controller import is_remote_nyayaflow_bridge_active as _nf_is_separate_server
+
+    nyayaflow_sends = nyayaflow_enabled and not _nf_is_separate_server()
     invoiceflow_enabled = "invoiceflow" in role_modules and is_module_enabled(
         auth_db,
         INVOICEFLOW_MODULE_KEY,
@@ -13267,13 +13335,33 @@ def _render_app_core(settings: WebServerSettings) -> None:
             ):
                 st.session_state.pop(_rk, None)
 
+        def _send_job_to_nyayaflow(job: Dict[str, Any]) -> bool:
+            _ck = job.get("checkpoint_data") or {}
+            _path = str(job.get("final_output_path") or _ck.get("final_output_path") or "")
+            if not _path:
+                st.warning("There is no saved final document for this job yet. Generate it first.")
+                return False
+            try:
+                from nyayaflow.pending_import import queue_saved_file
+
+                queue_saved_file(
+                    st.session_state,
+                    _path,
+                    ctx=auth_db.mint_verified_context_for_session(session_token),
+                    storage_manager=storage_manager,
+                )
+            except Exception as exc:
+                st.error(f"Could not send to NyayaFlow: {sanitize_error_message(exc)}")
+                return False
+            return True
+
         render_guided_outcome_workspace(
             st,
             job_record=_focus_job,
             durable_store=_durable_store,
             user_id=current_user.user_id,
             tenant_id=current_user.tenant_id,
-            nyayaflow_enabled=nyayaflow_enabled,
+            nyayaflow_enabled=nyayaflow_sends,
             pdf_bytes=_fresh_hub.get("pdf_bytes"),
             docx_bytes=_fresh_hub.get("docx_bytes"),
             exact_bytes=_fresh_hub.get("exact_bytes"),
@@ -13284,6 +13372,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             on_generate_final_artifacts=_generate_and_save_final_outcome,
             on_open_in_studio=_hydrate_job_into_studio,
             on_start_new_translation=_reset_active_translation_workspace,
+            on_send_to_nyayaflow=_send_job_to_nyayaflow,
             on_resume_worker=_dock_resume_worker,
             on_resume_paused_job=_dock_resume_paused,
             on_pause_job=_dock_pause_job,
@@ -13344,7 +13433,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
         _wf_state = compute_guided_workflow_state(
             st.session_state,
             active_tab_key=active_main_tab,
-            nyayaflow_enabled=nyayaflow_enabled,
+            nyayaflow_enabled=nyayaflow_sends,
         )
         with st.container(border=True):
             _step_cols = st.columns([1.15, 1.15, 1.2, 1.15, 1.35])
@@ -13394,6 +13483,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
 
     if nyayaflow_enabled and "nyayaflow" in valid_tab_keys:
         if active_main_tab == "nyayaflow":
+            from nyayaflow.pending_import import render_pending_import
+
+            _render_with_error_boundary(
+                "nyayaflow_import",
+                lambda: render_pending_import(
+                    current_user=current_user,
+                    storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                    auth_db=auth_db,
+                ),
+            )
             from services.nyayaflow_fleet_controller import (
                 is_remote_nyayaflow_bridge_active as _is_nf_tab_rem,
                 probe_remote_nyayaflow_status as _probe_nf_tab,
@@ -13406,9 +13505,20 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if not _nf_st_tab["online"]:
                     st.warning(_nf_st_tab["offline_banner"])
                 else:
+                    _nf_sso_tok = issue_nyayaflow_sso_token(
+                        current_user,
+                        settings.storage_root or (PROJECT_ROOT / "storage"),
+                        ttl_seconds=120,
+                    )
+                    _nf_launch_url = f"/nyayaflow/?nf_sso={_nf_sso_tok}"
                     st.success(
                         f"🟢 **Dedicated NyayaFlow AI Legal Server (`{_nf_st_tab['droplet_name']}` · VPC `{_nf_st_tab['private_ip']}`) is Online!** "
-                        + (f"Open Dedicated Legal Workspace: {_nf_st_tab['studio_url']}" if _nf_st_tab.get("studio_url") else "")
+                        "Secured over HTTPS with automatic Single Sign-On."
+                    )
+                    st.link_button(
+                        "⚖️ Open Dedicated NyayaFlow Workspace",
+                        _nf_launch_url,
+                        type="primary",
                     )
             else:
                 from nyayaflow.ui import render_nyayaflow_workspace
@@ -13628,6 +13738,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         **_upload_limit(settings.max_upload_mb),
                     )
                     uploaded_files_batch = list(_up_multi or [])
+                    from services.page_limit import split_by_page_limit, upload_page_limit
+
+                    _pg_limit = upload_page_limit()
+                    if _pg_limit:
+                        uploaded_files_batch, _pg_refused = split_by_page_limit(
+                            uploaded_files_batch, _pg_limit, _scan_book_meta
+                        )
+                        st.caption(f"This server accepts documents of up to {_pg_limit} pages.")
+                        for _pg_name, _pg_count in _pg_refused:
+                            st.error(
+                                f"`{_pg_name}` was not accepted: "
+                                + (f"it has {_pg_count} pages and the limit is {_pg_limit}." if _pg_count else "its pages could not be counted.")
+                            )
                     uploaded_file = uploaded_files_batch[0] if uploaded_files_batch else None
                 if uploaded_file is not None:
                     _scan_key = (uploaded_file.name, int(uploaded_file.size))
@@ -14625,13 +14748,14 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 try:
                     from nyayaflow.ui import render_send_to_nyayaflow_widget
 
-                    render_send_to_nyayaflow_widget(
-                        multi_bundle=multi_bundle,
-                        storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
-                        tenant_id=current_user.tenant_id,
-                        user_id=current_user.user_id,
-                        active_lang=avail_langs[0],
-                    )
+                    if nyayaflow_sends:
+                        render_send_to_nyayaflow_widget(
+                            multi_bundle=multi_bundle,
+                            storage_root=settings.storage_root or (PROJECT_ROOT / "storage"),
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.user_id,
+                            active_lang=avail_langs[0],
+                        )
                 except Exception:
                     pass
                 # Immediate 1-click download of Exact Same-Format Converted Copy (all pictures & layout preserved)
@@ -14970,7 +15094,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             )
                         else:
                             st.warning(_s3_err or "Preview file unavailable.")
-                    if nyayaflow_enabled:
+                    if nyayaflow_sends:
                         with st.expander("📤 Send to NyayaFlow Case (Auto-Route to Legal Stage)", expanded=False):
                             try:
                                 from nyayaflow.ingestion_contract import (
@@ -15766,7 +15890,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     durable_jobs=_lib_dur_jobs,
                     bg_jobs=_lib_bg_jobs,
                     history_jobs=_lib_hist_jobs,
-                    nyayaflow_enabled=nyayaflow_enabled,
+                    nyayaflow_enabled=nyayaflow_sends,
                     spaces_available=_sp_lib is not None,
                     search_query=_lib_q,
                     status_filter=_lib_status_f,
@@ -16125,13 +16249,21 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             "⚖️ Send to NyayaFlow Case",
                             key=f"nyaya_{_row_key_base}",
                         ):
-                            st.session_state["nyayaflow_pending_import_path"] = fpath_str
-                            request_tab_navigation(
-                                st.session_state,
-                                "nyayaflow",
-                                notice=f"⚖️ Selected `{fpath.name}` for NyayaFlow Case ingestion.",
-                            )
-                            st.rerun()
+                            try:
+                                from nyayaflow.pending_import import queue_saved_file
+
+                                queue_saved_file(
+                                    st.session_state, fpath_str, ctx=ctx_books, storage_manager=storage_manager
+                                )
+                            except Exception as _nf_send_exc:
+                                st.error(f"Could not send to NyayaFlow: {sanitize_error_message(_nf_send_exc)}")
+                            else:
+                                request_tab_navigation(
+                                    st.session_state,
+                                    "nyayaflow",
+                                    notice=f"⚖️ Choose the case for `{fpath.name}` below.",
+                                )
+                                st.rerun()
 
                     # Inline Pre-Download Viewer works deterministically in BOTH Shelf/Tree AND Flat views!
                     _render_inline_book_preview(fpath, _bname, rel_label, dl_fmt, _view_tag)
@@ -16277,7 +16409,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
             durable_jobs=_h_dur_jobs,
             bg_jobs=_h_bg_jobs,
             models_root=PROJECT_ROOT / "models",
-            nyayaflow_enabled=nyayaflow_enabled,
+            nyayaflow_enabled=nyayaflow_sends,
         )
 
         if not enriched_jobs:
