@@ -97,10 +97,11 @@ class _MockMultiLangTranslator(Translator):
 
     def translate(self, text: str, source: str = "eng", target: str = "hin") -> TranslationOutput:
         if target == "hin":
-            # Include formal-prose Hindi word ("इस्तेमाल") so Stage 5 generates an offline suggestion
-            out = f"यह इस्तेमाल करने योग्य अनुवाद है: {text[:40]}।"
+            # Include formal-prose Hindi word ("इस्तेमाल") so Stage 5 generates an offline suggestion,
+            # without echoing English text that would trigger script_guard leftover_english rejection.
+            out = "यह भारतीय शास्त्रीय संगीत और साहित्य का इस्तेमाल करने योग्य हिन्दी अनुवाद है।"
         elif target == "tam":
-            out = f"தமிழ் மொழிபெயர்ப்பு: {text[:40]}."
+            out = "இது இந்திய பாரம்பரிய இசை மற்றும் இலக்கியத்தின் தமிழ் மொழிபெயர்ப்பு ஆகும்."
         else:
             out = f"[{target}] {text}"
         return TranslationOutput(

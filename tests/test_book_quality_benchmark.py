@@ -186,3 +186,32 @@ def test_benchmark_module_is_100_percent_headless():
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             assert not mod.startswith(("PySide6", "ui."))
+
+
+def test_ai_critic_defaults_to_qwen38_max_not_llama33(monkeypatch):
+    from services import book_quality_benchmark as bqb
+    from services import runtime_secrets
+
+    class _DummySecrets:
+        def get_active_ai_subsystem_summary(self):
+            return {"do_inference_configured": True, "do_polish_model": ""}
+
+    monkeypatch.setattr(runtime_secrets, "get_runtime_secrets_service", lambda: _DummySecrets())
+    seen_models = []
+
+    def _mock_critic(payload):
+        seen_models.append(payload.get("model"))
+        return json.dumps({
+            "model_overall_score": 90,
+            "human_likeness_score": 90,
+            "meaning_fidelity_score": 90,
+            "verdict": "Human-Grade Ready",
+            "editor_summary": "Good.",
+            "flagged_notes": [],
+        })
+
+    bundle = _human_grade_bundle()
+    res = bqb.run_book_deliverable_benchmark(bundle, model_name="", use_ai_critic=True, transport_fn=_mock_critic)
+    ai_rev = res.get("ai_critic") or {}
+    assert ai_rev.get("model") == "qwen3.8-max"
+    assert "llama3.3-70b-instruct" not in json.dumps(ai_rev)

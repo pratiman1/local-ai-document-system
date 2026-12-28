@@ -127,14 +127,24 @@ def test_canonicalize_and_history_capabilities_all_states(tmp_path: Path):
 
 # ---- T2: Unified Book Shelf & Edition Capability Parity ----
 def test_unified_book_shelf_groups_and_filters(tmp_path: Path):
+    import pymupdf
+
+    def _tiny_pdf(label: str) -> bytes:
+        _d = pymupdf.open()
+        _p = _d.new_page(width=595, height=842)
+        _p.insert_textbox(pymupdf.Rect(50, 50, 545, 790), (label + " ") * 80, fontsize=14)
+        _b = _d.tobytes()
+        _d.close()
+        return _b
+
     b_dir = tmp_path / "Gita"
     (b_dir / "source").mkdir(parents=True)
     src_f = b_dir / "source" / "Gita.pdf"
-    src_f.write_bytes(b"%PDF-1.4 src")
+    src_f.write_bytes(_tiny_pdf("Gita source text"))
     ready_f = b_dir / "Gita_hin_edited.pdf"
-    ready_f.write_bytes(b"%PDF-1.4 edited")
+    ready_f.write_bytes(_tiny_pdf("Gita edited Hindi text"))
     unproof_f = b_dir / "Gita_mal_exact.pdf"
-    unproof_f.write_bytes(b"%PDF-1.4 raw")
+    unproof_f.write_bytes(_tiny_pdf("Gita raw Malayalam text"))
 
     shelf = build_unified_book_shelf(
         {"Gita": [src_f, ready_f, unproof_f]},

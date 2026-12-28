@@ -1,30 +1,36 @@
 # KLINGUA AI — Persistent Project Knowledge Graph & Architectural Memory
 
-> **Last Updated:** 2026-12-18  
-> **Brand:** KLINGUA AI (`Local_AI_Document_System`)  
-> **Branch / Remote:** `pdf-export-fix_2` → `https://github.com/pratiman1/local-ai-document-system.git`  
-> **Latest Synced Commit:** `592d1ab`  
-> **Production GPU Droplet (Active):** `root@snapshots-gpu-h100x1-80gb-nyc2` (`<PROD_GPU_IP>`, DO `nyc2`) · **1× NVIDIA H100 80 GB HBM3 VRAM · 20 vCPU · 240 GB RAM · 720 GB NVMe Boot + 5 TB NVMe Scratch** (`CUDA 13.0`, `PyTorch 2.15.0+cu132`) · Path `/root/local-ai-document-system` · Service `scripts/localai-streamlit-gpu.service` → `systemctl restart localai-streamlit` · UI `http://<PROD_GPU_IP>:8501`  
-> **Previous CPU VPS (Retired):** `root@Booker` (`<RETIRED_VPS_IP>`)
+> **Last Updated:** 2026-12-28
+> **Brand:** KLINGUA AI (`Local_AI_Document_System`)
+> **Active Integration Branch / Remote:** `pdf-export-fix_2` → `https://github.com/pratiman1/local-ai-document-system.git`
+> **Note:** `main` is significantly behind `pdf-export-fix_2`. Do not deploy from `main`; CI/CD (`ci.yml` + `cd.yml`) targets `pdf-export-fix_2`.
+> **Release Model:** Versioned `releases/<sha>/` + atomic `current` symlink swap, shared `shared/{storage,models,venv}`, automatic rollback, and pre-release `tools/release_book_check.py`. See `docs/ONE_CLICK_DEPLOY.md` and `docs/CICD.md`.
 
 ---
 
 ## 1. North Star & Non-Negotiable Invariants
 
-1. **Core Mission:** Offline-first + DigitalOcean AI–accelerated, multi-tenant, multilingual document/book translation, human-grade editorial polishing, and legal practice platform (**NyayaFlow AI**) preserving 100% layout, pictures, tables, banners, and formulas across 22 Indian languages + English + Urdu/Arabic.
-2. **Desktop App Preservation:** **NEVER** modify `main.py` or `ui/*`. Keep `web_app.py`, `services/`, `exporters/`, `ocr/`, `translation/`, `extractors/`, and `nyayaflow/` **100% free** of `PySide6` and `ui/` imports (enforced by AST headless guard tests).
-3. **Zero Extra VPS Dependencies:** Only stdlib + `pymupdf` (`fitz`), `streamlit`, `PIL`, `requests`, `urllib3` are guaranteed in `./venv`. Do **NOT** require `cryptography`, `boto3`, `python-docx`, `openpyxl`, `ebooklib`, `FAISS`, `Chroma`, or `sentence-transformers`.
-4. **H100 80GB GPU Droplet Config (`<PROD_GPU_IP>` — 1× H100 80 GB VRAM, 20 vCPU, 240 GB RAM, 720 GB NVMe Boot + 5 TB NVMe Scratch — `scripts/localai-streamlit-gpu.service`):** `LOCALAI_DEVICE=cuda`, `LOCALAI_MAX_CONCURRENT_JOBS=3`, `LOCALAI_INDICTRANS_BATCH_SIZE=32`, `LOCALAI_INDICTRANS_NUM_BEAMS=4`, `LOCALAI_ELASTIC_ENABLED=true`, `LOCALAI_LOCAL_LLM_TIMEOUT=120`, `TOKENIZERS_PARALLELISM=false`. *(CPU-only VPS fallback remains in `scripts/localai-streamlit.service` with `LOCALAI_MAX_CONCURRENT_JOBS=1`.)*
+1. **Core Mission:** Offline-first + DigitalOcean AI–accelerated, multi-tenant, multilingual document/book translation, human-grade editorial polishing, legal practice (**NyayaFlow AI**), and optional AP/VIM invoicing (**InvoiceFlow AI**), preserving layout, pictures, tables, banners, and formulas across 22 Indian languages + English + Urdu/Arabic.
+2. **Desktop App Preservation:** **NEVER** modify `main.py` or `ui/*`. Keep `web_app.py`, `web/`, `services/`, `exporters/`, `ocr/`, `translation/`, `extractors/`, `nyayaflow/`, and `invoiceflow/` **100% free** of `PySide6` and `ui/` imports (enforced by AST headless guard tests).
+3. **Production Server Dependencies & Vault Security:**
+   - Server mode **requires `cryptography`** (`requirements-server.txt`) for AES-256-GCM encryption in `services/admin_vault.py` (with PBKDF2 key stretching and lost-key guard). See `docs/SERVER_HARDENING.md`.
+   - Core PDF/web/service paths stay lightweight (`pymupdf`, `streamlit`, `PIL`, `requests`, `urllib3`). Do **NOT** pull `PySide6`, `torch`, `FAISS`, or `Chroma` into the Node 1 web venv.
+4. **3-Node Fleet Topology (Node 1 + Ephemeral H100 Node 2 + NyayaFlow Node 3):**
+   - **Node 1 (Controller & Studio Hub):** Always-on CPU server running `web_app.py`, `DurableJobStore`, Pass-2 DO Serverless LLM, Book Library, publish gates, and `localai-gpu-watchdog.timer`.
+   - **Node 2 (Ephemeral H100 80GB Worker):** Created per multi-page offline job from exact-name snapshot (`LOCALAI_H100_SNAPSHOT_NAME`), executes headless `scripts/run_gpu_worker.py` (Pass-1 MT only), streams SHA-256-verified handoff back to Node 1, and is unconditionally destroyed via 4-check `destroy_droplet_verified()`. Jobs `<= 2` pages bypass GPU; missing `LOCALAI_H100_SNAPSHOT_NAME` / `LOCALAI_FLEET_SSH_KEY_IDS` fail fast before job start (`ephemeral_gpu_setup_problem`).
+   - **Node 3 (Dedicated NyayaFlow AI Legal Node):** Separate droplet (`NAYAY` tag), isolated data (10-page document cap), automatic Node 1 → Node 3 release sync & Admin SHA parity, **HTTPS VPC reverse proxy `/nyayaflow/`**, HMAC-SHA256 SSO handoff, and isolated cookies. Toggled ON/OFF (with OFF confirmation) from Admin Governance.
 5. **Security & Isolation:**
-   - Loopback-only SSRF guards (`127.0.0.1`, `localhost`, `::1`) for Ollama & IndicTrans2 bridge.
+   - All server addresses, droplet IDs, SSH key IDs, snapshot names, and VPC UUIDs are read from `/etc/localai/fleet.env` (zero hardcoded production identifiers in code/docs/tests).
+   - Cookie-only session resume in server mode (`?sid=` stripped and ignored).
+   - Outbound HTTP routes through `services/safe_http.py` (no blind redirect following).
    - Strict tenant isolation via `TenantJobContext`, `tenant_job_scope`, `StorageManager.verify_path_ownership`, `resolve_within`.
-   - Zero plaintext secrets in UI responses, logs, or SQLite (Admin Vault uses authenticated encryption + `0600` master key + write-only masked previews).
-   - Never expose raw Python tracebacks in UI (`sanitize_error_message`).
-6. **Streamlit Widget-Key & Tab-Order Invariants (CRITICAL — Prevents `StreamlitAPIException`):**
-   - **Tab execution order in `web_app.py`:** `gov` → `nyayaflow` → `ai_corr` → `word` → `translate` → `books` → `history`.
-   - **NEVER** assign `st.session_state["<widget_key>"]` *after* a widget with that key has already rendered in the same rerun. Always queue `_pending_*` keys (e.g., `_pending_ai_corr_mode`, `_pending_studio_source_mode`, `_pending_sync_*`) and consume them *before* widget instantiation on the next rerun.
-   - For SQLite-backed `st.toggle(key=...)`, sync from DB *before* `st.toggle(...)` and persist via `on_change` callbacks.
-   - Always give every `st.button`, `st.selectbox`, `st.checkbox`, `st.text_area`, and `st.download_button` a unique `key=`.
+   - Zero plaintext secrets in UI responses, logs, or SQLite; never expose raw Python tracebacks (`sanitize_error_message`).
+6. **Code Hygiene & Audit Ratchet:**
+   - `services/code_self_audit.py` enforces **0 hard violations** (syntax errors, duplicate literal Streamlit widget keys, broken cross-module service calls, shadowed defs, bare `except:`, unguarded desktop imports).
+   - `SILENT_EXCEPT_BUDGET_MAX = 130` (reduced from `200`; only allowed to shrink). Suppressed fallback errors route to `services/runtime_incident_store.py` (`severity="debug"` keeps harmless fallback notes apart from open incidents).
+7. **Streamlit Widget-Key & Tab-Order Invariants:**
+   - **NEVER** assign `st.session_state["<widget_key>"]` *after* a widget with that key has already rendered in the same rerun. Use `_pending_*` keys consumed before widget instantiation.
+   - Always give every Streamlit widget a unique `key=`.
 
 ---
 
@@ -32,66 +38,62 @@
 
 ```mermaid
 flowchart TD
-    UI["web_app.py (KLINGUA AI Streamlit App)"]
+    UI["web_app.py (KLINGUA AI Streamlit Hub on Node 1)"]
 
-    subgraph CorePipeline["1. Translation & Durable Background Engine"]
-        TP["translation/translation_pipeline.py"]
-        TM["services/translation_models.py"]
+    subgraph Fleet["1. 3-Node Fleet & Durable Job Engine"]
         BJR["services/background_job_runner.py"]
         DJS["services/durable_job_store.py (SQLite WAL)"]
-        JC["services/job_coordinator.py"]
+        GEO["services/gpu_ephemeral_orchestrator.py (Node 2 H100)"]
+        SMS["services/smart_model_selector.py (Virtual H100 Profile)"]
+        NFC["services/nyayaflow_fleet_controller.py (Node 3 Sync + Proxy/SSO)"]
     end
 
-    subgraph ExportViewer["2. Universal Exact-Fidelity Exporters & Viewer"]
-        UEE["exporters/universal_exact_exporter.py"]
-        FW["exporters/format_writers.py (PDF/DOCX/XLSX/HTML/TXT/MD)"]
-        EP3["exporters/epub3_exporter.py (IDPF EPUB 3 + Noto)"]
-        LM["exporters/layout_math.py (HarfBuzz + Text-Only Redaction)"]
-        OV["services/output_viewer.py (Lazy 1-Page PNG/OOXML/HTML)"]
+    subgraph Pipeline["2. Translation, Book Bible & Publish Gates (WP1-WP3)"]
+        TP["translation/translation_pipeline.py"]
+        BBE["services/book_bible_engine.py (CHD-2024 + CSTT)"]
+        SG["translation/script_guard.py (Strict Reader Purity)"]
+        PGE["services/publish_gate_enforcer.py (G1-G10 Blocker)"]
+        GJ["services/gate_jobs.py (Async Gate Subprocess)"]
+        PG["tools/publish_gate/ (G1-G11 Harness)"]
     end
 
-    subgraph AIAndEditorial["3. DigitalOcean AI, Editorial Studio & Benchmarks"]
-        RTS["services/runtime_secrets.py (DO Inference -> Ollama -> Fallback)"]
-        AV["services/admin_vault.py (Encrypted Zero-SSH Vault)"]
-        AUL["services/ai_usage_ledger.py (Cost Consent + RBAC Budgets)"]
-        LAF["services/local_ai_formatter.py (4-Step Book Pipeline + RAG Q&A)"]
-        ES["services/editorial_studio.py (6-Stage State Machine + Opportunities)"]
-        ESU["services/editorial_studio_ui.py (DO Command Bar + Viewer)"]
-        BQB["services/book_quality_benchmark.py (5 Pillars + AI Critic Gate)"]
-        OA["services/originality_audit.py (Burstiness + MT Calques + N-Gram)"]
-        RAG["services/offline_rag_engine.py (SQLite FTS5 + Glossary)"]
+    subgraph ExportViewer["3. Exact-Fidelity Exporters & Viewer"]
+        UEE["exporters/universal_exact_exporter.py (Single Rebuild Door)"]
+        LM["exporters/layout_math.py (10pt/8pt Floor + Bottom Margin Guard)"]
+        FW["exporters/format_writers.py (DOCX/XLSX/HTML/TXT/MD)"]
+        EP3["exporters/epub3_exporter.py (IDPF EPUB 3)"]
+        OV["services/output_viewer.py"]
     end
 
-    subgraph LibraryAndLineage["4. Book Library, Lineage & Cloud Sync"]
-        BMS["services/book_metadata_scanner.py (Pre-Save SHA256 + Metadata)"]
-        BLS["services/book_lineage_store.py (Source <-> Translated Tree)"]
-        LDL["services/local_document_loader.py (Replace-Latest + Dedup)"]
-        SP["services/spaces_storage.py (DigitalOcean Spaces S3 Mirror)"]
+    subgraph AIAndEditorial["4. DigitalOcean AI, Editorial Studio & Benchmarks"]
+        RTS["services/runtime_secrets.py"]
+        AV["services/admin_vault.py (AES-256-GCM Zero-SSH Vault)"]
+        AUL["services/ai_usage_ledger.py (RBAC Budgets + Reservations)"]
+        LAF["services/local_ai_formatter.py"]
+        ESU["services/editorial_studio_ui.py"]
+        BQB["services/book_quality_benchmark.py (qwen3.8-max Critic Default)"]
     end
 
-    subgraph AdminAndLegal["5. Admin Governance, Self-Healing & NyayaFlow AI"]
+    subgraph Modules["5. Governance & Admin-Toggleable Modules"]
+        MR["services/module_registry.py"]
         ADB["services/auth_db.py (Users, Sessions, RBAC, Module Flags)"]
-        SH["services/self_healer.py (Targeted Repair + Actions Log)"]
-        AVU["services/admin_vault_ui.py"]
-        ABU["services/admin_ai_budget_ui.py (Daily/Monthly Cost + Budgets)"]
-        AL["services/admin_logs.py (Unified Log Center)"]
-        NF["nyayaflow/* (Admin-Toggleable Solo Advocate Suite)"]
+        SH["services/self_healer.py + runtime_incident_store.py"]
+        NF["nyayaflow/* (30 modules — Legal Practice Suite)"]
+        IF["invoiceflow/* (7 modules — VIM & ERP Adapters)"]
     end
 
-    UI --> CorePipeline
+    UI --> Fleet
+    UI --> Pipeline
     UI --> ExportViewer
     UI --> AIAndEditorial
-    UI --> LibraryAndLineage
-    UI --> AdminAndLegal
+    UI --> Modules
+    GJ --> PGE --> PG
+    DJS --> PGE
     RTS --> AV
     RTS --> AUL
-    ESU --> ES
-    ESU --> BQB
-    ESU --> RTS
-    ESU --> OV
-    LDL --> BLS
-    LDL --> SP
-    BJR --> DJS
+    MR --> NF
+    MR --> IF
+    UI --> NFC
 ```
 
 ---
@@ -100,52 +102,35 @@ flowchart TD
 
 | Database / Store | Location | Purpose & Key Tables |
 |---|---|---|
-| **Auth & Governance DB** | `storage/localai_app.db` | `users`, `sessions` (SHA-256 token digests), `system_settings` (**canonical singleton wide-row `id = 1`**), `system_module_config` (`nyayaflow_ai` ON/OFF), `audit_log` (metadata-only). |
-| **Admin Credential Vault** | `storage/admin_vault.db` + `.vault_master.key` (`0600`) | Encrypted Zero-SSH credentials: `do_model_access_key`, `do_polish_model`, `do_legal_model`, `do_spaces_*`, `ollama_host_url`, `huggingface_token`, `provider_priority`. |
-| **AI Usage & RBAC Budgets** | `storage/ai_usage_ledger.db` | `ai_usage_log` (user, role, provider, model, action, book, tokens, USD cost, consent), `user_ai_budgets` (per-user monthly USD cap + `allow_paid_do_ai`), `global_ai_budget_policy` (singleton `id = 1`). |
-| **Durable Background Jobs** | `storage/durable_jobs.db` | Session-independent `background_jobs` + `job_events` with atomic page checkpoints and re-login rehydration. |
-| **Book Lineage & Deduplication** | Per-tenant `book_lineage.db` | Strict `source_books` (SHA-256) ↔ `translated_books` lineage, metadata scan results, and duplicate prevention. |
-| **Offline Book RAG & Glossary** | Per-tenant `rag/knowledge_index.db` | SQLite WAL + FTS5 indexed book chunks + `rag_glossary` synced bidirectionally with Editorial Studio. |
-| **Editorial Refresh-Safe Draft** | Per-tenant `editorial_drafts/latest_editorial_draft.json` | Atomic JSON snapshot preserving Editorial Studio segments, chapter reviews, voice & genre across browser F5 refreshes. |
+| **Auth & Governance DB** | `storage/localai_app.db` | `users`, `sessions` (SHA-256 token digests), `system_settings` (singleton `id = 1`), `system_module_config` (`nyayaflow_ai`, `invoiceflow_ai`, `ai_correction_studio`), `audit_log`. |
+| **Admin Credential Vault** | `storage/admin_vault.db` + `~/.localai_secrets/vault.master.key` (`0600`) | **AES-256-GCM** encrypted credentials (`do_personal_access_token`, `do_model_access_key`, `do_polish_model`, `do_legal_model`, `do_spaces_*`, `ollama_host_url`, `huggingface_token`). Lost-key guard enabled. |
+| **AI Usage & RBAC Budgets** | `storage/ai_usage_ledger.db` | `ai_usage_log`, `user_ai_budgets`, budget reservations, and `global_ai_budget_policy`. |
+| **Durable Background Jobs** | `storage/durable_jobs.db` | Session-independent `background_jobs` + `job_events`, atomic page checkpoints, and WP2 `publish_gate_verdict` export blocking. |
+| **GPU Fleet Run Ledger** | `storage/gpu_fleet_runs.db` | Shared ephemeral H100 run lifecycle & orphan watchdog tracking. |
+| **NyayaFlow Fleet State** | `storage/nyayaflow_fleet_state.db` | Node 3 droplet state, power status, release SHA parity, and VPC info. |
+| **Book Lineage & Deduplication** | Per-tenant `book_lineage.db` | `source_books` (SHA-256) ↔ `translated_books` lineage and dedup. |
+| **Offline Book RAG & Glossary** | Per-tenant `rag/knowledge_index.db` | SQLite WAL + FTS5 indexed chunks + `rag_glossary`. |
+| **Editorial Refresh-Safe Draft** | Per-tenant `editorial_drafts/latest_editorial_draft.json` | Atomic JSON snapshot preserving Editorial Studio state across F5 refreshes. |
 
 ---
 
-## 4. Key User Journeys & Quality Gates
+## 4. Publishing Quality & Security Gates
 
-1. **Translate & Convert → Page Editing Studio:**
-   - Upload scans metadata & checks SHA-256 duplicate in Book Library before saving under Source Book lineage.
-   - Durable background worker runs uninterrupted across logout/browser close and rehydrates live progress on re-login.
-   - **Guided AI Book Enhancement Studio** runs 4 sequential AI passes (`1. Correct Translation` → `2. 100% Grammar` → `3. Input Alignment` → `4. Human-Grade Polish`) + automatic **Deliverable Benchmark (`>= 85/100`) & AI Critic Gate** before unlocking the **Format-Selectable Final Output Viewer** (`PDF`, `DOCX`, `HTML`, `XLSX`, `TXT`, `MD`).
-2. **🤖 AI Correction & Editorial Studio (DigitalOcean AI–First):**
-   - Top **DigitalOcean AI Command Bar** auto-discovers live `/v1/models`, self-heals `HTTP 404` model slugs, shows live **User Monthly Budget Meter**, and enforces **Pre-Execution Cost Consent** before paid DO AI calls.
-   - **Deterministic 6-Stage Pipeline:** `1. Book & DO AI Setup` → `2. DO AI Correction` → `3. Glossary & RAG` → `4. Review & Chances to Improve` → `5. System Benchmark Target vs. Book` → `6. Universal Output Viewer (PDF / EPUB 3 / Bilingual EPUB / DOCX / HTML5 / XLSX) & Publish to Library`.
-3. **📚 Local Book Library:**
-   - Tree View (`Source Book → Converted Documents & Status`), guided **Next Action** button per book, strict download gate until proofreading/benchmark completes, Replace-Latest + 1-click Deduplicate, and optional DigitalOcean Spaces sync.
-4. **🛡️ Admin Governance:**
-   - **Cloud & AI Access Keys Vault** (Zero-SSH), **AI Cost Analytics (Today & Month) & RBAC Per-User Monthly Budgets**, **NyayaFlow AI Master ON/OFF Toggle**, **Global PII Redaction Toggle**, **Unified Log Center**, **Self-Healing Control Center**, and **Ubuntu DigitalOcean Cloud Orchestrator**.
+1. **WP1 Stage 8 Floors & Margin Guard:** `10 pt` body / `8 pt` minimum floors, `insert_htmlbox` failure checks, continuation-page overflow routing, header-rule stripping, trailing-space text layer, and `_lowest_text_y` bottom-margin protection (`0.08` fraction unless source prints a lower footnote).
+2. **WP2 Reader-Level Publish Gates (`G1–G10`):** Async subprocess evaluation (`services/gate_jobs.py` → `services/publish_gate_enforcer.py` → `tools/publish_gate/gates.py`) directly on the rendered PDF. Failing or pending gates block `OUTCOME_READY`/`CLOSED` transitions.
+3. **WP3 Entry Chunker & Book Bible Engine:** `services/book_bible_engine.py` + `bible/*.json` (`provisional` until human editor locks it; WP3 Human Gate UI still pending).
+4. **AI Critic Default:** `services/book_quality_benchmark.py` defaults to `qwen3.8-max` (retired `llama3.3-70b-instruct` fallback).
+5. **Pre-Release Book Check:** `tools/release_book_check.py` compares saved book pages between live and candidate releases before symlink swap.
+6. **Optional Modules (`services/module_registry.py`):** Both **NyayaFlow AI** (`nyayaflow/*`) and **InvoiceFlow AI** (`invoiceflow/*`) are admin-toggleable behind cached feature flags.
 
 ---
 
-## 5. Offline Verification Suite & Deployment Commands
+## 5. Offline Verification Suite
 
-### Fast Local Verification (Mac — 100% Offline)
-```bash
-cd /Users/apple/.gemini/antigravity/scratch/Local_AI_Document_System
-./venv/bin/python -m pytest -q \
-  tests/test_ai_usage_and_rbac_budgets.py \
-  tests/test_editorial_do_pipeline.py \
-  tests/test_editorial_book_studio.py \
-  tests/test_book_quality_benchmark.py \
-  tests/test_book_lineage.py \
-  tests/test_book_library_dedup.py \
-  tests/test_admin_vault_and_ai_polish.py \
-  tests/test_workflow_interlocks.py \
-  tests/test_durable_background_jobs.py \
-  tests/test_naturalness_logs_and_pii.py \
-  tests/test_production_hardening_audit.py
+```powershell
+# Windows local dev (.venv)
+.\.venv\Scripts\python.exe -m pytest -q tests/test_no_undefined_names_ast.py tests/test_code_self_audit.py tests/test_single_final_pdf_rebuild_door.py tests/test_gpu_setup_precheck.py tests/test_bottom_margin.py tests/test_book_quality_benchmark.py
+.\.venv\Scripts\python.exe scripts/run_remaining_tests.py
 ```
 
-### Production GPU Droplet Deploy (`root@<PROD_GPU_IP>` — NVIDIA H100 80GB HBM3)
-```bash
-cd /root/local-ai-document-system && git pull origin pdf-export-fix_2 && cp /root/local-ai-document-system/scripts/localai-streamlit-gpu.service /etc/systemd/system/localai-streamlit.service && systemctl daemon-reload && systemctl restart localai-streamlit && systemctl is-active localai-streamlit
-```
+For Linux CI/CD, see `.github/workflows/ci.yml` and `.github/workflows/cd.yml` (offline desktop-default suite + `scripts/run_remaining_tests.py` + `APP_EXECUTION_MODE=server` tenant/security subset).

@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import contextvars
 import csv
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows has no POSIX `fcntl` module
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import io
 import json
@@ -170,10 +173,11 @@ class BookBatch:
     def only_run(self) -> Iterator[None]:
         """Refuses a second run of the same batch while one is going on, also from another process."""
         with open(self.root / "run.lock", "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("This batch is already running.") from None
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("This batch is already running.") from None
             yield
 
     def source_path(self, book: Book) -> Path:

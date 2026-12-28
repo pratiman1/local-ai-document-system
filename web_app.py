@@ -101,8 +101,9 @@ try:
         _il_hot.reload(_spo_hot)
     if not getattr(_sbp_hot, "_STUDIO_SMART_V1", False):
         _il_hot.reload(_sbp_hot)
-except Exception:
-    pass
+except Exception as _sil_exc:
+    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+    _rec_inc("web_app", "module_init_L104", _sil_exc, severity="debug")
 from exporters.themed_book_exporter import (
     build_animated_flipbook_html,
     build_themed_pdf,
@@ -1084,15 +1085,17 @@ def _resolve_selected_translator(
             alloc = compute_elastic_allocation(active_jobs_count=1, queued_jobs_count=0)
             target_bs = max(2, int(alloc.get("indictrans_batch_size", 2)))
             apply_torch_thread_budget(int(alloc.get("torch_threads", 2)))
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_resolve_selected_translator_L1087", _sil_exc, severity="debug")
         try:
             translator.configure_decoding(
                 num_beams=target_beams,
                 batch_size=target_bs,
             )
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_resolve_selected_translator_L1094", _sil_exc, severity="debug")
     return translator
 
 
@@ -1136,12 +1139,14 @@ def _get_cached_auth_db(db_path_str: str) -> AuthDatabase:
     db = AuthDatabase(db_path=Path(db_path_str))
     try:
         db.seed_initial_admin_from_env()
-    except Exception:
-        pass
+    except Exception as _sil_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "_get_cached_auth_db_L1139", _sil_exc, severity="debug")
     try:
         reconcile_stale_jobs(db, coordinator=get_default_job_coordinator(), stale_after_seconds=60)
-    except Exception:
-        pass
+    except Exception as _sil_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "_get_cached_auth_db_L1143", _sil_exc, severity="debug")
     return db
 
 
@@ -1171,8 +1176,9 @@ def _get_cached_background_job_runner() -> BackgroundJobRunner:
             from services.durable_job_store import DurableJobStore
             d_store = DurableJobStore(db_path=base / "durable_jobs.db")
             runner.attach_durable_store(d_store, self_heal_on_boot=True)
-    except Exception:
-        pass
+    except Exception as _sil_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "_get_cached_background_job_runner_L1174", _sil_exc, severity="debug")
     runner.start_watchdog(model_mgr=_get_model_memory_manager())
     return runner
 
@@ -1949,6 +1955,20 @@ def _resolve_exact_artifact_bytes(eart: Optional[Dict[str, Any]]) -> Tuple[bytes
     return b"", "Output file bytes missing or unreadable on disk — open Book Library to rebuild."
 
 
+def _has_do_fleet_token() -> bool:
+    """True when the vault holds a DigitalOcean token usable for H100 bursts."""
+    try:
+        from services.runtime_secrets import get_runtime_secrets_service
+
+        rec = get_runtime_secrets_service().vault.get_internal_record("do_personal_access_token") or {}
+    except Exception as _tok_exc:
+        from services.runtime_incident_store import record_runtime_incident
+
+        record_runtime_incident("web_app", "has_do_fleet_token", _tok_exc, severity="debug")
+        return False
+    return str(rec.get("value") or "").strip().startswith("dop_v1_")
+
+
 def run_multilang_processing_stages(
     *,
     file_bytes: bytes,
@@ -2074,6 +2094,7 @@ def run_multilang_processing_stages(
             )
 
     from services.gpu_ephemeral_orchestrator import (
+        ephemeral_gpu_setup_problem,
         run_ephemeral_gpu_translation_job,
         should_bypass_ephemeral_gpu,
     )
@@ -2124,6 +2145,14 @@ def run_multilang_processing_stages(
             _do_pat_for_burst = ""
 
     if not _bypass_gpu and _do_pat_for_burst:
+        if existing_gpu_lease is None:
+            _gpu_problem = ephemeral_gpu_setup_problem(
+                total_pages=_quick_pages,
+                has_do_token=lambda: True,
+                force_gpu=bool(force_ephemeral_gpu),
+            )
+            if _gpu_problem:
+                raise ValueError(_gpu_problem)
         with tenant_job_scope(ctx):
             _burst_t0 = time.perf_counter()
             if ext in (".pdf", ".png", ".jpg", ".jpeg"):
@@ -3085,8 +3114,9 @@ def run_multilang_processing_stages(
                                                 e_pg["enhanced_translation"] = merged_txt
                         except JobCancelledByUser:
                             raise
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "run_multilang_processing_stages_L3111", _sil_exc, severity="debug")
 
                     # Phase 21: Parallel deterministic language-specific grammar + safety check + word-level diff
                     _check_ctrl()
@@ -3255,8 +3285,9 @@ def run_multilang_processing_stages(
                             target_lang=tgt_lang,
                         )
                         aligned_pages = geo_aligned["pages"]
-                    except Exception:
-                        pass
+                    except Exception as _sil_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("web_app", "run_multilang_processing_stages_L3281", _sil_exc, severity="debug")
 
                     # Before the quality gate, so that a badly read page is counted as open.
                     mark_ocr_problems(aligned_pages, extracted_pages)
@@ -3342,8 +3373,9 @@ def run_multilang_processing_stages(
                         )
                         draft_saved_path = str(draft_json_path)
                         draft_saved_name = draft_json_name
-                    except Exception:
-                        pass
+                    except Exception as _sil_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("web_app", "run_multilang_processing_stages_L3368", _sil_exc, severity="debug")
 
                     # Seed Translation Memory with already-translated Stage 2/3 units & paragraphs so
                     # Exact Same-Format Copy gets instant 0ms cache hits instead of re-translating 3,000+ regions!
@@ -3573,8 +3605,9 @@ def run_multilang_processing_stages(
                                     "truncation_warning": _trunc_warn_ex,
                                 },
                             )
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "run_multilang_processing_stages_L3599", _sil_exc, severity="debug")
                         try:
                             from services.book_lineage_store import get_book_lineage_store as _get_bls_rel
                             _bls_rel = _get_bls_rel()
@@ -3599,8 +3632,9 @@ def run_multilang_processing_stages(
                                     status="converted",
                                     job_id=lang_job_id,
                                 )
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "run_multilang_processing_stages_L3625", _sil_exc, severity="debug")
                         _emit(
                             min(0.995, lang_base + lang_span * 0.99),
                             f"✅ {lang_name} book released to Book Library ({len(exact_res['bytes']) / (1024 * 1024):.1f} MB) — ready for review/download!",
@@ -3623,8 +3657,9 @@ def run_multilang_processing_stages(
                                 export_filename=exact_saved_name or draft_saved_name or original_filename,
                                 export_path=exact_saved_path or draft_saved_path or str(input_pdf_path),
                             )
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "run_multilang_processing_stages_L3649", _sil_exc, severity="debug")
 
                     if isinstance(page_number_map, dict) and page_number_map:
                         for _ap_i, _ap_d in enumerate(aligned_pages, start=1):
@@ -7189,8 +7224,9 @@ def _render_word_studio_tab(
                     doc_key=draft_doc_key,
                     page_number=target_pn,
                 )
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("web_app", "_queue_editor_sync_L7215", _sil_exc, severity="debug")
 
     # Display one-shot status notice from previous rerun (e.g. Local AI / Quick Cleanup / Cloud AI)
     _studio_notice = st.session_state.pop("studio_action_notice", None)
@@ -7550,8 +7586,9 @@ def _render_word_studio_tab(
                         draft_text=edited_text,
                         layout={"alignment": alignment, "font_size": font_size, "line_spacing": line_spacing},
                     )
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_render_word_studio_tab_L7576", _sil_exc, severity="debug")
 
         # Handle Top Command Bar Approve & Next click (now that edited_text is available)
         if _approve_clicked:
@@ -7582,8 +7619,9 @@ def _render_word_studio_tab(
                         doc_key=draft_doc_key,
                         page_number=cur_p_num,
                     )
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_render_word_studio_tab_L7608", _sil_exc, severity="debug")
             _persist_manual_bundle()
             _still_open = why_open(cur_page) if _new_app and not only_pdf_is_open(cur_page) else ""
             if _still_open:
@@ -8715,8 +8753,9 @@ def _render_ai_correction_tab(
                             )
                             ok_cnt += 1
                             total_chunks_ing += int(io_res["indexed_chunks"])
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "_render_ai_correction_tab_L8741", _sil_exc, severity="debug")
                         prog_ing.progress(idx_f / max(1, len(lib_files)), text=f"Ingested {idx_f}/{len(lib_files)} book(s)...")
                     st.success(f"Ingested {ok_cnt} of {len(lib_files)} library book(s) ({total_chunks_ing} searchable chunks)!")
                     st.rerun()
@@ -10938,8 +10977,9 @@ def _run_startup_self_heal(storage_root_str: str, db_path_str: str) -> Dict[str,
                     "thread_id": bg_dl.get("thread_id"),
                     "queued_models": bg_dl.get("queued_models", []),
                 }
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("web_app", "_run_startup_self_heal_L10964", _sil_exc, severity="debug")
         return report
     except Exception as exc:
         return {
@@ -11454,8 +11494,9 @@ def resolve_preferred_job_bundle_or_pages(
                 for p in sorted(exact_lg_dir.glob("*_editable.json"), key=lambda x: x.stat().st_mtime, reverse=True):
                     if p not in disk_candidates:
                         disk_candidates.append(p)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "resolve_preferred_job_bundle_or_pages_L11480", _sil_exc, severity="debug")
         try:
             safe_st = sanitize_stem(doc_stem or clean_stem, default="doc")
             for pat in (f"*{safe_st}*_{clean_lang}_editable.json", f"*{clean_stem}*_{clean_lang}_editable.json", f"*{clean_stem}*_editable.json"):
@@ -11465,8 +11506,9 @@ def resolve_preferred_job_bundle_or_pages(
                         disk_candidates.append(p)
                 if len(disk_candidates) >= 4:
                     break
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "resolve_preferred_job_bundle_or_pages_L11491", _sil_exc, severity="debug")
 
     wanted_name = str(original_filename or "").strip().lower()
     job_started = _iso_timestamp((partial_bundle or {}).get("started_at"))
@@ -11680,8 +11722,9 @@ def render_app() -> None:
             str(settings.storage_root) if settings.storage_root else "",
             str(settings.auth_db_path),
         )
-    except Exception:
-        pass
+    except Exception as _sil_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "render_app_L11706", _sil_exc, severity="debug")
     try:
         _render_app_core(settings)
     except Exception as exc:
@@ -11746,8 +11789,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
         render_html_iframe(st, build_reconnect_watchdog_html(), height=1)
         if st.session_state.pop("_clear_session_cookie_once", False):
             render_html_iframe(st, build_session_cookie_sync_html(action="clear"), height=1)
-    except Exception:
-        pass
+    except Exception as _sil_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "_render_app_core_L11772", _sil_exc, severity="debug")
 
     _req_cookies: Dict[str, Any] = {}
     try:
@@ -11768,8 +11812,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
         try:
             if st.query_params.get("sid"):
                 del st.query_params["sid"]
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L11794", _sil_exc, severity="debug")
     if not session_token and _url_resume_ok:
         try:
             _qp_sid = st.query_params.get("sid")
@@ -11779,8 +11824,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 if _restored_st:
                     session_token = _restored_st
                     st.session_state["auth_session_token"] = _restored_st
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L11805", _sil_exc, severity="debug")
     current_user: Optional[AuthenticatedUser] = auth_db.verify_session(session_token) if session_token else None
     if is_nyayaflow_dedicated_node():
         try:
@@ -11831,22 +11877,25 @@ def _render_app_core(settings: WebServerSettings) -> None:
         try:
             if not st.query_params.get("sid"):
                 st.query_params["sid"] = issue_f5_resume_token(session_token)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L11857", _sil_exc, severity="debug")
     if current_user is None:
         try:
             if st.query_params.get("sid"):
                 del st.query_params["sid"]
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L11863", _sil_exc, severity="debug")
         if session_token:
             st.session_state.pop("auth_session_token", None)
             st.session_state.pop("_synced_cookie_token", None)
             if _restored_from_cookie:
                 try:
                     render_html_iframe(st, build_session_cookie_sync_html(action="clear"), height=1)
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_render_app_core_L11871", _sil_exc, severity="debug")
         gate_settings = WebServerSettings(
             execution_mode=settings.execution_mode,
             storage_root=settings.storage_root,
@@ -11870,8 +11919,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.session_state["_reconnect_toast_shown"] = True
             try:
                 st.toast("✅ Reconnected to server — your session was restored automatically.")
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("web_app", "_render_app_core_L11896", _sil_exc, severity="debug")
     if st.session_state.get("_synced_cookie_token") != session_token:
         try:
             render_html_iframe(
@@ -11880,8 +11930,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 height=1,
             )
             st.session_state["_synced_cookie_token"] = session_token
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L11906", _sil_exc, severity="debug")
 
     password_status = auth_db.password_status(current_user.user_id)
     if password_status["must_change"]:
@@ -11957,8 +12008,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             try:
                 if st.query_params.get("sid"):
                     del st.query_params["sid"]
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("web_app", "_render_app_core_L11983", _sil_exc, severity="debug")
             for key in (
                 "auth_session_token",
                 "_synced_cookie_token",
@@ -12008,8 +12060,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
             st.caption(
                 f"**Admin Control Plane:** {_ai_lbl_sb} · {_st_lbl_sb} · {_ram_lbl_sb}"
             )
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L12034", _sil_exc, severity="debug")
 
         lang_items = get_language_dropdown_items()
         code_to_label = {item["code"]: item["label"] for item in lang_items}
@@ -12751,8 +12804,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         and not looks_truncated(_ptx, _psr or None)
                                     ):
                                         _lang_map[_ppn] = _ptx
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "_respawn_or_resume_job_L12777", _sil_exc, severity="debug")
                     if not _lang_map:
                         # Also hydrate completed languages from saved `books/<bk_ctx>/<lg>/*_<lg>_editable.json`
                         try:
@@ -12781,8 +12835,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             _lang_map[_ppn] = _ptx
                                     if _lang_map:
                                         break
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "_respawn_or_resume_job_L12807", _sil_exc, severity="debug")
                     if not _lang_map and _lg_key == str(tgt_ls[0]).strip().lower():
                         # Fallback: scan PageQueueStore spillover on disk for target_jid directly
                         try:
@@ -12799,8 +12854,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                         and not looks_truncated(_dtx, _dsr or None)
                                     ):
                                         _lang_map[_pn_s] = _dtx
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("web_app", "_respawn_or_resume_job_L12825", _sil_exc, severity="debug")
                     if _lang_map:
                         _precomp_by_lang[_lg_key] = _lang_map
                 # Resume in-place on the SAME `target_jid` when no live worker is attached,
@@ -12958,8 +13014,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 user_id=current_user.user_id,
                 tenant_id=current_user.tenant_id,
             )
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L12984", _sil_exc, severity="debug")
 
     _all_attention_jobs: List[Dict[str, Any]] = (
         list(_rec_summary.get("active_running") or [])
@@ -13005,8 +13062,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                 _focus_job["completed_units"] = int(_live_bg_snap_for_focus.get("completed_pages_count") or _focus_job.get("completed_units") or 0)
                 if int(_live_bg_snap_for_focus.get("book_total_pages") or 0) > 0:
                     _focus_job["total_units"] = int(_live_bg_snap_for_focus["book_total_pages"])
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "_render_app_core_L13031", _sil_exc, severity="debug")
 
     _top_live_card_already_showing_same_job = bool(
         active_main_tab == "translate"
@@ -13204,8 +13262,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             reverse=True,
                         )
                         _existing_candidates.extend(_pdfs_found[:2])
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_generate_and_save_final_outcome_L13230", _sil_exc, severity="debug")
             def _attach_wp2_gate_verdict(out_pdf_p: Path, meta: Dict[str, Any]) -> Dict[str, Any]:
                 src_pdf_cand = ""
                 for _sk in ("input_payload_path", "source_file_path", "local_file_path"):
@@ -13270,8 +13329,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                         filename=_rendered["filename"],
                         mime="application/pdf",
                     )
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_generate_and_save_final_outcome_L13296", _sil_exc, severity="debug")
             if _rendered.get("truncation_warning"):
                 st.session_state[f"_exact_trunc_warn_{jrec.get('id')}"] = str(_rendered["truncation_warning"])
             st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
@@ -14146,6 +14206,34 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     languages=target_langs,
                     all_pdf=all(Path(b["filename"]).suffix.lower() == ".pdf" for b in _batch_books_meta),
                 )
+            # H100 settings gate: block Start when this job needs the GPU and the server cannot provision one.
+            def _gpu_issue_for(split_mode: str, split_pages: List[int], chosen_engine: str = "") -> str:
+                runs_chunked = use_chunked_mode and len(target_langs or []) == 1 and _up_is_pdf
+                if uploaded_file is None or doc_profile is None:
+                    return ""
+                first_book_pages = (
+                    len(split_pages) if split_mode != "full" and split_pages else int(doc_profile.get("page_count") or 1)
+                )
+                max_pages = max([first_book_pages] + [int(b.get("pages") or 1) for b in _batch_books_meta[1:]])
+                from services.gpu_ephemeral_orchestrator import ephemeral_gpu_setup_problem
+
+                if chosen_engine == H100:
+                    return ephemeral_gpu_setup_problem(
+                        total_pages=max_pages,
+                        has_do_token=_has_do_fleet_token,
+                        force_gpu=True,
+                    )
+                if mode_choice != "offline" or runs_chunked or _can_choose_engine:
+                    return ""
+                return ephemeral_gpu_setup_problem(
+                    total_pages=max_pages,
+                    has_do_token=_has_do_fleet_token,
+                )
+
+            _gpu_setup_issue = _gpu_issue_for(_split_mode_selected, _split_selected_pages, _engine)
+            if _gpu_setup_issue:
+                st.error(f"⚠️ {_gpu_setup_issue}")
+
             btn_col1, btn_col2 = st.columns([1.4, 1.4])
             with btn_col1:
                 _bg_btn_lbl = (
@@ -14157,7 +14245,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _bg_btn_lbl,
                     type="primary",
                     key="step2_start_bg_conv_btn",
-                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err) or _step1_corrupt_block),
+                    disabled=(uploaded_file is None or not target_langs or not preflight_ok or bool(_split_validation_err) or _step1_corrupt_block or bool(_gpu_setup_issue)),
                     help="Runs in Solo Full-Capacity Turbo mode when idle, or enters the FIFO Auto-Queue if another user is running.",
                 )
             with btn_col2:
@@ -14166,7 +14254,7 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     key="step2_start_fg_conv_btn",
                     disabled=(
                         uploaded_file is None or not target_langs or not can_submit_job or not preflight_ok
-                        or _step1_corrupt_block or _engine == H100
+                        or _step1_corrupt_block or _engine == H100 or bool(_gpu_setup_issue)
                     ),
                 )
             render_last_batch_report(
@@ -14190,7 +14278,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     _split_selected_pages = list(st.session_state.pop("_preflight_split_pages", []) or [])
                     _split_save_remainder = bool(st.session_state.pop("_preflight_split_save_remainder", True))
 
-            if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs:
+            # The preflight dialog can change the page selection or engine, so judge the job that is actually about to start.
+            _gpu_launch_issue = (
+                _gpu_issue_for(_split_mode_selected, _split_selected_pages, _engine)
+                if _preflight_launch_now
+                else _gpu_setup_issue
+            )
+            if _gpu_launch_issue and _gpu_launch_issue != _gpu_setup_issue:
+                st.error(f"⚠️ {_gpu_launch_issue}")
+
+            if (run_bg_clicked or _preflight_launch_now) and uploaded_file is not None and target_langs and not _gpu_launch_issue:
                 api_key_bg = st.session_state.get("online_api_key", "") if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) else ""
                 bg_ready = True
                 if (mode_choice == "online" or selected_translation_model_id.startswith("online:")) and not api_key_bg.strip():
@@ -14359,7 +14456,11 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             # Commit 3: Lease ONE warm ephemeral H100 across the entire multi-book batch
                             # whenever offline mode + DO PAT + >2-page book are detected, saving (N-1)*~2.5 min boots.
                             from contextlib import nullcontext as _nullctx
-                            from services.gpu_ephemeral_orchestrator import EphemeralGpuLease, should_bypass_ephemeral_gpu
+                            from services.gpu_ephemeral_orchestrator import (
+                                EphemeralGpuLease,
+                                missing_ephemeral_gpu_settings,
+                                should_bypass_ephemeral_gpu,
+                            )
 
                             _batch_pat = ""
                             _node1_id_b = os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip()
@@ -14394,6 +14495,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                             _needs_shared_gpu = True
                                             break
 
+                            _missing_gpu = missing_ephemeral_gpu_settings() if (_needs_shared_gpu and _batch_pat) else []
+                            if _missing_gpu:
+                                raise ValueError(f"GPU setup is incomplete on this server (not set: {', '.join(_missing_gpu)}).")
                             _lease_cm = (
                                 EphemeralGpuLease(
                                     ctx=kw["ctx"],
@@ -14506,8 +14610,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                     page_number_map=dict(_split_meta_for_job.get("page_number_map") or {}),
                                     slice_mode=str(_split_meta_for_job.get("slice_mode") or "full"),
                                 )
-                            except Exception:
-                                pass
+                            except Exception as _sil_exc:
+                                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                                _rec_inc("web_app", "_render_app_core_L14576", _sil_exc, severity="debug")
                         st.session_state["active_journey_job_id"] = bg_job_id
                         st.session_state.pop("_hide_journey_card_jid", None)
                         st.success(
@@ -14719,8 +14824,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     fc3.metric("📐 Layout & Align", f"{_ftr_card['alignment_match_pct']}%", f"Unicode: {_uni_ok}")
                     fc4.metric("🖼️ Diagrams Intact", str(_dp.get("label") or "Verified"))
                     fc5.metric("✍️ Human Naturalness", f"{_ftr_card['human_naturalness_score']}/100")
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_render_app_core_L14789", _sil_exc, severity="debug")
                 # 1-Click Handoff from Document Conversion -> NyayaFlow AI Legal Case Module
                 try:
                     from nyayaflow.ui import render_send_to_nyayaflow_widget
@@ -14733,8 +14839,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                             user_id=current_user.user_id,
                             active_lang=avail_langs[0],
                         )
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("web_app", "_render_app_core_L14803", _sil_exc, severity="debug")
                 # Immediate 1-click download of Exact Same-Format Converted Copy (all pictures & layout preserved)
                 exact_ready_langs = [
                     lg for lg in avail_langs if multi_bundle["languages"][lg].get("exact_copy_artifact")
@@ -16803,8 +16910,9 @@ def _render_app_core(settings: WebServerSettings) -> None:
                                                 filename=_rend_bl["filename"],
                                                 mime="application/pdf",
                                             )
-                                        except Exception:
-                                            pass
+                                        except Exception as _sil_exc:
+                                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                                            _rec_inc("web_app", "_render_app_core_L16873", _sil_exc, severity="debug")
                                     st.session_state["library_history_revision"] = int(st.session_state.get("library_history_revision") or 0) + 1
                                     _bl_trunc_warn = str(_rend_bl.get("truncation_warning") or "")
                                     request_tab_navigation(

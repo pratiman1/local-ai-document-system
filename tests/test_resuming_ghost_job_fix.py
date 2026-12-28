@@ -382,9 +382,18 @@ def test_resolve_job_download_bytes_reads_outcome_artifacts_and_closed_step5_per
     store.approve_review_and_set_outcome(
         "job_closed_dl_1",
         approved_by="admin",
+        expected_user_id="admin",
+        expected_tenant_id="ten_1",
         outcome_artifacts={"final_output_path": str(pdf_path), "filename": pdf_path.name},
+        publish_gate_verdict={"can_publish": True},
     )
-    closed_job = store.close_job("job_closed_dl_1", closed_by="admin")
+    closed_job = store.close_job(
+        "job_closed_dl_1",
+        closed_by="admin",
+        expected_user_id="admin",
+        expected_tenant_id="ten_1",
+        publish_gate_verdict={"can_publish": True},
+    )
     assert closed_job is not None
     assert not closed_job.get("final_output_path")  # Top-level column is empty after approve_review_and_set_outcome!
 

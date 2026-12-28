@@ -265,8 +265,12 @@ def test_offline_enhancer_glossary_lookup_matches_repo_schema(tmp_path):
     eng_terms = enhancer.get_glossary("eng", source_lang="hin")
     assert eng_terms["पैदल चलना"] == "walking"
 
-    # Rule-based cleanup applies loaded glossary terms cleanly
-    cleaned = enhancer.apply_rule_based_cleanup("ഹോട്ടലിൽ ഫ്രണ്ട് ഓഫീസ് सेवा.", target_lang="hin")
+    # Rule-based cleanup applies loaded glossary terms cleanly when source_lang is specified
+    cleaned = enhancer.apply_rule_based_cleanup(
+        "ഹോട്ടലിൽ ഫ്രണ്ട് ഓഫീസ് सेवा.",
+        target_lang="hin",
+        source_lang="mal",
+    )
     assert "फ्रंट ऑफिस" in cleaned
     assert "ഫ്രണ്ട് ഓഫീസ്" not in cleaned
 

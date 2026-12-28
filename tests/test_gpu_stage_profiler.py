@@ -370,8 +370,11 @@ def test_exact_exporter_text_by_page_never_overwrites_last_translated_region():
     )
     with pymupdf.open(stream=res["bytes"], filetype="pdf") as out_doc:
         txt = out_doc[0].get_text("text")
-    assert txt.count("DNA") == 1
-    assert "पैरा 3 अतिरिक्त" not in txt
+    # PR #73 preserves every translated paragraph (never drops trailing paragraphs) without overwriting earlier ones.
+    assert "पैरा 1 DNA" in txt
+    assert "पैरा 2 DNA" in txt
+    assert "पैरा 3 अतिरिक्त DNA" in txt
+    assert "पैरा 4 सूचकांक 271" in txt
 
 
 def test_hindi_rules_repairs_1b_halant_and_base_analogue_spellings():
@@ -430,8 +433,8 @@ def test_phase3_batched_retries_consolidate_to_one_call_per_category():
         batch_size=64,
     )
     assert len(out) == 12
-    # 1 primary call + 1 batched placeholder retry + 1 batched completeness retry + 1 deduplicated leftover-English call = 4 calls (NOT 13!)
-    assert len(calls) == 4
+    # 1 primary + 1 batched placeholder retry + 1 unmasked placeholder fallback + 1 batched completeness retry + 1 deduplicated leftover-English call = 5 calls (NOT 13+)
+    assert len(calls) == 5
     assert all("ID1>" not in r for r in out)
     assert all(not r.endswith("...") for r in out)
     assert all("Therefore" not in r and "solution" not in r for r in out)
@@ -722,7 +725,7 @@ def test_phase6_parallel_ollama_polish_8_workers_speedup_and_safety(monkeypatch)
         try:
             _time.sleep(0.05)
             usr = payload["messages"][-1]["content"]
-            target_body = usr.split("<page_to_polish>")[-1]
+            target_body = usr.split("<draft_translation>")[-1] if "<draft_translation>" in usr else usr.split("<page_to_polish>")[-1]
             # Simulate number corruption on page 5 so safety guard rejection is verified under concurrency
             if "प्रयोग 5 में" in target_body:
                 return "कोशिका आनुवंशिक अनुक्रम विश्लेषण प्रयोग 999 में सफल रहा।"
