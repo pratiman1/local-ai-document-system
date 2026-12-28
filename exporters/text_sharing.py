@@ -378,6 +378,12 @@ def share_table_rows(
     pairs = _pair_rows(text_rows, rows)
     if sum(len(text_rows[a]) == len(rows[b]) for a, b in pairs) < 0.5 * max(len(rows), len(text_rows)):
         pairs = []
+    # A row of figures has no cell for words that were read with other cells, so they stay ordinary text.
+    pairs = [
+        (a, b)
+        for a, b in pairs
+        if len(text_rows[a]) == len(rows[b]) or any(any(map(str.isalpha, _source(r))) for r in rows[b])
+    ]
     shares: Dict[str, str] = {}
     for a, b in pairs:
         cells, row = text_rows[a], rows[b]
