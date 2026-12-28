@@ -4830,6 +4830,46 @@ def _render_coordinator_admission_panel(
                     st.rerun()
         return False
 
+    # Unified privacy-safe live server-busy banner (background jobs, gate queue, CPU/RAM saturation)
+    _busy_reasons: List[str] = []
+    if bg_runner is not None:
+        try:
+            _all_live = len(bg_runner.list_live_job_ids())
+            _own_live = len(bg_runner.list_live_job_ids(current_user.tenant_id))
+            if _all_live > _own_live:
+                _busy_reasons.append("processing another conversion job")
+        except Exception as _bg_busy_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("web_app", "admission_bg_busy_check", _bg_busy_exc, severity="debug")
+    try:
+        from services.gate_jobs import get_gate_queue_status as _get_gate_q
+        if _get_gate_q().get("busy"):
+            _busy_reasons.append("running a publisher-grade PDF quality check (G1–G10)")
+    except Exception as _gq_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "admission_gate_queue_check", _gq_exc, severity="debug")
+    try:
+        from services.elastic_resource_scheduler import probe_live_infra_metrics as _probe_busy_m
+        _bm = _probe_busy_m()
+        if float(_bm.get("cpu_usage_pct") or 0.0) >= 85.0 or float(_bm.get("ram_usage_pct") or 0.0) >= 85.0:
+            _busy_reasons.append(
+                f"under heavy load (CPU {_bm.get('cpu_usage_pct', 0):.0f}%, RAM {_bm.get('ram_usage_pct', 0):.0f}%)"
+            )
+    except Exception as _lm_exc:
+        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+        _rec_inc("web_app", "admission_infra_load_check", _lm_exc, severity="debug")
+    if _busy_reasons:
+        with st.container(border=True):
+            sbc1, sbc2 = st.columns([4.2, 1.3])
+            with sbc1:
+                st.warning(
+                    f"⏳ **Server is currently busy** ({'; '.join(_busy_reasons)}). "
+                    "New jobs and publishing checks will queue automatically — please wait a moment or click **Refresh Status**."
+                )
+            with sbc2:
+                if st.button("🔄 Refresh Status", key="server_busy_refresh_btn"):
+                    st.rerun()
+
     # Check if the user's most recent coordinator job just completed and can be loaded
     recent = coordinator.get_recent_job_for_tenant(current_user.tenant_id)
     if (
