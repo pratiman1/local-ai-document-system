@@ -11785,13 +11785,12 @@ def _render_app_core(settings: WebServerSettings) -> None:
     if is_nyayaflow_dedicated_node():
         try:
             _qp_nf_sso = st.query_params.get("nf_sso")
-        except Exception:
+        except (AttributeError, KeyError, TypeError):
             _qp_nf_sso = None
         if _qp_nf_sso:
-            try:
+            from contextlib import suppress as _suppress_qp
+            with _suppress_qp(AttributeError, KeyError, TypeError):
                 del st.query_params["nf_sso"]
-            except Exception:
-                pass
             _sso_str = _qp_nf_sso[0] if isinstance(_qp_nf_sso, list) else str(_qp_nf_sso)
             _sso_claims = verify_nyayaflow_sso_token(
                 _sso_str,

@@ -82,12 +82,13 @@ def _decode_sso_key_bytes(raw: bytes) -> bytes:
     stripped = (raw or b"").strip()
     if not stripped:
         return b""
+    decoded = b""
     try:
         decoded = _b64u_decode(stripped.decode("ascii"))
-        if len(decoded) >= 32:
-            return decoded
-    except Exception:
-        pass
+    except (ValueError, UnicodeDecodeError):
+        decoded = b""
+    if len(decoded) >= 32:
+        return decoded
     return stripped if len(stripped) >= 32 else b""
 
 
@@ -173,13 +174,13 @@ def verify_nyayaflow_sso_token(
         return None
     try:
         expected_sig = _b64u_encode(hmac.new(key, payload_b64.encode("ascii"), hashlib.sha256).digest())
-    except Exception:
+    except (ValueError, UnicodeEncodeError):
         return None
     if not hmac.compare_digest(expected_sig, sig_b64):
         return None
     try:
         payload = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
-    except Exception:
+    except (ValueError, TypeError, UnicodeDecodeError):
         return None
     if not isinstance(payload, dict):
         return None
