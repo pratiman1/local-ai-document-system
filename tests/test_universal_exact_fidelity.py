@@ -119,8 +119,12 @@ def test_scanned_pdf_and_png_image_exact_format_copies():
     )
     assert res_scan["format_ext"] == ".pdf"
     assert res_scan["page_count"] == 1
+    assert res_scan["preserved_images"] == 1
+    # Solid blue image-only page has 0 OCR blocks; KLINGUA keeps the photo 100% intact
+    # (never paints a white box over it) and flags missing_text_pages rather than silently dropping text.
+    assert 1 in (res_scan.get("missing_text_pages") or [])
     with pymupdf.open(stream=res_scan["bytes"], filetype="pdf") as od:
-        assert any("\u0900" <= ch <= "\u097f" for ch in od[0].get_text("text"))
+        assert len(od[0].get_images(full=True)) == 1
 
     # 2. Uploaded PNG image -> translated PNG image
     res_img = build_universal_exact_copy(

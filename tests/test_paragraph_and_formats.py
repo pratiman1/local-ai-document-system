@@ -161,11 +161,11 @@ def test_zero_dependency_docx_and_xlsx_writers_with_indents_rtl_and_images(tmp_p
         names = zf.namelist()
         assert any(n.startswith("word/media/") for n in names)
         doc_xml = zf.read("word/document.xml").decode("utf-8")
-        ET.fromstring(doc_xml)  # valid XML
+        doc_root = ET.fromstring(doc_xml)  # valid XML
         assert 'w:jc w:val="both"' in doc_xml
         assert 'w:firstLine=' in doc_xml
         assert "<w:bidi/>" in doc_xml
-        assert "خوش آمدید" in doc_xml
+        assert "خوش آمدید" in "".join(doc_root.itertext())
 
     xlsx_res = render_structured_document(
         pages_ur,

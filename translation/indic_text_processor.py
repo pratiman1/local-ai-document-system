@@ -634,7 +634,8 @@ class GlossaryManager:
             candidate_files.extend(sorted(domain_dir.glob("*.json")))
 
         for fpath in candidate_files:
-            rel_name = str(fpath.relative_to(Path(__file__).resolve().parent.parent)) if str(fpath).startswith(str(Path(__file__).resolve().parent.parent)) else str(fpath)
+            _repo_root = Path(__file__).resolve().parent.parent
+            rel_name = fpath.relative_to(_repo_root).as_posix() if str(fpath).startswith(str(_repo_root)) else fpath.as_posix()
             file_info: Dict[str, Any] = {
                 "schema": "unknown",
                 "target_languages": [],

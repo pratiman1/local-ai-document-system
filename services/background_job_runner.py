@@ -163,8 +163,9 @@ class BackgroundJobRunner:
             return
         try:
             store.update_job_progress(job_id, **kwargs)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.background_job_runner", "_mirror_durable_progress_L166", _sil_exc, severity="debug")
 
     def _persist_manifest(self, rec: Dict[str, Any]) -> None:
         """Atomically writes lightweight job progress manifest to disk so progress survives restarts."""
@@ -176,8 +177,9 @@ class BackgroundJobRunner:
                 str(rec.get("job_id") or ""),
                 snap,
             )
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.background_job_runner", "_persist_manifest_L179", _sil_exc, severity="debug")
 
     def rehydrate_tenant_jobs(self, tenant_id: str) -> int:
         """
@@ -254,8 +256,9 @@ class BackgroundJobRunner:
                 self._coordinators.pop(key, None)
                 try:
                     self._page_store.evict_job(key[0], key[1], delete_files=True)
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.background_job_runner", "_prune_if_needed_L257", _sil_exc, severity="debug")
                 removed += 1
             else:
                 keep.append(key)
@@ -492,8 +495,9 @@ class BackgroundJobRunner:
             if _tr_obj is not None and hasattr(_tr_obj, "configure_decoding"):
                 try:
                     _tr_obj.configure_decoding(batch_size=_elastic_alloc["indictrans_batch_size"])
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.background_job_runner", "start_job_L495", _sil_exc, severity="debug")
             if "max_workers" in runner_kwargs:
                 runner_kwargs["max_workers"] = max(
                     int(runner_kwargs.get("max_workers") or 1),
@@ -769,8 +773,9 @@ class BackgroundJobRunner:
                         try:
                             self._page_store.save_page(clean_tenant, clean_job_id, p_int, existing)
                             self._persist_manifest(st_rec)
-                        except Exception:
-                            pass
+                        except Exception as _sil_exc:
+                            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                            _rec_inc("services.background_job_runner", "_on_event_L772", _sil_exc, severity="debug")
                         self._mirror_durable_progress(
                             clean_job_id,
                             progress_percent=round(st_rec["fraction"] * 100.0, 2),
@@ -809,8 +814,9 @@ class BackgroundJobRunner:
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):
                 call_kwargs.setdefault("controller", controller)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.background_job_runner", "start_job_L812", _sil_exc, severity="debug")
 
         def _owns_job() -> bool:
             """False once the job was taken away from this worker (stalled or force-stopped) or restarted."""
@@ -1048,8 +1054,9 @@ class BackgroundJobRunner:
                             status="completed",
                         )
                         slot_released = True
-                    except Exception:
-                        pass
+                    except Exception as _sil_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("services.background_job_runner", "_worker_L1051", _sil_exc, severity="debug")
             except JobCancelledByUser:
                 now_m = time.monotonic()
                 with self._lock:
@@ -1082,8 +1089,9 @@ class BackgroundJobRunner:
                             status="cancelled",
                         )
                         slot_released = True
-                    except Exception:
-                        pass
+                    except Exception as _sil_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("services.background_job_runner", "_worker_L1085", _sil_exc, severity="debug")
             except BaseException as exc:  # a SystemExit here would leave the job "running" forever
                 safe_err = sanitize_error_message(exc)
                 now_m = time.monotonic()
@@ -1117,8 +1125,9 @@ class BackgroundJobRunner:
                             error_message=safe_err,
                         )
                         slot_released = True
-                    except Exception:
-                        pass
+                    except Exception as _sil_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("services.background_job_runner", "_worker_L1120", _sil_exc, severity="debug")
             finally:
                 if job_coordinator is not None and not slot_released and _owns_job():
                     try:
@@ -1128,8 +1137,9 @@ class BackgroundJobRunner:
                             status="failed",
                             error_message="Job terminated unexpectedly.",
                         )
-                    except Exception:
-                        pass
+                    except Exception as _sil_exc:
+                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                        _rec_inc("services.background_job_runner", "_worker_L1131", _sil_exc, severity="debug")
                 call_kwargs.clear()  # holds the uploaded file
                 self._drop_saved_bytes_of_older_results()
                 release_process_memory()
@@ -1580,8 +1590,9 @@ class BackgroundJobRunner:
         if coord_ref is not None:
             try:
                 coord_ref.request_cancel(key[1], key[0])
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.background_job_runner", "cancel_job_L1583", _sil_exc, severity="debug")
         return changed
 
     def force_release_stopping_job(
@@ -1623,16 +1634,18 @@ class BackgroundJobRunner:
         if coord_ref is not None:
             try:
                 coord_ref.release_job_slot(key[1], key[0])
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.background_job_runner", "force_release_stopping_job_L1626", _sil_exc, severity="debug")
         if model_mgr is not None:
             try:
                 if hasattr(model_mgr, "unload_active_model"):
                     model_mgr.unload_active_model()
                 elif hasattr(model_mgr, "unload_active"):
                     model_mgr.unload_active()
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.background_job_runner", "force_release_stopping_job_L1634", _sil_exc, severity="debug")
         release_process_memory()
         self._dispatch_next_queued_job()
         return True
@@ -1742,8 +1755,9 @@ class BackgroundJobRunner:
                         _lg_map[pn].update(existing)
         try:
             self._page_store.save_page(clean_tenant, clean_job, pn, existing)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.background_job_runner", "update_completed_page_L1745", _sil_exc, severity="debug")
         return True
 
     def list_jobs(
@@ -1866,8 +1880,9 @@ class BackgroundJobRunner:
                 or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
             ):
                 kw.setdefault("file_bytes", in_bytes)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.background_job_runner", "resume_job_from_checkpoint_L1869", _sil_exc, severity="debug")
         new_id = self.start_job(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -1997,8 +2012,9 @@ class BackgroundJobRunner:
             rel[norm_lg] = dict(artifact_info or {})
             try:
                 self._persist_manifest(rec)
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.background_job_runner", "record_released_language_L2000", _sil_exc, severity="debug")
             released_copy = copy.deepcopy(rel)
         self._mirror_durable_progress(
             key[1],

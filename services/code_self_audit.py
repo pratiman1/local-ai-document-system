@@ -35,8 +35,8 @@ SERVICE_CONTRACT_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("services/pipeline_controller.py", "JobExecutionController", ("controller", "ctrl")),
 )
 
-# Current baseline ceiling for silent `except Exception: pass` blocks across 136 files (only allowed to shrink)
-SILENT_EXCEPT_BUDGET_MAX = 200
+# Current baseline ceiling for silent `except Exception: pass` blocks (only allowed to shrink)
+SILENT_EXCEPT_BUDGET_MAX = 130
 
 
 def _iter_server_python_files(repo_root: Path) -> List[Path]:

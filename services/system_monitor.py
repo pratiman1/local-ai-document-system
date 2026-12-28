@@ -15,7 +15,10 @@ from __future__ import annotations
 import importlib.util
 import os
 import platform
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no POSIX `resource` module
+    resource = None  # type: ignore[assignment]
 import shutil
 import subprocess
 import sys
@@ -73,11 +76,19 @@ def get_os_performance_metrics(storage_path: Optional[Path] = None) -> Dict[str,
         load_1m = 0.0
 
     # Process RSS
-    ru = resource.getrusage(resource.RUSAGE_SELF)
-    if sys.platform == "darwin":
-        process_rss_mb = round(ru.ru_maxrss / (1024 * 1024), 1)
+    if resource is not None:
+        ru = resource.getrusage(resource.RUSAGE_SELF)
+        if sys.platform == "darwin":
+            process_rss_mb = round(ru.ru_maxrss / (1024 * 1024), 1)
+        else:
+            process_rss_mb = round(ru.ru_maxrss / 1024.0, 1)
+    elif _HAS_PSUTIL and psutil is not None:
+        try:
+            process_rss_mb = round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+        except Exception:
+            process_rss_mb = 0.0
     else:
-        process_rss_mb = round(ru.ru_maxrss / 1024.0, 1)
+        process_rss_mb = 0.0
 
     cpu_percent = 0.0
     ram_total_gb = 0.0
