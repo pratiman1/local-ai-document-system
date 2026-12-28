@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools.publish_gate.gates import run_all
 
@@ -64,6 +64,170 @@ def _load_optional_book_bible(
                 _rec_inc("services.publish_gate_enforcer", "load_repo_bible", _b_exc, severity="debug")
                 return None
     return None
+
+
+def _summarize_gate_detail_and_cta(gid: str, status: str, details: Any) -> Tuple[str, str]:
+    """Returns `(short_details, action_required)` for a single G1–G10 gate row."""
+    det = details if isinstance(details, dict) else {}
+    if status == "PASS":
+        return "", "None — passed"
+
+    if status == "PENDING":
+        reason = str(det.get("reason") or "").strip()
+        if gid == "G2":
+            return (
+                reason[:140] or "Offline LaBSE model unavailable",
+                "Admin CTA: Restore/install offline LaBSE model (setu4993/LaBSE) on the server, then press Approve to re-check.",
+            )
+        if gid == "G6":
+            return (
+                reason[:140] or "pdftotext timed out or unavailable",
+                "Retry CTA: Wait until the server is idle and press Approve to re-run text-layer verification.",
+            )
+        return (
+            reason[:140] or "Check did not complete",
+            "Retry CTA: Wait until the server is idle and press Approve to re-run this gate.",
+        )
+
+    if gid == "G1":
+        exs = det.get("examples") or []
+        names: List[str] = []
+        for ex in exs:
+            nm = str(ex.get("name") or ex.get("char") or "") if isinstance(ex, dict) else str(ex)
+            if nm and nm not in names:
+                names.append(nm)
+            if len(names) >= 3:
+                break
+        summary = f"Found: {', '.join(names)}" if names else "Foreign-script characters detected"
+        return summary, "Editor CTA: Open Page Editing Studio → remove/translate foreign-script characters and re-export PDF."
+
+    if gid == "G2":
+        unal = len(det.get("unaligned_source_examples") or [])
+        outliers = det.get("length_band_outliers") or []
+        parts = []
+        if unal:
+            parts.append(f"{unal}+ unaligned source sentences")
+        if outliers:
+            parts.append(f"length ratio {outliers[0].get('ratio')}")
+        summary = "; ".join(parts) if parts else "Missing or truncated sentences vs source"
+        return summary, "Editor CTA: Open Page Editing Studio → restore missing/truncated sentences and re-export PDF."
+
+    if gid == "G3":
+        pages = [str(p) for p in (det.get("visual_orphan_pages") or [])[:6]]
+        summary = f"Pages: {', '.join(pages)}" if pages else "Incomplete paragraph endings detected"
+        return summary, "Editor CTA: Open Page Editing Studio → complete truncated/dangling paragraphs on flagged pages and re-export PDF."
+
+    if gid == "G4":
+        min_pt = det.get("min_pt")
+        share = det.get("share_below_floor")
+        parts = []
+        if min_pt is not None:
+            parts.append(f"min {min_pt} pt")
+        if share is not None:
+            parts.append(f"{round(float(share) * 100, 1)}% below floor")
+        summary = ", ".join(parts) if parts else "Body text below 10.0 pt floor"
+        return summary, "Layout CTA: Open Page Editing Studio → rebuild PDF with publisher-grade body font (≥ 10 pt) on dense pages."
+
+    if gid == "G5":
+        parts = []
+        if det.get("rule_strike_through"):
+            parts.append(f"{det['rule_strike_through']} rule strikes")
+        if det.get("text_overlap"):
+            parts.append(f"{det['text_overlap']} overlaps")
+        if det.get("body_in_header_footer"):
+            parts.append(f"{det['body_in_header_footer']} margin intrusions")
+        summary = ", ".join(parts) if parts else "Text/rule collisions detected"
+        return summary, "Layout CTA: Open Page Editing Studio → inspect and resolve overlaps or margin intrusions on flagged pages."
+
+    if gid == "G6":
+        parts = []
+        if det.get("cer_pdftotext_vs_pymupdf") is not None:
+            parts.append(f"CER {det['cer_pdftotext_vs_pymupdf']}")
+        if det.get("glued_line_wraps"):
+            parts.append(f"{det['glued_line_wraps']} glued wraps")
+        summary = ", ".join(parts) if parts else "Text-layer extraction mismatch"
+        return summary, "Layout CTA: Re-export PDF so the text layer has clean word spacing and zero glued line wraps."
+
+    if gid == "G7":
+        return "Inconsistent glossary/bible terms", "Editor CTA: Open Page Editing Studio → align locked glossary terms and re-export PDF."
+
+    if gid == "G8":
+        missing = list((det.get("missing") or {}).keys())[:5]
+        summary = f"Missing: {', '.join(missing)}" if missing else "Source numbers/dates missing"
+        return summary, "Editor CTA: Open Page Editing Studio → restore missing numbers/dates from the source PDF."
+
+    if gid == "G9":
+        return "TOC completeness or page-number mismatch", "Editor CTA: Open Page Editing Studio → verify Table of Contents entries and page numbers."
+
+    if gid == "G10":
+        top = det.get("top") or []
+        toks = [str(item[0]) for item in top[:5] if isinstance(item, (list, tuple)) and item]
+        summary = f"Top: {', '.join(toks)}" if toks else "Leftover untranslated Latin tokens"
+        return summary, "Editor CTA: Run AI Polish (verify Admin AI Budget is available) or translate leftover English words in Page Editing Studio."
+
+    return "", "Editor CTA: Open Page Editing Studio to review and fix before re-exporting."
+
+
+def _build_recommended_cta(summaries: List[Dict[str, Any]], failing_gates: List[str]) -> Dict[str, Any]:
+    """Builds a concise, role-aware next-action CTA payload for Step 3 UI."""
+    if not failing_gates:
+        return {
+            "role": "user",
+            "kind": "ready_to_approve",
+            "title": "Ready for Publisher-Grade Export",
+            "message": "All G1–G10 checks passed. Click Approve to finalize.",
+            "steps": [],
+        }
+
+    failing_rows = [s for s in summaries if s.get("id") in failing_gates]
+    pending_admin = [s["id"] for s in failing_rows if s.get("status") == "PENDING" and s.get("id") == "G2"]
+    pending_retry = [s["id"] for s in failing_rows if s.get("status") == "PENDING" and s.get("id") != "G2"]
+    content_fails = [s["id"] for s in failing_rows if s.get("status") == "FAIL"]
+
+    steps: List[str] = []
+    if content_fails:
+        steps.append(
+            f"**Fix quality issues ({', '.join(content_fails)}):** Click **📝 Open Full Page Editing Studio**, resolve the flagged items listed in the table below, and re-export the PDF."
+        )
+    if "G10" in content_fails:
+        steps.append(
+            "**Check AI Polish availability:** If leftover English terms came from skipped/failed AI Polish, verify the monthly cap in **Admin Governance → AI Budget**."
+        )
+    if pending_admin:
+        steps.append(
+            f"**Admin action required ({', '.join(pending_admin)}):** Restore the offline `setu4993/LaBSE` model on the server so completeness verification can run."
+        )
+    if pending_retry:
+        steps.append(
+            f"**Retry when server is idle ({', '.join(pending_retry)}):** Wait for any running job/check to finish, then press **Approve** again to re-run."
+        )
+
+    if pending_admin and not content_fails and not pending_retry:
+        role = "admin"
+        kind = "admin_tooling_required"
+        title = "Admin Action Required Before Export"
+        message = "This PDF cannot be cleared until required server verification tooling is restored."
+    elif content_fails:
+        role = "user"
+        kind = "fix_in_studio"
+        title = "Required Action: Fix Flagged Quality Gates Before Final Export"
+        message = (
+            "Export is intentionally blocked to keep output publisher-grade. "
+            "Follow the step(s) below and re-run Approve once fixed."
+        )
+    else:
+        role = "wait"
+        kind = "retry_when_idle"
+        title = "Required Action: Retry Verification When Server Is Idle"
+        message = "One or more quality checks did not finish yet — wait until the server is idle, then press Approve again."
+
+    return {
+        "role": role,
+        "kind": kind,
+        "title": title,
+        "message": message,
+        "steps": steps,
+    }
 
 
 def evaluate_publish_gates_for_export(
@@ -133,17 +297,21 @@ def evaluate_publish_gates_for_export(
     for gid in REQUIRED_EXPORT_GATES:
         g = gates_map.get(gid) or {"id": gid, "name": gid, "status": "PENDING", "value": None, "threshold": None}
         st = str(g.get("status") or "PENDING").upper()
+        det_summary, action_req = _summarize_gate_detail_and_cta(gid, st, g.get("details"))
         summaries.append({
             "id": gid,
             "name": str(g.get("name") or gid),
             "status": st,
             "value": g.get("value"),
             "threshold": g.get("threshold"),
+            "details": det_summary,
+            "action_required": action_req,
         })
         if st != "PASS":
             failing_gates.append(gid)
 
     can_publish = len(failing_gates) == 0
+    recommended_cta = _build_recommended_cta(summaries, failing_gates)
     if can_publish:
         banner = "✅ All Publishing Gates Passed (G1–G10) on rendered PDF — cleared for Final / Publish."
     else:
@@ -161,6 +329,7 @@ def evaluate_publish_gates_for_export(
         "failing_gates": failing_gates,
         "gate_summaries": summaries,
         "banner_message": banner,
+        "recommended_cta": recommended_cta,
         "target_lang": target_lang,
         "report": report,
     }

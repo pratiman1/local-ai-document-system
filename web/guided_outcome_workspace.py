@@ -446,6 +446,34 @@ def render_failure_recovery_card(
                         st.error(res.get("error") or "Recovery action failed.")
 
 
+def _render_blocked_publish_gates(st: Any, verdict: Dict[str, Any], *, error_text: str = "") -> None:
+    """Shows the strict G1–G10 failure banner, actionable Required CTA card, and gate table."""
+    st.error(error_text or str(verdict.get("banner_message") or "🚫 Export Blocked: publishing gates G1–G10 failed."))
+    g_rows = verdict.get("gate_summaries") or []
+    cta = verdict.get("recommended_cta")
+    if not isinstance(cta, dict) and g_rows:
+        failing_ids = list(verdict.get("failing_gates") or [r.get("id") for r in g_rows if r.get("status") != "PASS"])
+        try:
+            from services.publish_gate_enforcer import _build_recommended_cta
+
+            cta = _build_recommended_cta(g_rows, failing_ids)
+        except Exception:
+            cta = None
+    if isinstance(cta, dict) and (cta.get("title") or cta.get("steps")):
+        steps = [str(s) for s in (cta.get("steps") or []) if str(s).strip()]
+        cta_body = f"**{cta.get('title') or 'Required Next Action (CTA)'}**"
+        if cta.get("message"):
+            cta_body += f"\n\n{cta['message']}"
+        if steps:
+            cta_body += "\n\n" + "\n".join(f"- {step}" for step in steps)
+        if cta.get("role") in ("admin", "wait"):
+            st.warning(cta_body)
+        else:
+            st.info(cta_body)
+    if g_rows and hasattr(st, "dataframe"):
+        st.dataframe(g_rows, width="stretch")
+
+
 def _show_running_gate_check(st: Any, state_key: str, check_path: str) -> None:
     """Look again every few seconds while the publishing checks run, and redraw the page once they have finished."""
     from services.gate_jobs import check_status
@@ -453,7 +481,10 @@ def _show_running_gate_check(st: Any, state_key: str, check_path: str) -> None:
     def look() -> None:
         verdict = check_status(check_path)
         if verdict.get("pending"):
-            st.info(str(verdict.get("banner_message")))
+            if verdict.get("queue_phase") == "queued" and hasattr(st, "warning"):
+                st.warning(str(verdict.get("banner_message")))
+            else:
+                st.info(str(verdict.get("banner_message")))
             return
         prev = st.session_state.get(state_key)
         if isinstance(prev, dict) and not prev.get("pending") and prev == verdict:
@@ -716,10 +747,7 @@ def render_guided_outcome_workspace(
             elif isinstance(_prev_blocked_v, dict) and _prev_blocked_v.get("can_publish"):
                 st.success("The publishing checks passed. Press Approve to finish.")
             elif isinstance(_prev_blocked_v, dict) and not bool(_prev_blocked_v.get("can_publish", True)):
-                st.error(str(_prev_blocked_v.get("banner_message") or "🚫 Export Blocked: publishing gates G1–G10 failed."))
-                _g_rows = _prev_blocked_v.get("gate_summaries") or []
-                if _g_rows and hasattr(st, "dataframe"):
-                    st.dataframe(_g_rows, width="stretch")
+                _render_blocked_publish_gates(st, _prev_blocked_v)
 
             a1, a2 = st.columns([2.2, 1.4])
             with a1:
@@ -756,10 +784,7 @@ def render_guided_outcome_workspace(
                         st.session_state[_blocked_gate_key] = _pg_err.verdict
                         if _pg_err.verdict.get("pending"):
                             st.rerun()
-                        st.error(str(_pg_err))
-                        _g_rows_now = _pg_err.verdict.get("gate_summaries") or []
-                        if _g_rows_now and hasattr(st, "dataframe"):
-                            st.dataframe(_g_rows_now, width="stretch")
+                        _render_blocked_publish_gates(st, _pg_err.verdict, error_text=str(_pg_err))
             with a2:
                 if st.button(
                     "📝 Open Full Page Editing Studio",

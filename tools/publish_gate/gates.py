@@ -330,15 +330,70 @@ def source_numbers_text(pdf_path: str) -> str:
 def _pdftotext_pages(pdf_path: str) -> Optional[List[str]]:
     import shutil
     import subprocess
+    import time
 
     exe = shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
+    timed_out = False
     try:
         proc = subprocess.run([exe, "-enc", "UTF-8", pdf_path, "-"], capture_output=True, timeout=120, check=False)
+        if proc.returncode == 0:
+            return [unicodedata.normalize("NFC", p) for p in proc.stdout.decode("utf-8", "replace").split("\f")]
+        return None
+    except subprocess.TimeoutExpired:
+        # Large 300+ page scientific PDFs can stall single-shot pdftotext; fall back to bounded page chunks.
+        timed_out = True
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0:
+    if not timed_out:
         return None
-    return [unicodedata.normalize("NFC", p) for p in proc.stdout.decode("utf-8", "replace").split("\f")]
+
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(pdf_path)
+        try:
+            page_count = len(doc)
+        finally:
+            doc.close()
+    except Exception:
+        return None
+    if page_count <= 0:
+        return None
+
+    chunk_size = 15
+    ranges = [(start, min(page_count, start + chunk_size - 1)) for start in range(1, page_count + 1, chunk_size)]
+    deadline = time.monotonic() + 480.0
+
+    def _run_chunk(bounds: tuple) -> Optional[List[str]]:
+        start_p, end_p = bounds
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            return None
+        try:
+            c_proc = subprocess.run(
+                [exe, "-f", str(start_p), "-l", str(end_p), "-enc", "UTF-8", pdf_path, "-"],
+                capture_output=True,
+                timeout=min(90.0, remaining),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if c_proc.returncode != 0:
+            return None
+        parts = [unicodedata.normalize("NFC", p) for p in c_proc.stdout.decode("utf-8", "replace").split("\f")]
+        expected = (end_p - start_p) + 1
+        if len(parts) > expected and parts[-1] == "":
+            parts = parts[:expected]
+        return parts
+
+    pages_out: List[str] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_run_chunk, ranges))
+    for chunk_pages in results:
+        if chunk_pages is None:
+            return None
+        pages_out.extend(chunk_pages)
+    return pages_out if len(pages_out) >= page_count else None
 
 
 def count_glued_wraps(pdf_path: str, target_lang: str = "hin") -> int:

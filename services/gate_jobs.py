@@ -39,18 +39,53 @@ _start_lock = threading.Lock()
 _children: List[subprocess.Popen] = []
 
 _VERDICT_FIELDS = ("can_publish", "failing_gates", "gate_summaries", "banner_message")
+_OPTIONAL_VERDICT_FIELDS = ("recommended_cta",)
 
 
-def _waiting(state_path: Path) -> Dict[str, Any]:
+def _waiting(state_path: Path, *, phase: str = "running") -> Dict[str, Any]:
+    norm_phase = "queued" if str(phase or "").strip().lower() == "queued" else "running"
+    if norm_phase == "queued":
+        msg = (
+            "⏳ Server is currently busy running another publishing quality check — your book is queued "
+            "and will start automatically. Please wait; this page refreshes automatically."
+        )
+    else:
+        msg = (
+            "⏳ Running publisher-grade quality checks (G1–G10) on the rendered PDF. "
+            "A long book takes a few minutes — no action needed yet; this page updates automatically when done."
+        )
     return {
         "can_publish": False,
         "pending": True,
+        "queue_phase": norm_phase,
         "check": str(state_path),
         "failing_gates": [],
         "gate_summaries": [],
-        "banner_message": "⏳ The publishing checks are running. A long book takes a few minutes. You can leave this "
-        "page; press Approve again when they have finished.",
+        "banner_message": msg,
     }
+
+
+def get_gate_queue_status() -> Dict[str, Any]:
+    """Non-blocking probe reporting whether another publishing gate check currently holds the queue lock."""
+    if fcntl is None:
+        return {"busy": False, "reason": "", "message": ""}
+    try:
+        with open(_QUEUE, "a", encoding="utf-8") as queue:
+            try:
+                fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {
+                    "busy": True,
+                    "reason": "publishing_gate_check",
+                    "message": (
+                        "Server is currently busy running a publisher-grade PDF quality check (G1–G10). "
+                        "New checks and heavy exports will queue automatically."
+                    ),
+                }
+            fcntl.flock(queue, fcntl.LOCK_UN)
+    except OSError:
+        return {"busy": False, "reason": "", "message": ""}
+    return {"busy": False, "reason": "", "message": ""}
 
 
 def _stopped(reason: str) -> Dict[str, Any]:
@@ -130,7 +165,7 @@ def check_status(state_path: str) -> Dict[str, Any]:
     if state.get("state") == "done":
         return state["verdict"]
     if state.get("state") == "running" and _alive(path, state):
-        return _waiting(path)
+        return _waiting(path, phase=str(state.get("phase") or "running"))
     return _stopped(str(state.get("error") or "the check did not finish"))
 
 
@@ -147,14 +182,15 @@ def request_check(*, source_pdf: str, output_pdf: str, target_lang: str, state_d
             if state.get("state") == "done" and _still_answers(state):
                 return state["verdict"]
             if state.get("state") == "running" and _alive(path, state):
-                return _waiting(path)
+                return _waiting(path, phase=str(state.get("phase") or "queued"))
         token = uuid.uuid4().hex
-        _write(path, {"state": "running", "key": key, "token": token, "source": os.path.abspath(source_pdf),
-                      "output": os.path.abspath(output_pdf), "lang": target_lang})  # fmt: skip
+        _write(path, {"state": "running", "phase": "queued", "key": key, "token": token,
+                      "source": os.path.abspath(source_pdf), "output": os.path.abspath(output_pdf),
+                      "lang": target_lang})  # fmt: skip
         _beat_path(path, token).touch()
         command = [sys.executable, "-m", "services.gate_jobs", os.path.abspath(path), token]
         _children.append(subprocess.Popen(command, cwd=str(_ROOT)))
-    return _waiting(path)
+    return _waiting(path, phase="queued")
 
 
 def _run(state_path: Path, token: str) -> None:
@@ -176,15 +212,26 @@ def _run(state_path: Path, token: str) -> None:
     try:
         # One check at a time on the machine: each reads the book in several processes.
         with open(_QUEUE, "a", encoding="utf-8") as queue:
+            if request.get("phase") != "queued":
+                request = {**request, "phase": "queued"}
+                _write(state_path, request)
             if fcntl:
                 fcntl.flock(queue, fcntl.LOCK_EX)
             started.append(time.time())
+            cur_req = _read(state_path)
+            if cur_req.get("token") == token:
+                request = {**cur_req, "phase": "running"}
+                _write(state_path, request)
             from services.publish_gate_enforcer import evaluate_publish_gates_for_export
 
             verdict = evaluate_publish_gates_for_export(
                 source_pdf_path=request["source"], output_pdf_path=request["output"], target_lang=request["lang"]
             )
-        outcome = {"state": "done", "finished": time.time(), "verdict": {name: verdict[name] for name in _VERDICT_FIELDS}}
+        persisted_verdict = {name: verdict[name] for name in _VERDICT_FIELDS}
+        for opt_name in _OPTIONAL_VERDICT_FIELDS:
+            if opt_name in verdict:
+                persisted_verdict[opt_name] = verdict[opt_name]
+        outcome = {"state": "done", "phase": "done", "finished": time.time(), "verdict": persisted_verdict}
     except Exception as exc:
         outcome = {"state": "failed", "error": type(exc).__name__}
         raise
