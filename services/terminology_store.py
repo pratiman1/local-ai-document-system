@@ -423,9 +423,10 @@ class TerminologyStore:
         source_lang: str = "eng",
         target_lang: str = "hin",
         updated_by: str = "system_seed",
+        pack: str = "academic",
     ) -> int:
         """
-        Seeds starter academic/biographical terms from `LanguageProfile.default_academic_terms`
+        Seeds starter terms from `LanguageProfile` (`pack`: `"academic"`, `"stem"`, or `"all"`)
         using `INSERT OR IGNORE` so existing human-edited or approved rows are never overwritten.
         """
         src_l = normalize_lang_code(source_lang)
@@ -433,12 +434,77 @@ class TerminologyStore:
         if src_l != "eng":
             return 0
         profile = get_language_profile(tgt_l)
-        if not profile.default_academic_terms:
+        norm_pack = str(pack or "academic").strip().lower()
+        batches: List[Tuple[Dict[str, str], str, str]] = []
+        if norm_pack in ("academic", "all") and profile.default_academic_terms:
+            batches.append((profile.default_academic_terms, "Academic", "Default book-publishing glossary term"))
+        if norm_pack in ("stem", "all") and profile.default_stem_terms:
+            batches.append((profile.default_stem_terms, "Technical", "STEM/Science domain glossary term"))
+        if not batches:
             return 0
         inserted = 0
         now = _utc_now_iso()
         with self._connect() as conn:
-            for src_t, tgt_t in profile.default_academic_terms.items():
+            for terms_map, category, ctx_note in batches:
+                for src_t, tgt_t in terms_map.items():
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO book_terminology (
+                            tenant_id, book_context, source_lang, target_lang,
+                            source_term, source_term_norm, approved_translation,
+                            transliteration, term_category, usage_context,
+                            is_approved, updated_by, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?)
+                        """,
+                        (
+                            str(tenant_id).strip(),
+                            str(book_context or "default").strip(),
+                            src_l,
+                            tgt_l,
+                            src_t,
+                            _norm_term(src_t),
+                            tgt_t,
+                            category,
+                            ctx_note,
+                            updated_by,
+                            now,
+                        ),
+                    )
+                    inserted += int(cur.rowcount or 0)
+        return inserted
+
+    def import_tenant_language_terms(
+        self,
+        *,
+        tenant_id: str,
+        book_context: str,
+        source_lang: str,
+        target_lang: str,
+        updated_by: str = "tenant_import",
+    ) -> int:
+        """
+        Copies approved terms from other books belonging to the SAME tenant and
+        `(source_lang, target_lang)` pair using `INSERT OR IGNORE`, never overwriting
+        current-book locks and never crossing tenants or languages.
+        """
+        tid = str(tenant_id).strip()
+        bctx = str(book_context or "default").strip()
+        src_l = normalize_lang_code(source_lang)
+        tgt_l = normalize_lang_code(target_lang)
+        now = _utc_now_iso()
+        inserted = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT source_term, source_term_norm, approved_translation,
+                       transliteration, term_category, usage_context
+                FROM book_terminology
+                WHERE tenant_id=? AND book_context!=? AND source_lang=? AND target_lang=? AND is_approved=1
+                ORDER BY updated_at_utc DESC
+                """,
+                (tid, bctx, src_l, tgt_l),
+            ).fetchall()
+            for r in rows:
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO book_terminology (
@@ -446,22 +512,77 @@ class TerminologyStore:
                         source_term, source_term_norm, approved_translation,
                         transliteration, term_category, usage_context,
                         is_approved, updated_by, updated_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'Academic', 'Default book-publishing glossary term', 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
-                        str(tenant_id).strip(),
-                        str(book_context or "default").strip(),
+                        tid,
+                        bctx,
                         src_l,
                         tgt_l,
-                        src_t,
-                        _norm_term(src_t),
-                        tgt_t,
+                        str(r["source_term"]),
+                        str(r["source_term_norm"]),
+                        str(r["approved_translation"]),
+                        str(r["transliteration"] or ""),
+                        str(r["term_category"] or "General"),
+                        str(r["usage_context"] or "Imported from tenant library"),
                         updated_by,
                         now,
                     ),
                 )
                 inserted += int(cur.rowcount or 0)
         return inserted
+
+    def learn_approved_suggestion(
+        self,
+        *,
+        tenant_id: str,
+        book_context: str,
+        source_lang: str,
+        target_lang: str,
+        original_phrase: str,
+        suggested_phrase: str,
+        updated_by: str = "",
+    ) -> bool:
+        """
+        Records a short editor-accepted suggestion as a reusable book/language glossary term
+        using `INSERT OR IGNORE` so manually locked terms are never overwritten.
+        When `source_lang` is English, skips target-to-target phrasing tweaks lacking ASCII Latin.
+        """
+        orig = " ".join(str(original_phrase or "").strip().split())
+        sugg = " ".join(str(suggested_phrase or "").strip().split())
+        if not orig or not sugg or orig.lower() == sugg.lower():
+            return False
+        if not (2 <= len(orig) <= 80 and 2 <= len(sugg) <= 80):
+            return False
+        if len(orig.split()) > 6 or len(sugg.split()) > 6:
+            return False
+        src_l = normalize_lang_code(source_lang)
+        tgt_l = normalize_lang_code(target_lang)
+        if src_l == "eng" and not re.search(r"[A-Za-z]", orig):
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO book_terminology (
+                    tenant_id, book_context, source_lang, target_lang,
+                    source_term, source_term_norm, approved_translation,
+                    transliteration, term_category, usage_context,
+                    is_approved, updated_by, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'General', 'Learned from Studio accepted suggestion', 1, ?, ?)
+                """,
+                (
+                    str(tenant_id).strip(),
+                    str(book_context or "default").strip(),
+                    src_l,
+                    tgt_l,
+                    orig,
+                    _norm_term(orig),
+                    sugg,
+                    str(updated_by or "studio_accept").strip(),
+                    _utc_now_iso(),
+                ),
+            )
+        return int(cur.rowcount or 0) > 0
 
 
 _DEFAULT_STORE: Optional[TerminologyStore] = None

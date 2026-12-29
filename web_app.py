@@ -7986,6 +7986,23 @@ def _render_word_studio_tab(
                         with sc_a:
                             if st.button("✅ Apply", key=f"sug_acc_{lang_key}_{cur_p_num}_{s_id}", width="stretch"):
                                 apply_suggestion_action(active_bundle, s_id, "accept")
+                                if current_user is not None:
+                                    try:
+                                        from services.terminology_store import TerminologyStore as _TStoreLearn
+
+                                        _ts_learn = _TStoreLearn(storage_manager.base_dir / "book_terminology.db")
+                                        _ts_learn.learn_approved_suggestion(
+                                            tenant_id=current_user.tenant_id,
+                                            book_context=str(active_bundle.get("book_context") or "default"),
+                                            source_lang=str(active_bundle.get("source_lang") or "eng"),
+                                            target_lang=str(active_bundle.get("target_lang") or _tgt_disp_lang),
+                                            original_phrase=str(sug.get("original_phrase") or ""),
+                                            suggested_phrase=str(sug.get("suggested_phrase") or ""),
+                                            updated_by=str(current_user.username or current_user.user_id),
+                                        )
+                                    except Exception as _lrn_exc:
+                                        from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                                        _rec_inc("web_app", "studio_learn_suggestion", _lrn_exc, severity="debug")
                                 _queue_editor_sync(cur_page.get("translated_text", ""))
                                 _persist_manual_bundle()
                                 st.session_state["studio_action_notice"] = ("success", f"Applied suggestion on Page {cur_p_num}.")
@@ -12420,10 +12437,16 @@ def _render_app_core(settings: WebServerSettings) -> None:
                     st.error(f"❌ Book AI Test failed: {sanitize_error_message(bench_exc)}")
 
         profile_keys = sorted(VALID_DOMAIN_PROFILES)
+        _profile_labels = {
+            "general": "General Book / Academic",
+            "stem": "Science / Chemistry / Math (STEM)",
+            "hospitality": "Hospitality / Hotel Management",
+        }
         domain_profile = st.selectbox(
             "Book Domain Profile",
             options=profile_keys,
             index=profile_keys.index(DEFAULT_DOMAIN_PROFILE) if DEFAULT_DOMAIN_PROFILE in profile_keys else 0,
+            format_func=lambda k: _profile_labels.get(k, k),
         )
 
         speed_mode_keys = list(SPEED_MODE_CONFIGS.keys())

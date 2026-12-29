@@ -251,13 +251,12 @@ def render_studio_qa_and_terminology_panel(
 
         # ---- Tab 2: Book Terminology & Glossary Manager ----
         with tab_gloss:
-            g_hdr1, g_hdr2 = st.columns([2.6, 1.4])
-            with g_hdr1:
-                st.caption(
-                    f"Locked glossary for **{book_ctx}** (`{src_profile.name} → {tgt_profile.name}`). "
-                    "Approved terms feed Pass 1, Pass 2 bilingual editing, and QA checks."
-                )
-            with g_hdr2:
+            st.caption(
+                f"Locked glossary for **{book_ctx}** (`{src_profile.name} → {tgt_profile.name}`). "
+                "Approved terms feed Pass 1, Pass 2 bilingual editing, and QA checks."
+            )
+            g_btn1, g_btn2, g_btn3 = st.columns(3)
+            with g_btn1:
                 if st.button("🌱 Seed Starter Academic Terms", key=f"term_seed_{key_suffix}", width="stretch"):
                     n_added = t_store.seed_default_terms(
                         tenant_id=tenant_id,
@@ -265,8 +264,32 @@ def render_studio_qa_and_terminology_panel(
                         source_lang=src_lang,
                         target_lang=tgt_lang,
                         updated_by=user_id,
+                        pack="academic",
                     )
-                    st.toast(f"Added {n_added} starter term(s) (existing edits preserved).")
+                    st.toast(f"Added {n_added} starter academic term(s) (existing edits preserved).")
+                    st.rerun()
+            with g_btn2:
+                if st.button("🧪 Seed STEM Terms", key=f"term_seed_stem_{key_suffix}", width="stretch"):
+                    n_stem = t_store.seed_default_terms(
+                        tenant_id=tenant_id,
+                        book_context=book_ctx,
+                        source_lang=src_lang,
+                        target_lang=tgt_lang,
+                        updated_by=user_id,
+                        pack="stem",
+                    )
+                    st.toast(f"Added {n_stem} STEM/Science term(s) (existing edits preserved).")
+                    st.rerun()
+            with g_btn3:
+                if st.button("♻️ Reuse From My Books", key=f"term_import_tenant_{key_suffix}", width="stretch"):
+                    n_imp = t_store.import_tenant_language_terms(
+                        tenant_id=tenant_id,
+                        book_context=book_ctx,
+                        source_lang=src_lang,
+                        target_lang=tgt_lang,
+                        updated_by=user_id,
+                    )
+                    st.toast(f"Imported {n_imp} approved term(s) from your other {tgt_profile.name} books.")
                     st.rerun()
 
             # The boxes are emptied by giving the form a new key after a save, so that a refused
