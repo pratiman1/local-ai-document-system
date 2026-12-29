@@ -754,12 +754,22 @@ def _translate_unique_texts(
                         ph_all_raw.append(_us)
                         ph_all_maps.append(_mm)
                     ph_spans.append((it, st_i, len(ph_all_masked)))
+        def _call_batched(items: List[str]) -> List[str]:
+            if len(items) <= batch_size:
+                return translate_texts_fn(items)
+            out_b: List[str] = []
+            for _bi in range(0, len(items), batch_size):
+                if not _within_deadline():
+                    break
+                out_b.extend(translate_texts_fn(items[_bi : _bi + batch_size]))
+            return out_b
+
         if ph_all_masked:
             try:
                 with active_profiler_stage("retries"):
                     record_profiler_counter("retry_gpu_calls", 1)
                     record_profiler_counter("exact_copy_placeholder_retries", len(ph_spans))
-                    ph_outs = translate_texts_fn(ph_all_masked)
+                    ph_outs = _call_batched(ph_all_masked)
                 if len(ph_outs) == len(ph_all_masked):
                     still_bad_idx: List[int] = []
                     restored_sents: List[str] = []
@@ -769,7 +779,7 @@ def _translate_unique_texts(
                         if detect_placeholder_corruption(_rs) or (_rmap and not verify_mask_survival(_rs, _rmap)["all_survived"]):
                             still_bad_idx.append(idx_s)
                     if still_bad_idx and _within_deadline():
-                        unmasked_outs = translate_texts_fn([ph_all_raw[i] for i in still_bad_idx])
+                        unmasked_outs = _call_batched([ph_all_raw[i] for i in still_bad_idx])
                         if len(unmasked_outs) == len(still_bad_idx):
                             for bi, uo in zip(still_bad_idx, unmasked_outs):
                                 _uo_clean = str(uo or "").strip()
@@ -826,7 +836,7 @@ def _translate_unique_texts(
                 with active_profiler_stage("retries"):
                     record_profiler_counter("retry_gpu_calls", 1)
                     record_profiler_counter("exact_copy_completeness_retries", len(comp_records))
-                    comp_outs = translate_texts_fn(comp_all_inputs)
+                    comp_outs = _call_batched(comp_all_inputs)
                 if len(comp_outs) == len(comp_all_inputs):
                     unmasked_fb_inputs: List[str] = []
                     unmasked_fb_spans: List[Tuple[Dict[str, Any], int, int]] = []
@@ -850,7 +860,7 @@ def _translate_unique_texts(
                     if unmasked_fb_inputs and _within_deadline():
                         with active_profiler_stage("retries"):
                             record_profiler_counter("retry_gpu_calls", 1)
-                            fb_outs = translate_texts_fn(unmasked_fb_inputs)
+                            fb_outs = _call_batched(unmasked_fb_inputs)
                         if len(fb_outs) == len(unmasked_fb_inputs):
                             for it, st_fb, en_fb in unmasked_fb_spans:
                                 _u2_cand = " ".join(
@@ -890,7 +900,11 @@ def _translate_unique_texts(
             with active_profiler_stage("retries"):
                 record_profiler_counter("retry_gpu_calls", 1)
                 record_profiler_counter("exact_copy_leftover_english_retries", len(unique_leftovers))
-                _l_outs = translate_texts_fn(unique_leftovers)
+                _l_outs = []
+                for _li in range(0, len(unique_leftovers), batch_size):
+                    if not _within_deadline():
+                        break
+                    _l_outs.extend(translate_texts_fn(unique_leftovers[_li : _li + batch_size]))
             if len(_l_outs) == len(unique_leftovers):
                 for _ew, _hw in zip(unique_leftovers, _l_outs):
                     _hw_c = str(_hw or "").strip()

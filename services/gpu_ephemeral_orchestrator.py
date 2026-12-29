@@ -137,6 +137,38 @@ def should_bypass_ephemeral_gpu(
     return False, "ephemeral_h100_burst"
 
 
+def missing_ephemeral_gpu_settings() -> List[str]:
+    """Names of the settings an H100 burst cannot start without (empty list when all are set)."""
+    missing: List[str] = []
+    if not DEFAULT_H100_SNAPSHOT_NAME:
+        missing.append("LOCALAI_H100_SNAPSHOT_NAME")
+    if not resolve_fleet_ssh_key_ids():
+        missing.append("LOCALAI_FLEET_SSH_KEY_IDS")
+    return missing
+
+
+def ephemeral_gpu_setup_problem(
+    *,
+    total_pages: int,
+    has_do_token: Callable[[], bool],
+    force_gpu: bool = False,
+) -> str:
+    """
+    A user-facing message when this job would be sent to an H100 that cannot be provisioned, else "".
+    Jobs that run locally (small job, GPU disabled, not the controller, no Node 1 id or DO token) are never blocked.
+    """
+    bypass, _ = should_bypass_ephemeral_gpu(total_pages=total_pages, force_gpu=force_gpu)
+    if bypass or not os.environ.get("LOCALAI_NODE1_DROPLET_ID", "").strip().isdigit():
+        return ""
+    missing = missing_ephemeral_gpu_settings()
+    if not missing or not has_do_token():
+        return ""
+    return (
+        f"GPU setup is incomplete on this server (not set: {', '.join(missing)}). "
+        "Ask your administrator to add these to /etc/localai/fleet.env and restart the app."
+    )
+
+
 def run_record_json(telemetry: Dict[str, Any], **facts: Any) -> str:
     """What a run spent its time on, small enough for one ledger column: facts plus the used stages."""
     kept = ("wall_seconds", "gpu_util_avg_pct", "gpu_idle_share_pct", "cpu_util_avg_pct", "vram_peak_mib")
@@ -364,7 +396,7 @@ def stream_pull_file_to_staging(
     if target_path.exists() or target_path.is_symlink():
         raise FileExistsError(f"Staging file already exists: {target_path}")
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(str(target_path), flags, 0o600)
     hasher = hashlib.sha256()
     total_written = 0

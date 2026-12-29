@@ -279,15 +279,17 @@ def resolve_ollama_parallel_workers(requested: Optional[int] = None) -> int:
     if requested is not None:
         try:
             return max(1, min(32, int(requested)))
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.local_ai_formatter", "resolve_ollama_parallel_workers_L282", _sil_exc, severity="debug")
     for env_k in ("LOCALAI_OLLAMA_PARALLEL", "OLLAMA_NUM_PARALLEL"):
         raw = os.environ.get(env_k, "").strip()
         if raw:
             try:
                 return max(1, min(32, int(raw)))
-            except ValueError:
-                pass
+            except ValueError as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_ai_formatter", "resolve_ollama_parallel_workers_L289", _sil_exc, severity="debug")
     try:
         from services.hardware_accelerator import detect_hardware_profile
         hp = detect_hardware_profile()
@@ -339,8 +341,9 @@ def _map_ordered_polish_pool(
             if callable(on_item_done):
                 try:
                     on_item_done(idx_s, n)
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.local_ai_formatter", "_map_ordered_polish_pool_L342", _sil_exc, severity="debug")
         return out_seq
 
     results: List[Any] = [None] * n
@@ -357,8 +360,9 @@ def _map_ordered_polish_pool(
             if callable(on_item_done):
                 try:
                     on_item_done(done_count, n)
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.local_ai_formatter", "_map_ordered_polish_pool_L360", _sil_exc, severity="debug")
     return results
 
 
@@ -543,8 +547,9 @@ def _request_chat_completion(
             pulled = hlth.get("models") or []
             if hlth.get("available") and pulled and model_name not in pulled:
                 payload["model"] = select_best_installed_ollama_model(pulled, model_name)
-        except Exception:
-            pass
+        except Exception as _sil_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.local_ai_formatter", "_request_chat_completion_L543", _sil_exc, severity="debug")
 
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -823,8 +828,9 @@ def auto_format_and_align_entire_book(
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Auto-aligning & formatting Page {p_num} of {total}...")
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_ai_formatter", "auto_format_and_align_entire_book_L823", _sil_exc, severity="debug")
         if new_txt is not None:
             pg["translated_text"] = new_txt
             if used_fb:
@@ -924,8 +930,9 @@ def fix_grammar_entire_book(
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Fixing grammar on Page {p_num} of {total}...")
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_ai_formatter", "fix_grammar_entire_book_L924", _sil_exc, severity="debug")
         if g_out is None:
             continue
         raw_txt, res = g_out
@@ -976,8 +983,9 @@ def suggest_word_improvements_entire_book(
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Checking word choices on Page {p_num} of {total}...")
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_ai_formatter", "suggest_word_improvements_entire_book_L976", _sil_exc, severity="debug")
         raw_txt = str(pg.get("translated_text") or "").strip()
         if not raw_txt:
             continue
@@ -1128,8 +1136,9 @@ def correct_translation_entire_book(
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Step 1/4: Checking translation fidelity on Page {p_num}/{total}...")
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_ai_formatter", "correct_translation_entire_book_L1128", _sil_exc, severity="debug")
         if c_out is None:
             continue
         trans, cand_ok, was_llm = c_out
@@ -1221,8 +1230,9 @@ def humanize_literary_entire_book(
         if progress_cb is not None:
             try:
                 progress_cb(idx, total, f"Step 4/4: Human-grade literary polish on Page {p_num}/{total}...")
-            except Exception:
-                pass
+            except Exception as _sil_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_ai_formatter", "humanize_literary_entire_book_L1221", _sil_exc, severity="debug")
         if h_out is None:
             continue
         trans, new_txt, was_llm = h_out
@@ -1374,8 +1384,9 @@ def run_complete_book_ai_pipeline(
             if progress_cb is not None:
                 try:
                     progress_cb(0.04, f"Scanning {total} page(s) to target only pages needing AI polish (<{clean_score_threshold:.0f}/100)...")
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.local_ai_formatter", "run_complete_book_ai_pipeline_L1374", _sil_exc, severity="debug")
             for idx_p, pg_p in enumerate(pages):
                 orig_p = str(pg_p.get("original_text") or "").strip()
                 trans_p = str(pg_p.get("translated_text") or "").strip()
@@ -1434,16 +1445,18 @@ def run_complete_book_ai_pipeline(
                         0.05,
                         f"Polishing {len(flagged_pages)} flagged page(s) ({skipped_clean_n}/{total} already >= {clean_score_threshold:.0f}/100)...",
                     )
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.local_ai_formatter", "run_complete_book_ai_pipeline_L1434", _sil_exc, severity="debug")
             flagged_outs = _map_ordered_polish_pool(flagged_pages, _unified_page_worker, on_item_done=_on_uni_done)
         else:
             flagged_outs = []
             if progress_cb is not None:
                 try:
                     progress_cb(0.75, f"All {total} page(s) already score >= {clean_score_threshold:.0f}/100 — 0 redundant LLM calls needed!")
-                except Exception:
-                    pass
+                except Exception as _sil_exc:
+                    from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                    _rec_inc("services.local_ai_formatter", "run_complete_book_ai_pipeline_L1442", _sil_exc, severity="debug")
 
         uni_by_idx: Dict[int, Optional[Tuple[str, str, Optional[bool]]]] = {
             f_idx: u_out for f_idx, u_out in zip(flagged_indices, flagged_outs)

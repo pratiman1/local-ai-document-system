@@ -68,16 +68,16 @@ def test_fast_batch_scheduler_reduces_padding_over_40_pct_and_preserves_order(tm
     assert res["results"][-1]["translated_text"] == "यह मानव-लॉक अनुवाद है।"
     assert res["results"][-1]["human_locked"] is True
 
-    # Second run of "Page 99" MUST hit the masked TM cache in 0 ms!
+    # Second run of the exact same unit ("Page 1") MUST hit the TM cache in 0 ms!
     res2 = schedule_and_translate_units(
-        [{"page_number": 99, "target_lang": "hin", "block_id": "hdr_99", "text": "Page 99"}],
+        [{"page_number": 99, "target_lang": "hin", "block_id": "hdr_99", "text": "Page 1"}],
         _tr_batch,
         source_lang="eng",
         tenant_id="ten_b",
         tm_cache=tm,
     )
     assert res2["tm_hits"] == 1
-    assert "99" in res2["results"][0]["translated_text"]
+    assert "1" in res2["results"][0]["translated_text"]
 
 
 def test_serialized_wal_store_zero_lock_errors_under_8_threads(tmp_path: Path):

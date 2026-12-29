@@ -98,4 +98,4 @@ def test_web_app_studio_ribbon_wysiwyg_wired() -> None:
     assert "editor_wysiwyg" in src
     assert "word_ribbon_scope" in src
     assert "qc_apply_layout_" in src
-    assert "Live WYSIWYG Formatted Preview" in src
+    assert "Live Print Preview — Page" in src

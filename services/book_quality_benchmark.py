@@ -299,12 +299,12 @@ def _run_ai_model_critic(
             from services.runtime_secrets import get_runtime_secrets_service
             ai_sum = get_runtime_secrets_service().get_active_ai_subsystem_summary()
             if ai_sum.get("do_inference_configured"):
-                effective_model = str(ai_sum.get("do_polish_model") or "llama3.3-70b-instruct")
+                effective_model = str(ai_sum.get("do_polish_model") or "qwen3.8-max")
         except Exception as _ai_sum_exc:
             from services.runtime_incident_store import record_runtime_incident
             record_runtime_incident("services.book_quality_benchmark", "resolve_critic_model", _ai_sum_exc, severity="debug")
     if not effective_model:
-        effective_model = model_name or "llama3.3-70b-instruct"
+        effective_model = model_name or "qwen3.8-max"
 
     if not chosen_nums:
         return {
