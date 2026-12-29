@@ -464,6 +464,21 @@ class StorageManager:
             tenant_dir.mkdir(parents=True, exist_ok=True)
         return tenant_dir
 
+    def get_durable_tenant_root(
+        self,
+        context: Optional[TenantJobContext] = None,
+        *,
+        create: bool = False,
+    ) -> Path:
+        """Returns `storage/durable_jobs/<tenant_id>` for the verified tenant context."""
+        ctx = resolve_tenant_context(context, require_in_server_mode=True, require_job=False)
+        if ctx is None:
+            raise MissingTenantContextError("Tenant context is required to access tenant storage.")
+        durable_dir = resolve_within(self.base_dir / "durable_jobs", ctx.tenant_id)
+        if create:
+            durable_dir.mkdir(parents=True, exist_ok=True)
+        return durable_dir
+
     def get_job_root(
         self,
         context: Optional[TenantJobContext] = None,
@@ -653,9 +668,12 @@ class StorageManager:
         ctx = resolve_tenant_context(context, require_in_server_mode=True, require_job=require_job)
         if ctx is None:
             raise MissingTenantContextError("Tenant context is required to open an owned storage file.")
-        boundary = self.get_job_root(ctx, create=False) if require_job else self.get_tenant_root(ctx, create=False)
-        verified_path = self.verify_path_ownership(target_path, context=ctx, require_job=require_job)
-        return open_existing_file_safe(verified_path, boundary_dir=boundary, mode=mode, encoding=encoding)
+        verified_path, matched_boundary = self._verify_path_ownership_with_boundary(
+            target_path,
+            context=ctx,
+            require_job=require_job,
+        )
+        return open_existing_file_safe(verified_path, boundary_dir=matched_boundary, mode=mode, encoding=encoding)
 
     def resolve_job_file(
         self,
@@ -669,6 +687,62 @@ class StorageManager:
         safe_name = sanitize_filename(filename)
         target_dir = self.get_job_subdir(subdir, context, create=create_dir)
         return resolve_within(target_dir, safe_name)
+
+    def _verify_path_ownership_with_boundary(
+        self,
+        target_path: Union[str, Path],
+        context: Optional[TenantJobContext] = None,
+        *,
+        require_job: bool = True,
+        allow_boundary_dir: bool = False,
+    ) -> Tuple[Path, Path]:
+        ctx = resolve_tenant_context(context, require_in_server_mode=True, require_job=require_job)
+        if ctx is None:
+            raise MissingTenantContextError("Tenant context is required to verify path ownership.")
+
+        raw_target = Path(target_path)
+        if raw_target.is_symlink():
+            raise PathTraversalError("Symlink target rejected during path ownership verification.")
+
+        resolved_target = raw_target.resolve()
+        if require_job:
+            boundaries = (self.get_job_root(ctx, create=False),)
+        else:
+            # Durable background jobs store their tenant-scoped source payload under storage/durable_jobs/<tenant_id>/
+            boundaries = (
+                self.get_tenant_root(ctx, create=False),
+                self.get_durable_tenant_root(ctx, create=False),
+            )
+
+        matched_boundary: Optional[Path] = None
+        rel: Optional[Path] = None
+        for boundary in boundaries:
+            resolved_boundary = boundary.resolve()
+            try:
+                rel = resolved_target.relative_to(resolved_boundary)
+                matched_boundary = resolved_boundary
+                break
+            except ValueError:
+                continue
+
+        if matched_boundary is None or rel is None:
+            raise CrossTenantAccessError(
+                "Access denied: target path is outside the active tenant/job storage boundary."
+            )
+
+        if not allow_boundary_dir and resolved_target == matched_boundary:
+            raise CrossTenantAccessError(
+                "Access denied: target path cannot be the tenant/job boundary root directory."
+            )
+
+        # Reject any symlink component inside the tenant/job boundary
+        walk = matched_boundary
+        for part in rel.parts:
+            walk = walk / part
+            if walk.is_symlink():
+                raise PathTraversalError("Symlink component rejected inside tenant storage boundary.")
+
+        return resolved_target, matched_boundary
 
     def verify_path_ownership(
         self,
@@ -684,38 +758,13 @@ class StorageManager:
         if it belongs to another tenant/job, equals the boundary root directory itself
         (unless `allow_boundary_dir=True`), or escapes the storage boundary.
         """
-        ctx = resolve_tenant_context(context, require_in_server_mode=True, require_job=require_job)
-        if ctx is None:
-            raise MissingTenantContextError("Tenant context is required to verify path ownership.")
-
-        boundary = self.get_job_root(ctx, create=False) if require_job else self.get_tenant_root(ctx, create=False)
-        raw_target = Path(target_path)
-        if raw_target.is_symlink():
-            raise PathTraversalError("Symlink target rejected during path ownership verification.")
-
-        resolved_target = raw_target.resolve()
-        resolved_boundary = boundary.resolve()
-
-        try:
-            rel = resolved_target.relative_to(resolved_boundary)
-        except ValueError as exc:
-            raise CrossTenantAccessError(
-                "Access denied: target path is outside the active tenant/job storage boundary."
-            ) from exc
-
-        if not allow_boundary_dir and resolved_target == resolved_boundary:
-            raise CrossTenantAccessError(
-                "Access denied: target path cannot be the tenant/job boundary root directory."
-            )
-
-        # Reject any symlink component inside the tenant/job boundary
-        walk = resolved_boundary
-        for part in rel.parts:
-            walk = walk / part
-            if walk.is_symlink():
-                raise PathTraversalError("Symlink component rejected inside tenant storage boundary.")
-
-        return resolved_target
+        verified_path, _matched_boundary = self._verify_path_ownership_with_boundary(
+            target_path,
+            context=context,
+            require_job=require_job,
+            allow_boundary_dir=allow_boundary_dir,
+        )
+        return verified_path
 
     def ensure_job_workspace(self, context: Optional[TenantJobContext] = None) -> Dict[str, Path]:
         """Creates all standard subdirectories for a job and returns a map of their paths."""
