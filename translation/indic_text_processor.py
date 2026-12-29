@@ -26,6 +26,7 @@ from typing import List, Tuple, Dict, Any, Optional, Union
 from translation.domain_profiles import (
     DEFAULT_DOMAIN_PROFILE,
     HOSPITALITY_DOMAIN_PROFILE,
+    STEM_DOMAIN_PROFILE,
     normalize_domain_profile,
 )
 from translation.indictrans2_mapping import normalize_language_code
@@ -586,6 +587,34 @@ class GlossaryManager:
                 except Exception as _sup_exc:
                     from services.runtime_incident_store import record_runtime_incident as _rec_inc
                     _rec_inc("translation.indic_text_processor", "line_576", _sup_exc, severity="debug")
+
+        # 1b. Opt-in STEM / Science / Academic glossary for English -> all 12 Indic languages
+        if src == "eng" and profile == STEM_DOMAIN_PROFILE:
+            try:
+                from config.language_profiles import get_language_profile
+
+                lp = get_language_profile(tgt)
+                merged_stem: Dict[str, str] = {}
+                merged_stem.update(lp.default_academic_terms or {})
+                merged_stem.update(lp.default_stem_terms or {})
+                for en_term, tgt_term in merged_stem.items():
+                    en_clean = str(en_term or "").strip()
+                    tg_clean = str(tgt_term or "").strip()
+                    if not en_clean or not tg_clean:
+                        continue
+                    for variant in (en_clean.lower(), en_clean.title(), en_clean.capitalize()):
+                        if variant != en_clean:
+                            glossary_dict.setdefault(variant, tg_clean)
+                    if len(en_clean) >= 3 and not en_clean.lower().endswith(("s", "es", "y")):
+                        plural = en_clean + "s"
+                        for p_var in (plural.lower(), plural.title(), plural.capitalize(), plural):
+                            glossary_dict.setdefault(p_var, tg_clean)
+                    # Insert canonical casing last so case-folding resolvers preserve `"Organic Synthesis"`
+                    glossary_dict.pop(en_clean, None)
+                    glossary_dict[en_clean] = tg_clean
+            except Exception as _stem_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("translation.indic_text_processor", "load_stem_glossary", _stem_exc, severity="debug")
 
         # 2. Check standard source_lang.json (e.g. mal.json, eng.json, hin.json)
         # Strictly load ONLY entries explicitly keyed for target language `tgt`.
