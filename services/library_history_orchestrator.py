@@ -823,7 +823,9 @@ def resolve_job_download_bytes(
             )
             if r_pdf.get("ok"):
                 pdf_bytes = r_pdf["bytes"]
-        if docx_bytes is None and ext not in (".jpg", ".jpeg", ".png"):
+        # Reading a whole finished PDF back takes many minutes, and this runs while the page is drawn.
+        slow_pdf = ext == ".pdf" and "durable_jobs" in fp.parts
+        if docx_bytes is None and not slow_pdf and ext not in (".jpg", ".jpeg", ".png"):
             r_docx = resolve_fresh_download_artifact(
                 fp, "docx", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client
             )
