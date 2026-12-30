@@ -758,10 +758,19 @@ def detect_duplicate_books(grouped_books: Dict[str, List[Path]]) -> Dict[str, An
     for book_name, p in all_entries:
         lkey = (book_name.strip().lower(), _normalize_logical_book_stem(p.stem), p.suffix.lower())
         by_logical.setdefault(lkey, []).append(p)
-        try:
-            by_hash.setdefault(_file_sha256(p), []).append(p)
-        except OSError:
-            pass
+
+    # Only files of one size can be identical. Reading every file in full took seconds on each draw of the page.
+    by_size: Dict[int, List[Path]] = {}
+    for _, p in all_entries:
+        by_size.setdefault(p.stat().st_size, []).append(p)
+    for same_size in by_size.values():
+        if len(same_size) < 2:
+            continue
+        for p in same_size:
+            try:
+                by_hash.setdefault(_file_sha256(p), []).append(p)
+            except OSError:
+                pass
 
     groups: List[Dict[str, Any]] = []
     marked_remove: set[Path] = set()
