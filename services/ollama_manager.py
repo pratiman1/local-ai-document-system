@@ -17,6 +17,8 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -131,14 +133,38 @@ def _read_host_gpu_info(
     return {"gpu_available": False, "gpu_name": "", "gpu_vram_total_gb": None, "gpu_vram_free_gb": None}
 
 
+_OLLAMA_STATUS_CACHE_LOCK = threading.Lock()
+_OLLAMA_STATUS_CACHE: Dict[Tuple[str, int, int], Tuple[float, Dict[str, Any]]] = {}
+_OLLAMA_STATUS_CACHE_TTL_SEC = 15.0
+
+
+def invalidate_ollama_status_cache() -> None:
+    """Clears cached Ollama status probes immediately (and `translation_models` probe cache if loaded)."""
+    with _OLLAMA_STATUS_CACHE_LOCK:
+        _OLLAMA_STATUS_CACHE.clear()
+    tm_mod = sys.modules.get("services.translation_models")
+    inv_fn = getattr(tm_mod, "invalidate_ollama_models_cache", None)
+    if callable(inv_fn):
+        inv_fn()
+
+
 def get_ollama_status(
     host_url: str = "http://127.0.0.1:11434",
     *,
     timeout: float = 1.5,
     gpu_runner: Optional[Any] = None,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """Probes local loopback Ollama daemon, installed models, binary presence, RAM & GPU VRAM readiness."""
     clean_host = normalize_ollama_host(host_url)
+    can_cache = bool(use_cache and gpu_runner is None)
+    cache_key = (clean_host, id(urlopen_no_redirect), id(shutil.which))
+    if can_cache:
+        now_m = time.monotonic()
+        with _OLLAMA_STATUS_CACHE_LOCK:
+            hit = _OLLAMA_STATUS_CACHE.get(cache_key)
+            if hit is not None and (now_m - hit[0]) < _OLLAMA_STATUS_CACHE_TTL_SEC:
+                return dict(hit[1], models=list(hit[1].get("models") or []))
     binary = shutil.which("ollama")
     total_gb, avail_gb = _read_host_ram_gb()
     gpu_info = _read_host_gpu_info(subprocess_runner=gpu_runner)
@@ -168,7 +194,7 @@ def get_ollama_status(
     else:
         readiness = "Stopped (0 MB RAM used)"
 
-    return {
+    res = {
         "host_url": clean_host,
         "binary_installed": bool(binary),
         "binary_path": binary or "",
@@ -184,6 +210,10 @@ def get_ollama_status(
         "gpu_vram_free_gb": gpu_info["gpu_vram_free_gb"],
         "readiness_label": readiness,
     }
+    if can_cache:
+        with _OLLAMA_STATUS_CACHE_LOCK:
+            _OLLAMA_STATUS_CACHE[cache_key] = (time.monotonic(), dict(res, models=list(models)))
+    return res
 
 
 def start_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
@@ -191,7 +221,8 @@ def start_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict[s
     global _MANAGED_PROC
     assert_vault_admin(actor)
     clean_host = normalize_ollama_host(host_url)
-    st = get_ollama_status(clean_host, timeout=1.0)
+    invalidate_ollama_status_cache()
+    st = get_ollama_status(clean_host, timeout=1.0, use_cache=False)
     if st["running"]:
         return {"ok": True, "message": "Local Ollama is already running.", "status": st}
     if not st["binary_installed"]:
@@ -223,13 +254,14 @@ def start_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict[s
     )
     for _ in range(10):
         time.sleep(0.3)
-        st_now = get_ollama_status(clean_host, timeout=0.8)
+        st_now = get_ollama_status(clean_host, timeout=0.8, use_cache=False)
         if st_now["running"]:
+            invalidate_ollama_status_cache()
             return {"ok": True, "message": f"Started Local Ollama on {bind_addr}.", "status": st_now}
     return {
         "ok": False,
         "message": "Ollama process launched but did not respond on loopback within 3s.",
-        "status": get_ollama_status(clean_host, timeout=0.8),
+        "status": get_ollama_status(clean_host, timeout=0.8, use_cache=False),
     }
 
 
@@ -249,13 +281,14 @@ def stop_ollama(actor: Any, host_url: str = "http://127.0.0.1:11434") -> Dict[st
                 pass
         _MANAGED_PROC = None
     # Also stop systemd/user-launched `ollama serve` if still listening
-    if get_ollama_status(clean_host, timeout=0.6)["running"]:
+    if get_ollama_status(clean_host, timeout=0.6, use_cache=False)["running"]:
         try:
             subprocess.run(["pkill", "-f", "ollama serve"], check=False, timeout=3)
             time.sleep(0.5)
         except Exception:
             pass
-    st_after = get_ollama_status(clean_host, timeout=0.8)
+    invalidate_ollama_status_cache()
+    st_after = get_ollama_status(clean_host, timeout=0.8, use_cache=False)
     return {
         "ok": not st_after["running"],
         "message": "Local Ollama stopped (RAM freed)." if not st_after["running"] else "Ollama is managed by systemd; stop via `systemctl stop ollama`.",
@@ -292,6 +325,7 @@ def pull_ollama_model(actor: Any, model_tag: str, host_url: str = "http://127.0.
     env["OLLAMA_HOST"] = f"{parsed.hostname or '127.0.0.1'}:{parsed.port or 11434}"
     proc = subprocess.run([binary, "pull", tag], capture_output=True, text=True, timeout=600, check=False, env=env)
     if proc.returncode == 0:
+        invalidate_ollama_status_cache()
         return {"ok": True, "message": f"✅ Pulled Ollama model `{tag}` successfully!"}
     raw = (proc.stderr or proc.stdout or f"exit {proc.returncode}")
     clean = _re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)

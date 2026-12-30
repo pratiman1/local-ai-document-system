@@ -13097,13 +13097,19 @@ def _render_app_core(settings: WebServerSettings) -> None:
     }
     if _durable_store is not None:
         try:
-            _live_jids_now = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
-            _reconciled_orphans = _durable_store.reconcile_orphaned_active_jobs(
-                live_job_ids=_live_jids_now,
-                user_id=current_user.user_id,
-                tenant_id=current_user.tenant_id,
-                min_stale_seconds=15.0,
-            )
+            _now_rec_ts = time.monotonic()
+            _last_rec_ts = float(st.session_state.get("_last_orphan_reconcile_ts") or 0.0)
+            if (_now_rec_ts - _last_rec_ts) >= 15.0:
+                st.session_state["_last_orphan_reconcile_ts"] = _now_rec_ts
+                _live_jids_now = bg_runner.list_live_job_ids(tenant_id=current_user.tenant_id)
+                _reconciled_orphans = _durable_store.reconcile_orphaned_active_jobs(
+                    live_job_ids=_live_jids_now,
+                    user_id=current_user.user_id,
+                    tenant_id=current_user.tenant_id,
+                    min_stale_seconds=15.0,
+                )
+            else:
+                _reconciled_orphans = []
             for _orph_jid in (_reconciled_orphans or [])[:1]:
                 _orph_row = _durable_store.get_job(
                     job_id=_orph_jid,
@@ -13216,14 +13222,40 @@ def _render_app_core(settings: WebServerSettings) -> None:
         except Exception:
             _sp_hub = None
         _sel_hub_lg = str(st.session_state.get(f"journey_outcome_lang_{_focus_job['id']}") or "")
-        _fresh_hub = resolve_job_download_bytes(
-            _focus_job,
-            processed_bundle=_pb_cur if isinstance(_pb_cur, dict) else None,
-            ctx=_ctx_hub,
-            storage_manager=storage_manager,
-            spaces_client=_sp_hub,
-            selected_lang=_sel_hub_lg,
+        _hub_fp_str = str(
+            _focus_job.get("final_output_path")
+            or ((_focus_job.get("outcome_artifacts") or {}) if isinstance(_focus_job.get("outcome_artifacts"), dict) else {}).get("final_output_path")
+            or _focus_job.get("output_artifact_path")
+            or ""
+        ).strip()
+        _hub_stat: Tuple[int, int] = (0, 0)
+        if _hub_fp_str:
+            try:
+                _hst = Path(_hub_fp_str).stat()
+                _hub_stat = (int(_hst.st_mtime_ns), int(_hst.st_size))
+            except OSError:
+                _hub_stat = (0, 0)
+        _hub_cache_key = (
+            str(_focus_job.get("id") or ""),
+            _sel_hub_lg,
+            _hub_fp_str,
+            _hub_stat[0],
+            _hub_stat[1],
+            id(_pb_cur) if isinstance(_pb_cur, dict) and _pb_cur else 0,
         )
+        _hub_cached = st.session_state.get("_cached_fresh_hub")
+        if isinstance(_hub_cached, tuple) and len(_hub_cached) == 2 and _hub_cached[0] == _hub_cache_key:
+            _fresh_hub = _hub_cached[1]
+        else:
+            _fresh_hub = resolve_job_download_bytes(
+                _focus_job,
+                processed_bundle=_pb_cur if isinstance(_pb_cur, dict) else None,
+                ctx=_ctx_hub,
+                storage_manager=storage_manager,
+                spaces_client=_sp_hub,
+                selected_lang=_sel_hub_lg,
+            )
+            st.session_state["_cached_fresh_hub"] = (_hub_cache_key, _fresh_hub)
         _focus_worker_live = bool(
             bg_runner.has_live_worker(current_user.tenant_id, str(_focus_job.get("id") or ""))
         )

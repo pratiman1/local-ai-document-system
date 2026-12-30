@@ -817,18 +817,29 @@ def resolve_job_download_bytes(
                 pdf_bytes = exact_bytes
             elif ext == ".docx":
                 docx_bytes = exact_bytes
-        if pdf_bytes is None and ext not in (".jpg", ".jpeg", ".png"):
-            r_pdf = resolve_fresh_download_artifact(
-                fp, "pdf", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client
-            )
-            if r_pdf.get("ok"):
-                pdf_bytes = r_pdf["bytes"]
-        if docx_bytes is None and ext not in (".jpg", ".jpeg", ".png"):
-            r_docx = resolve_fresh_download_artifact(
-                fp, "docx", ctx=ctx, storage_manager=storage_manager, spaces_client=spaces_client
-            )
-            if r_docx.get("ok"):
-                docx_bytes = r_docx["bytes"]
+        # Never trigger synchronous PDF<->DOCX conversion on page reruns:
+        # read a fresh cached `.prepared_exports/<stem>.<fmt>` only if already built.
+        if (pdf_bytes is None or docx_bytes is None) and ext not in (".jpg", ".jpeg", ".png"):
+            prep_dir = fp.parent / ".prepared_exports"
+            try:
+                src_mtime = fp.stat().st_mtime if fp.is_file() else None
+            except OSError:
+                src_mtime = None
+            if src_mtime is not None:
+                if pdf_bytes is None:
+                    prep_pdf = prep_dir / f"{fp.stem}.pdf"
+                    try:
+                        if prep_pdf.is_file() and prep_pdf.stat().st_mtime >= src_mtime:
+                            pdf_bytes = prep_pdf.read_bytes()
+                    except OSError as _pp_exc:
+                        logger.warning("Prepared PDF cache read skipped for %s: %s", prep_pdf, _pp_exc)
+                if docx_bytes is None:
+                    prep_docx = prep_dir / f"{fp.stem}.docx"
+                    try:
+                        if prep_docx.is_file() and prep_docx.stat().st_mtime >= src_mtime:
+                            docx_bytes = prep_docx.read_bytes()
+                    except OSError as _pd_exc:
+                        logger.warning("Prepared DOCX cache read skipped for %s: %s", prep_docx, _pd_exc)
 
     # Resolve original uploaded photo bytes for Side-by-Side Before/After preview
     in_p_str = str(job_record.get("input_payload_path") or "").strip()

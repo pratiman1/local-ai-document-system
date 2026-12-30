@@ -730,19 +730,32 @@ def _normalize_logical_book_stem(stem: str) -> str:
     return clean or "book"
 
 
+_FILE_SHA256_CACHE: Dict[Tuple[str, int, int], str] = {}
+_FILE_SHA256_CACHE_MAX = 4096
+
+
 def _file_sha256(path: Path) -> str:
     import hashlib
+    st = path.stat()
+    cache_key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    cached = _FILE_SHA256_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if len(_FILE_SHA256_CACHE) >= _FILE_SHA256_CACHE_MAX:
+        _FILE_SHA256_CACHE.clear()
+    _FILE_SHA256_CACHE[cache_key] = digest
+    return digest
 
 
 def detect_duplicate_books(grouped_books: Dict[str, List[Path]]) -> Dict[str, Any]:
     """
     Scans a tenant's Book Library for duplicate files using BOTH:
-      1. Exact SHA-256 content match across the library.
+      1. Exact SHA-256 content match across the library (pre-filtered by file size & mtime-cached).
       2. Logical duplicate stem + extension within the same book folder (e.g., older timestamped/draft copies).
     Always keeps the newest file (latest mtime) in each group.
     """
@@ -754,14 +767,27 @@ def detect_duplicate_books(grouped_books: Dict[str, List[Path]]) -> Dict[str, An
                 all_entries.append((book_name, p))
 
     by_logical: Dict[Tuple[str, str, str], List[Path]] = {}
-    by_hash: Dict[str, List[Path]] = {}
+    by_size: Dict[int, List[Path]] = {}
     for book_name, p in all_entries:
         lkey = (book_name.strip().lower(), _normalize_logical_book_stem(p.stem), p.suffix.lower())
         by_logical.setdefault(lkey, []).append(p)
         try:
-            by_hash.setdefault(_file_sha256(p), []).append(p)
-        except OSError:
-            pass
+            by_size.setdefault(int(p.stat().st_size), []).append(p)
+        except OSError as _stat_exc:
+            from services.runtime_incident_store import record_runtime_incident as _rec_inc
+            _rec_inc("services.local_document_loader", "detect_duplicate_books_stat", _stat_exc, severity="debug")
+
+    # Only SHA-256 hash files that share an exact byte size (unique sizes can never collide)
+    by_hash: Dict[str, List[Path]] = {}
+    for _fsize, size_paths in by_size.items():
+        if len(size_paths) < 2:
+            continue
+        for p in size_paths:
+            try:
+                by_hash.setdefault(_file_sha256(p), []).append(p)
+            except OSError as _sha_exc:
+                from services.runtime_incident_store import record_runtime_incident as _rec_inc
+                _rec_inc("services.local_document_loader", "detect_duplicate_books_sha256", _sha_exc, severity="debug")
 
     groups: List[Dict[str, Any]] = []
     marked_remove: set[Path] = set()

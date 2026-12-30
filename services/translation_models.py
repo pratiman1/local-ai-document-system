@@ -253,9 +253,35 @@ def _dir_size_mb(path: Path) -> float:
     return round(total / (1024.0 * 1024.0), 1)
 
 
-def _probe_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: float = 1.0) -> tuple[bool, List[str]]:
+_OLLAMA_MODELS_CACHE_LOCK = threading.Lock()
+_OLLAMA_MODELS_CACHE: Dict[Tuple[str, int], Tuple[float, bool, List[str]]] = {}
+_OLLAMA_MODELS_CACHE_TTL_SEC = 15.0
+
+
+def invalidate_ollama_models_cache() -> None:
+    """Clears cached Ollama model list probes immediately."""
+    with _OLLAMA_MODELS_CACHE_LOCK:
+        _OLLAMA_MODELS_CACHE.clear()
+
+
+def _probe_ollama_models(
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: float = 1.0,
+    *,
+    use_cache: bool = True,
+) -> tuple[bool, List[str]]:
     try:
         safe_base = _validate_localhost_url(base_url)
+    except Exception:
+        return False, []
+    cache_key = (safe_base, id(urlopen_no_redirect))
+    if use_cache:
+        now_m = time.monotonic()
+        with _OLLAMA_MODELS_CACHE_LOCK:
+            hit = _OLLAMA_MODELS_CACHE.get(cache_key)
+            if hit is not None and (now_m - hit[0]) < _OLLAMA_MODELS_CACHE_TTL_SEC:
+                return hit[1], list(hit[2])
+    try:
         req = urllib.request.Request(f"{safe_base}/api/tags", method="GET")
         with urlopen_no_redirect(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -264,9 +290,13 @@ def _probe_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: floa
             for m in payload.get("models", [])
             if str(m.get("name", "")).strip()
         ]
-        return True, models
+        result = (True, models)
     except Exception:
-        return False, []
+        result = (False, [])
+    if use_cache:
+        with _OLLAMA_MODELS_CACHE_LOCK:
+            _OLLAMA_MODELS_CACHE[cache_key] = (time.monotonic(), result[0], list(result[1]))
+    return result[0], list(result[1])
 
 
 def _check_indictrans2_disk(

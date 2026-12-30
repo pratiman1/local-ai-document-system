@@ -98,7 +98,7 @@ def get_os_performance_metrics(storage_path: Optional[Path] = None) -> Dict[str,
 
     if _HAS_PSUTIL and psutil is not None:
         try:
-            cpu_percent = round(float(psutil.cpu_percent(interval=0.1)), 1)
+            cpu_percent = round(float(psutil.cpu_percent(interval=None)), 1)
             vm = psutil.virtual_memory()
             ram_total_gb = round(vm.total / (1024**3), 2)
             ram_used_gb = round((vm.total - vm.available) / (1024**3), 2)
