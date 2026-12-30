@@ -18,9 +18,11 @@ import streamlit as st
 
 from services.batch_book_run import h100_choice
 from services.book_cost_budget import MAX_INR_PER_400_PAGES
+from services.gpu_ephemeral_orchestrator import GPU_SERVERS
 
 CLOUD = "cloud"
 H100 = "h100"
+SERVER_KEY = "gpu_server"  # the server picked for the next batch, read when the batch is started
 _LABELS = {CLOUD: "☁️ Cloud AI (recommended)", H100: "🖥️ H100 batch"}
 
 
@@ -55,6 +57,18 @@ def render_translation_choice(
     )
     if chosen == H100 and h100.over_limit:
         st.warning(f"This book is small for an H100. You may pay up to ₹{h100.max_inr:,.0f} for the server.")
+    if chosen == H100:
+        names = list(GPU_SERVERS)
+        st.session_state.setdefault(f"{key}_server", st.session_state.get(SERVER_KEY, names[0]))
+        st.session_state[SERVER_KEY] = st.radio(
+            "Server",
+            options=names,
+            format_func=lambda name: f"{name} (${GPU_SERVERS[name][1]:.2f} an hour)",
+            horizontal=True,
+            key=f"{key}_server",
+            help="H200 is on trial: it has more memory, and no book has been run on it yet. "
+            "The cost and time above are worked out for H100.",
+        )
     st.caption(
         "Glossary: from 8 pages up, one fixed form for each recurring name and term is collected automatically "
         "and used on every page. Terms you have approved always win."

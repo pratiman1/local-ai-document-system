@@ -131,6 +131,7 @@ DO_DROPLET_PRESETS: Dict[str, Dict[str, Any]] = {
     "c-8": {"label": "8 Dedicated CPU / 16 GB RAM (High-Speed OCR)", "monthly_usd": 168, "gpu": False},
     "gpu-rtx4000adax1-20gb": {"label": "NVIDIA RTX 4000 Ada 20GB GPU (Sarvam 4B + 1B)", "monthly_usd": 547, "gpu": True},
     "gpu-h100x1-80gb": {"label": "NVIDIA H100 80GB GPU (Studio Book Fleet)", "monthly_usd": 2400, "gpu": True},
+    "gpu-h200x1-141gb": {"label": "NVIDIA H200 141GB GPU (book batch trial)", "monthly_usd": 3004, "gpu": True},
 }
 
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$")

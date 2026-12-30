@@ -74,6 +74,11 @@ MAX_JSON_BUNDLE_BYTES = 50 * 1024 * 1024
 MAX_DELIVERABLE_BYTES = 350 * 1024 * 1024
 STREAM_CHUNK_BYTES = 65536
 H100_HOURLY_USD_ESTIMATE = 4.41  # gpu-h100x1-80gb, December 2026
+# The servers a book batch can be rented on: name -> (DigitalOcean size, US dollars an hour, on demand).
+GPU_SERVERS = {
+    "H100": (DEFAULT_H100_SIZE_SLUG, H100_HOURLY_USD_ESTIMATE),
+    "H200": ("gpu-h200x1-141gb", 4.47),
+}
 
 _SAFE_LEAF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 _SAFE_JOB_DIR_RE = re.compile(r"^/tmp/klingua_job_[A-Za-z0-9_-]{4,80}$")
@@ -695,7 +700,10 @@ class EphemeralGpuLease:
         cancel_check: Optional[Callable[[], bool]] = None,
         ledger: Optional[GpuFleetRunLedger] = None,
         do_client: Optional[DigitalOceanAPIClient] = None,
+        server: str = "H100",
     ) -> None:
+        self.server = server
+        self.size_slug, self.hourly_usd = GPU_SERVERS[server]
         self.ctx = ctx
         self.storage_manager = storage_manager
         self.repo_root = Path(repo_root)
@@ -768,7 +776,7 @@ class EphemeralGpuLease:
                 "stage_num": 1,
                 "completed_pages": 0,
                 "total_pages": self.total_pages_hint,
-                "message": f"Provisioning ephemeral H100 80GB worker from snapshot {snap_id} ({target_region})...",
+                "message": f"Provisioning ephemeral {self.server} worker from snapshot {snap_id} ({target_region})...",
             })
 
         for idx, target_region in enumerate(regions):
@@ -778,7 +786,7 @@ class EphemeralGpuLease:
                 snapshot_id=snap_id,
                 ssh_keys=list(self.fleet_ssh_key_ids),
                 region=target_region,
-                size_slug=DEFAULT_H100_SIZE_SLUG,
+                size_slug=self.size_slug,
             )
             # Only a clean "no capacity here" refusal is retried: nothing was created, so nothing can leak.
             if create_res.get("ok") or not _is_size_unavailable(create_res) or idx + 1 == len(regions):
@@ -789,12 +797,12 @@ class EphemeralGpuLease:
                     "stage_num": 1,
                     "completed_pages": 0,
                     "total_pages": self.total_pages_hint,
-                    "message": f"No H100 free in {target_region}; trying {regions[idx + 1]}...",
+                    "message": f"No {self.server} free in {target_region}; trying {regions[idx + 1]}...",
                 })
         if not create_res.get("ok"):
             self.run_ledger.update_run(self.run_id, status="failed_create", incident_note=str(create_res.get("error") or ""))
             raise RuntimeError(
-                f"Failed to provision ephemeral H100 droplet (regions tried: {', '.join(regions[:idx + 1])}): {create_res}"
+                f"Failed to provision ephemeral {self.server} droplet (regions tried: {', '.join(regions[:idx + 1])}): {create_res}"
             )
 
         self.droplet_id = int(((create_res.get("data") or {}).get("droplet") or {}).get("id") or 0)
@@ -888,7 +896,7 @@ class EphemeralGpuLease:
         if self.kh_file is not None:
             self.kh_file.unlink(missing_ok=True)
         wall_hours = max(0.0, (time.monotonic() - self.t_burst0) / 3600.0)
-        est_usd = round(wall_hours * H100_HOURLY_USD_ESTIMATE, 4)
+        est_usd = round(wall_hours * self.hourly_usd, 4)
         try:
             del_out = self.client.destroy_droplet_verified(
                 current_user=self.admin_actor,
@@ -1236,7 +1244,7 @@ print(proc.pid)
                 _telem_obj,
                 target_langs=list(target_langs),
                 model=selected_model_id,
-                hourly_usd=H100_HOURLY_USD_ESTIMATE,
+                hourly_usd=lease.hourly_usd,
                 boot_seconds=boot_ready_s,
                 setup_seconds=lease.setup_seconds,
                 handoff_seconds=round(time.monotonic() - t_handoff0, 2),
