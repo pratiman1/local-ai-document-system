@@ -1471,7 +1471,7 @@ def _share_page_text(
     rows: Dict[int, List[Dict[str, Any]]] = {}
     for reg in sorted((r for r in regions if TABLE_ROW in r), key=lambda r: (r[TABLE_ROW], (r.get("reading_box") or r["bbox"])[0])):
         rows.setdefault(reg[TABLE_ROW], []).append(reg)
-    table_shares, blocks = share_table_rows(blocks, list(rows.values()))
+    table_shares, blocks = share_table_rows(blocks, list(rows.values()), [r for r in regions if TABLE_ROW not in r])
     shares.update(table_shares)
     body = [r for r in body if str(r["region_id"]) not in table_shares]
 
