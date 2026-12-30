@@ -157,6 +157,7 @@ from services.local_ai_formatter import (
 )
 from translation.script_guard import (
     bracketed_source_terms,
+    formula_code,
     has_invented_table,
     is_target_script_clean,
     source_symbols,
@@ -185,6 +186,8 @@ _HINDI_CALQUE_PATTERNS: Tuple[re.Pattern, ...] = (
 )
 
 _OCR_GARBAGE_RE = re.compile(r"[¦§¤¶¬~^]{2,}|(?:\|\s*){2,}|[\uFFFD]")
+_CUT_OFF = "cut off"
+_SMALLEST_SPLIT_CHARS = 300
 _BROKEN_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})-\s*\n\s*([a-z]{2,})")
 _PROPER_NOUN_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,3})\b")
 _SPACED_PUB_YEAR_RE = re.compile(
@@ -923,11 +926,28 @@ def run_literary_copy_editor_pass(
             time.sleep((0.8 if is_pub_trans else 0.5) * (2 ** attempt))
 
         with breaker_lock:
-            if cand:
+            if cand or _CUT_OFF in last_reason:
                 breaker["answered"] = True
             else:
                 breaker["failures"] += 1
                 breaker["reason"] = last_reason or "empty"
+
+        if not cand and is_pub_trans and _CUT_OFF in last_reason and len(src_chunk) >= _SMALLEST_SPLIT_CHARS:
+            # The model went on until its length limit, often in a formula read as loose signs. Half of the text
+            # is another request, which mostly ends well.
+            halves, join = _split_into_chunks(src_chunk, max_chunk_chars=len(src_chunk) // 2 + 1)
+            if len(halves) > 1:
+                parts, tail = [], prev_tail_c
+                for half in halves:
+                    parts.append(_polish_one_chunk((p_idx, c_idx, half, "", tail), rejected))
+                    if parts[-1][2] in (None, "", "__SAFETY_REJECTED__"):
+                        break
+                    tail = page_tail(half)
+                else:
+                    reasons = dict.fromkeys(part[3] for part in parts if part[3])
+                    return p_idx, c_idx, join.join(str(part[2]) for part in parts), ", ".join(reasons)
+                # What was kept of a part is not the text of the page.
+                wrong_number_texts.pop((p_idx, c_idx), None)
 
         if not cand:
             logger.warning("Pass-2 chunk failed on page_idx=%d chunk=%d: %s", p_idx, c_idx, last_reason or "empty")
@@ -941,6 +961,16 @@ def run_literary_copy_editor_pass(
         )
         if not cleaned_cand:
             return p_idx, c_idx, None, "empty_after_cleanup"
+
+        codes = formula_code(src_chunk, cleaned_cand)
+        if codes and is_pub_trans:
+            if not rejected:
+                return _polish_one_chunk(
+                    task_item,
+                    f"wrote formulas as code: {' '.join(codes[:6])}. Translate the page again. Copy every formula "
+                    "with the same signs, letters and figures as in <source_text>, without LaTeX and without $.",
+                )
+            return p_idx, c_idx, "__SAFETY_REJECTED__", "formula_code"
 
         # WP2: Run strict G1+G10 reader-level script_guard on Pass-2 output (including TOC & headings);
         # retry once at temperature=0.0 if any foreign-script or unapproved Latin token slipped through.

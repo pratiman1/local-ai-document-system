@@ -404,6 +404,16 @@ def has_invented_table(source_text: str, translated_text: str) -> bool:
     return bool(_TABLE_RULE.search(translated_text or "")) and not _TABLE_RULE.search(source_text or "")
 
 
+_FORMULA_CODE = re.compile(r"\\[A-Za-z]{2,}|\$[^$\n]*[\\^_][^$\n]*\$|[\^_]\{")
+
+
+def formula_code(source_text: str, translated_text: str) -> List[str]:
+    """The LaTeX commands, such as `\\frac`, that a model wrote although the source has none. A PDF prints them as text."""
+    if _FORMULA_CODE.search(source_text or ""):
+        return []
+    return list(dict.fromkeys(_FORMULA_CODE.findall(translated_text or "")))
+
+
 def without_model_notes(source_text: str, translated_text: str) -> str:
     """
     The translation without the notes that an AI model wrote to itself, such as "(no stray English, rewrite)",

@@ -67,6 +67,7 @@ from exporters.index_order import sort_index
 from exporters.page_openings import restore_page_openings
 from exporters.shared_glyphs import without_letter_shapes
 from exporters.text_sharing import align_with_regions, share_among_regions, share_table_rows, table_differs
+from extractors.formulas import signs_only, words_of
 from extractors.table_cells import TABLE_ROW
 from ocr.hybrid_page_router import HybridPageRouter
 from services.language_grammar_checker import check_and_fix_language_grammar
@@ -1701,12 +1702,37 @@ def _prepare_wp1_flow_paragraphs(raw_page_txt: str, *, is_toc_page: bool, has_ru
     return out_paras, folio_label
 
 
+def _without_formula_lines(text: str, formulas: Sequence[str], regions: Sequence[Dict[str, Any]]) -> str:
+    """A translation from before formulas were left out holds their signs as lines of their own, which stand there already."""
+    in_text = {signs_only(line) for region in regions for line in str(region.get("text") or "").splitlines()}
+    all_text = [signs_only(str(region.get("text") or "")) for region in regions]
+    printed = [Counter(signs_only(formula)) for formula in formulas]
+    known = set().union(*printed)
+    lines = text.split("\n")
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+
+    def is_printed(i: int, line: str) -> bool:
+        signs = signs_only(line)
+        if not line.strip() or words_of(line) or (line.strip().isdigit() and i in (filled[0], filled[-1])):
+            return False
+        if len(signs) <= 3:
+            return signs not in in_text and set(signs) <= known
+        # A whole equation goes only when it stands in one formula and in no text of the page.
+        return any(not Counter(signs) - formula for formula in printed) and not any(signs in part for part in all_text)
+
+    return "\n".join(line for i, line in enumerate(lines) if not is_printed(i, line)).strip()
+
+
 def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_page: Dict[int, str]) -> None:
     """
     A formula set as loose numbers and signs has nothing to translate. Redrawn piece by piece it falls apart into a
     column over the text below, so its pieces are left as printed and other text is kept off them.
     """
     for layout in page_layouts:
+        number = int(layout.get("page_number", 1))
+        formulas = [str(g["text"]) for g in layout.get("graphics", []) if g.get("kind") == "formula" and g.get("text")]
+        if formulas and number in text_by_page:
+            text_by_page[number] = _without_formula_lines(text_by_page[number], formulas, layout.get("text_regions", []))
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for reg in layout.get("text_regions", []):
             part = re.match(r"(.+_t\d+)_\d+$", str(reg.get("region_id", "")))
@@ -1725,7 +1751,6 @@ def _keep_formulas_as_printed(page_layouts: Sequence[Dict[str, Any]], text_by_pa
                 "bbox": [min(b[0] for b in boxes), min(b[1] for b in boxes),
                          max(b[2] for b in boxes), max(b[3] for b in boxes)],
             })  # fmt: skip
-            number = int(layout.get("page_number", 1))
             if number in text_by_page:
                 printed = set(joined.split())
                 text_by_page[number] = "\n".join(
@@ -2064,7 +2089,9 @@ def export_exact_pdf_copy(
             cleaned = without_model_notes(layout_text[number], text) if number in layout_text else text
             if cleaned != text:
                 text_by_page[number] = cleaned
-                with_notes.append(str(number))
+                # Marks for bold text are taken out as well, but no words go with them.
+                if re.findall(r"\w+", cleaned) != re.findall(r"\w+", text):
+                    with_notes.append(str(number))
         if with_notes:
             text_notes.append(
                 f"Page(s) {', '.join(with_notes)} held notes of the translation program in brackets. They were left "
@@ -2623,7 +2650,9 @@ def export_exact_pdf_copy(
             )
         restore_navigation(printed_doc, finished_doc, outline, positions=final_page)
         finished_doc.set_language(language_tag(target_lang))
-        final_pdf_bytes = finalize_pdf_bytes_compact(finished_doc)
+        # The pages were cleaned when they were drawn. Only bookmarks and links are new, so cleaning them again, the
+        # slowest part of a save, would change nothing.
+        final_pdf_bytes = finalize_pdf_bytes_compact(finished_doc, clean=False)
 
     # Accurately count actual embedded images preserved in the final PDF (never falsely report 0!)
     actual_preserved_images = int(rec.get("preserved_images", 0))

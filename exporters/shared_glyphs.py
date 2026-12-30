@@ -21,6 +21,9 @@ _OPERANDS = {"M": 2, "L": 2, "H": 1, "V": 1, "C": 6, "Z": 0}
 _CAPS = {"butt": 0, "round": 1, "square": 2}
 _JOINS = {"miter": 0, "round": 1, "bevel": 2}
 _DRAWING = "KDrawing"  # marks the forms that only draw letters, never hold text
+# Letters may rise out of the box of their text, in Nastaliq most of all. They are drawn in full up to this many points
+# around it, as a letter without its dots is another letter.
+_ROOM_AROUND = 40
 _UNITS = 1000  # letter forms use whole thousandths of the font size, the precision of the fonts themselves
 
 
@@ -219,6 +222,7 @@ def _drawing(target: "pymupdf.Document", svg: str) -> Tuple[int, float, float]:
     forms = _forms_of(target)
     content = [f"1 0 0 -1 0 {_num(height)} cm\n"]
     names: Dict[int, str] = {}
+    form_of: Dict[str, int] = {}  # looked up once for each shape, as most letters occur many times
     run: Optional[Tuple[Any, ...]] = None  # color and matrix of the letters being written
     at_x = at_y = 0.0
     for element in _drawn_elements(root, clips):
@@ -232,7 +236,9 @@ def _drawing(target: "pymupdf.Document", svg: str) -> Tuple[int, float, float]:
         shape = shapes.get(element.get(_HREF, ""))
         if shape is None:
             raise _Unsupported("letter")
-        form = _letter_form(target, forms, shape)
+        if shape not in form_of:
+            form_of[shape] = _letter_form(target, forms, shape)
+        form = form_of[shape]
         if not form:
             continue
         a, b, c, d, e, f = _matrix(element)
@@ -258,7 +264,7 @@ def _drawing(target: "pymupdf.Document", svg: str) -> Tuple[int, float, float]:
         content.append("Q\n")
 
     letters = "".join(f"/{name} {xref} 0 R" for xref, name in names.items())
-    box = f"0 0 {_num(width)} {_num(height)}"
+    box = " ".join(_num(v) for v in (-_ROOM_AROUND, -_ROOM_AROUND, width + _ROOM_AROUND, height + _ROOM_AROUND))
     drawing = _new_stream(
         target, f"<</Type/XObject/Subtype/Form/BBox[{box}]/Resources<</XObject<<{letters}>>>>/{_DRAWING} true>>", "".join(content)
     )
@@ -277,6 +283,33 @@ def without_letter_shapes(pdf_bytes: bytes) -> bytes:
         return doc.tobytes()
 
 
+def _place_form(page: "pymupdf.Page", rect: "pymupdf.Rect", form: int, width: float, height: float) -> bool:
+    """
+    Shows a form in the middle of `rect`, as large as fits, like `Page.show_pdf_page`. That one lists all fonts,
+    images and forms of the page again at each call, with those in every letter drawn before. Returns False when the
+    page has no resources of its own.
+    """
+    target = page.parent
+    holder, path = page.xref, ""
+    for key in ("Resources", "XObject"):
+        kind, value = target.xref_get_key(holder, path + key)
+        if kind == "xref":
+            holder, path = int(value.split()[0]), ""
+        elif kind == "dict" or key == "XObject":
+            path += key + "/"
+        else:
+            return False
+    place = rect * ~page.transformation_matrix
+    scale = min(place.width / width, place.height / height)
+    left = (place.x0 + place.x1 - scale * width) / 2.0
+    bottom = (place.y0 + place.y1 - scale * height) / 2.0
+    target.xref_set_key(holder, f"{path}KD{form}", f"{form} 0 R")
+    page.wrap_contents()
+    matrix = " ".join(_num(v, 5) for v in (scale, 0.0, 0.0, scale, left, bottom))
+    pymupdf.TOOLS._insert_contents(page, f"\nq {matrix} cm /KD{form} Do Q\n".encode("ascii"), True)
+    return True
+
+
 def place_svg_with_shared_letters(page: "pymupdf.Page", rect: "pymupdf.Rect", svg: str) -> bool:
     """Draws MuPDF's text SVG into `rect`. Returns False, with nothing drawn, for a drawing it does not know."""
     target = page.parent
@@ -284,6 +317,8 @@ def place_svg_with_shared_letters(page: "pymupdf.Page", rect: "pymupdf.Rect", sv
         drawing, width, height = _drawing(target, svg)
     except (_Unsupported, ElementTree.ParseError, ValueError):
         return False
+    if _place_form(page, rect, drawing, width, height):
+        return True
     with pymupdf.open() as blank:
         blank.new_page(width=width, height=height)
         # PyMuPDF then places the form that is already here, instead of copying the blank page.

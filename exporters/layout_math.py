@@ -1781,12 +1781,38 @@ def ensure_scanned_page_text_region(
     return rid
 
 
-def _drawing_boxes(page: pymupdf.Page) -> List[RectTuple]:
+class _DrawingBoxes:
     """
-    Boxes of everything drawn on the page: lines, frames, and the letters of the text set so far. A full page has
-    thousands of letters, and `get_drawings()` would build Python objects for every curve of each of them.
+    Boxes of everything drawn on a page: lines, frames, and the letters of the text set so far. A full page has
+    thousands of letters, so after the first look only what was added to the page since the last one is read.
+    `get_drawings()` would build Python objects for every curve of each of them.
     """
-    return [tuple(d["rect"]) for d in page.get_cdrawings()]
+
+    def __init__(self, page: pymupdf.Page) -> None:
+        self._page = page
+        self._seen: List[int] = []
+        self._boxes: List[RectTuple] = []
+
+    def now(self) -> List[RectTuple]:
+        doc, page = self._page.parent, self._page
+        streams = page.get_contents()
+        added = [xref for xref in streams if xref not in set(self._seen)]
+        if len(streams) - len(added) != len(self._seen):  # the page was written anew
+            added, self._boxes = streams, []
+        self._seen = streams
+        if added == streams:
+            self._boxes = self._read()
+        elif added:
+            _kind, contents = doc.xref_get_key(page.xref, "Contents")
+            doc.xref_set_key(page.xref, "Contents", f"[{' '.join(f'{xref} 0 R' for xref in added)}]")
+            try:
+                self._boxes = self._boxes + self._read()
+            finally:
+                doc.xref_set_key(page.xref, "Contents", contents)
+        return self._boxes
+
+    def _read(self) -> List[RectTuple]:
+        return [tuple(d["rect"]) for d in self._page.get_cdrawings()]
 
 
 # Translated text may grow downwards, but not into the bottom margin: the band the printed book leaves empty.
@@ -1878,6 +1904,47 @@ def _room_beside(
     if alignment == "right" or rtl:
         return left, x1
     return x0, right
+
+
+def _printed_words(page: pymupdf.Page, areas: Sequence[Sequence[float]], formulas: Sequence[Dict[str, Any]]) -> List[RectTuple]:
+    """
+    Thin strips through the letters in `areas`, for a page with formulas. Erasing a strip takes away every letter it
+    touches, and the boxes of letters are much higher than their ink. So each strip runs where no sign of a formula is.
+    """
+    pieces = [tuple(map(float, box)) for formula in formulas for box in formula.get("pieces") or [formula["bbox"]]]
+    signs, words = [], []
+    for block in page.get_text("rawdict").get("blocks", []):
+        for line in block.get("lines", []):
+            is_sign = any(all(abs(a - b) <= 0.6 for a, b in zip(line["bbox"], piece)) for piece in pieces)
+            letters = [c for span in line["spans"] for c in span["chars"] if c["c"].strip()]
+            chars = [c["bbox"] for c in letters]
+            if not is_sign and len(chars) > 1 and letters[-1]["c"] in "|([{":
+                # The first sign of a formula may hang on the word before it.
+                x1, y0, y1 = chars[-1][2], chars[-1][1], chars[-1][3]
+                if any(p[1] < y1 and p[3] > y0 and -1.0 <= p[0] - x1 <= 2.0 for p in pieces):
+                    signs.append([chars.pop()])
+            (signs if is_sign else words).append(chars)
+    signs = [box for line in signs for box in line]
+    strips: List[RectTuple] = []
+    for line in words:
+        last = None
+        for x0, y0, x1, y1 in line:
+            x, y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            if not any(a[0] <= x <= a[2] and a[1] <= y <= a[3] for a in areas):
+                last = None
+                continue
+            close = [s for s in signs if s[0] < x1 and s[2] > x0 and s[1] < y1 and s[3] > y0]
+            heights = [y0 + part * (y1 - y0) for part in (0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2, 0.9, 0.1)]
+            at = next((h for h in heights if not any(s[1] - 0.3 <= h <= s[3] + 0.3 for s in close)), y)
+            inset = min(0.3, 0.2 * (x1 - x0))
+            if last is not None and last[2] <= x0 + inset and abs((last[1] + last[3]) / 2.0 - at) < 0.1 and x0 - last[2] < 20.0:
+                gap_is_free = not any(s[0] < x0 and s[2] > last[2] and s[1] - 0.3 <= at <= s[3] + 0.3 for s in signs)
+                if gap_is_free:
+                    last = strips[-1] = (last[0], last[1], x1 - inset, last[3])
+                    continue
+            last = (x0 + inset, at - 0.2, x1 - inset, at + 0.2)
+            strips.append(last)
+    return strips
 
 
 def _without_printed_text(bbox: RectTuple, printed_text: Sequence[Sequence[float]]) -> RectTuple:
@@ -2083,6 +2150,7 @@ def _with_even_type(
     obstacles: Sequence[Dict[str, Any]],
     target_lang: str,
     s_min: float,
+    drawing_boxes: _DrawingBoxes,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """
     Paragraphs that have to shrink by different amounts stand beside each other in different sizes. Such a run of
@@ -2114,7 +2182,7 @@ def _with_even_type(
         return regions, texts
 
     rtl = is_rtl_language(target_lang)
-    drawings = _drawing_boxes(page)
+    drawings = drawing_boxes.now()
 
     def size_of(region: Dict[str, Any], text: str, among: Sequence[Dict[str, Any]]) -> float:
         sizes: List[float] = []
@@ -2284,6 +2352,18 @@ def _reconstruct_pages_on_doc(
         for reg in ordered_regions:
             if str(translated_texts_by_region.get(str(reg.get("region_id", "")), "") or "").strip():
                 extra_redact_bboxes.extend(reg.get("erase") or [])
+        formulas = [obs for obs in obstacles if obs.get("kind") == "formula"]
+        if formulas:
+            areas = [_as_rect(eb) for eb in extra_redact_bboxes] + [
+                _as_rect(r["bbox"])
+                for r in ordered_regions
+                if not r.get("synthetic_scanned_fallback") and not r.get("is_ocr_region")
+                and (
+                    wp1_flow or r.get("is_index")
+                    or str(translated_texts_by_region.get(str(r.get("region_id", "")), r.get("text", "")) or "").strip()
+                )
+            ]  # fmt: skip
+            extra_redact_bboxes = _printed_words(page, areas, formulas)
         for eb in extra_redact_bboxes:
             try:
                 page.add_redact_annot(pymupdf.Rect(*_as_rect(eb)), fill=False)
@@ -2307,7 +2387,7 @@ def _reconstruct_pages_on_doc(
                         fill=bg_rgb,
                         width=0,
                     )
-            else:
+            elif not formulas:
                 try:
                     page.add_redact_annot(pymupdf.Rect(*_without_printed_text(bbox, printed_text)), fill=False)
                     has_vector_redactions = True
@@ -2465,8 +2545,9 @@ def _reconstruct_pages_on_doc(
 
         # Pass 2: Deterministic obstacle-aware fitting & rendering
         _pg_area_p2 = max(1.0, float(page.rect.width) * float(page.rect.height))
+        drawing_boxes = _DrawingBoxes(page)
         ordered_regions, page_texts = _with_even_type(
-            page, ordered_regions, translated_texts_by_region, obstacles, target_lang, s_min
+            page, ordered_regions, translated_texts_by_region, obstacles, target_lang, s_min, drawing_boxes
         )
         for reg in ordered_regions:
             rid = str(reg.get("region_id", ""))
@@ -2508,7 +2589,7 @@ def _reconstruct_pages_on_doc(
                 sizes: List[float] = []
                 if _render_region_as_html_paragraphs(
                     page,
-                    _roomy_box(page, reg, ordered_regions, obstacles, _drawing_boxes(page), rtl),
+                    _roomy_box(page, reg, ordered_regions, obstacles, drawing_boxes.now(), rtl),
                     t_text,
                     source_paragraphs=src_paras,
                     font_size=float(reg.get("font_size", 11.0)),
@@ -2677,8 +2758,9 @@ def _reconstruct_pdf_chunk_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
             s_min=float(payload["s_min"]),
             allow_continuation_pages=bool(payload.get("allow_continuation_pages", False)),
         )
-        # Fast uncompressed in-memory handoff; parent runs `finalize_pdf_bytes_compact` once after merge
-        stats["chunk_pdf_bytes"] = sub_doc.tobytes(garbage=1, deflate=False)
+        # Uncompressed in-memory handoff. Cleaning takes most of the time of saving a book, so each worker cleans its
+        # own pages, and `finalize_pdf_bytes_compact` only has to merge what the chunks have in common.
+        stats["chunk_pdf_bytes"] = sub_doc.tobytes(garbage=1, deflate=False, clean=True)
         stats["chunk_index"] = int(payload["chunk_index"])
         return stats
     finally:
@@ -2825,7 +2907,7 @@ def reconstruct_pdf_deterministic(
                                 except Exception as _toc_exc:
                                     from services.runtime_incident_store import record_runtime_incident as _rec_inc
                                     _rec_inc("exporters.layout_math", "restore_pdf_toc", _toc_exc, severity="debug")
-                    pdf_bytes = finalize_pdf_bytes_compact(merged_doc)
+                    pdf_bytes = finalize_pdf_bytes_compact(merged_doc, clean=False)
                     output_page_count = len(merged_doc)
                     parallel_workers_used = len(chunk_payloads)
                     ran_parallel = True
@@ -2916,12 +2998,13 @@ def reconstruct_pdf_deterministic(
     }
 
 
-def finalize_pdf_bytes_compact(doc: Any) -> bytes:
+def finalize_pdf_bytes_compact(doc: Any, *, clean: bool = True) -> bytes:
     """
     Serializes a PyMuPDF document with full object deduplication (`garbage=4`) and
     stream/image/font deflation (`deflate=True, deflate_images=True, deflate_fonts=True`).
     Intentionally avoids `doc.subset_fonts()` on `insert_htmlbox` Indic fonts because
     MuPDF's font subsetter can produce blank/invisible Indic glyphs in Chrome PDFium / Preview.
+    `clean=False` is for a document whose pages were cleaned before.
     """
     try:
         return doc.tobytes(
@@ -2929,10 +3012,10 @@ def finalize_pdf_bytes_compact(doc: Any) -> bytes:
             deflate=True,
             deflate_images=True,
             deflate_fonts=True,
-            clean=True,
+            clean=clean,
         )
     except TypeError:
-        return doc.tobytes(garbage=3, deflate=True, clean=True)
+        return doc.tobytes(garbage=3, deflate=True, clean=clean)
 
 
 def compress_existing_pdf_file(pdf_path: Path | str) -> Dict[str, Any]:

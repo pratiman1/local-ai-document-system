@@ -6520,6 +6520,7 @@ def _render_word_studio_tab(
             find_active_or_completed_studio_job as _find_studio_bg_job,
             launch_studio_ai_background_job as _launch_studio_bg_job,
         )
+        from services import studio_run_message as _run_message
 
         _studio_bg_runner = bg_runner if bg_runner is not None else _get_cached_background_job_runner()
         _studio_treg = _get_cached_thread_registry()
@@ -6556,16 +6557,23 @@ def _render_word_studio_tab(
                 _sync_bundle_state()
                 if isinstance(_res_meta, dict):
                     st.session_state["studio_book_ai_result"] = _res_meta
+                    _run_message.remember_outcome(
+                        st.session_state, book=_bk_title_top, level="success", text=f"Finished: {_res_meta['detail']}"
+                    )
                 st.session_state["_last_applied_studio_bg_jid"] = _applied_jid
                 st.session_state.pop("active_studio_bg_job_id", None)
                 st.rerun()
         elif _studio_bg_snap is not None and _studio_bg_status in ("failed", "cancelled", "stopped"):
             _err_st = str(_studio_bg_snap.get("error") or _studio_bg_snap.get("message") or "Stopped.")
-            if _studio_bg_status == "failed":
-                st.error(f"Studio AI background job failed: {_err_st}")
-            else:
-                st.warning(f"Studio AI background job stopped: {_err_st}")
+            _run_message.remember_outcome(
+                st.session_state,
+                book=_bk_title_top,
+                level="error" if _studio_bg_status == "failed" else "warning",
+                text=f"The AI run {'failed' if _studio_bg_status == 'failed' else 'was stopped'}: {_err_st}",
+            )
             st.session_state.pop("active_studio_bg_job_id", None)
+        if not _studio_bg_active:
+            _run_message.show_outcome(st, book=_bk_title_top)
 
         def _trigger_studio_bg(action_code: str, page_number: Optional[int] = None) -> None:
             if current_user is None:
@@ -6585,6 +6593,7 @@ def _render_word_studio_tab(
                     page_number=page_number,
                 )
                 st.session_state["active_studio_bg_job_id"] = _new_sjid
+                _run_message.forget_outcome(st.session_state)
                 st.session_state.pop("_last_applied_studio_bg_jid", None)
                 st.rerun()
             except Exception as _st_bg_exc:
@@ -7764,12 +7773,18 @@ def _render_word_studio_tab(
                                         model_name=_chosen_ai_m,
                                     )
                                 cur_page["translated_text"] = _res_qf["text"]
-                                cur_page["ai_enhanced"] = True
+                                if not _res_qf["used_fallback"]:
+                                    cur_page["ai_enhanced"] = True
                                 _queue_editor_sync(_res_qf["text"], page_num=cur_p_num)
                                 _persist_manual_bundle()
                                 st.session_state["studio_action_notice"] = (
-                                    "success",
-                                    f"🪄 AI grammar polish applied to Page {cur_p_num}.",
+                                    "warning" if _res_qf["used_fallback"] else "success",
+                                    _run_message.page_result_text(
+                                        _res_qf,
+                                        changed=_res_qf["text"].strip() != (edited_text or "").strip(),
+                                        page_number=cur_p_num,
+                                        done="Polished grammar",
+                                    ),
                                 )
                                 st.rerun()
                 else:
@@ -7793,6 +7808,15 @@ def _render_word_studio_tab(
                         f"Runs across **all {len(page_numbers)} pages** in a background thread "
                         "(visible in Threads & System Monitor — never blocks editing)."
                     )
+                    if _studio_bg_active:
+                        _run_message.show_progress(
+                            st,
+                            lambda: _studio_bg_runner.get_job(
+                                current_user.tenant_id, str(_studio_bg_snap["job_id"]), user_id=current_user.user_id
+                            ),
+                        )
+                    else:
+                        _run_message.show_outcome(st, book=_bk_title_top)
                     if st.button(
                         f"🚀 Run Full 7-Gate AI ({len(page_numbers)} Pages)",
                         type="primary",

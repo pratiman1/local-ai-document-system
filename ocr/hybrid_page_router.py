@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pymupdf
 
+from extractors.formulas import split_formulas, with_readable_signs, words_of
 from extractors.hidden_text import visible_text
 from extractors.table_cells import CELL_ALIGNMENT, ERASE, ONE_TEXT, ROW_CELLS, TABLE_ROW, TURN, split_table_rows, turn_box, turn_lines
 from ocr.bold_type import mark_bold_spans
@@ -92,6 +93,10 @@ def is_formula_span_or_block(blk: Dict[str, Any]) -> bool:
 
     block_text = " ".join(all_text_parts).strip()
     if not block_text or total_non_space == 0:
+        return False
+
+    # A sentence with an equation in it has to be translated.
+    if len(words_of(block_text)) >= 2:
         return False
 
     # 1. Math font family dominance (>= 35% of non-space characters)
@@ -418,9 +423,10 @@ def extract_digital_page_layout(page: pymupdf.Page, page_number: int) -> Dict[st
     page_h = round(float(page.rect.height), 2)
     raw_dict = visible_text(page)
     mark_bold_spans(page, raw_dict.get("blocks", []))
-    raw_dict["blocks"] = split_table_rows(raw_dict.get("blocks", []))
+    # Before tables are looked for, because the pieces of a formula stand in rows and columns too.
+    text_blocks, formula_obstacles = split_formulas(raw_dict.get("blocks", []))
+    raw_dict["blocks"] = split_table_rows(with_readable_signs(text_blocks))
     text_regions: List[Dict[str, Any]] = []
-    formula_obstacles: List[Dict[str, Any]] = []
 
     _all_sizes = [
         float(sp.get("size", 11.0))

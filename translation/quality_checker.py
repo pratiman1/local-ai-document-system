@@ -831,6 +831,7 @@ def check_translation_quality(
 _PREVIEW_CUT_MIN_LEN = 1185
 _PREVIEW_CUT_MAX_LEN = 1215
 # Two dots at the end are the printed mark of some books.
+_NEAR_THE_END = 150
 _SOURCE_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\.\.|…)\s*[\"')\]»”’]*$")
 
 
@@ -894,7 +895,10 @@ def looks_truncated(text: Optional[str], source: Optional[str] = None) -> bool:
     )
     t_ends_ellipsis = t.endswith(" …") or t.endswith("...") or t.endswith("…")
     if t_ends_ellipsis and not s_ends_ellipsis:
-        return True
+        # Below the last sentence the page may still hold a formula or a page number.
+        near_the_end = bool(re.search(r"\.{3}|…|(?:\. ){2}\.", s[-_NEAR_THE_END:])) and len(t) >= 0.6 * len(s)
+        if not near_the_end or _matches_1200_preview_cut_signature(t):
+            return True
 
     s_words = s.split()
     if len(s_words) >= 8:
