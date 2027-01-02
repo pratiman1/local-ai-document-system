@@ -9093,11 +9093,14 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
     - Default view is strictly Sign In (Email/Username + Password, plus Continue with Google when configured).
     - No instant unverified signup tab: registration creates an inactive, unverified account,
       emails a 6-digit OTP code, and directs the user to the Verify Email Code view.
+    - The dedicated NyayaFlow server offers password sign-in only: its accounts are created by the
+      main app's sign-in handoff, so it never shows first-admin setup, registration or Google sign-in.
     """
+    nyayaflow_node = is_nyayaflow_dedicated_node()
     # Handle Google OAuth callback query parameters first and clear them immediately
     qp_code = st.query_params.get("code")
     qp_state = st.query_params.get("state")
-    if qp_code and qp_state:
+    if qp_code and qp_state and not nyayaflow_node:
         code_str = qp_code[0] if isinstance(qp_code, list) else str(qp_code)
         state_str = qp_state[0] if isinstance(qp_state, list) else str(qp_state)
         st.query_params.clear()
@@ -9110,7 +9113,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
             st.error(f"Google Sign-In failed: {sanitize_error_message(err)}")
 
     # ---- Phase 15: One-Time Initial Administrator Setup (only when 0 users exist) ----
-    if not auth_db.has_any_users():
+    if not nyayaflow_node and not auth_db.has_any_users():
         _setup_icon = PROJECT_ROOT / "assets" / "klingua_app_icon.png"
         _setup_primary = PROJECT_ROOT / "assets" / "klingua_primary_logo.png"
         if _setup_icon.is_file():
@@ -9174,7 +9177,9 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
 
     if "auth_gate_view" not in st.session_state:
         st.session_state["auth_gate_view"] = "signin"
-    view = st.session_state["auth_gate_view"]
+    view = "signin" if nyayaflow_node else st.session_state["auth_gate_view"]
+    if nyayaflow_node:
+        st.info("To use NyayaFlow, sign in to the [main app](/) and open NyayaFlow from there.")
 
     if st.session_state.get("auth_gate_notice"):
         st.success(st.session_state.pop("auth_gate_notice"))
@@ -9202,7 +9207,7 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                 except AuthError as err:
                     st.error(sanitize_error_message(err))
 
-            if is_google_oauth_configured():
+            if not nyayaflow_node and is_google_oauth_configured():
                 st.divider()
                 if st.button("🔵 Continue with Google", key="google_oauth_start_btn"):
                     try:
@@ -9210,6 +9215,9 @@ def _render_auth_gate(auth_db: AuthDatabase, settings: WebServerSettings) -> Non
                         st.link_button("➡️ Open Google Sign-In", auth_url, type="primary")
                     except AuthError as err:
                         st.error(sanitize_error_message(err))
+
+        if nyayaflow_node:
+            return
 
         nav_c1, nav_c2 = st.columns(2)
         with nav_c1:
